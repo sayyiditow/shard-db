@@ -1,6 +1,6 @@
 # Slice 2 fixes: bulk-insert audit findings (plan)
 
-Status: DRAFT (rounds 1 and 2 folded in; all decisions made), round 3 delta review pending.
+Status: DRAFT (rounds 1 and 2 folded in; all decisions made), round 4 (final) delta review pending.
 Findings: `2026-11-29-audit-bulk-insert.md` (AUD-P3-11..17, AUD-P3-7 bulk side).
 
 ## Brief
@@ -38,9 +38,9 @@ parse).
 |---|---|---|---|
 | Reject unknown/removed fields in bulk with the single-write rule and text; the rejected unit is the row (counted in `errors`, good rows still insert) | leave lenient; fail whole request | user: "reject like single writes" | DEFAULT (user); override if you meant whole request |
 | Implement `dry_run` for bulk-insert and bulk-insert-delimited, following single writes | reject the flag | user | DEFAULT (user) |
-| Unescape keys in every mode (single-key handlers, cursor resume key, `excludedKeys`, bulk-delete JSON list, bulk keys); invalid key = `invalid key` | raw everywhere | user | DEFAULT (user) |
-| Key validity: JSON escapes decoded; a lone surrogate is invalid, a valid surrogate pair is decoded to UTF-8 (so `😀` and the raw emoji are the same key); NUL and every byte < 0x20 are invalid on all JSON paths (create and read); keys already stored with such bytes become unaddressable by JSON single-key modes. The text protocol and the newline-separated bulk-delete file stay raw and are the documented escape hatch for removing such keys | allow on reads; CESU decode | user ("all paths"); surrogate rule avoids a second two-spellings bug | DEFAULT (user) + DEFAULT |
-| Cursor resume key and `excludedKeys` use the decoder WITHOUT the control-byte rule (they echo or compare stored keys) | validate | a page ending on a stored control-byte key must stay resumable | DEFAULT |
+| Unescape keys in every mode (single-key handlers, get-multi/exists-multi, bulk-delete JSON list, bulk keys; cursor resume key and `excludedKeys` decode too but are exempt from the control-byte rule, next row); invalid key = `invalid key` | raw everywhere | user | DEFAULT (user) |
+| Key validity: JSON escapes decoded; a lone surrogate is invalid, a valid surrogate pair is decoded to UTF-8 (so `😀` and the raw emoji are the same key); NUL and every byte < 0x20 are invalid on all JSON paths (create and read); keys already stored with such bytes, and keys stored earlier as two-escape (CESU-8) surrogate pairs, become unaddressable by JSON key modes (documented, changelog). The text protocol and the newline-separated bulk-delete file stay raw and are the documented escape hatch for removing such keys, except NUL-byte keys, which have none (strlen based) and are removable only by `drop`/`truncate`; the file form needs `server_paths_allowed` (trusted IP or global admin) and bulk-delete picks JSON vs newline by a leading `[`, not by file vs inline | allow on reads; CESU decode | user ("all paths"); surrogate rule avoids a second two-spellings bug | DEFAULT (user) + DEFAULT |
+| Cursor resume key and `excludedKeys`: `excludedKeys` array form is decoded element by element (raw JSON reaches `parse_excluded_keys` via `json_obj_strdup_raw`); the plain-string form stays comma-separated CSV exactly as `find.md` documents; both use the decoder with `validate=0` and carry decoded length (no `strlen`), so stored control-byte or NUL keys still page and exclude | validate | a page ending on a stored control-byte key must stay resumable | DEFAULT |
 | Existing stored keys containing a raw backslash/quote keep working only under their decoded spelling; no migration (none in this release); changelog note | migration | no on-disk change | DEFAULT |
 | Delimited: cell count must equal the non-removed field count; violations (short, long, key-only) are row errors. Empty cell for insert = absent: default if declared, else NULL if nullable, else `""` if not_null varchar, else row error | tolerate; varchar always `""` | user suggestion; reverses D3 in `test_scalar_grammar_routes` | DEFAULT (user) |
 | Response: `errors` stays the integer count (existing contract and ~8 tests parse it). New `error_groups:[{"error":"unknown field 'x'","keys":["k1","k2"],"more":N}]`: at most 32 groups, at most 8 keys per group (`more` = rest); rows past the group cap count only in `errors` and `"error_groups_truncated":true` | reuse `errors` as a list; per-row list | user wants grouped output; avoids the type collision | DEFAULT (user) + DEFAULT |
@@ -86,7 +86,7 @@ PLAN_NOTES; none is deleted or loosened silently.
   decodes JSON escapes like `json_unescape_string` but (a) a high surrogate followed by a low
   surrogate escape becomes one 4-byte UTF-8 sequence, (b) a lone surrogate is an error, (c) when
   `validate`, NUL or any byte < 0x20 (decoded or raw) is an error. Returns 0 ok, -1 invalid,
-  -2 out of memory (errno ENOMEM). `json_obj_key_unescaped(const JsonObj*, const char *name,
+  -2 out of memory (errno ENOMEM); `*out=NULL` on -1/-2. `json_obj_key_unescaped(const JsonObj*, const char *name,
   char **out, size_t *len, int validate)` built on `json_obj_unquoted` + `json_unescape_key`
   (NOT on `json_obj_strdup_unescaped`, which cannot tell absent from invalid); returns 1 present,
   0 absent, -1 invalid, -2 OOM. Declare in `types.h`.
@@ -98,14 +98,20 @@ PLAN_NOTES; none is deleted or loosened silently.
   `keys` is present.
 - `typed_read_command.c` `read_keys_json`: keep its decoder, switch to `json_unescape_key(...,1)`.
 - Cursor resume key (`query.c`, the `cursor` parse function reading `json_obj_strdup(&c,"key")`):
-  decode with `json_unescape_key(...,0)`; `excludedKeys` (`query_find.c` `parse_excluded_keys`/
-  `is_excluded`, via `json_obj_string_or_array`): decode each element with `(...,0)` before the
-  `strcmp` (a comma inside a key must no longer split it: parse the JSON array, not a CSV).
-- Bulk: `bulk_key` decodes via `json_unescape_key(...,1)`; a decode that is merely invalid
-  (control byte, lone surrogate) yields `*key=NULL,*len=0` so `bulk_add` counts a row error
-  (missing-key rule); only -2 returns -1 (request failure). Bad escapes in the JSON text already
+  decode with `json_unescape_key(...,0)`; `excludedKeys` (`server.c` find handler -> `cmd_find(..., excluded_csv, ...)` -> `parse_excluded_keys`/
+  `is_excluded` in `query_find.c`): the array form is passed as raw JSON (`json_obj_strdup_raw`,
+  new `excluded_is_json` flag on `parse_excluded_keys`, callers in query.c and `cmd_find` callers
+  incl. tests updated) and each element decoded with `(...,0)` and compared by length+`memcmp`;
+  the plain-string form stays comma-split. The cursor parser is the function in query.c containing
+  `json_obj_strdup(&c,"key")`; it keeps the decoded length instead of `strlen`.
+- Bulk: `bulk_key` decodes via `json_unescape_key(...,1)` and gets an extra out-parameter
+  `int *invalid`; an invalid decode (control byte, lone surrogate, NUL) sets `*invalid=1`, key NULL.
+  `bulk_add` gains an `invalid` argument and drops such rows with cause `invalid key` on EVERY
+  object including auto-key ones (the missing-key rule would otherwise generate a key for them);
+  only -2 returns -1 (request failure). Bad escapes in the JSON text already
   fail the whole request in `typed_json_validate`; the delimited path (`bulk_delimited`, inline
-  `data`, file) rejects NUL/control in keys as row errors via the same validator on the raw key.
+  `data`, file) keys are NOT unescaped (raw cell bytes): they are byte-checked for NUL/control only
+  (separate `key_bytes_valid`), as row errors passed to `bulk_add` with `invalid`.
   Shared with bulk-update (invalid -> `skipped`).
 - bulk-delete (`query_bulk.c` `bulk_delete_run`): JSON key-list form replaces the hand-rolled
   scanner with `json_unescape_key(...,1)`; an invalid key is a request error `invalid key`. The
@@ -113,15 +119,17 @@ PLAN_NOTES; none is deleted or loosened silently.
 - Output escaping once: `storage.c` insert/update/delete status lines (inserted, updated, deleted,
   not_found, would_insert, would_update, would_delete, condition_not_met echoes) and `single_write_error`
   callers; resize the `wire_key[1100]` buffers to `6*MAX_KEY_CEILING+8`; `query.c` cursor
-  `last_key_str` (2 sites). `typed_read_command.c` is already correct.
+  `last_key_str` (2 sites) and the other `wire_key[1100]` in the query.c ordered emit (confirm
+  `typed_query_emit_row` escapes it; resize in any case). `typed_read_command.c` is already correct.
 - CLI `src/cli/main.c`: escape keys in the insert/get/exists (`query_single_key`)/delete/update
-  request builders. Text protocol unchanged (raw bytes, no check).
+  request builders (the CLI links no daemon source: use its own escaper, extending the ad-hoc one
+  near the insert builder). Text protocol unchanged (raw bytes, no check).
 - Tests: `test-key-escape-roundtrip` (keys `q"1`, `a\b`, `é`, `😀`; inserted by
   single and by bulk; then get, exists, update, delete, bulk-delete, keys, fetch, get-multi, find,
   a cursor page whose boundary key contains `\`, `excludedKeys`; every key output is valid JSON
   and escaped once; the surrogate-pair and raw-emoji spellings are one key);
   `test-key-invalid-escape` (single insert/get/delete with `\u0000`, `\ud800`, `\u0001`:
-  `invalid key`; on an auto-key object the single insert errors rather than generating a key;
+  `invalid key`; get-multi/exists-multi with such an element answers `{"error":"invalid key"}`; bulk JSON control-byte key on an AUTO-KEY object counts one `invalid key` row error, generates no key and shows `null` in `keys`; on an auto-key object the single insert errors rather than generating a key;
   bulk JSON with a control-byte key counts one row error and inserts the others; truncated escape
   in bulk fails the whole request; bulk-delete JSON with `\u0000` -> `invalid key`);
   `test-key-control-byte-hatch` (seed a control-byte key via the text protocol; JSON get/delete
@@ -132,13 +140,16 @@ PLAN_NOTES; none is deleted or loosened silently.
   typed_row.h. The update branch (`cell->update`) is unchanged.
 - Error causes and texts (the `error` string of a group): constructor error text verbatim
   (`unknown field 'x'`, not-null, bad value, ...); `invalid key`; `missing key`; `key too long`;
-  `value is not an object`; `row has N cells, expected M` (use `row has too few cells` /
-  `row has too many cells` without numbers so groups merge); `record exceeds storage bound`
+  `value is not an object`; `row has too few cells` / `row has too many cells` (exact strings); `record exceeds storage bound`
   (E2BIG/EOVERFLOW); `out of memory`; `invalid OLD record`; `commit failed` (engine status).
-  `BulkRow` gains `uint8_t why` (cause code) plus a per-request `BulkErrGroup groups[32]
-  {char text[320]; size_t n; char *keys[8]; size_t more}` in `BulkRows`; text is JSON-escaped on
+  Concurrency: `bulk_value` runs in the parallel per-shard wave and may re-run per row, so it only
+  records the outcome in its own row: `BulkRow` gains `uint8_t why` and `char errtext[288]`
+  (constructor text, fixed array, no allocation). Groups are built ONLY in the single-threaded
+  loop after `slotcask_bulk_request_execute` (and at parse time for `bulk_add` drops), never from
+  `bulk_value`. `BulkRows` holds `BulkErrGroup groups[32] {char text[320]; size_t n; char *keys[8];
+  size_t more}`; text is JSON-escaped on
   output with the same escaper as `bulk_quote`; keys are escaped (wire form for auto-key);
-  a record with no key renders `null`. Group storage is bounded and charged once to `b.memory`.
+  a record with no key renders `null`; a key longer than 64 bytes (cause `key too long`, which can be megabytes) is stored/rendered truncated to 64 bytes plus `...` so group storage stays bounded. Group storage is bounded and charged once to `b.memory`.
   Rows dropped in `bulk_add` are recorded here too (cause code, no BulkRow kept).
 - `bulk_insert_response` and the `!b.count` early return both emit `error_groups` (and
   `error_groups_truncated`) after `errors`. `errors` remains the integer.
@@ -149,24 +160,33 @@ PLAN_NOTES; none is deleted or loosened silently.
 - `typed_row.c/.h`: replace `typed_insert_inputs_alloc` (no other callers) with
   `typed_insert_inputs_alloc_ex(ts, old, inputs, flags, out, n, err, cap)`: for each field
   `present=0` -> before defaults, if the field is `not_null`, FT_VARCHAR and has no default, supply
-  an empty-string input; then `prepared_defaults_mode(defer_ac=1, flags)`; not-null/NULL rules
+  an empty-string input; then `prepared_defaults_mode(defer_ac=1, flags)` starting from `typed_prepared_zero` (a bare
+  `typed_prepared_init` leaves `p->schema` NULL); not-null/NULL rules
   come from `typed_prepared_set`/`prepared_valid` (not `prepared_check`, which only validates the
   schema); `DRY_DEFAULTS` honoured.
 - `bulk_value` delimited insert branch: split the line into exactly `nfields_nonremoved` cells
   (count delimiters; fewer or more -> row error `too few/many cells`); cell empty -> `present=0`
-  for every type (including numeric and varchar); `bulk_delimited`: a key-only line is counted as
-  a row error (cause `too few cells`) instead of skipped; blank lines are still skipped. The
+  for every type (including numeric and varchar); `bulk_delimited`: a key-only line goes through `bulk_add` as a normal row with no value line (so
+  it is key-tracked, advances `seen`/ordinal, appears in `keys` and fails in `bulk_value` with
+  cause `too few cells`) instead of being skipped; the delimited branch passes an error buffer
+  instead of `NULL,0`; blank lines are still skipped. The
   update branch keeps `n!=0`. Trailing delimiter: `k|a|` is cells `a` and an empty cell (valid
   for two fields, `too many cells` for one).
-- Update the pinned tests: `test_typed_bulk_insert.c` `b_delimited` (`c|3|text|4|5|1|ignored` is
-  now an error; `b|2.5||0|` empty scalar takes the default 7; `a||bad|5|6` no longer rejects,
-  f0 becomes NULL), `test_scalar_grammar_routes.c` D3 (`cv2,,,,,,,,,`), `test_auto_create.c`
-  (`bk3|q|`), `test_remove_field.c`; each with a PLAN_NOTES line. Test
+- Update the pinned tests against the exact-cell-count rule (the executor re-derives each from the
+  fixture field count and records the new expectation): `test_typed_bulk_insert.c` `b_open` (5
+  fields: `c|3|text|4|5|1|ignored` too many cells; `b|2.5||0|` and `a||bad|5|6` have 4 cells so
+  they are `too few cells`; the `binary` row `a|4|x\0y|5|6` has 4 cells and now fails), `b_maximum`
+  (`key_only`, now errors; `explicit_empty` is 1 cell for 256 fields and its `"f0":""` becomes
+  NULL), `test_scalar_grammar_routes.c` D3 (`cv2,,,,,,,,,` has 9 cells for 10 fields -> cell-count
+  error; `"inserted":2` changes), `test_remove_field.c`; `test_auto_create.c` (`bk3|q|`) and
+  `test_bulk_cas_packed.c`, `test_auto_key.c`, `test_csv_export.c`,
+  `test_index_oversized_varchar_packed.c` are expected to stay green (verify); each with a PLAN_NOTES line. Docs state outright that an empty cell for a nullable varchar becomes NULL (delimited input
+  cannot express `""` for it). Test
   `test-bulk-insert-delimited-shape`: short, long, key-only, empty int with default, empty
   not-null varchar (`""`), empty not-null int (error), empty nullable int (NULL), trailing
   delimiter, blank lines.
 **T4 delimiter.** `server.c` bulk-insert-delimited handler: decode `delimiter` with
-`json_unescape_string`; `""` or absent = `,`; more than one byte ->
+`json_unescape_string` (a bad escape or an unexpected decode failure -> `{"error":"delimiter must be a single character"}`); `""` or absent = `,`; more than one byte ->
 `{"error":"delimiter must be a single character"}`; `\n`/`\r` stay rejected by `bulk_delimited`.
 Tests in T3's file (`\t` as JSON escape and as a real tab, `||`, `""`). bulk-update-delimited
 untouched (slice 3).
@@ -184,7 +204,7 @@ untouched (slice 3).
   read OLD with `slotcask_get_ex` without the kf lock (race-tolerant, same precedent as
   `cmd_insert_ex`; documented), run `bulk_value` with `BulkCell.dry=1` (so `TYPED_PREP_DRY_DEFAULTS`
   is passed and `default=seq` uses the placeholder), count `would_insert`/`would_update`, free
-  `r->owned` per row, never open a window, marker, sequence or index file.
+  `r->owned` and release `r->charged` per row, never open a window, marker, sequence or index file.
 - Omitted auto-keys in dry mode: `bulk_normalize` assigns placeholder keys that exist only in
   memory, flagged `generated`; generated rows skip the OLD read and the request `if_not_exists`
   check and are excluded from the duplicate check against provided keys (they count as
@@ -194,6 +214,9 @@ untouched (slice 3).
   "error_groups":[...],"error":"some_records_dropped"]}\n`; the `!b.count` shape is the same with
   zeros; process return 0 unless `errors`. On a bmfix-disabled object the up-front write refusal
   applies to dry run too (mode is a write mode).
+- Documented limit: dry run cannot predict a generated-seq collision with a provided key (live
+  returns EEXIST) or a generated key colliding with an existing record (live counts it skipped);
+  the "rerun matches the prediction" check avoids these.
 - Test `test-bulk-insert-dry-run`: counts; nothing written (count, get, sequence value, no new
   files); `if_not_exists`; two omitted auto-keys plus a provided key (no false duplicate, no false
   would_update); seq defaults unchanged; error rows grouped; oversize ordered-index key; delimited
@@ -228,3 +251,14 @@ rule contradiction -> one rule + documented hatch + test (T1); M8 callers/pinned
 variants and updated-tests list (T3, T5); minors: dead print helpers dropped, wire_key sizing,
 helper built on `json_obj_unquoted`, OOM vs invalid split, ordinal semantics, dry ctx fields,
 tags normalised. Round 3 pending.
+Round 3 (Opus, blind delta): 0 blockers, 6 majors. Silent-damage: invalid bulk key on an auto-key
+object would get a generated key (`bulk_key` now returns an `invalid` flag, `bulk_add` drops with
+cause `invalid key` on every object); CESU-8 stored keys unreachable (documented, decision row,
+changelog). Clarity: `excludedKeys` array vs CSV plumbing (raw JSON + `excluded_is_json`, string
+form stays CSV); pinned-test predictions recomputed against the exact-cell-count rule (executor
+re-derives, `b_open`/`b_maximum`/D3 listed); group filling moved to the single-threaded
+post-execute loop with a per-row fixed `errtext`; `key too long` rendering truncated. Minors folded
+(typed_prepared_zero start, key-only line through `bulk_add`, delimited keys byte-checked only,
+cursor decoded length, escape-hatch limits, get-multi `invalid key`, wire_key sizing, CLI escaper,
+dry-run `charged` release and documented limits, exact strings, delimiter bad-escape).
+Round 4 (final) pending.
