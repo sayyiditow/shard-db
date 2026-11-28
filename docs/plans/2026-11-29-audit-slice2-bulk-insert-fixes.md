@@ -1,6 +1,6 @@
 # Slice 2 fixes: bulk-insert audit findings (plan)
 
-Status: DRAFT (rounds 1 and 2 folded in; all decisions made), round 4 amendments applied, NOT re-reviewed (4-round cap reached); awaiting human approval.
+Status: DRAFT (rounds 1 and 2 folded in; all decisions made), rounds 4 and 5 amendments applied; round 5 fixes NOT re-reviewed (human asked for one extra round only); awaiting human approval.
 Findings: `2026-11-29-audit-bulk-insert.md` (AUD-P3-11..17, AUD-P3-7 bulk side).
 
 ## Brief
@@ -40,7 +40,7 @@ parse).
 | Implement `dry_run` for bulk-insert and bulk-insert-delimited, following single writes | reject the flag | user | DEFAULT (user) |
 | Unescape keys in every mode (single-key handlers, get-multi/exists-multi, bulk-delete JSON list, bulk keys; cursor resume key and `excludedKeys` decode too but are exempt from the control-byte rule, next row); invalid key = `invalid key` | raw everywhere | user | DEFAULT (user) |
 | Key validity: JSON escapes decoded; a lone surrogate is invalid, a valid surrogate pair is decoded to UTF-8 (so `😀` and the raw emoji are the same key); NUL and every byte < 0x20 are invalid on all JSON paths (create and read); keys already stored with such bytes, and keys stored earlier as two-escape (CESU-8) surrogate pairs, become unaddressable by JSON key modes (documented, changelog). The text protocol and the newline-separated bulk-delete file stay raw and are the documented escape hatch for removing such keys, except NUL-byte keys, which have none (strlen based) and are removable only by `drop`/`truncate`; the file form needs `server_paths_allowed` (trusted IP or global admin) and bulk-delete picks JSON vs newline by a leading `[`, not by file vs inline | allow on reads; CESU decode | user ("all paths"); surrogate rule avoids a second two-spellings bug | DEFAULT (user) + DEFAULT |
-| Cursor resume key and `excludedKeys`: `excludedKeys` array form is decoded element by element (raw JSON reaches `parse_excluded_keys` via `json_obj_strdup_raw`); the plain-string form stays comma-separated CSV exactly as `find.md` documents; both use the decoder with `validate=0` and carry decoded length (no `strlen`), so stored control-byte or NUL keys still page and exclude | validate | a page ending on a stored control-byte key must stay resumable | DEFAULT |
+| Cursor resume key and `excludedKeys`: array form decoded element by element (raw JSON via `json_obj_strdup_raw`); plain-string form split on commas first, then each piece decoded; both use the decoder with `validate=0` and carry decoded lengths (no `strlen`), so stored control-byte or NUL keys still page and exclude (Round 5 amendments B1-B3) | validate | a page ending on a stored control-byte key must stay resumable | DEFAULT |
 | Existing stored keys containing a raw backslash/quote keep working only under their decoded spelling; no migration (none in this release); changelog note | migration | no on-disk change | DEFAULT |
 | Delimited: cell count must equal the non-removed field count; violations (short, long, key-only) are row errors. Empty cell for insert = absent: default if declared, else NULL if nullable, else `""` if not_null varchar, else row error | tolerate; varchar always `""` | user suggestion; reverses D3 in `test_scalar_grammar_routes` | DEFAULT (user) |
 | Response: `errors` stays the integer count (existing contract and ~8 tests parse it). New `error_groups:[{"error":"unknown field 'x'","keys":["k1","k2"],"more":N}]`: at most 32 groups, at most 8 keys per group (`more` = rest); rows past the group cap count only in `errors` and `"error_groups_truncated":true` | reuse `errors` as a list; per-row list | user wants grouped output; avoids the type collision | DEFAULT (user) + DEFAULT |
@@ -74,7 +74,7 @@ Round 3 pending.
 
 ## Plan
 
-Execution rules (the "Round 4 amendments" section at the end is binding and overrides any earlier text it conflicts with): branch `fix/bulk-insert-audit-slice2`, tasks in order, uncommitted until review;
+Execution rules (the "Round 4 amendments" and "Round 5 amendments" sections at the end are binding and overrides any earlier text it conflicts with): branch `fix/bulk-insert-audit-slice2`, tasks in order, uncommitted until review;
 build `SKIP_TESTS=1 ./build.sh`; test `./build/bin/shard-db-test run <case>` then
 `run-all --jobs 8`. If the code differs from a task's description write `PLAN_NOTES.md` and halt;
 if a decision is not covered, stop and ask. Each task: failing test first, prove red by reverting,
@@ -304,3 +304,45 @@ decides whether to approve as is or request another round.
 - **A10 (minor, T3 tests):** the pinned rows live in `test_typed_bulk_insert.c` `b_delimited`
   (fixture `b_open`); `b_maximum` `explicit_empty` becomes a `too few cells` error (no record
   written), not a NULL row; D3 `cv2` (9 cells, 10 fields) -> `inserted` 1, `errors` 2.
+
+## Round 5 amendments (binding; override A4 and A7 where they conflict)
+
+Round 5 (Opus, blind delta on A1-A10): 0 blockers, 2 silent-damage majors, 2 clarity majors.
+
+- **B1 (silent-damage; replaces A7): NUL keys resume correctly.** `query.c` `cursor_capture`
+  keeps the resume key with its length (`last_key_len`) and both emit sites (the two
+  `last_key_str` `OUT` calls) write it with `json_escape_into` over that length (bytes < 0x20,
+  including NUL, come out as `\u00XX`) instead of `%s`. The cursor parser decodes with
+  `validate=0` and keeps the decoded length, so the resume hash is computed over the full key. A7's
+  "documented limitation" is removed. Test: a page boundary on a NUL-byte key (seeded through the
+  text protocol) resumes with no skipped or repeated rows.
+- **B2 (silent-damage; replaces the A4 string-form rule, aligns with the Brief): `excludedKeys`
+  string form is split on commas first, then each piece is decoded** with
+  `json_unescape_key(...,0)`; a `,` inside a piece is therefore only expressible as `\u002c`. A
+  piece that fails to decode answers `{"error":"invalid key"}` (as does a non-string array element
+  or a -2 OOM -> `out of memory`); `parse_excluded_keys` gains an error return and callers
+  propagate it. `test-key-escape-roundtrip` covers both forms with `q"1` and `a\b`.
+- **B3 (clarity, silent if guessed): exact lengths at every `is_excluded` site.** Change
+  `format_query_wire_key` (query.c) to return `int` (length, -1 on failure) and change the
+  `format_wire_key` call sites that ignore the return value (the two near the `is_excluded` calls
+  at the start and end of query.c's find paths) to check it. At every `is_excluded` call site in
+  query.c (the nine sites incl. `query_join.c`) pass that length; `n < 0` means "not excluded and
+  the row is emitted as an error row" exactly as the neighbouring `EILSEQ` sites do. Test: a NUL
+  key sent in `excludedKeys` array form is excluded in find, count and join.
+- **B4 (clarity, loud): `EKEYREJECTED` portability.** In `typed_read_command.c` (and wherever
+  used) add `#ifndef EKEYREJECTED` / `#define EKEYREJECTED 129` / `#endif` following the existing
+  `#ifndef EUCLEAN` pattern in `slotcask.c`/`bitmap.c`; nothing may rely on the numeric value.
+- **Minors folded:**
+  - `bulk_add` gains `invalid` and `key_only` parameters; bulk-update call sites pass 0; for a
+    key-only line `bulk_delimited` passes `line=NULL` deliberately.
+  - `bulk_value` resets `error` and frees `errtext` (releasing its `bulk_take` charge, `strlen+1`,
+    tracked in its own field, not `r->charged`) BEFORE the `key_only` early return and sets a
+    nonzero `r->error` so the post-execute loop counts the row. If the `errtext` allocation fails
+    the row keeps its cause code and the group shows the fixed cause text (no `ENOMEM` row).
+    `BulkRow` gains `why`, `key_only` and the `errtext` pointer.
+  - Duplicates: key-only lines are key-tracked, so a payload with both `k` and `k|...` now fails
+    as `duplicate key in records` (was: bare line skipped); document in `bulk.md` and the changelog.
+  - Callers: `keyset_emit_find_for_test` caller `test_kef_batches.c`; the parse lives in
+    `cmd_find_do_impl` (not `cmd_find_do`); `cmd_find_with_schema_for_test` and `cmd_find_tree`
+    pass 0 for `excluded_is_json`. Drop the line-number reference in A4.
+  - Groups are filled in shard order; sort each group's keys by input ordinal before rendering.
