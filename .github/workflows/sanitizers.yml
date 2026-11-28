@@ -54,6 +54,9 @@ jobs:
       # the 180s default per-case watchdog. The 35-minute job timeout
       # still bounds genuine hangs.
       SHARD_TEST_WATCHDOG_SEC: "1200"
+      # Test scratch dirs on RAM (Linux): disk-backed /tmp on shared runners
+      # stalls msync/fsync-heavy rebuild cases past the watchdog.
+      SHARD_TEST_TMPDIR: ${{ runner.os == 'Linux' && '/dev/shm' || '' }}
       # test-agg-packed-routes-extended: exceeds even the 1200s watchdog
       # under ASan on shared runners (370k-row fixture). Stays in the
       # local full-suite gate.

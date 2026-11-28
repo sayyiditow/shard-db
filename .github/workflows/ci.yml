@@ -76,6 +76,15 @@ jobs:
       # can bump it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: RAM disk for test scratch (macOS)
+        if: matrix.os == 'macos'
+        run: |
+          # No /dev/shm on macOS: a 2 GB RAM disk keeps per-test scratch dirs
+          # off the runner's disk (same fsync-stall fix as Linux).
+          dev=$(hdiutil attach -nomount ram://4194304 | awk '{print $1}')
+          diskutil erasevolume HFS+ shardtest "$dev" >/dev/null
+          echo "SHARD_TEST_TMPDIR=/Volumes/shardtest" >> "$GITHUB_ENV"
+
       - name: Install macOS deps
         if: matrix.os == 'macos'
         run: |
