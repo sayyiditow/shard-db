@@ -1,6 +1,6 @@
 # Slice 2 fixes: bulk-insert audit findings (plan)
 
-Status: DRAFT (round 1 review folded in), waiting on four NEEDS YOU decisions.
+Status: DRAFT (round 1 folded in, all decisions made), round 2 review pending.
 Findings: `2026-11-29-audit-bulk-insert.md` (AUD-P3-11..17, AUD-P3-7 bulk side).
 
 ## Brief
