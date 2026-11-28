@@ -33,7 +33,7 @@ jobs:
       # Test scratch dirs on RAM (Linux): disk-backed /tmp on shared runners
       # stalls msync/fsync-heavy rebuild cases past the watchdog. Empty on
       # macOS (no /dev/shm) falls back to /tmp.
-      SHARD_TEST_TMPDIR: ${{ runner.os == 'Linux' && '/dev/shm' || '' }}
+      SHARD_TEST_TMPDIR: /dev/shm
       BUILD_MODE: coverage
       # test-runner-parallel's own nested run-all spawns a --jobs 4
       # sub-run internally, unrelated to the --jobs 1 outer setting below.
