@@ -1,6 +1,6 @@
 # Slice 2 fixes: bulk-insert audit findings (plan)
 
-Status: DRAFT (rounds 1 and 2 folded in; all decisions made), round 4 (final) delta review pending.
+Status: DRAFT (rounds 1 and 2 folded in; all decisions made), round 4 amendments applied, NOT re-reviewed (4-round cap reached); awaiting human approval.
 Findings: `2026-11-29-audit-bulk-insert.md` (AUD-P3-11..17, AUD-P3-7 bulk side).
 
 ## Brief
@@ -74,7 +74,7 @@ Round 3 pending.
 
 ## Plan
 
-Execution rules: branch `fix/bulk-insert-audit-slice2`, tasks in order, uncommitted until review;
+Execution rules (the "Round 4 amendments" section at the end is binding and overrides any earlier text it conflicts with): branch `fix/bulk-insert-audit-slice2`, tasks in order, uncommitted until review;
 build `SKIP_TESTS=1 ./build.sh`; test `./build/bin/shard-db-test run <case>` then
 `run-all --jobs 8`. If the code differs from a task's description write `PLAN_NOTES.md` and halt;
 if a decision is not covered, stop and ask. Each task: failing test first, prove red by reverting,
@@ -262,3 +262,45 @@ post-execute loop with a per-row fixed `errtext`; `key too long` rendering trunc
 cursor decoded length, escape-hatch limits, get-multi `invalid key`, wire_key sizing, CLI escaper,
 dry-run `charged` release and documented limits, exact strings, delimiter bad-escape).
 Round 4 (final) pending.
+
+## Round 4 amendments (binding)
+
+Round 4 (Opus, blind delta): 0 blockers, 2 silent-damage majors, 2 clarity majors, minors. The
+4-round cap is reached, so these fixes were applied without a further review round; the human
+decides whether to approve as is or request another round.
+
+- **A1 (silent-damage, T3): key-only lines apply to insert only.** `bulk_delimited` keeps
+  `if(key_end==end)continue;` when `b->update` (bulk-update-delimited, slice 3, unchanged: a bare
+  key must not rewrite a record or bump `auto_update`).
+- **A2 (silent-damage, T3): key-only vs `k|`.** In insert mode a key-only line is marked
+  explicitly: `BulkRow` gets `uint8_t key_only`; `bulk_add` accepts a row with `line==NULL` when
+  `key_only` is set (exemption in its `(!json&&!line)` drop); `bulk_value` checks `key_only` first
+  and fails with cause `too few cells` before any cell splitting. `k|` (line empty, not key_only)
+  is one empty cell and is valid for a 1-field object. `test-bulk-insert-delimited-shape` adds a
+  1-field object: `k` -> `too few cells`, `k|` -> inserted per the empty-cell rule.
+- **A3 (clarity, T2): no fixed `errtext[288]` in `BulkRow`.** `BulkRow` gains only `uint8_t why`
+  and `uint8_t key_only` (plus the existing `int error`). The constructor text is allocated only
+  for failed rows (`char *errtext`, malloc'd with `bulk_take` accounting, freed on a re-run of
+  `bulk_value` like `owned` and in `bulk_free`); groups copy it in the post-execute loop.
+- **A4 (clarity, T1): `excludedKeys` mechanics.** `ExcludedKeys` (types.h) gains per-entry lengths;
+  `is_excluded(const ExcludedKeys*, const char *key, size_t klen)` compares length then `memcmp`;
+  update every caller (`query.c` around the 8 `format_wire_key` sites, `query_join.c`). The
+  `excluded_is_json` flag is threaded through `cmd_find` (types.h, both `server.c` callers, the
+  three test files calling it), `cmd_find_do` and `keyset_emit_find_for_test` (query_internal.h,
+  the parse near query.c:6480). Array form: JSON array decoded element by element
+  (`validate=0`). String form: the plain CSV text is split on commas FIRST and each piece used
+  as raw bytes (no unescaping), exactly as `find.md` documents.
+- **A5 (minor, T1 get-multi):** `read_keys_json` sets `c->error=EKEYREJECTED` for an invalid key
+  (EINVAL stays for malformed JSON); `read_error` renders `EKEYREJECTED` as `invalid key`.
+- **A6 (minor, T1 bulk):** the `invalid` flag from decoding object member NAMES (`key`, `value`,
+  `if`) in `bulk_json` is ignored; a repeated `"key"` member resets it (last one wins).
+- **A7 (minor, cursor):** a NUL byte in a resume key is a documented limitation: `last_key_str`
+  is a C string, so a page ending on a NUL-byte key cannot be resumed (no data is lost; the page
+  ends there). Control bytes 0x01-0x1f are escaped and resume fine.
+- **A8 (minor, T2):** truncate the rendered `key too long` text on a UTF-8 code-point boundary.
+- **A9 (minor, T3):** `typed_insert_inputs_alloc_ex(ts, old, inputs, flags, root, object, out, n,
+  err, cap)`: `root` and `object` are required by `prepared_defaults_mode` for seq defaults;
+  `bulk_value` passes `r->root`/`r->object`.
+- **A10 (minor, T3 tests):** the pinned rows live in `test_typed_bulk_insert.c` `b_delimited`
+  (fixture `b_open`); `b_maximum` `explicit_empty` becomes a `too few cells` error (no record
+  written), not a NULL row; D3 `cv2` (9 cells, 10 fields) -> `inserted` 1, `errors` 2.
