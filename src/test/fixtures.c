@@ -381,6 +381,13 @@ static int run_cmd(const char *fmt, ...) {
     return system(cmd);
 }
 
+void test_fixture_sweep_worker(int pid) {
+    if (pid <= 0) return;
+    const char *tmpdir = getenv("SHARD_TEST_TMPDIR");
+    if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
+    run_cmd("rm -rf '%s'/shard-db-test-%d-*", tmpdir, pid);
+}
+
 int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override) {
     if (!env) return -1;
     /* First state init so `TestEnv env = {0}` callers never cause cleanup

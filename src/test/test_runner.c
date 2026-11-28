@@ -315,6 +315,7 @@ static int start_case(ProcessSlot *slot, const TestCaseEntry *tc) {
 }
 
 static void clear_slot(ProcessSlot *slot) {
+    if (slot->pid > 0) test_fixture_sweep_worker((int)slot->pid);
     if (slot->result_fd >= 0) close(slot->result_fd);
     if (slot->output_path[0]) unlink(slot->output_path);
     *slot = (ProcessSlot){ .result_fd = -1 };
