@@ -381,6 +381,13 @@ static int run_cmd(const char *fmt, ...) {
     return system(cmd);
 }
 
+void test_fixture_sweep_worker(int pid) {
+    if (pid <= 0) return;
+    const char *tmpdir = getenv("SHARD_TEST_TMPDIR");
+    if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
+    run_cmd("rm -rf '%s'/shard-db-test-%d-*", tmpdir, pid);
+}
+
 int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override) {
     if (!env) return -1;
     /* First state init so `TestEnv env = {0}` callers never cause cleanup
@@ -1199,6 +1206,11 @@ int test_env_ctl_set_bmfix_backoff(TestEnv *env, long ms) {
 int test_env_ctl_set_json_escape_fail(TestEnv *env, int fail) {
     /* phase 1 = TEST_HOOK_SET_GLOBALS_ESCAPE_FAIL (test_control.c). */
     return ctl_set_globals(env, 1, (uint64_t)(fail ? 1 : 0), 0);
+}
+
+int test_env_ctl_set_delete_render_fail(TestEnv *env, int fail) {
+    /* phase 15 = TEST_HOOK_SET_GLOBALS_DELETE_RENDER_FAIL (test_control.c). */
+    return ctl_set_globals(env, 15, (uint64_t)(fail ? 1 : 0), 0);
 }
 
 int test_env_ctl_set_restore_fault(TestEnv *env, int mask, int swap_index) {

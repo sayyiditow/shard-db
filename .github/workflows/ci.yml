@@ -40,6 +40,10 @@ jobs:
       # past the 180s default. The 25-minute job timeout still bounds
       # genuine hangs.
       SHARD_TEST_WATCHDOG_SEC: "600"
+      # Test scratch dirs on RAM (Linux): disk-backed /tmp on shared runners
+      # stalls msync/fsync-heavy rebuild cases past the watchdog. Empty on
+      # macOS (no /dev/shm) falls back to /tmp.
+      SHARD_TEST_TMPDIR: ${{ matrix.os == 'linux' && '/dev/shm' || '' }}
     strategy:
       # Don't cancel the other arch when one fails — we want full signal.
       fail-fast: false
@@ -83,7 +87,9 @@ jobs:
 
       - name: Install gdb (hang diagnostics)
         if: matrix.os == 'linux'
-        run: sudo apt-get install -y --no-install-recommends gdb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb
 
       - name: Build
         # build.sh produces shard-db, shard-cli, shard-db-test, and

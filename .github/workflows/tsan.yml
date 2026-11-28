@@ -46,6 +46,10 @@ jobs:
       # fsync-heavy cases (rebuild family). The job timeout still bounds
       # genuine hangs.
       SHARD_TEST_WATCHDOG_SEC: "1200"
+      # Test scratch dirs on RAM (Linux): disk-backed /tmp on shared runners
+      # stalls msync/fsync-heavy rebuild cases past the watchdog. Empty on
+      # macOS (no /dev/shm) falls back to /tmp.
+      SHARD_TEST_TMPDIR: /dev/shm
       # test-agg-packed-routes-extended: exceeds even the 1200s watchdog
       # under TSan on shared runners (370k-row fixture). Stays in the
       # local full-suite gate.
@@ -54,7 +58,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install gdb (hang diagnostics)
-        run: sudo apt-get install -y --no-install-recommends gdb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb
 
       - name: Build (BUILD_MODE=tsan)
         run: SKIP_TESTS=1 ./build.sh && cp build/bin/shard-db ./shard-db

@@ -33,6 +33,11 @@ int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override);
    Returns the previous value so a specialized case can restore it. */
 int test_fixture_set_jobs(int jobs);
 
+/* Remove scratch dirs a finished worker left behind (crash, signal, watchdog
+   kill skip test_env_stop). Dirs are named shard-db-test-<pid>-<idx> under
+   SHARD_TEST_TMPDIR (default /tmp); <pid> is the worker's pid. */
+void test_fixture_sweep_worker(int pid);
+
 /* Opt-in absolute startup deadline. `wait_daemon_ready`'s
    readiness loop counts only its 50ms sleeps and excludes the time spent
    inside tc_connect/tc_request, so a parked or trickling readiness probe is
@@ -146,6 +151,9 @@ int test_env_ctl_set_bmfix_backoff(TestEnv *env, long ms);
    (static-fallback emission). fail=0 disarms. Requires a test-server
    daemon (test_control_fd >= 0). */
 int test_env_ctl_set_json_escape_fail(TestEnv *env, int fail);
+/* Fault injection: the NEXT single delete's return_record render fails
+   (one-shot; fail=0 disarms). Requires a test-server daemon. */
+int test_env_ctl_set_delete_render_fail(TestEnv *env, int fail);
 /* Restore fault seams (SHARD_TEST_RF_*): mask of one-shot faults plus the
    0-based swap-name index for SHARD_TEST_RF_SWAP_RENAME. mask=0 disarms.
    Requires a test-server daemon (test_control_fd >= 0). */
