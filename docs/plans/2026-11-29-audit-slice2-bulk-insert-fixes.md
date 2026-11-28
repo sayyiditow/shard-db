@@ -46,13 +46,13 @@ lenient flags from `typed_insert_alloc` (the bulk entry point), so unknown field
 | Reject unknown/removed fields in bulk with single-write rule and text; the rejected unit is the row (bad rows count in `errors`, good rows insert) | leave lenient; fail whole request | user 2026-11-29 "reject like single writes" | DEFAULT (row vs whole request: override if you meant whole) |
 | Implement `dry_run` for bulk-insert and bulk-insert-delimited following single writes | reject flag | user decision | decided |
 | Unescape keys in every mode; invalid escape / NUL is a request error `invalid key` (tri-state helper, never "absent") | raw everywhere; reject specials | user decision (read as: single writes adopt bulk's unescaping) | decided |
-| Reject NUL on every path; reject other bytes < 0x20 only when creating (insert, bulk-insert, bulk-insert-delimited), while get/exists/update/delete/bulk-delete accept them so already-stored keys stay addressable | reject everywhere | review M3: avoids locking out stored keys | NEEDS YOU |
-| Existing stored raw keys (backslash/quote) are not migrated; they become addressable by their decoded spelling only | migration | no on-disk change | NEEDS YOU |
+| Reject NUL and every byte < 0x20 in keys on every path (create and read); keys already stored with such bytes become unaddressable by single-key modes | allow on reads | user decision 2026-11-29 ("all paths") | decided |
+| Existing stored keys containing a raw backslash/quote keep working only under their decoded spelling; no migration is planned (none in this release), documented in the changelog | migration | no on-disk change | DEFAULT |
 | bulk-delete JSON key list adopts the same unescaping (replace its hand-rolled scanner); newline-separated file form stays raw | leave | review M1 | DEFAULT |
 | Output: every single-write status line that echoes a key escapes it once (storage.c insert/update/delete statuses, `print_record_json`, cursor `last_key_str`) | narrow test to inputs | else invalid JSON after T1 (review M4) | DEFAULT, pulls part of AUD-P3-4 into this slice |
 | Delimited: cell count must equal non-removed field count; violations are `errors` | tolerate | silent damage today | DEFAULT |
-| Delimited empty cell for insert: absent -> default / NULL / not_null error (an empty varchar cell becomes NULL/default, no way to write `""`) | keep "present zero/empty" | reverses the pinned D3 rule in `test_scalar_grammar_routes`; changes importer semantics | NEEDS YOU |
-| Bulk insert returns `errors:[{key,error}]` per rejected row (as bulk-update does) so the unknown-field text is observable | counts only | review M6; wire addition | NEEDS YOU |
+| Delimited empty cell for insert is "absent": default if declared, else NULL if nullable, else `""` if the field is a not_null varchar, else a row error (not_null non-varchar). Cell-count rule unchanged | varchar always `""`, others NULL | user suggestion; reverses D3 in `test_scalar_grammar_routes`; CSV cannot write NULL in a varchar or `""` in a nullable varchar | DEFAULT (confirm) |
+| Bulk insert reports rejected rows grouped by cause: `"errors":[{"error":"unknown field 'x'","keys":["k1","k2"]}]` (keys escaped, wire form for auto-key, capped per group at a stated limit with `"more":N`) | per-row list | user decision: avoid repeating the same error | decided |
 | Auto-key `keys` array: `null` for rows rejected before the engine, so index i maps to input record i | leave misaligned | review M9; breaking for clients that expect strings | NEEDS YOU |
 | Delimiter: JSON-unescaped, exactly one byte, empty string = default `,`; docs corrected to `,` | code default `|`; multi-char | shipped default | DEFAULT |
 | Dry response `{"dry_run":true,"would_insert":N,"would_update":M,"skipped":S,"errors":E}` (+ `errors:[...]` as above) | `{matched,...}` shape of bulk-update | self-describing; no existing bulk-insert dry shape | DEFAULT |
@@ -85,14 +85,14 @@ test first, prove red by reverting, then green. Existing tests that pin the old 
 reason recorded; none is deleted or loosened without a note in PLAN_NOTES.
 
 **T1 key encoding.** `util.c`: `json_obj_key_unescaped(const JsonObj*, key, char **out, size_t *len,
-int create)` returns 1 present+ok, 0 absent, -1 invalid (bad escape, NUL, or (create && byte < 0x20)).
+int create)` returns 1 present+ok, 0 absent, -1 invalid (bad escape, NUL, or any byte < 0x20).
 Every handler maps -1 to `{"error":"invalid key"}` BEFORE the auto-key branch (insert on an
 auto-key object must not treat -1 as "key omitted") and the guard block (`key_present`/`gkey`)
 decodes with the same helper. Replace `json_obj_strdup(&req,"key")` at all six single-key sites in
 `server.c` (grep; record the list in PLAN_NOTES). `read_keys_json` (typed_read_command.c) keeps
 its decoder and gains the same byte validator (no JsonObj helper). `bulk_key`
 (typed_bulk_insert.c): invalid key is a ROW error (counted), not a request failure; `bulk_delimited`
-and inline `data` keys: reject NUL/control (create path). bulk-delete (`query_bulk.c`
+and inline `data` keys: reject NUL/control. bulk-delete (`query_bulk.c`
 `bulk_delete_run`): replace the hand-rolled scanner for the JSON form with the shared decoder;
 newline file form stays raw. Output: escape once in `storage.c` status lines (insert, update,
 delete, would_*, not_found), `print_record_json` (query_find.c) and cursor `last_key_str`
@@ -104,8 +104,7 @@ once and parses as JSON), `test-key-invalid-escape` (`\u0000`, `\ud800`, truncat
 and bulk; on an auto-key object the single insert errors instead of generating a key), and a
 control-byte key stored before the change stays gettable/deletable (inserted via bulk).
 **T2 strict bulk rows + per-row errors.** `bulk_value` -> `typed_insert_alloc_ex(...STRICT)`;
-pass an error buffer; `bulk_insert_response` gains `errors:[{key,error}]` (key escaped, wire form
-for auto-key) with the single-write error text; update the `TYPED_PREP_STRICT` comment in
+pass an error buffer; `bulk_insert_response` gains grouped `errors:[{error,keys:[...]}]` (decision table) with the single-write error text; update the `TYPED_PREP_STRICT` comment in
 typed_row.h. Do not touch the update branch (`cell->update`). Test `test-bulk-insert-unknown-field`.
 **T3 delimited strictness.** New constructor `typed_insert_inputs_alloc_ex(ts, old, inputs,
 flags, ...)` in typed_row.c that runs `prepared_defaults_mode(defer_ac=1, flags)` and
