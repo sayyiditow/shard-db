@@ -6,6 +6,37 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**Breaking: bulk insert and key encoding (audit slice 2).**
+- **Keys are JSON-decoded in every mode.** `insert`, `get`, `update`, `delete`, `exists`,
+  `get`/`exists` with `keys`, `bulk-delete` (JSON key list), `find` `cursor` and `excludedKeys`
+  decode JSON escapes exactly as `bulk-insert` already did, so one key has one spelling. A key
+  stored earlier by single `insert` with a raw `\` or `"` in its text must now be addressed by its
+  decoded spelling. No migration is performed. A lone surrogate escape is invalid; a surrogate
+  pair decodes to one UTF-8 character (keys stored earlier by bulk insert as two separate
+  surrogate escapes become unaddressable by JSON key modes).
+- **NUL and control bytes are invalid in keys.** A key containing NUL or a byte below 0x20 is
+  rejected with `invalid key` on every JSON path (the cursor key and `excludedKeys` still accept
+  bytes 1-31 so stored keys keep paging and excluding). NUL-byte keys, which only the old bulk
+  insert could create, are unsupported: a `find` cursor that reaches one fails loudly, they are
+  unaddressable by JSON key modes, and they are removable only by `drop-object`/`truncate`.
+  Keys with other control bytes can still be removed by the newline-separated `bulk-delete` file
+  form or the text protocol.
+- **`bulk-insert` / `bulk-insert-delimited` reject unknown or removed field names per row**
+  (`unknown field 'x'`), like single writes. Rejected rows are counted in `errors` and reported
+  grouped by cause in a new `error_groups` list; `errors` stays an integer.
+- **`dry_run:true` is honoured by both bulk-insert modes** (it used to be ignored and the data was
+  written). The reply is `{"dry_run":true,"would_insert":N,"would_update":M,"skipped":S,"errors":E}`.
+- **Delimited rows must have exactly one cell per live field.** Short rows, long rows and key-only
+  lines are row errors (key-only lines used to be silently dropped). An empty cell is "absent":
+  the field's default, else NULL if nullable, else `""` for a `not_null` varchar, else a row
+  error (it used to be zero-filled, defeating `default=` and `not_null`). A bare key is a row
+  error even if the key already exists (never `skipped`, also under `if_not_exists`).
+- **Row-level key errors:** an invalid key, a present non-string/empty `key`, or a provided `auto_key` that does not parse is a row error (`invalid key`), never a generated key and never a whole-request failure.
+- **`delimiter`** is JSON-decoded (`"\t"` is a tab), exactly one byte, `""` means the default `,`.
+  The documented default `|` was wrong; the code default is `,`.
+- **Responses:** `updated` counts overwritten keys; with `auto_key` the `keys` array has one entry
+  per input record, `null` where the record was rejected before the engine.
+
 **Breaking: single insert/update/delete validation (audit slice 1).**
 `insert`, `update` and `delete` now reject an empty `key` with
 `key must not be empty` (an empty-key insert used to succeed and make `keys` and

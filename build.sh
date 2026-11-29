@@ -413,6 +413,13 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_owning_write_hooks.c \
     src/test/cases/test_single_write_integration.c \
     src/test/cases/test_single_write_key_validation.c \
+    src/test/cases/test_key_escape_roundtrip.c \
+    src/test/cases/test_key_invalid_escape.c \
+    src/test/cases/test_bulk_insert_error_groups.c \
+    src/test/cases/test_bulk_insert_delimited_shape.c \
+    src/test/cases/test_bulk_insert_dry_run.c \
+    src/test/cases/test_bulk_insert_response_shape.c \
+    src/test/cases/test_bulk_insert_budget_reject.c \
     src/test/cases/test_single_write_unknown_field.c \
     src/test/cases/test_single_write_dry_run.c \
     src/test/cases/test_single_write_delete_guard.c \

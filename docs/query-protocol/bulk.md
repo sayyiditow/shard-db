@@ -1,6 +1,6 @@
 # Bulk operations
 
-Single round-trip operations for inserting, updating, or deleting many records at once. All support `dry_run` (for update / delete) and respect CAS. Parallel index build on bulk-insert.
+Single round-trip operations for inserting, updating, or deleting many records at once. All support `dry_run` and respect CAS. Parallel index build on bulk-insert.
 
 ## bulk-insert
 
@@ -66,21 +66,50 @@ Unindexed values and bitmap/trigram payloads do not inherit this ordered-key
 limit. Existing durable commit-intent recovery still applies to failures after
 staging; this validation does not add whole-request rollback.
 
+### Keys
+
+Keys are JSON strings and are decoded like every other key in the protocol: `"q\"1"` is the key
+`q"1`, `\u00e9` and the raw character are one key, and a surrogate-pair escape is one UTF-8
+character. A key containing NUL or a byte below 0x20 (or an undecodable escape) is rejected: the
+row is counted in `errors` under the cause `invalid key`, and with `auto_key` it never receives a
+generated key. Two records with the same key in one request fail the whole request
+(`duplicate key in records`, nothing written). Delimited keys are raw cell bytes (not unescaped).
+
+### Dry run
+
+`"dry_run":true` validates and counts without writing anything (no records, indexes, markers or
+sequence values): the reply is
+`{"dry_run":true,"would_insert":N,"would_update":M,"skipped":S,"errors":E}`, plus `error_groups` when
+`E > 0`. It uses the same constructors as a real run and reads existing records without the
+write lock (a concurrent write can change the answer); it cannot predict storage I/O errors or an
+auto-generated key colliding with a stored record. Omitted `auto_key` keys count as `would_insert`
+and no `keys` array is returned.
+
 ### Response
 
 ```json
 {"inserted": 10000}
 ```
 
+Overwrites of existing keys are reported as `"updated":N` when N > 0 (`{"inserted":1,"updated":2}`).
+
 With `if_not_exists` and pre-existing keys:
 ```json
 {"inserted": 9997, "skipped": 3}
 ```
 
-If any records were rejected (type mismatch, missing required field, etc.):
+If any records were rejected (type mismatch, unknown field name, missing required field, bad key, etc.):
 ```json
-{"inserted": 9997, "skipped": 0, "errors": 3, "error": "some_records_dropped"}
+{"inserted": 9997, "skipped": 0, "errors": 3, "error": "some_records_dropped",
+ "error_groups": [{"error": "unknown field 'nmae'", "keys": ["u1", "u2"]},
+                  {"error": "key too long", "keys": ["123456789"]}]}
 ```
+
+`errors` is the integer count. `error_groups` groups rejected rows by cause (at most 32 groups, at most
+8 keys per group with `"more":N` for the rest, `"error_groups_truncated":true` past 32 groups; a
+record without a key shows `null`). With `auto_key`, `keys` has one entry per input record in
+input order, `null` where the record was rejected before it reached the engine, so the failed
+records can be found and resent.
 
 A bulk-insert shard stage whose keyfile table cannot be grown (a transient condition — a failed bitmap remap puts that shard's growth on a 5 s back-off, or a resplit hit an I/O error) fails closed: nothing from that stage is committed, other shards' stages are unaffected, and the daemon logs `BULK_STAGE_UNGROWN`. The response carries `errors` and `"error":"some_records_dropped"` for every record of that shard's stage (with `auto_key`, the `keys` array is still appended, in input order, so the failed records can be resent under their keys); bulk-insert is an upsert, so re-sending the request or just the failed records is harmless.
 
@@ -118,8 +147,14 @@ CSV-style flat files. Faster to generate than JSON for large exports.
 
 - Every line is a record. **No header row.**
 - First column = key.
-- Remaining columns = field values in `fields.conf` order (skipping tombstoned fields).
-- Default delimiter: `|`. Pass any single character via `"delimiter"`.
+- Remaining columns = field values in `fields.conf` order (skipping tombstoned fields), exactly one
+  cell per live field. A short row, a long row, or a key-only line is a row error
+  (`row has too few cells` / `row has too many cells`).
+- An empty cell is "absent": the field takes its declared default; else NULL if the field is
+  nullable; else `""` if it is a `not_null` varchar; else the row is rejected. Delimited input cannot
+  express `""` for a nullable varchar.
+- `dry_run` is supported (see above).
+- Default delimiter: `,`. `"delimiter"` is JSON-decoded (`"\t"` is a tab), exactly one byte; `""` means the default.
 
 Example file (delimiter `|`):
 ```

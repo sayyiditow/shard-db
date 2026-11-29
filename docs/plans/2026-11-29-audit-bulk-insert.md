@@ -1,9 +1,10 @@
 # Phase 3 slice 2: bulk insert (bulk-insert, bulk-insert-delimited)
 
-Status: FRONT-END WALKTHROUGH COMPLETE (parse, validation, response). Window/engine chunk
-(`v2_bulk_ins_prepare_window`/`apply_window`, slotcask bulk request) NOT yet walked in this slice;
-Phase 2 area 1 covered K re-entry and markers (`2026-11-25-audit-storage-k-reentry.md`). No source
-edits yet; fixes need a plan and approval.
+Status: FRONT-END WALKTHROUGH COMPLETE (parse, validation, response). AUD-P3-11..17, AUD-P3-7
+(bulk side) and AUD-P3-3 (bulk side) FIXED on `fix/bulk-insert-audit-slice2` (plan
+`2026-11-29-audit-slice2-bulk-insert-fixes.md`, uncommitted until review). The window/engine chunk
+(`v2_bulk_ins_prepare_window`/`apply_window`, slotcask bulk request) is NOT yet walked; Phase 2
+area 1 covered K re-entry and markers (`2026-11-25-audit-storage-k-reentry.md`).
 
 ## Feature checklist
 

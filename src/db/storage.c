@@ -1125,8 +1125,9 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
         } else {
             char wire_key[1100];
             format_wire_key(sc, key, klen, wire_key, sizeof(wire_key));
+            char wire_json[6*MAX_KEY_CEILING+8]; {int wj=json_escape_into(wire_json,sizeof(wire_json)-1,wire_key,strlen(wire_key)); wire_json[wj<0?0:wj]=0;}
             OUT("{\"status\":\"%s\",\"key\":\"%s\"}\n",
-                exists ? "would_update" : "would_insert", wire_key);
+                exists ? "would_update" : "would_insert", wire_json);
         }
         return 0;
     }
@@ -1211,6 +1212,7 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
     if (!result.was_update) update_count(db_root, object, 1);
     char wire_key[1100];
     format_wire_key(sc, key, klen, wire_key, sizeof(wire_key));
+    char wire_json[6*MAX_KEY_CEILING+8]; {int wj=json_escape_into(wire_json,sizeof(wire_json)-1,wire_key,strlen(wire_key)); wire_json[wj<0?0:wj]=0;}
     LOG_INFO(LOG_SUB_SLOTCASK, "%s %s.%s (slotcask)",
             result.was_update ? "UPDATE" : "INSERT", object, wire_key);
 
@@ -1219,12 +1221,12 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
     free(ctx.incoming);
     if(return_record){
         OUT("{\"status\":\"%s\",\"key\":\"%s\",\"record\":%s}\n",
-            result.was_update?"updated":"inserted",wire_key,ctx.ret_json);
+            result.was_update?"updated":"inserted",wire_json,ctx.ret_json);
         free(ctx.ret_json);return 0;
     }
     free(ctx.ret_json);
     OUT("{\"status\":\"%s\",\"key\":\"%s\"}\n",
-        result.was_update?"updated":"inserted",wire_key);return 0;
+        result.was_update?"updated":"inserted",wire_json);return 0;
 }
 static int cmd_insert_v2(const char *root,const char *object,const char *key,
     size_t klen,const char *json,const char *condition,int only_new,
@@ -1849,7 +1851,8 @@ static int cmd_update_v2_impl(const char *db_root, const char *object,
         }
         char wire_key[1100];
         format_wire_key(sc, key, klen, wire_key, sizeof(wire_key));
-        OUT("{\"status\":\"would_update\",\"key\":\"%s\"}\n", wire_key);
+        char wire_json[6*MAX_KEY_CEILING+8]; {int wj=json_escape_into(wire_json,sizeof(wire_json)-1,wire_key,strlen(wire_key)); wire_json[wj<0?0:wj]=0;}
+        OUT("{\"status\":\"would_update\",\"key\":\"%s\"}\n", wire_json);
         return 0;
     }
 
@@ -1946,14 +1949,15 @@ static int cmd_update_v2_impl(const char *db_root, const char *object,
 
     char wire_key[1100];
     format_wire_key(sc, key, klen, wire_key, sizeof(wire_key));
+    char wire_json[6*MAX_KEY_CEILING+8]; {int wj=json_escape_into(wire_json,sizeof(wire_json)-1,wire_key,strlen(wire_key)); wire_json[wj<0?0:wj]=0;}
     LOG_INFO(LOG_SUB_SLOTCASK, "UPDATE %s.%s (slotcask)", object, wire_key);
     free(result.current_value);
     if(return_record){
-        OUT("{\"status\":\"updated\",\"key\":\"%s\",\"record\":%s}\n",wire_key,ctx.ret_json);
+        OUT("{\"status\":\"updated\",\"key\":\"%s\",\"record\":%s}\n",wire_json,ctx.ret_json);
         free(ctx.ret_json);return 0;
     }
     free(ctx.ret_json);
-    OUT("{\"status\":\"updated\",\"key\":\"%s\"}\n",wire_key);return 0;
+    OUT("{\"status\":\"updated\",\"key\":\"%s\"}\n",wire_json);return 0;
 }
 static int cmd_update_v2(const char *root,const char *object,const char *key,
     size_t klen,const char *json,const char *condition,int dry_run,
@@ -2128,6 +2132,7 @@ static int cmd_delete_v2(const char *db_root, const char *object,
     if (single_write_key_check(sc, klen, SW_KEY_DELETE)) return 1;
     char wire_key[1100];
     format_wire_key(sc, key, klen, wire_key, sizeof(wire_key));
+    char wire_json[6*MAX_KEY_CEILING+8]; {int wj=json_escape_into(wire_json,sizeof(wire_json)-1,wire_key,strlen(wire_key)); wire_json[wj<0?0:wj]=0;}
 
     SlotcaskSchemaInfo info = {
         .splits = sc->splits, .slot_size = sc->slot_size,
@@ -2135,7 +2140,7 @@ static int cmd_delete_v2(const char *db_root, const char *object,
     };
     SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
     if (!sdb) {
-        OUT("{\"status\":\"not_found\",\"key\":\"%s\"}\n", wire_key);
+        OUT("{\"status\":\"not_found\",\"key\":\"%s\"}\n", wire_json);
         return 0;
     }
 
@@ -2162,7 +2167,7 @@ static int cmd_delete_v2(const char *db_root, const char *object,
         void *val = NULL; size_t vlen = 0;
         uint8_t cur_hdr2 = 0;
         if (slotcask_get_ex(sdb, key, klen, &val, &vlen, &cur_hdr2) != 0) {
-            OUT("{\"status\":\"not_found\",\"key\":\"%s\"}\n", wire_key);
+            OUT("{\"status\":\"not_found\",\"key\":\"%s\"}\n", wire_json);
             return 0;
         }
         if (if_json) {
@@ -2194,7 +2199,7 @@ static int cmd_delete_v2(const char *db_root, const char *object,
             free_criteria_tree(cas_tree);
         }
         free(val);
-        OUT("{\"status\":\"would_delete\",\"key\":\"%s\"}\n", wire_key);
+        OUT("{\"status\":\"would_delete\",\"key\":\"%s\"}\n", wire_json);
         return 0;
     }
 
@@ -2258,7 +2263,7 @@ static int cmd_delete_v2(const char *db_root, const char *object,
     int rc = slotcask_delete_with_hooks(sdb, key, klen, &opts, &result);
 
     if (result.not_found) {
-        OUT("{\"status\":\"not_found\",\"key\":\"%s\"}\n", wire_key);
+        OUT("{\"status\":\"not_found\",\"key\":\"%s\"}\n", wire_json);
         free(result.current_value);
         free(ctx.ret_json); ctx.ret_json = NULL;
         free_criteria_tree(cas_tree);
@@ -2295,14 +2300,14 @@ static int cmd_delete_v2(const char *db_root, const char *object,
     }
     if (return_record && ctx.ret_json) {
         OUT("{\"status\":\"deleted\",\"key\":\"%s\",\"record\":%s}\n",
-            wire_key, ctx.ret_json);
+            wire_json, ctx.ret_json);
         free(ctx.ret_json);
         ctx.ret_json = NULL;
         return 0;
     }
     free(ctx.ret_json);
     ctx.ret_json = NULL;
-    OUT("{\"status\":\"deleted\",\"key\":\"%s\"}\n", wire_key);
+    OUT("{\"status\":\"deleted\",\"key\":\"%s\"}\n", wire_json);
     return 0;
 }
 

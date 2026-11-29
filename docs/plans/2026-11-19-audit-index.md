@@ -821,7 +821,14 @@ listed. No code deleted.
   guarded bad auto-key), AUD-P3-2 (empty key accepted, breaks keys/fetch), AUD-P3-3
   (oversize key: empty reply), AUD-P3-7 (unknown/removed field names ignored),
   AUD-P3-9 (single-write `dry_run` contradicted the docs and under-validated),
-  AUD-P3-10 (delete error escaping and `return_record` drops). OPEN: AUD-P3-4 (find
+  AUD-P3-10 (delete error escaping and `return_record` drops). Slice 2 (bulk insert
+  front end; findings `2026-11-29-audit-bulk-insert.md`, plan
+  `2026-11-29-audit-slice2-bulk-insert-fixes.md`, branch `fix/bulk-insert-audit-slice2`):
+  AUD-P3-11 (bulk `dry_run` ignored: wrote data), AUD-P3-12 (delimited rows bypass
+  not_null/defaults, key-only lines dropped), AUD-P3-13 (bulk vs single key encoding;
+  NUL keys), AUD-P3-14 (delimiter), AUD-P3-15 (overwrite counter), AUD-P3-16 (`keys`
+  alignment), AUD-P3-17 (docs), AUD-P3-7/3 bulk side. Engine window chunk not yet walked.
+  OPEN from slice 1: AUD-P3-4 (find
   double-escapes keys; slices 8/10), AUD-P3-8 (pending-durability reply unreachable;
   needs a fault-injection repro and its own plan). Known unrelated bug noted:
   `src/cli/main.c:419` builds the CLI single insert with `"data"` instead of `"value"`.

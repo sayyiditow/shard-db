@@ -68,6 +68,13 @@ clean-open evidence.
 | `max_key N exceeds ceiling 1024` | `create-object` with a too-large `max_key`. | Use ≤ 1024 (UUIDs fit in 36B). |
 | `too many fields (max 256)` | Schema exceeded `MAX_FIELDS`. | Consolidate or drop unused fields. |
 
+- `invalid key` — a request key (or `excludedKeys` piece, bulk-delete key, `keys` element) has a bad
+  escape, a lone surrogate, a NUL byte, or (except for the find cursor and `excludedKeys`) a byte
+  below 0x20.
+- `delimiter must be a single character` — `bulk-insert-delimited` `delimiter` decodes to more than one byte.
+- `cursor pagination does not support keys containing NUL` is reported as a generic read error:
+  a `find` cursor reached a stored key containing a NUL byte.
+
 ### NOT NULL constraint (2026.10.2)
 
 | `error` | Cause | Recovery |

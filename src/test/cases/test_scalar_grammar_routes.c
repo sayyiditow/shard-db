@@ -276,23 +276,22 @@ static void sg_bulk_routes(void) {
         sg_free(r);
     }
     /* bulk-insert-delimited CSV: valid rows land; empty cells keep the
-       historical zero-fill (call site tests emptiness); a non-empty bad
+       absent-field semantics (slice 2: NULL for nullable fields); a non-empty bad
        cell drops the record. */
     r = sg_req("{\"mode\":\"bulk-insert-delimited\",\"dir\":\"default\",\"object\":\"sg\","
                "\"delimiter\":\",\",\"data\":"
                "\"cv1,true,20240105,20240105010203,20240105010203004,12:30:45,"
                "550e8400-e29b-41d4-a716-446655440000,10.0.0.1,::1,green,hi\\n"
-               "cv2,,,,,,,,,\\n"
+               "cv2,,,,,,,,,,\\n"
                "cv3,yes,2024-02-30,20240105,20240105,99:99:99,not-a-uuid,not-an-ip,::g,purple,ab\\n\"}");
     ASSERT_TRUE(r && strstr(r, "\"errors\":1") && strstr(r, "\"inserted\":2"),
                 "CSV import inserts valid rows, drops the malformed row");
     if (r) TAP_DIAG("csv resp: %s", r);
     sg_free(r);
     r = sg_req("{\"mode\":\"get\",\"dir\":\"default\",\"object\":\"sg\",\"key\":\"cv2\"}");
-    ASSERT_TRUE(r && strstr(r, "\"d\":\"00000000\"") &&
-                strstr(r, "\"u\":\"00000000-0000-0000-0000-000000000000\"") &&
-                strstr(r, "\"e\":\"red\"") && strstr(r, "\"s\":\"\""),
-                "D3: CSV empty cells keep the historical zero-fill semantics");
+    ASSERT_TRUE(r && strstr(r, "\"d\":null") && strstr(r, "\"u\":null") &&
+                strstr(r, "\"e\":null") && strstr(r, "\"s\":null"),
+                "slice 2: CSV empty cells are absent (NULL for nullable fields), not zero-filled");
     sg_free(r);
     snprintf(req, sizeof req,
              "{\"mode\":\"exists\",\"dir\":\"default\",\"object\":\"sg\",\"key\":\"cv3\"}");

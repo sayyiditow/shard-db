@@ -341,13 +341,15 @@ static int test_auto_key_run(void) {
     ASSERT_CONTAINS(resp, "\"keys\":[\"800\",\"7\",\"8\"]", "bulk-insert mixed: provided + auto-gen");
     free(resp); resp = NULL;
 
-    /* Bad provided key fails whole batch pre-flight. */
+    /* Slice 2: a bad provided key is a row error; the other rows still insert and `keys`
+       keeps one entry per input record (null for the rejected one). */
     tc_request(tc,
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"orders\","
         "\"records\":[{\"value\":{\"amount\":1}},"
                      "{\"key\":\"abc\",\"value\":{\"amount\":2}}]}", &resp);
-    ASSERT_CONTAINS(resp, "\"error\"", "bulk validation rejects bad key");
-    ASSERT_TRUE(resp && !strstr(resp, "\"inserted\""), "bulk rejects whole batch, nothing inserted");
+    ASSERT_CONTAINS(resp, "\"inserted\":1", "bulk inserts the good row");
+    ASSERT_CONTAINS(resp, "\"error\":\"invalid key\",\"keys\":[\"abc\"]", "bulk reports the bad key as a row error");
+    ASSERT_CONTAINS(resp, ",null]", "keys has a null for the rejected record");
     free(resp); resp = NULL;
 
     /* === 12. bulk-insert auto-key (uuid) ================================== */

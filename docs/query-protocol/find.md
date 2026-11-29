@@ -34,7 +34,7 @@ Required: `mode`, `dir`, `object`, `criteria`.
 | `offset` | int | 0 | Skip the first N matches. |
 | `limit` | int | `GLOBAL_LIMIT` | Max records to return. |
 | `fields` | string OR array | all | Projection. `"name,email"` or `["name","email"]`. |
-| `excludedKeys` | string OR array | none | Skip these keys from results. Comma-separated or array. |
+| `excludedKeys` | string OR array | none | Skip these keys from results. Comma-separated string or array. Each piece is JSON-decoded like any key (a comma inside a key is written `\u002c` in the string form); an undecodable piece (bad escape, NUL) answers `{"error":"invalid key"}`. |
 | `order_by` | string (CSV) or array of strings | — | Sort by one or more fields (`"a,b"` or `["a","b"]`, max 4, shared direction). Each part may carry its own `:asc`/`:desc` suffix. Without `cursor`, matches are buffered and sorted before pagination. Multi-field cursor pagination requires the exact composite index (see [Cursor rules](#cursor-rules)). |
 | `order` | `"asc"` or `"desc"` | `"asc"` | Shared sort direction when `order_by` is set; per-field suffixes override it per part. |
 | `total` | bool | false | When `cursor` pagination is active, also return the total match count in a single round-trip. Adds O(1) metadata cost. |

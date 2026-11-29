@@ -804,6 +804,55 @@ static void dispatch_nql_query(const char *raw_db_root, const char *line,
 
 /* ========== JSON QUERY DISPATCH ========== */
 
+/* excludedKeys request value -> comma-separated, still JSON-escaped pieces that
+   parse_excluded_keys splits then decodes. Plain string form: the text between
+   the quotes. Array form: each element's raw (escaped) text with literal commas
+   re-escaped as \u002c so an element can never split. A non-string element
+   yields a bad escape (an undecodable piece -> `invalid key` downstream). */
+static char *excluded_keys_csv(const JsonObj *req, int *oom) {
+    const char *v; size_t vl;
+    *oom = 0;
+    if (!json_obj_get(req, "excludedKeys", &v, &vl) || vl == 0) return NULL;
+    if (v[0] != '[') {
+        char *plain = json_obj_string_or_array(req, "excludedKeys");
+        if (!plain) *oom = 1;
+        return plain;
+    }
+    char *out = malloc(vl * 6 + 2);
+    if (!out) { *oom = 1; return NULL; }
+    size_t op = 0;
+    const char *p = v + 1, *end = v + vl;
+    int first = 1;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++;
+        if (p >= end || *p == ']') break;
+        if (!first) out[op++] = ',';
+        first = 0;
+        if (*p != '"') {
+            out[op++] = '\\'; out[op++] = 'q';   /* bad escape: element rejected as invalid */
+            while (p < end && *p != ',' && *p != ']') p++;
+            continue;
+        }
+        p++;
+        while (p < end && *p != '"') {
+            if (*p == '\\' && p + 1 < end) { out[op++] = *p++; out[op++] = *p++; continue; }
+            if (*p == ',') { memcpy(out + op, "\\u002c", 6); op += 6; p++; continue; }
+            out[op++] = *p++;
+        }
+        if (p < end) p++;   /* closing quote */
+    }
+    out[op] = 0;
+    return out;
+}
+
+/* Request key accessor (slice 2): the JSON-decoded key bytes. dispatch_json_query
+   validated the key (bad escape, lone surrogate, NUL, control byte -> `invalid key`)
+   before any handler runs, so NULL here means absent (or allocation failure). */
+static char *req_key_dup(const JsonObj *req) {
+    char *key = NULL; size_t klen = 0;
+    return json_obj_key_unescaped(req, "key", &key, &klen, 1) == 1 ? key : NULL;
+}
+
 /* Dispatch a JSON query object: {"mode":"get","object":"users","key":"k1",...} */
 /* __attribute__((cleanup)) helper for MAX_FIELD_DEF spec-row arrays.
    GCC passes the cleanup the ADDRESS of the variable, so the parameter is
@@ -1180,6 +1229,22 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             LOG_AUDIT(LOG_SUB_AUTH, "AUTH failed: ip=%s mode=%s", client_ip, mode ? mode : "");
             free(mode);
             OUT("{\"error\":\"auth failed\"}\n");
+            return;
+        }
+    }
+
+    /* Slice 2: single-key modes decode `key` as JSON. An undecodable key is a
+       request error up front (never "key omitted": on an auto-key object that
+       would generate a fresh key). Runs after auth so unauthorized callers still
+       see the auth error, before any lock or guard. */
+    if (mode && (strcmp(mode, "get") == 0 || strcmp(mode, "insert") == 0 ||
+                 strcmp(mode, "update") == 0 || strcmp(mode, "delete") == 0 ||
+                 strcmp(mode, "exists") == 0)) {
+        int krc = json_obj_key_unescaped(&req, "key", NULL, NULL, 1);
+        if (krc < 0) {
+            OUT(krc == -2 ? "{\"error\":\"out of memory\"}\n"
+                          : "{\"error\":\"invalid key\"}\n");
+            free(mode);
             return;
         }
     }
@@ -1831,7 +1896,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         if (is_write_mode) {
             const char *key_span; size_t key_len;
             int key_present = json_obj_get(&req, "key", &key_span, &key_len);
-            char *gkey = key_present ? json_obj_strdup(&req, "key") : NULL;
+            char *gkey = key_present ? req_key_dup(&req) : NULL;
             int gpass = 0;
             size_t gmatched = 0;
             /* A supplied key whose decode/allocation failed cannot become
@@ -1897,7 +1962,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     }
 
     if (strcmp(mode, "get") == 0) {
-        char *key = json_obj_strdup(&req, "key");
+        char *key = req_key_dup(&req);
         char *keys = json_obj_strdup_raw(&req, "keys");
         char *fields = json_obj_string_or_array(&req, "fields");
         if (keys) {
@@ -1930,7 +1995,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         }
         free(key); free(fields);
     } else if (strcmp(mode, "insert") == 0) {
-        char *key = json_obj_strdup(&req, "key");
+        char *key = req_key_dup(&req);
         char *value = json_obj_strdup_raw(&req, "value");
         char *if_cond = json_obj_strdup_raw(&req, "if");
         int if_not_exists = json_obj_is_true(&req, "if_not_exists");
@@ -1976,7 +2041,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         }
         free(key); free(value); free(if_cond);
     } else if (strcmp(mode, "update") == 0) {
-        char *key = json_obj_strdup(&req, "key");
+        char *key = req_key_dup(&req);
         char *value = json_obj_strdup_raw(&req, "value");
         char *if_cond = json_obj_strdup_raw(&req, "if");
         int dry = json_obj_is_true(&req, "dry_run");
@@ -1999,7 +2064,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         }
         free(key); free(value); free(if_cond);
     } else if (strcmp(mode, "delete") == 0) {
-        char *key = json_obj_strdup(&req, "key");
+        char *key = req_key_dup(&req);
         char *if_cond = json_obj_strdup_raw(&req, "if");
         int dry = json_obj_is_true(&req, "dry_run");
         int return_record = json_obj_is_true(&req, "return_record");
@@ -2019,7 +2084,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         }
         free(key); free(if_cond);
     } else if (strcmp(mode, "exists") == 0) {
-        char *key = json_obj_strdup(&req, "key");
+        char *key = req_key_dup(&req);
         char *keys_json = json_obj_strdup_raw(&req, "keys");
         if (keys_json) {
             char *fmt = json_obj_strdup(&req, "format");
@@ -2070,7 +2135,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         char *off_s = json_obj_strdup(&req, "offset");
         char *lim_s = json_obj_strdup(&req, "limit");
         char *fields = json_obj_string_or_array(&req, "fields");
-        char *excl = json_obj_string_or_array(&req, "excludedKeys");
+        int excl_oom = 0;
+        char *excl = excluded_keys_csv(&req, &excl_oom);
         char *fmt = json_obj_strdup(&req, "format");
         char *delim = json_obj_strdup(&req, "delimiter");
         char *join = json_obj_strdup_raw(&req, "join");
@@ -2079,8 +2145,9 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         char *cur = json_obj_strdup_raw(&req, "cursor");
         int off = off_s ? atoi(off_s) : 0;
         int lim = lim_s ? atoi(lim_s) : 0;
-        if (off < 0) {
-            OUT("{\"error\":\"offset must not be negative\"}\n");
+        if (off < 0 || excl_oom) {
+            OUT(excl_oom ? "{\"error\":\"out of memory\"}\n"
+                         : "{\"error\":\"offset must not be negative\"}\n");
             if (took_wrlock) objlock_wrunlock(db_root, object);
             else if (took_rdlock) objlock_rdunlock(db_root, object);
             free(criteria); free(off_s); free(lim_s); free(fields); free(excl); free(fmt);
@@ -2158,17 +2225,18 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         char *file = json_obj_strdup(&req, "file");
         char *records = json_obj_strdup_raw(&req, "records");
         int ifne = json_obj_is_true(&req, "if_not_exists");
+        int dry = json_obj_is_true(&req, "dry_run");
         /* cmd_bulk_insert is auto-key aware end-to-end as of 2026.05.5
            — normalises provided wire keys + generates omit keys in
            batch before running the standard parallel pipeline. The
            server.c dispatcher is now a thin router. */
         if (records) {
-            cmd_bulk_insert_string(db_root, object, records, ifne);
+            cmd_bulk_insert_string_ex(db_root, object, records, ifne, dry);
             free(records);
         } else if (file && !server_paths_allowed(client_ip, &req)) {
             OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
         } else if (file) {
-            cmd_bulk_insert(db_root, object, file, ifne);
+            cmd_bulk_insert_ex(db_root, object, file, ifne, dry);
         } else {
             OUT("{\"error\":\"bulk-insert requires records or file\"}\n");
         }
@@ -2185,14 +2253,26 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         size_t data_len = 0;
         char *data = json_obj_strdup_unescaped(&req, "data", &data_len);
         int ifne = json_obj_is_true(&req, "if_not_exists");
-        char d = (delim && delim[0]) ? delim[0] : ',';
-        if (data) {
-            cmd_bulk_insert_delimited_string(db_root, object, data, data_len, d, ifne);
+        int dry = json_obj_is_true(&req, "dry_run");
+        char d = ',';
+        int delim_bad = 0;
+        if (delim) {
+            /* `delimiter` is JSON-decoded: "\\t" is a tab. Empty = default ','. */
+            char *dd = NULL; size_t ddl = 0;
+            if (json_unescape_string(delim, strlen(delim), &dd, &ddl) != 0 || ddl > 1) delim_bad = 1;
+            else if (ddl == 1) d = dd[0];
+            free(dd);
+        }
+        if (delim_bad) {
+            OUT("{\"error\":\"delimiter must be a single character\"}\n");
+            free(data);
+        } else if (data) {
+            cmd_bulk_insert_delimited_string_ex(db_root, object, data, data_len, d, ifne, dry);
             free(data);
         } else if (file && !server_paths_allowed(client_ip, &req)) {
             OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
         } else if (file) {
-            cmd_bulk_insert_delimited(db_root, object, file, d, ifne);
+            cmd_bulk_insert_delimited_ex(db_root, object, file, d, ifne, dry);
         } else {
             OUT("{\"error\":\"Missing file or data\"}\n");
         }

@@ -102,16 +102,16 @@ static void b_routes(void){
 }
 static void b_delimited(void){
     BFixture f;if(b_open(&f,0)){b_close(&f);return;}char *out=NULL;size_t n=0;
-    const char data[]="a|1.25|first|2.5|9|1\r\nb|2.5||0|\nc|3|text|4|5|1|ignored\n";
-    ASSERT_EQ_INT(b_call(&f,data,sizeof(data)-1,1,0,&out),0,"positional CRLF and ignored surplus");
+    const char data[]="a|1.25|first|2.5|9|1\r\nb|2.5||||\nc|3|text|4|5|1\n";
+    ASSERT_EQ_INT(b_call(&f,data,sizeof(data)-1,1,0,&out),0,"positional CRLF, exact cell counts");
     if(out){ASSERT_CONTAINS(out,"\"inserted\":3","delimited inserted");free(out);}
-    char *s=b_get(&f,"b",&n);ASSERT_NOT_NULL(s,"empty positional physical row");
-    if(s){ASSERT_CONTAINS(s,"\"f1\":\"\"","empty varchar present");ASSERT_CONTAINS(s,"\"f3\":0","empty scalar zero; no JSON defaults");free(s);}
-    const char binary[]={'a','|','4','|','x',0,'y','|','5','|','6','\n'};
+    char *s=b_get(&f,"b",&n);ASSERT_NOT_NULL(s,"empty-cell positional physical row");
+    if(s){ASSERT_CONTAINS(s,"\"f1\":null","empty nullable varchar cell is NULL");ASSERT_CONTAINS(s,"\"f3\":7","empty cell takes the declared default");free(s);}
+    const char binary[]={'a','|','4','|','x',0,'y','|','5','|','6','|','1','\n'};
     ASSERT_EQ_INT(b_call(&f,binary,sizeof(binary),1,0,&out),0,"length-delimited embedded NUL");free(out);
     s=b_get(&f,"a",&n);ASSERT_NOT_NULL(s,"binary-delimited physical row");if(s){ASSERT_CONTAINS(s,"x\\u0000y","raw varchar is byte-exact");free(s);}
-    uint64_t pos=b_pos(&f);const char *bad="a||bad|5|6\n";
-    ASSERT_EQ_INT(b_call(&f,bad,strlen(bad),1,0,&out),1,"empty numeric rejects, not zero");
+    uint64_t pos=b_pos(&f);const char *bad="a|bad|v|5|6|1\n";
+    ASSERT_EQ_INT(b_call(&f,bad,strlen(bad),1,0,&out),1,"invalid numeric cell rejects");
     if(out){ASSERT_CONTAINS(out,"\"errors\":1","delimited encode is error");free(out);}ASSERT_TRUE(b_pos(&f)==pos,"invalid delimiter row no append");
     b_close(&f);
 }
@@ -141,8 +141,8 @@ static void b_maximum(void){
     uint64_t pos=b_pos(&f),total=0,deleted=0,t2=0,d2=0;
     ASSERT_EQ_INT(slotcask_sum_kf_totals(&f.db,&total,&deleted),0,"key-only count snapshot");
     const char *key_only="a\norphan\r\nno-newline";
-    ASSERT_EQ_INT(b_call(&f,key_only,strlen(key_only),1,0,&out),0,"key-only lines skipped");
-    if(out){ASSERT_CONTAINS(out,"\"inserted\":0","key-only lines never insert");free(out);}
+    ASSERT_EQ_INT(b_call(&f,key_only,strlen(key_only),1,0,&out),1,"key-only lines are row errors");
+    if(out){ASSERT_CONTAINS(out,"\"inserted\":0","key-only lines never insert");ASSERT_CONTAINS(out,"\"errors\":3","each key-only line is counted");free(out);}
     s=b_get(&f,"a",&n);ASSERT_NOT_NULL(s,"key-only OLD still readable");
     if(s){ASSERT_CONTAINS(s,"small","key-only line cannot replace OLD");free(s);}
     void *absent=NULL;size_t absent_n=0;
@@ -151,9 +151,8 @@ static void b_maximum(void){
     ASSERT_EQ_INT(slotcask_sum_kf_totals(&f.db,&t2,&d2),0,"key-only counts after");
     ASSERT_TRUE(total==t2&&deleted==d2,"key-only lines preserve counts");
     const char *explicit_empty="empty|\n";
-    ASSERT_EQ_INT(b_call(&f,explicit_empty,strlen(explicit_empty),1,0,&out),0,"explicit empty column still writes");free(out);
-    s=b_get(&f,"empty",&n);ASSERT_NOT_NULL(s,"explicit empty row present");
-    if(s){ASSERT_CONTAINS(s,"\"f0\":\"\"","explicit empty varchar present");free(s);}
+    ASSERT_EQ_INT(b_call(&f,explicit_empty,strlen(explicit_empty),1,0,&out),1,"short row on a wide schema is a row error");free(out);
+    s=b_get(&f,"empty",&n);ASSERT_TRUE(s==NULL,"short row is not written");free(s);
     b_close(&f);
     if(b_open(&f,0)){b_close(&f);return;}
     size_t len=4u*1024*1024;char *json=malloc(len+32);ASSERT_NOT_NULL(json,"4 MiB request");

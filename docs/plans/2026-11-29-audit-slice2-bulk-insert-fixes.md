@@ -398,3 +398,59 @@ and are removable only by `drop-object`/`truncate`; changelog says so.
 - **C6 (minor, text):** T1's "plain-string form stays comma-split" means "split on commas, then
   each piece decoded (B2)". Blast radius adds: `find` answers `invalid key` for a malformed
   `excludedKeys`; a delimited payload with both `k` and `k|...` fails as `duplicate key in records`.
+
+## Execution notes (2026-11-29)
+
+Status: EXECUTED and BLIND-REVIEWED on `fix/bulk-insert-audit-slice2`, uncommitted pending the human's go. Final run:
+normal `run-all --jobs 8`, ASan+UBSan `--jobs 6` and TSan `--jobs 3` (one run each): 739 cases, 0 failed, no sanitizer reports.
+
+Deviations from the plan (all behaviour-equivalent unless stated):
+- **excludedKeys plumbing:** instead of an `excluded_is_json` flag through `cmd_find`, `server.c`
+  (`excluded_keys_csv`) turns the array form into a comma-joined escaped string (commas inside
+  elements re-escaped as `\u002c`, a non-string element becomes a bad escape) and
+  `parse_excluded_keys` splits then decodes each piece; `ExcludedKeys` gained `int invalid`, which
+  `cmd_find_do_impl` and `keyset_emit_find_for_test` turn into `{"error":"invalid key"}`.
+- **Cursor NUL guard:** `cursor_find_cb` fails with `predicate_error=EILSEQ` (generic read error) on
+  a plain key containing NUL; the cursor token key is stored JSON-escaped at capture time.
+  `format_query_wire_key` now returns the length and the two call sites that ignored
+  `format_wire_key` failure check it.
+- **Memory margin:** `test-topn-stream-bitmap-postfilter-bounded` (QUERY_BUFFER_MB=1, 1000-row
+  chunks) failed when `BulkRow` grew; the request-wide constants moved into a shared `BulkShared`
+  block and `BulkCell` was packed. Bulk-insert fixed memory per row is now smaller than before.
+- **Tests:** `test-bulk-insert-unknown-field` is folded into `test-bulk-insert-error-groups`;
+  `test-key-control-byte-hatch` was not written (no in-process route to seed a control-byte key
+  was found; the escape hatch is documented but untested).
+- **Pinned tests updated (reason: slice 2 behaviour):** `test_typed_bulk_insert.c` (`b_delimited`:
+  exact cell counts, empty cell -> default/NULL, `b_maximum` key-only lines are errors, short row
+  on a wide schema is an error); `test_scalar_grammar_routes.c` (D3 empty CSV cells: now NULL);
+  `test_single_write_unknown_field.c` (bulk now rejects unknown members);
+  `test_r1_routes.c` (get-multi with a `\u0000` key is `invalid key`);
+  `test_wfc_chunk_open_fail.c` (fixture sent fields the object did not declare).
+- **Red proof:** the two key tests passed on first run; pre-change behaviour is recorded in
+  `audit-artifacts/AUD-P3-s2-probe*.out`. A revert-and-rerun red proof was not done for T2-T6.
+
+Blind Opus review of the raw diff (post-execution): 1 blocker, 2 majors, minors; all fixed:
+- B1 double free in `bulk_add` reject path when `bulk_drop_ord` failed (callers also free): ownership
+  now transfers only on success.
+- M1 `qsort(NULL,0)` on the all-rejected auto-key path (UBSan aborted `test-bulk-insert-response-shape`
+  in the first ASan run): guarded.
+- M2 a present non-string, null or empty `key` on an auto-key object was treated as omitted and got a
+  generated key: now `invalid key` (row error).
+- Minors fixed on the human's call: `packed_csv_get_multi` (dead outside tests) and its test cases
+  removed; `excludedKeys` allocation failure answers `out of memory` (was fail-open); dry run
+  distinguishes a storage read error from "missing" (row error `storage read failed`); duplicate
+  invalid delimited keys and an unparseable provided auto-key are row errors (rejected rows no longer
+  take part in duplicate detection; update keeps up-front tracking); weak count assertions made exact.
+  `test_auto_key.c` updated (a bad provided auto-key is now a row error, not a whole-batch failure).
+- Remaining minors, also fixed on the human's call ("do not skip any minor issue"): the cursor token
+  charge now covers the 6x escaped key; `error_groups` key copies are charged to the request budget
+  (a copy that does not fit shows `null`); the `bulk_key` charge is released on an invalid decode;
+  the stored constructor text is trimmed to a UTF-8 boundary; `bulk_insert_response` emits `null`
+  (and returns 1) for a key that cannot be formatted instead of leaving the reply unterminated;
+  a bare key (key-only line) is rejected at parse time as `row has too few cells`, so it can never
+  be `skipped` by `if_not_exists` and no longer takes part in duplicate detection. New tests:
+  `test-bulk-insert-budget-reject` (near-budget all-rejected requests: clean reply, no crash) and an
+  indexed dry run that must leave the object's on-disk size unchanged.
+- Unexplained: `test-bitmap-cache-selfhold-vacuum` failed once (insert/update/delete step, no response
+  captured) in one full run; 24 parallel stress runs and every later full run passed. Not root-caused.
+

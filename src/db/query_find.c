@@ -2327,21 +2327,31 @@ int cmd_fetch(const char *db_root, const char *object,
 
 
 ExcludedKeys parse_excluded_keys(const char *csv) {
-    ExcludedKeys ex = { NULL, 0 };
+    ExcludedKeys ex = { NULL, 0, 0 };
     if (!csv || !csv[0]) return ex;
     char *copy = strdup(csv);
-    /* Count commas */
+    if (!copy) { ex.invalid = 2; return ex; }
+    /* Split on commas first, then decode each piece (JSON escapes, validate
+       level 2: NUL rejected, control bytes allowed so stored keys with them
+       can still be excluded). A comma inside a key is written \u002c. */
     int cap = 16;
     ex.keys = malloc(cap * sizeof(char *));
+    if (!ex.keys) { free(copy); ex.invalid = 2; return ex; }
     char *_tok_save = NULL; char *tok = strtok_r(copy, ",", &_tok_save);
     while (tok) {
         if (ex.count >= cap) {
             cap *= 2;
             char **t = realloc(ex.keys, (size_t)cap * sizeof(char *));
-            if (!t) break; /* keep what we already collected */
+            if (!t) { ex.invalid = 2; break; }
             ex.keys = t;
         }
-        ex.keys[ex.count++] = strdup(tok);
+        char *dec = NULL; size_t dlen = 0;
+        int drc = json_unescape_key(tok, strlen(tok), &dec, &dlen, 2);
+        if (drc != 0) {
+            ex.invalid = drc == -2 ? 2 : 1;   /* 2 = out of memory */
+            break;
+        }
+        ex.keys[ex.count++] = dec;
         tok = strtok_r(NULL, ",", &_tok_save);
     }
     free(copy);

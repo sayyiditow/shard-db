@@ -547,6 +547,7 @@ void    keyset_iter(const KeySet *ks,
 typedef struct {
     char **keys;
     int count;
+    int invalid;   /* 1 = a piece failed to decode (bad escape, lone surrogate, NUL); 2 = out of memory */
 } ExcludedKeys;
 
 /* ========== Global config ========== */
@@ -892,6 +893,8 @@ int  json_obj_unquoted(const JsonObj *o, const char *key, const char **val, size
    length goes to *out_len. The output is NUL-terminated as a courtesy.
    Returns 0 on success, -1 on malformed escape or OOM. Caller frees
    *out_buf. */
+int  json_unescape_key(const char *in, size_t in_len, char **out, size_t *out_len, int validate);
+int  json_obj_key_unescaped(const JsonObj *o, const char *name, char **out, size_t *out_len, int validate);
 int  json_unescape_string(const char *in, size_t in_len,
                           char **out_buf, size_t *out_len);
 int json_unescape_cstring(const char *in, size_t in_len,
@@ -1553,6 +1556,16 @@ void cmd_explain_tree(const char *db_root, const char *object, CriteriaNode *tre
 /* if_not_exists=1 makes bulk-insert idempotent — keys that already exist
    are skipped instead of overwritten, and the response carries a "skipped"
    counter alongside "inserted". */
+int cmd_bulk_insert_ex(const char *db_root, const char *object, const char *input,
+                       int if_not_exists, int dry);
+int cmd_bulk_insert_string_ex(const char *db_root, const char *object, char *json_str,
+                              int if_not_exists, int dry);
+int cmd_bulk_insert_delimited_ex(const char *db_root, const char *object,
+                                 const char *filepath, char delimiter,
+                                 int if_not_exists, int dry);
+int cmd_bulk_insert_delimited_string_ex(const char *db_root, const char *object,
+                                        const char *data, size_t size,
+                                        char delimiter, int if_not_exists, int dry);
 int cmd_bulk_insert(const char *db_root, const char *object, const char *input,
                     int if_not_exists);
 int cmd_bulk_insert_string(const char *db_root, const char *object, char *json_str,

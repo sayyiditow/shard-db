@@ -102,13 +102,13 @@ static int test_single_write_unknown_field_run(void) {
     ASSERT_CONTAINS(resp, "\"nn\":6", "duplicate member last-wins [R]");
     free(resp); resp = NULL;
 
-    /* [R] bulk-insert with an unknown member still inserts (bulk is lenient). */
+    /* Slice 2: bulk-insert now rejects an unknown member per row, like single writes. */
     tc_request(tc, "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"uf\","
                    "\"records\":[{\"key\":\"b1\",\"value\":{\"req\":\"r\",\"bogus\":1}}]}", &resp);
-    ASSERT_TRUE(resp && !strstr(resp, "unknown field"), "bulk-insert unknown member not rejected [R]");
+    ASSERT_CONTAINS(resp, "unknown field 'bogus'", "bulk-insert unknown member rejected per row");
     free(resp); resp = NULL;
     tc_request(tc, "{\"mode\":\"exists\",\"dir\":\"default\",\"object\":\"uf\",\"key\":\"b1\"}", &resp);
-    ASSERT_CONTAINS(resp, "true", "bulk-insert record exists [R]");
+    ASSERT_CONTAINS(resp, "false", "bulk-insert rejected record not written");
     free(resp); resp = NULL;
 
     free(before);
