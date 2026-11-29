@@ -1,0 +1,22 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":8,"value_size":38,"fields":3,"storage_version":2,"streams":8}
+create ak: {"status":"created","object":"ak","dir":"d","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}
+E1 delete [{key:a}]: {"deleted":2}
+E1 exists a,key: {"a":false,"key":false}
+E2 delete [[a]]: {"deleted":1}
+E2 exists a: {"a":false}
+E3 keys + top-level if (name mismatch): {"deleted":1}
+E3 exists k1 (false = if ignored): {"k1":false}
+E4 records + top-level if: {"matched":1,"updated":1,"skipped":0}
+E4 get k2 (E4 = if ignored): {"name":"E4","age":20,"req":"r"}
+E5 records + value (value ignored): {"matched":1,"updated":1,"skipped":0}
+E5 get k3: {"name":"E5a","age":30,"req":"r"}
+E6 old id/data member + dict non-object: {"matched":0,"updated":0,"skipped":2}
+E6b dict non-object: {"matched":0,"updated":0,"skipped":1}
+E7 delimited-style extra cells via file: 7
+ak keys ['afcf520a-9862-47ef-a2e7-cbf19471e936', '64610d35-4279-4011-a934-2936c8e07d70']
+A1 count ak: 2
+A2 bulk-delete uuid wire keys: {"deleted":0}
+A2 count ak (0 = works): 2
+A3 bulk-update uuid wire key: {"matched":1,"updated":1,"skipped":0}
+A3 get: {"n":9}
+A4 dup spellings upper/lower: {"deleted":0}

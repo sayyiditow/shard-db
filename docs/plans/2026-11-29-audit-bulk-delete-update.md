@@ -1,10 +1,10 @@
 # Phase 3 slice 3: bulk delete / bulk update (bulk-delete, bulk-update, bulk-update-delimited)
 
-Status: FRONT-END PROBED (request parsing, validation, response shapes, dry_run, limit, `if`).
+Status: FRONT-END PROBED (AUD-P3-18..31) (request parsing, validation, response shapes, dry_run, limit, `if`).
 Engine chunk (`bulk_del_shard_worker_v2`, `bulk_del_crit_*` workers, `v2_bulk_del_*` windows,
 `typed_bulk_update_command` commit path) NOT yet walked; Phase 2 area 1 covered K re-entry and
 markers (`2026-11-25-audit-storage-k-reentry.md`, AUD-BULK-DEL-K). No source edits yet.
-Probes: `audit-artifacts/AUD-P3-s3-probe.sh`, `-probe2.sh`, `-probe3.sh` (+ `.out`), throwaway
+Probes: `audit-artifacts/AUD-P3-s3-probe.sh` … `-probe5.sh` (+ `.out`), throwaway
 daemon, object `t` (`name:varchar:8`, `age:int:default=7` indexed, `req:varchar:8:not_null`).
 
 ## Feature checklist
@@ -30,6 +30,11 @@ daemon, object `t` (`name:varchar:8`, `age:int:default=7` indexed, `req:varchar:
 | AUD-P3-25 | minor | Duplicate keys in a key list inflate `deleted`: `["k1","k1"]` replies `{"deleted":2}` while one record was removed (count 6 -> 5, orphaned 1; `X1`). |
 | AUD-P3-26 | minor | `bulk-update` records with an unknown field name in the patch answer `updated:1` and ignore the field (`U4`), like the typo-drop fixed for single writes (slice 1) and bulk insert (slice 2). A NOT NULL violation is reported as the generic `invalid packed update` (`U5`) instead of the field-specific message. `limit` is silently ignored on the `records`/`file` forms (`U8`; docs only promise it for criteria). |
 | AUD-P3-27 | minor (docs) | Behaviour to document: criteria wins over `keys`/`records`; `bulk-delete` accepts a JSON array file or a newline-separated file (picked by a leading `[`); `bulk-update` per-key forms count missing keys as `skipped`. |
+
+| AUD-P3-28 | **major (data loss)** | `bulk-delete` key-list parsing skips anything that is not a quoted string and keeps scanning, so non-string elements delete OTHER records: `keys:[{"key":"a"}]` deleted the records `key` and `a`; `[["a"]]` deleted `a` (`E1`, `E2`). Applies to the inline list and to a JSON array file. |
+| AUD-P3-29 | **major (data loss)** | A top-level `if` is read only on the criteria branch: `{"keys":["k1"],"if":[...mismatch...]}` deleted `k1` anyway (`E3`), `{"records":{...},"if":[...]}` updated anyway (`E4`); a top-level `value` next to `records` is silently ignored (`E5`). |
+| AUD-P3-30 | **major (functional + intermittent)** | Key-list `bulk-delete` cannot delete anything on `auto_key` objects: wire keys are hashed as text, never normalised to the stored 8/16-byte form (`A2`: `deleted:0` for uuid keys; `S2` for seq keys). Criteria `bulk-delete` NUL-terminates stored keys and later uses `strlen`, so an 8-byte BE seq key (which contains 0x00) is truncated: `{"matched":2,"deleted":0,"skipped":2}` (`S1`); uuid keys only fail when a random byte happens to be 0x00 (about 6% of keys), i.e. intermittently. `bulk-update` with wire keys works (`A3`). |
+| AUD-P3-31 | major (silent) | `bulk-update` rows rejected at parse (no `key` member, old `id`/`data` member names, non-object `value`, over-long or invalid key) are counted as plain `skipped`, indistinguishable from "key not found" (`E6`, `E6b`). Positional update silently ignores cells beyond the schema. Bulk insert reports these as row errors. |
 
 ## Confirmed OK (live)
 
