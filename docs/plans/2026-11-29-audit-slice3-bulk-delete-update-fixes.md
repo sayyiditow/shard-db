@@ -1,6 +1,8 @@
 # Slice 3 fixes: bulk-delete / bulk-update audit findings (plan)
 
-Status: DRAFT (round 1 folded in), round 2 review pending. Branch `fix/bulk-delete-update-audit-slice3`.
+Status: DRAFT, converged (round 2: 0 blockers, 0 silent-damage majors; its clarity items are folded in the
+"Round 2 amendments" section, which is binding and overrides earlier text). Awaiting human approval; one
+decision is `NEEDS YOU`. Branch `fix/bulk-delete-update-audit-slice3`.
 Findings: `2026-11-29-audit-bulk-delete-update.md` (AUD-P3-18..31).
 
 ## Brief
@@ -64,7 +66,7 @@ the end (touches parallel bulk paths, adds no locks).
 **Out of scope.** Engine workers/windows/markers beyond the key-length change; implementing criteria
 update (pending decision); auth/caps under load; the macOS CI hang (deferred to the pre-release workflow pass).
 
-**Review log.** Round 1 (Opus blind): 0 blockers, 10 majors, ~10 minors, folded here. Round 2 pending.
+**Review log.** Round 1 (Opus blind): 0 blockers, 10 majors, ~10 minors, folded here. Round 2 (Opus, blind delta): 0 blockers, 0 silent-damage majors, 3 clarity majors + minors, see amendments.
 
 ## Plan
 
@@ -163,4 +165,56 @@ and per-key dry-run branch details (T3), home of the `keys`-must-be-array check 
 incomplete list of pinned tests (T5, T6, T8). Minors folded: `cmd_bulk_update` parse order (T1),
 selector-conflict matrix, T4 decode failure, delimiter semantics in blast radius, `bulk_delete_run` OOM and
 unreadable-file replies, bmfix note, text precedence, newline file form documented.
-Round 2 pending.
+Round 2 (Opus, blind delta): 0 blockers, 0 silent-damage majors, 3 clarity majors + minors, see amendments.
+
+## Round 2 amendments (binding)
+
+- **A1 (T5, update reject storage and exit code).** `BulkRows` gains a bounded update-reject list
+  `BulkUpdReject{size_t ordinal; char *key; const char *why_text}` charged to `b->memory` (copy of the key,
+  `bulk_quote`-escaped at print time, `null` when there is none), appended by `bulk_reject` in update mode
+  (which still does `skipped++`). `bulk_update_response` prints the `errors` array as the union of these
+  parse-time rejects and the engine-time `b->rows[i].error` rows, ordered by input ordinal (engine rows use
+  their `ordinal`). Exit code, live and dry: non-zero whenever the printed `errors` array is non-empty or the
+  request failed globally.
+- **A2 (T5, extra cells and texts).** Extra cells in positional update are rejected in `bulk_value`'s update
+  branch (it has the `TypedSchema`) with `why=W_MANY`, `r->error=EINVAL`; such rows are NOT counted in
+  `skipped` (engine-time errors never are today). `bulk_update_response` prints `bulk_why_text[why]` for every
+  row with `why != W_NONE` and `why != W_CTOR`, the stored `errtext` for `W_CTOR`, and today's errno texts
+  otherwise. The delimited update branch (`typed_update_alloc`) also gets an `eb` buffer, sets `W_CTOR` and
+  stores the text, so NOT NULL / bad-scalar texts are field-specific for delimited rows too. Key-only
+  delimited update lines stay skipped (`test_typed_bulk_update.c:146` keeps asserting it). Rejecting extra
+  cells is breaking (trailing-delimiter CSVs used to work): add it to the blast radius and changelog.
+- **A3 (T7 naming, overrides the halt rule).** Edits are expected in `query.c` `bulk_criteria_indexed_cb` (the
+  indexed-path key producer: `memcpy` + NUL + `realloc` of `bc->keys`) and `query_bulk.c`
+  `bulk_criteria_scan_cb` (`xrealloc_or_free`); the halt rule applies only to NUL-dependent consumers
+  OTHER than these producers. `BulkCriteriaCtx` (query_internal.h): append `size_t *klens;` as the LAST field
+  and build the context in `cmd_bulk_delete_criteria` with a designated initializer; both producers grow
+  `keys` and `klens` in step, charge `sizeof(char*)+sizeof(size_t)+klen+1` per key to the budget, and fix the
+  pre-existing leak in `xrealloc_or_free`; `klens` is freed on every exit of `cmd_bulk_delete_criteria`
+  (predicate error, timeout, budget, dry, `!sdb || matched==0`, the three OOM exits, normal end). Complete
+  `strlen`/NUL list to convert: `bulk_delete_run` (`compute_hash_raw(keys[i],strlen…)`),
+  `bulk_del_shard_worker_v2` (`batch[ki].klen=strlen…`), `cmd_bulk_delete_criteria` phase 2
+  (`compute_hash_raw(ctx.keys[i],strlen…)`), `bulk_del_crit_shard_worker` (`batch[i].klen=strlen…`);
+  `BulkDelShardWork.keys` and `BulkDelCritShardWork.keys` gain length arrays. Already length-aware (no change):
+  `v2_bulk_del_apply_window`, `v2_bulk_del_crit_apply_window`, `v2_bulk_del_crit_prepare_window`,
+  `v2_bulk_del_crit_pre_commit_bulk`, `make_index_diff_arg`, `SlotcaskBulkRec`.
+- **A4 (ordering, helper, newline form).** The auto-key normalisation of T7 runs BEFORE T2's dedupe (so upper-
+  and lower-case uuid spellings merge); it applies to the newline `file` form too. query_bulk.c gets its own
+  helper (`bulk_key_to_storage(sc, text, len, out, &outlen)`, no `OUT`, caller replies `invalid key`); it
+  does not reuse server.c's static `auto_key_normalize`.
+- **A5 (T1).** Print the field-validation error through `bulk_quote`-style escaping (or an escaping helper) so a
+  long or quoted field name cannot produce invalid JSON; add a test with a 300-byte field name.
+  `cmd_bulk_update` with empty criteria `[]`/`{}` answers `Missing criteria`, like delete.
+- **A6 (T4).** `data` must be a JSON string (use `json_obj_get` for presence and type): a non-string `data`
+  (`5`, `null`, array) is `{"error":"invalid data"}`; absence falls through to `file`; `json_obj_strdup_unescaped`
+  failure (NULL) with `data` present is `invalid data`, never a fall-through.
+- **A7 (T2 matrix).** Complete matrix (anything else present => `unexpected member '<name>'`):
+  `bulk-delete` criteria form allows `criteria`, `if`, `limit`, `dry_run`; key form allows `keys` XOR `file`, `dry_run`.
+  `bulk-update` criteria form allows `criteria`, `value`, `if`, `limit`, `dry_run`; per-key form allows `records` XOR
+  `file`, `dry_run`. `bulk-update-delimited` allows `data` XOR `file`, `delimiter`, `dry_run`. `bulk_req_check`
+  runs before server.c's `Missing value` check. `data` alone on bulk-delete/bulk-update is `unexpected member`.
+- **A8 (blast radius and docs).** `cmd_bulk_delete` callers (including the text protocol `bulk-delete\tobj\tfile`)
+  also get: an error for non-string elements in a JSON-array file, a reply for an empty file (today none),
+  `cannot read file`, and deduped `deleted` counts. T3 documents that a key longer than `max_key` is simply
+  not found (no error) in the dry run, as live. Adjust the comment in `test_computed_update_packed.c`.
+
