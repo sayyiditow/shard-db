@@ -35,6 +35,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "bappend.h"
 
 #define RB_ROWS   2000
 #define RB_CHUNK  50
@@ -162,17 +163,17 @@ static void rb_verify(TestClient *tc, const RbCtx *fc, const char *when) {
 static void rb_load(TestClient *tc, const char *obj, const char *when) {
     char bulkreq[16384], *resp = NULL;
     for (int base_i = 0; base_i < RB_ROWS; base_i += RB_CHUNK) {
-        int off = snprintf(bulkreq, sizeof(bulkreq),
+        size_t off = tappendf(bulkreq, sizeof(bulkreq), 0,
                            "{\"mode\":\"bulk-insert\",\"dir\":\"default\","
                            "\"object\":\"%s\",\"records\":[", obj);
         for (int j = 0; j < RB_CHUNK; j++) {
             int i = base_i + j;
-            off += snprintf(bulkreq + off, sizeof(bulkreq) - (size_t)off,
+            off = tappendf(bulkreq, sizeof(bulkreq), off,
                             "%s{\"key\":\"k%05d\",\"value\":{\"v\":"
                             "\"cat_%d\",\"t\":%d}}", j ? "," : "", i,
                             i % RB_CATS, i);
         }
-        off += snprintf(bulkreq + off, sizeof(bulkreq) - (size_t)off, "]}");
+        off = tappendf(bulkreq, sizeof(bulkreq), off, "]}");
         ASSERT_EQ_INT(tc_request(tc, bulkreq, &resp), 0, when);
         ASSERT_TRUE(resp && !strstr(resp, "\"error\""), when);
         free(resp); resp = NULL;
@@ -283,15 +284,15 @@ static int audit_gate_resplit_bitmap_run(void) {
         /* bulk-delete takes a plain "keys" array (docs/query-protocol/bulk.md) */
         char bulkdel[8192];
         for (int s = 0; s < 2; s++) {
-            int off = snprintf(bulkdel, sizeof(bulkdel),
+            size_t off = tappendf(bulkdel, sizeof(bulkdel), 0,
                                "{\"mode\":\"bulk-delete\",\"dir\":"
                                "\"default\",\"object\":\"%s\",\"keys\":[",
                                s ? "rb_bitmap" : "rb_plain");
             for (int i = 0; i < RB_ROWS; i += 5) {
-                off += snprintf(bulkdel + off, sizeof(bulkdel) - (size_t)off,
+                off = tappendf(bulkdel, sizeof(bulkdel), off,
                                 "%s\"k%05d\"", (i % 16) ? "," : "", i);
             }
-            off += snprintf(bulkdel + off, sizeof(bulkdel) - (size_t)off, "]}");
+            off = tappendf(bulkdel, sizeof(bulkdel), off, "]}");
             ASSERT_EQ_INT(tc_request(tc, bulkdel, &resp), 0, "bulk-delete");
             ASSERT_TRUE(resp && !strstr(resp, "\"error\""), "bulk-delete");
             free(resp); resp = NULL;

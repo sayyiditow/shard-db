@@ -38,6 +38,12 @@ int test_fixture_set_jobs(int jobs);
    SHARD_TEST_TMPDIR (default /tmp); <pid> is the worker's pid. */
 void test_fixture_sweep_worker(int pid);
 
+/* Shell-free filesystem helpers for tests (a path is never interpreted by a shell):
+   recursive remove (like rm -rf; missing path is success) and mkdir -p (mode 0755).
+   Both return 0 on success, -1 on failure. */
+int test_rm_rf(const char *path);
+int test_mkdir_p(const char *path);
+
 /* Opt-in absolute startup deadline. `wait_daemon_ready`'s
    readiness loop counts only its 50ms sleeps and excludes the time spent
    inside tc_connect/tc_request, so a parked or trickling readiness probe is

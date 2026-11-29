@@ -73,6 +73,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "bappend.h"
 
 #define AUD_FOBJ "fo"
 #define AUD_FOPS_MAX 24
@@ -331,20 +332,20 @@ static int aud_run_scenario(int seed, int n_ops, int seams, FILE *logf) {
                 free(resp); resp = NULL;
             } else { /* bulk-insert 4 */
                 int bik[4], nbi = 0;
-                int off = snprintf(req, sizeof(req),
+                size_t off = tappendf(req, sizeof(req), 0,
                                    "{\"mode\":\"bulk-insert\",\"dir\":\"default\","
                                    "\"object\":\"" AUD_FOBJ "\",\"records\":[");
                 for (int j = 0; j < 4; j++) {
                     int bidx = (int)aud_rng_below(&rng, 48);
                     snprintf(key, sizeof(key), "%c%03d",
                              bidx < 32 ? 'k' : 'f', bidx % 32);
-                    off += snprintf(req + off, sizeof(req) - (size_t)off,
+                    off = tappendf(req, sizeof(req), off,
                                     "%s{\"key\":\"%s\",\"value\":{\"v\":"
                                     "\"bi%d_%d_%d\"}}", j ? "," : "", key,
                                     seed, bidx, ops_done);
                     bik[nbi++] = bidx;
                 }
-                off += snprintf(req + off, sizeof(req) - (size_t)off, "]}");
+                off = tappendf(req, sizeof(req), off, "]}");
                 int rc = tc_request(tc, req, &resp);
                 aud_oplog_add(&oplog, "bulk4 rc=%d ack=%d %.*s", rc,
                               aud_acked(resp) ? 1 : 0,

@@ -555,7 +555,8 @@ static int bulk_insert_response(BulkRows *b,const Schema *sc,size_t inserted,siz
     if(errors)OUT(",\"errors\":%zu,\"error\":\"some_records_dropped\"",errors);
     bulk_groups_out(b);
     if(sc->auto_key!=AK_NONE){
-        if(b->count)qsort(b->rows,b->count,sizeof(*b->rows),bulk_ordinal_order);OUT(",\"keys\":[");
+        if(b->count)qsort(b->rows,b->count,sizeof(*b->rows),bulk_ordinal_order);
+        OUT(",\"keys\":[");
         /* One entry per input record: the wire key for rows that reached the
          * engine, null for records rejected before it (ordinals kept in
          * b->dropped), so keys[i] always belongs to input record i. */

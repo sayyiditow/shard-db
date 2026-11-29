@@ -5,7 +5,9 @@
 #include "fixtures.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -373,19 +375,47 @@ static void dump_daemon_log(const char *log_path) {
     fclose(f);
 }
 
-static int run_cmd(const char *fmt, ...) {
-    char cmd[2048];
-    va_list ap; va_start(ap, fmt);
-    vsnprintf(cmd, sizeof(cmd), fmt, ap);
-    va_end(ap);
-    return system(cmd);
+static int rm_rf_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
+    (void)st; (void)ftw;
+    if (flag == FTW_DP || flag == FTW_D) return rmdir(path) != 0 && errno != ENOENT ? -1 : 0;
+    return unlink(path) != 0 && errno != ENOENT ? -1 : 0;
+}
+int test_rm_rf(const char *path) {
+    if (!path || !path[0]) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
+    return nftw(path, rm_rf_entry, 32, FTW_DEPTH | FTW_PHYS) == 0 ? 0 : -1;
+}
+int test_mkdir_p(const char *path) {
+    if (!path || !path[0] || strlen(path) >= PATH_MAX) return -1;
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(buf, 0755) != 0 && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    return (mkdir(buf, 0755) == 0 || errno == EEXIST) ? 0 : -1;
 }
 
 void test_fixture_sweep_worker(int pid) {
     if (pid <= 0) return;
     const char *tmpdir = getenv("SHARD_TEST_TMPDIR");
     if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
-    run_cmd("rm -rf '%s'/shard-db-test-%d-*", tmpdir, pid);
+    char prefix[64];
+    int pn = snprintf(prefix, sizeof(prefix), "shard-db-test-%d-", pid);
+    if (pn <= 0 || (size_t)pn >= sizeof(prefix)) return;
+    DIR *d = opendir(tmpdir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, prefix, (size_t)pn) != 0) continue;
+        char full[PATH_MAX];
+        if (snprintf(full, sizeof(full), "%s/%s", tmpdir, e->d_name) >= (int)sizeof(full)) continue;
+        test_rm_rf(full);
+    }
+    closedir(d);
 }
 
 int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override) {
@@ -410,7 +440,7 @@ int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override) {
              tmpdir, (int)getpid(), idx);
 
     /* Wipe + recreate the directory tree. */
-    run_cmd("rm -rf %s", base);
+    test_rm_rf(base);
     mkdir(base, 0755);
 
     /* Resolve to absolute. The fixture chdirs the daemon into `base`
@@ -882,7 +912,7 @@ void test_env_stop(TestEnv *env) {
         if (base_len < sizeof(base)) {
             memcpy(base, env->db_root, base_len);
             base[base_len] = '\0';
-            run_cmd("rm -rf %s", base);
+            test_rm_rf(base);
         }
     }
 }

@@ -125,21 +125,3 @@ int packed_csv_fetch(SlotcaskDb *db,const FieldSchema *fs,int offset,int limit,
     if(!c.error)csv_deadline(&c);
     return csv_finish(&c,out);
 }
-static int csv_get_record(const uint8_t hash[16],const void *key,size_t klen,
-    const void *value,size_t vlen,uint8_t hdr2,void *ptr){
-    (void)hash;CsvCommand *c=ptr;
-    if(klen!=c->storage_len||memcmp(key,c->storage_key,klen))return 0;
-    c->found=1;csv_record(c,value,vlen,hdr2,c->wire_key,c->wire_len);return 1;
-}
-static int csv_missing(CsvCommand *c){
-    size_t budget=csv_available(c),n=0;if(!budget)return -1;
-    char *key=typed_csv_cell_text(c->wire_key,c->wire_len,c->options->delimiter,budget,&n);
-    if(!key){c->error=errno?errno:EIO;return -1;}
-    size_t fields=0;
-    for(int i=0;i<c->fs->ts->nfields;i++)if(!c->fs->ts->fields[i].removed)fields++;
-    if(n>SIZE_MAX-fields-2||n+fields+2>budget){free(key);c->error=ENOBUFS;return -1;}
-    char *line=malloc(n+fields+2);if(!line){free(key);c->error=ENOMEM;return -1;}
-    memcpy(line,key,n);free(key);
-    memset(line+n,c->options->delimiter,fields);n+=fields;line[n++]='\n';line[n]=0;
-    return csv_add(c,line,n);
-}

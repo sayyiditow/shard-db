@@ -79,6 +79,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "bappend.h"
 
 #define AUD_SHAPES 4
 static const char *AUD_SHAPE_OBJ[AUD_SHAPES] = {
@@ -355,7 +356,7 @@ static int audit_planner_diff_run(void) {
         for (int s = 0; s < AUD_SHAPES; s++) {
             for (int base_i = 0; base_i < rows; base_i += 50) {
                 int chunk = rows - base_i < 50 ? rows - base_i : 50;
-                int off = snprintf(bulkreq, sizeof(bulkreq),
+                size_t off = tappendf(bulkreq, sizeof(bulkreq), 0,
                                    "{\"mode\":\"bulk-insert\",\"dir\":\"default\","
                                    "\"object\":\"%s\",\"records\":[",
                                    AUD_SHAPE_OBJ[s]);
@@ -364,12 +365,12 @@ static int audit_planner_diff_run(void) {
                     char v[32], w[16];
                     aud_gen_value(v, sizeof(v), i);
                     aud_gen_wvalue(w, sizeof(w), i);
-                    off += snprintf(bulkreq + off, sizeof(bulkreq) - (size_t)off,
+                    off = tappendf(bulkreq, sizeof(bulkreq), off,
                                     "%s{\"key\":\"k%06d\",\"value\":{\"v\":\"%s\","
                                     "\"u\":%d,\"t\":%d,\"w\":\"%s\"}}",
                                     j ? "," : "", i, v, i % 13, i, w);
                 }
-                off += snprintf(bulkreq + off, sizeof(bulkreq) - (size_t)off, "]}");
+                off = tappendf(bulkreq, sizeof(bulkreq), off, "]}");
                 int rc = tc_request(tc, bulkreq, &resp);
                 if (rc != 0 || !resp || strstr(resp, "\"error\"")) {
                     fprintf(logf, "FATAL: bulk-insert %s chunk %d failed: %.200s\n",

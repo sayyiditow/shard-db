@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "bappend.h"
 
 extern void compute_hash_raw(const char *key, size_t key_len,
                              uint8_t hash_out[16]);
@@ -119,14 +120,14 @@ static int run_scenario(int fault_mode) {
     /* Seed request: saturate the shard's bitmap dictionary (cap 4). */
     {
         char req[1024];
-        int off = snprintf(req, sizeof(req),
+        size_t off = tappendf(req, sizeof(req), 0,
             "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\""
             OBJ "\",\"records\":[");
         for (int i = 0; i < 4; i++)
-            off += snprintf(req + off, sizeof(req) - (size_t)off,
+            off = tappendf(req, sizeof(req), off,
                 "%s{\"key\":\"%s\",\"value\":{\"v\":\"a%d\"}}",
                 i ? "," : "", seed_key[i], i);
-        snprintf(req + off, sizeof(req) - (size_t)off, "]}");
+        tappendf(req, sizeof(req), off, "]}");
         tc_request(tc, req, &resp);
         ASSERT_NOT_NULL(resp, "seed response");
         ASSERT_TRUE(resp && SAFE_STRSTR(resp, "\"inserted\":4") != NULL,
@@ -217,18 +218,18 @@ static int run_scenario(int fault_mode) {
         char *req = malloc(cap_req);
         ASSERT_NOT_NULL(req, "alloc request");
         if (!req) { tc_close(tc); test_env_stop(&env); return 1; }
-        int off = snprintf(req, cap_req,
+        size_t off = tappendf(req, cap_req, 0,
             "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\""
             OBJ "\",\"records\":[");
         for (int i = 0; i < NR; i++)
-            off += snprintf(req + off, cap_req - (size_t)off,
+            off = tappendf(req, cap_req, off,
                 "%s{\"key\":\"%s\",\"value\":{\"v\":\"%s%d\"}}",
                 i ? "," : "", r_key[i], (fault_mode == 1 || (fault_mode == 2 && i < NR / 2)) ? "a" : "n",
                 (fault_mode == 1 || (fault_mode == 2 && i < NR / 2)) ? i % 4 : i);
         for (int i = 0; i < NR; i++)
-            off += snprintf(req + off, cap_req - (size_t)off,
+            off = tappendf(req, cap_req, off,
                 ",{\"key\":\"%s\",\"value\":{\"v\":\"a0\"}}", l_key[i]);
-        snprintf(req + off, cap_req - (size_t)off, "]}");
+        tappendf(req, cap_req, off, "]}");
         tc_request(tc, req, &resp);
         free(req);
         ASSERT_NOT_NULL(resp, "main bulk response");
