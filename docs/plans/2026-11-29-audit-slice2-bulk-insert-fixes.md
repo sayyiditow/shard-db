@@ -1,6 +1,6 @@
 # Slice 2 fixes: bulk-insert audit findings (plan)
 
-Status: DRAFT (rounds 1 and 2 folded in; all decisions made), rounds 4 and 5 amendments applied; round 5 fixes NOT re-reviewed (human asked for one extra round only); awaiting human approval.
+Status: DRAFT (rounds 1 and 2 folded in; all decisions made), rounds 4-6 amendments applied; round 6 fixes NOT re-reviewed; awaiting human approval.
 Findings: `2026-11-29-audit-bulk-insert.md` (AUD-P3-11..17, AUD-P3-7 bulk side).
 
 ## Brief
@@ -70,11 +70,11 @@ cleanup); CLI `"data"` field bug at `src/cli/main.c` insert; AUD-P3-8; workflow 
 
 **Review log.** Round 1 (Opus blind): 2 blockers, 10 majors, 9 minors, all folded. Round 2 (Opus
 blind delta): 1 blocker (`errors` type collision), 8 majors, minors, all folded in this version.
-Round 3 pending.
+Rounds 3-6 are recorded in the amendment sections at the end.
 
 ## Plan
 
-Execution rules (the "Round 4 amendments" and "Round 5 amendments" sections at the end are binding and overrides any earlier text it conflicts with): branch `fix/bulk-insert-audit-slice2`, tasks in order, uncommitted until review;
+Execution rules (the "Round 4/5/6 amendments" sections at the end are binding and overrides any earlier text it conflicts with): branch `fix/bulk-insert-audit-slice2`, tasks in order, uncommitted until review;
 build `SKIP_TESTS=1 ./build.sh`; test `./build/bin/shard-db-test run <case>` then
 `run-all --jobs 8`. If the code differs from a task's description write `PLAN_NOTES.md` and halt;
 if a decision is not covered, stop and ask. Each task: failing test first, prove red by reverting,
@@ -346,3 +346,55 @@ Round 5 (Opus, blind delta on A1-A10): 0 blockers, 2 silent-damage majors, 2 cla
     `cmd_find_do_impl` (not `cmd_find_do`); `cmd_find_with_schema_for_test` and `cmd_find_tree`
     pass 0 for `excluded_is_json`. Drop the line-number reference in A4.
   - Groups are filled in shard order; sort each group's keys by input ordinal before rendering.
+
+## Round 6 amendments (binding; override B1, B3 and A4 where they conflict)
+
+Round 6 (Opus, blind delta on B1-B4): 0 blockers, 1 silent-damage major, 2 clarity majors, minors.
+Making NUL-byte keys fully addressable needs a length (not `strlen`) on every find emit site
+(`stream_find_record_cb`, the prefix/composite callbacks, both keyset emitters, the sort emit,
+`cursor_find_cb`), which is a large change for a key class that only exists because of the bug
+this slice closes. **Scope decision (DEFAULT, override if you want full NUL support):** NUL-byte
+keys are unsupported everywhere, loudly, instead of half-supported. Stored NUL keys (only
+creatable through the old bulk-insert JSON `\u0000` path) stay unreachable by every JSON key mode
+and are removable only by `drop-object`/`truncate`; changelog says so.
+
+- **C1 (replaces B1's length plumbing and B3's lengths; silent-damage fix):** the decoder gets
+  `validate` levels: 0 none, 1 reject NUL and bytes < 0x20, 2 reject NUL only. Single-key modes,
+  get-multi/exists-multi, bulk keys and bulk-delete JSON use level 1; cursor resume key and
+  `excludedKeys` use level 2 (stored control-byte keys still page and exclude; NUL is rejected:
+  `{"error":"invalid key"}` / invalid cursor). `ExcludedKeys` gets NO lengths and `is_excluded`
+  stays NUL-string based. `cursor_find_cb` (query.c): if the stored key contains a NUL
+  (`memchr(key_start,0,rr.klen)`) the query fails loudly with
+  `{"error":"cursor pagination does not support keys containing NUL"}` instead of emitting a cut-off
+  token. Cursor emit (both `last_key_str` OUT sites) uses `json_escape_into` over `strlen` so bytes
+  1-31 come out escaped and resume correctly; `parse_cursor_object` keeps the `!kv[0]` check.
+  Size the escape buffer to `6*MAX_KEY_CEILING+1` and treat a `-1` return as an error.
+- **C2 (clarity, replaces B3's n<0 text):** every `format_wire_key`/`format_query_wire_key` call
+  site that ignores its return value (`stream_find_record_cb`, the ordered callback) checks it:
+  `n < 0` sets the query error `EILSEQ` and stops the walk, exactly like the keyset emitters and
+  `query_join.c` `adv_search_cb` (`predicate_error=EILSEQ`). No `format_query_wire_key` signature
+  change is required.
+- **C3 (clarity, tests):** NUL-key seeding is dropped from every test (no route exists after T1).
+  Cursor test: page boundary on a key with control byte 0x01 (seeded through the text protocol;
+  `test-key-control-byte-hatch` keys avoid 0x09, 0x0a and 0x0d) resumes with no skipped or repeated
+  rows when several rows tie on the order value; `excludedKeys` with `\u0000` and a cursor key with
+  `\u0000` answer `invalid key`; a NUL key already stored (seeded in-process via
+  `cmd_insert(root,obj,key,klen_with_nul,...)` in a setup case) makes a cursor query fail loudly.
+  `excludedKeys` is a `find` option only: the exclusion test covers `find`, `find` with
+  `total:true` and join, not `count`.
+- **C4 (minor interfaces):** `parse_excluded_keys` returns an int and fills an `ExcludedKeys *`
+  out-parameter; callers `cmd_find_do_impl` (prints `{"error":"invalid key"}`, frees joins,
+  returns -1) and `keyset_emit_find_for_test` propagate it; `server.c` passes raw JSON via
+  `json_obj_strdup_raw` when the value starts with `[`, else the string form; empty pieces and
+  empty elements are dropped (as `strtok_r` does today). T7 adds `docs/query-protocol/find.md`
+  (`excludedKeys` decoding and commas via `\u002c`, `invalid key`, cursor key escaping).
+- **C5 (minor, bulk):** `bulk_add` has exactly two callers (`bulk_json`, `bulk_delimited`), both
+  shared with update. For bulk-update-delimited a raw control-byte key passes `invalid=0` (slice 3
+  is untouched: such a key simply does not match and is `skipped`); the JSON update path reports
+  `skipped` as before. `BulkRow` members added: `why`, `key_only`, `errtext` and its charge size;
+  `bulk_free` frees `errtext`. Groups are built by iterating rows in input-ordinal order (so the
+  kept 8 keys are the first 8 by input order); copy each row's engine status into the `BulkRow`
+  before `recs`/`cells` are freed because `bulk_insert_response` re-sorts `b->rows`.
+- **C6 (minor, text):** T1's "plain-string form stays comma-split" means "split on commas, then
+  each piece decoded (B2)". Blast radius adds: `find` answers `invalid key` for a malformed
+  `excludedKeys`; a delimited payload with both `k` and `k|...` fails as `duplicate key in records`.
