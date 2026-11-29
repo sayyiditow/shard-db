@@ -216,9 +216,9 @@ static int test_restore_commit_before_cleanup(void) {
     ASSERT_TRUE(access(p, F_OK) == 0, "the superseded original is parked in old/");
 
     /* Simulate a kill in the middle of the stage delete. */
-    char cmd[PATH_MAX + 32];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s/old/data/kf", stage);
-    if (system(cmd) != 0) { /* best effort */ }
+    char kf_dir[PATH_MAX + 32];
+    snprintf(kf_dir, sizeof(kf_dir), "%s/old/data/kf", stage);
+    (void)test_rm_rf(kf_dir);   /* best effort */
     test_env_kill(&env);
     tc_close(tc);
 
@@ -719,9 +719,9 @@ static int test_restore_refuses_unrecoverable_leftover(void) {
     ASSERT_TRUE(access(p, F_OK) == 0, "the manual stage is untouched");
     rs_check_prerestore(tc, obj);
 
-    char cmd[PATH_MAX + 32];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s/.restore-manual", obj_dir);
-    if (system(cmd) != 0) { /* best effort */ }
+    char manual_dir[PATH_MAX + 32];
+    snprintf(manual_dir, sizeof(manual_dir), "%s/.restore-manual", obj_dir);
+    (void)test_rm_rf(manual_dir);   /* best effort */
     ASSERT_EQ_INT(tc_request(tc, req, &resp), 0, "second restore exchange");
     ASSERT_CONTAINS(resp, "\"status\":\"restored\"", "the restore succeeds once the stage is gone");
     free(resp); resp = NULL;

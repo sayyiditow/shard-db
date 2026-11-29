@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "bappend.h"
 
 #define NROWS 300
 #define OBJ "fcw"
@@ -144,14 +145,14 @@ static int test_failclosed_walkers_run(void) {
     char *body = malloc(cap);
     ASSERT_NOT_NULL(body, "alloc body");
     if (!body) { tc_close(tc); test_env_stop(&env); return 1; }
-    size_t off = (size_t)snprintf(body, cap,
+    size_t off = tappendf(body, cap, 0,
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"" OBJ
         "\",\"records\":[");
     for (int i = 0; i < NROWS; i++)
-        off += (size_t)snprintf(body + off, cap - off,
+        off = tappendf(body, cap, off,
             "%s{\"key\":\"k%03d\",\"value\":{\"s\":\"alpha%03d\","
             "\"n\":%d,\"z\":\"zed%03d\"}}", i ? "," : "", i, i, i, i);
-    snprintf(body + off, cap - off, "]}");
+    tappendf(body, cap, off, "]}");
     resp = req(tc, body);
     free(body);
     ASSERT_TRUE(resp && strstr(resp, "\"inserted\":300") != NULL,
@@ -206,9 +207,7 @@ static int test_failclosed_walkers_run(void) {
                  env.db_root, field ? "z" : "n");
         snprintf(p0, sizeof(p0), "%s/000.idx", dir);
         snprintf(p1, sizeof(p1), "%s/001.idx", dir);
-        char mk[1200];
-        snprintf(mk, sizeof(mk), "mkdir -p '%s'", dir);
-        ASSERT_EQ_INT(system(mk), 0, "index dir created");
+        ASSERT_EQ_INT(test_mkdir_p(dir), 0, "index dir created");
         FILE *f0 = fopen(p0, "wb");           /* zero-size: mid-create */
         if (f0) fclose(f0);
         FILE *f1 = fopen(p1, "wb");           /* sized, magic still 0 */
