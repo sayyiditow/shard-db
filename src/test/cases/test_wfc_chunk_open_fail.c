@@ -115,7 +115,7 @@ static int test_wfc_chunk_open_fail_run(void) {
     tc_request(tc,
         "{\"mode\":\"create-object\",\"dir\":\"default\","
         "\"object\":\"wcf_ix\",\"splits\":8,\"max_key\":16,"
-        "\"fields\":[\"a:int\",\"b:int\",\"u:int\"],"
+        "\"fields\":[\"a:int\",\"b:int\",\"c:int\",\"u:int\"],"
         "\"indexes\":[\"a\",\"u\"]}", &resp);
     ASSERT_CONTAINS(resp, "\"created\"", "wcf_ix created");
     free(resp); resp = NULL;
@@ -123,7 +123,7 @@ static int test_wfc_chunk_open_fail_run(void) {
     tc_request(tc,
         "{\"mode\":\"create-object\",\"dir\":\"default\","
         "\"object\":\"cex_d1\",\"splits\":8,\"max_key\":16,"
-        "\"fields\":[\"a:int\",\"b:int\",\"c:int\"],"
+        "\"fields\":[\"a:int\",\"b:int\",\"c:int\",\"u:int\"],"
         "\"indexes\":[\"a+b\",\"c\"]}",
         &resp);
     ASSERT_CONTAINS(resp, "\"created\"", "cex_d1 created");

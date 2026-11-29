@@ -2063,7 +2063,12 @@ static int stream_find_record_cb(const uint8_t hash16[16],
     {
         const Schema *sc_p = (sc->fs && sc->fs->auto_key != AK_NONE)
                               ? &sc->fs->auto_key_schema_snapshot : NULL;
-        format_wire_key(sc_p, (const char *)key, klen, keybuf, sizeof(keybuf));
+        if (format_wire_key(sc_p, (const char *)key, klen, keybuf, sizeof(keybuf)) < 0) {
+            pthread_mutex_lock(&sc->lock);
+            __atomic_store_n(&sc->predicate_error, EILSEQ, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&sc->lock);
+            return 1;
+        }
     }
 
     if (is_excluded(sc->excluded, keybuf)) return 0;
@@ -2603,11 +2608,11 @@ static int prepared_bitmap_find_stream(const char *db_root, const char *object,
    the planner didn't cover.
 */
 
-static void format_query_wire_key(const FieldSchema *fs, const uint8_t *key,
-                                  size_t klen, char out[1100]) {
+static int format_query_wire_key(const FieldSchema *fs, const uint8_t *key,
+                                 size_t klen, char out[1100]) {
     const Schema *sc = (fs && fs->auto_key != AK_NONE)
                      ? &fs->auto_key_schema_snapshot : NULL;
-    format_wire_key(sc, (const char *)key, klen, out, 1100);
+    return format_wire_key(sc, (const char *)key, klen, out, 1100);
 }
 
 typedef struct {
@@ -6478,6 +6483,11 @@ int keyset_emit_find_for_test(const char *eff_root, const char *object, KeySet *
         free_joins(joins, njoins); free_criteria_tree(tree); g_out = saved; errno = EINVAL; return -1;
     }
     ExcludedKeys excluded = parse_excluded_keys(excluded_csv);
+    if (excluded.invalid) {
+        free_excluded(&excluded); free_joins(joins, njoins); free_criteria_tree(tree);
+        OUT(excluded.invalid == 2 ? "{\"error\":\"out of memory\"}\n" : "{\"error\":\"invalid key\"}\n");
+        g_out = saved; errno = EINVAL; return -1;
+    }
     int rows_fmt = format && strcmp(format, "rows") == 0;
     int dict_fmt = format && strcmp(format, "dict") == 0;
     char csv_delim = (format && strcmp(format, "csv") == 0) ? ',' : 0;
@@ -7849,7 +7859,12 @@ static int ordered_collect_cb(const SlotHeader *hdr, const uint8_t *block, void 
     {
         const Schema *sc_p = (oc->fs && oc->fs->auto_key != AK_NONE)
                               ? &oc->fs->auto_key_schema_snapshot : NULL;
-        format_wire_key(sc_p, (const char *)block, hdr->key_len, keybuf, sizeof(keybuf));
+        if (format_wire_key(sc_p, (const char *)block, hdr->key_len, keybuf, sizeof(keybuf)) < 0) {
+            pthread_mutex_lock(&oc->lock);
+            oc->predicate_error = EILSEQ;
+            pthread_mutex_unlock(&oc->lock);
+            return 1;
+        }
     }
     if (is_excluded(oc->excluded, keybuf)) return 0;
 
@@ -8025,9 +8040,11 @@ static int parse_cursor_object(const char *cursor_json, const char *order_by,
     out->version = strstr(cursor_json, "\"tiers\"") ? 2 : 1;
     for (int i = 0; i < MAX_ORDER_FIELDS; i++) out->part_tier[i] = 0;
 
-    char *kv = json_obj_strdup(&c, "key");
-    if (!kv || !kv[0]) { free(kv); *err = "cursor missing 'key' field"; return -1; }
-    size_t klen = strlen(kv);
+    char *kv = NULL; size_t klen = 0;
+    int kr = json_obj_key_unescaped(&c, "key", &kv, &klen, 2);
+    if (kr == -1) { *err = "invalid key"; return -1; }
+    if (kr == -2) { *err = "out of memory"; return -1; }
+    if (kr == 0 || !kv || !kv[0]) { free(kv); *err = "cursor missing 'key' field"; return -1; }
     if (klen >= sizeof(out->key)) { free(kv); *err = "cursor key too long"; return -1; }
     memcpy(out->key, kv, klen + 1);
     out->klen = klen;
@@ -8161,7 +8178,7 @@ static int cursor_capture(CursorFindCtx *c,const uint8_t *raw,size_t len,
  uint8_t flags,const char *wire,size_t wirelen){
     if(!c->ospec)return 0;
     char *values[MAX_ORDER_FIELDS]={0};int tiers[MAX_ORDER_FIELDS]={0};
-    size_t bytes=wirelen+1;
+    size_t bytes=6*wirelen+1;   /* the token key is stored JSON-escaped: worst case 6x */
     if(c->last_key_str)bytes+=strlen(c->last_key_str)+1;
     for(int i=0;i<MAX_ORDER_FIELDS;i++)if(c->last_value[i])bytes+=strlen(c->last_value[i])+1;
     if(bytes>g_query_buffer_max_bytes){errno=ENOBUFS;return -1;}
@@ -8193,8 +8210,13 @@ static int cursor_capture(CursorFindCtx *c,const uint8_t *raw,size_t len,
         if(written<0){errno=EILSEQ;goto failed;}
         values[i][written]=0;bytes+=escaped+1;
     }
-    key=malloc(wirelen+1);if(!key){errno=ENOMEM;goto failed;}
-    memcpy(key,wire,wirelen);key[wirelen]=0;
+    /* The token key is stored JSON-escaped (bytes 1-31, quotes and backslashes)
+       so it round-trips through the cursor parser exactly. */
+    if(wirelen>(size_t)-1/6-1){errno=ENOBUFS;goto failed;}
+    key=malloc(6*wirelen+1);if(!key){errno=ENOMEM;goto failed;}
+    {int kw=json_escape_into(key,6*wirelen,wire,wirelen);
+     if(kw<0){errno=EILSEQ;goto failed;}
+     key[kw]=0;}
     for(int i=0;i<MAX_ORDER_FIELDS;i++){
         free(c->last_value[i]);c->last_value[i]=values[i];c->last_tiers[i]=tiers[i];
     }
@@ -8302,8 +8324,16 @@ static int cursor_find_cb(const char *val, size_t vlen,
     /* Emit the primary key's protocol representation, never its binary
        storage bytes.  This is also the key stored in the next cursor. */
     char key_buf[1100];
-    format_query_wire_key(c->fs, key_start, rr.klen, key_buf);
+    if (format_query_wire_key(c->fs, key_start, rr.klen, key_buf) < 0) {
+        c->predicate_error = EILSEQ; release_record_ref(&rr); return -1;
+    }
     size_t klen = strlen(key_buf);
+    /* A NUL byte in a plain key would be cut off in the cursor token and the
+       row output (C-string keys), so a resume could skip or repeat rows.
+       Refuse loudly instead (NUL keys are unsupported; see bulk.md). */
+    if ((!c->fs || c->fs->auto_key == AK_NONE) && klen != rr.klen) {
+        c->predicate_error = EILSEQ; release_record_ref(&rr); return -1;
+    }
 
     if(cursor_capture(c,raw,value_len,rr.hdr2,key_buf,klen)){
         c->predicate_error=errno?errno:EILSEQ;release_record_ref(&rr);return -1;
@@ -9778,6 +9808,12 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
     if (limit <= 0) limit = g_global_limit;
 
     ExcludedKeys excluded = parse_excluded_keys(excluded_csv);
+    if (excluded.invalid) {
+        free_excluded(&excluded);
+        free_joins(joins, njoins);
+        OUT(excluded.invalid == 2 ? "{\"error\":\"out of memory\"}\n" : "{\"error\":\"invalid key\"}\n");
+        return -1;
+    }
 
     /* Resolve joins (needs driver FieldSchema to pre-resolve local fields) */
     FieldSchema driver_fs;

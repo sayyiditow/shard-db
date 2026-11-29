@@ -74,8 +74,11 @@ static void r_reads(void){
     ASSERT_EQ_INT(rc,0,"rows projection");ASSERT_CONTAINS(text,"1.2300,1234567890123456.1234567890","rows exact order");free(text);
     text=r_read(&f,TYPED_READ_FETCH,"dict",NULL,NULL,65536,&rc);
     ASSERT_EQ_INT(rc,0,"dict fetch");ASSERT_CONTAINS(text,"\"results\":{","dict envelope");free(text);
-    text=r_read(&f,TYPED_READ_GET_MULTI,NULL,NULL,"[\"a\",\"missing\",\"a\",\"x\\u0000z\"]",65536,&rc);
-    ASSERT_EQ_INT(rc,0,"multi-get duplicates and binary key");ASSERT_CONTAINS(text,"\"missing\":null","missing explicit null");free(text);
+    text=r_read(&f,TYPED_READ_GET_MULTI,NULL,NULL,"[\"a\",\"missing\",\"a\"]",65536,&rc);
+    ASSERT_EQ_INT(rc,0,"multi-get duplicates");ASSERT_CONTAINS(text,"\"missing\":null","missing explicit null");free(text);
+    /* Slice 2: a NUL byte in a request key is `invalid key` (NUL keys are unsupported). */
+    text=r_read(&f,TYPED_READ_GET_MULTI,NULL,NULL,"[\"a\",\"x\\u0000z\"]",65536,&rc);
+    ASSERT_TRUE(rc!=0,"multi-get rejects a NUL key");ASSERT_CONTAINS(text,"invalid key","NUL key reported as invalid key");free(text);
     text=r_read(&f,TYPED_READ_KEYS,NULL,NULL,NULL,65536,&rc);
     ASSERT_EQ_INT(rc,0,"keys");ASSERT_CONTAINS(text,"x\\u0000z","keys exact bytes");free(text);
     text=r_read(&f,TYPED_READ_EXISTS_MULTI,NULL,NULL,"[\"a\",\"missing\"]",65536,&rc);

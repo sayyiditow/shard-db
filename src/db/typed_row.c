@@ -703,16 +703,29 @@ int typed_insert_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
     char *err,size_t cap){
     return typed_insert_alloc_ex(ts,old,json,root,object,0,out,len,err,cap);
 }
-int typed_insert_inputs_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
-    const TypedInput *inputs,uint8_t **out,size_t *len,char *err,size_t cap){
+/* Delimited (positional) insert. An input that is not `supplied` is "absent":
+ * the field takes its declared default, else NULL if nullable. A not_null
+ * varchar with no default takes "" (it has no other way to be accepted from a
+ * text row); any other not_null field is a row error. flags may carry
+ * TYPED_PREP_DRY_DEFAULTS (default=seq uses the placeholder, no counter moves). */
+int typed_insert_inputs_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
+    const TypedInput *inputs,unsigned flags,const char *root,const char *object,
+    uint8_t **out,size_t *len,char *err,size_t cap){
     if(!out||!len)return row_error(err,cap,EINVAL,"invalid output");
     *out=NULL;*len=0;
     if(!packed_schema_ok(ts)||!inputs)return row_error(err,cap,EINVAL,"invalid packed inputs");
     TypedPrepared p;typed_prepared_init(&p);
     int rc=typed_prepared_zero(ts,&p,err,cap);
-    for(int i=0;!rc&&i<ts->nfields;i++)
-        if(!ts->fields[i].removed&&inputs[i].supplied)
-            rc=typed_prepared_set(&p,(size_t)i,&inputs[i],err,cap);
+    for(int i=0;!rc&&i<ts->nfields;i++){
+        const TypedField *f=&ts->fields[i];
+        if(f->removed)continue;
+        if(inputs[i].supplied)rc=typed_prepared_set(&p,(size_t)i,&inputs[i],err,cap);
+        else if(f->type==FT_VARCHAR&&f->not_null&&f->default_kind==DK_NONE){
+            TypedInput empty={"",0,1,0,0};
+            rc=typed_prepared_set(&p,(size_t)i,&empty,err,cap);
+        }
+    }
+    if(!rc)rc=prepared_defaults_mode(&p,root,object,1,flags,err,cap);
     if(!rc)rc=prepared_insert_finish(&p,old,out,len,err,cap);
     typed_prepared_free(&p);return rc;
 }

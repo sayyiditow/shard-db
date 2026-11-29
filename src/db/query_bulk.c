@@ -1276,7 +1276,7 @@ int cmd_bulk_insert_string(const char *db_root, const char *object, char *json_s
    Returns 0 on success, 1 on parse/insert error (JSON error already
    written via OUT() before returning). */
 static int bulk_ins_run(const char *db_root, const char *object,
-                        const char *data, size_t len, int if_not_exists) {
+                        const char *data, size_t len, int if_not_exists, int dry) {
     Schema sc = load_schema(db_root, object);
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {
@@ -1287,12 +1287,12 @@ static int bulk_ins_run(const char *db_root, const char *object,
                 object);
         return 1;
     }
-    return typed_bulk_insert_command(db_root, object, &sc, ts, NULL, data, len,
-                                     0, 0, if_not_exists);
+    return typed_bulk_insert_command_ex(db_root, object, &sc, ts, NULL, data, len,
+                                        0, 0, if_not_exists, dry);
 }
 
-int cmd_bulk_insert(const char *db_root, const char *object, const char *input,
-                    int if_not_exists) {
+int cmd_bulk_insert_ex(const char *db_root, const char *object, const char *input,
+                       int if_not_exists, int dry) {
     Schema schema = load_schema(db_root, object);
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {
@@ -1300,15 +1300,23 @@ int cmd_bulk_insert(const char *db_root, const char *object, const char *input,
                 object);
         return 1;
     }
-    return typed_bulk_insert_source(db_root, object, &schema, ts, input, 0, 0,
-                                    if_not_exists);
+    return typed_bulk_insert_source_ex(db_root, object, &schema, ts, input, 0, 0,
+                                       if_not_exists, dry);
+}
+int cmd_bulk_insert(const char *db_root, const char *object, const char *input,
+                    int if_not_exists) {
+    return cmd_bulk_insert_ex(db_root, object, input, if_not_exists, 0);
 }
 
 /* Bulk insert from a string already in memory — calls bulk_ins_run directly,
    no memfd/mmap dance needed. */
+int cmd_bulk_insert_string_ex(const char *db_root, const char *object, char *json_str,
+                              int if_not_exists, int dry) {
+    return bulk_ins_run(db_root, object, json_str, strlen(json_str), if_not_exists, dry);
+}
 int cmd_bulk_insert_string(const char *db_root, const char *object, char *json_str,
                            int if_not_exists) {
-    return bulk_ins_run(db_root, object, json_str, strlen(json_str), if_not_exists);
+    return cmd_bulk_insert_string_ex(db_root, object, json_str, if_not_exists, 0);
 }
 
 /* ========== BULK INSERT (DELIMITED TEXT FILE) ========== */
@@ -1319,7 +1327,7 @@ int cmd_bulk_insert_string(const char *db_root, const char *object, char *json_s
    error (after writing the appropriate JSON response). */
 static int bulk_ins_delim_run(const char *db_root, const char *object,
                                const char *data, size_t size,
-                               char delimiter, int if_not_exists) {
+                               char delimiter, int if_not_exists, int dry) {
     /* Must have typed schema — delimited values map to fields.conf order */
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {
@@ -1331,13 +1339,13 @@ static int bulk_ins_delim_run(const char *db_root, const char *object,
         return 1;
     }
     Schema sc = load_schema(db_root, object);
-    return typed_bulk_insert_command(db_root, object, &sc, ts, NULL, data, size,
-                                     1, delimiter, if_not_exists);
+    return typed_bulk_insert_command_ex(db_root, object, &sc, ts, NULL, data, size,
+                                        1, delimiter, if_not_exists, dry);
 }
 
-int cmd_bulk_insert_delimited(const char *db_root, const char *object,
-                               const char *filepath, char delimiter,
-                               int if_not_exists) {
+int cmd_bulk_insert_delimited_ex(const char *db_root, const char *object,
+                                  const char *filepath, char delimiter,
+                                  int if_not_exists, int dry) {
     if (!filepath) { OUT("{\"error\":\"file is required\"}\n"); return 1; }
     Schema schema = load_schema(db_root, object);
     TypedSchema *ts = load_typed_schema(db_root, object);
@@ -1345,17 +1353,28 @@ int cmd_bulk_insert_delimited(const char *db_root, const char *object,
         OUT("{\"error\":\"Delimited import requires typed fields (fields.conf)\"}\n");
         return 1;
     }
-    return typed_bulk_insert_source(db_root, object, &schema, ts, filepath, 1,
-                                    delimiter, if_not_exists);
+    return typed_bulk_insert_source_ex(db_root, object, &schema, ts, filepath, 1,
+                                       delimiter, if_not_exists, dry);
+}
+int cmd_bulk_insert_delimited(const char *db_root, const char *object,
+                               const char *filepath, char delimiter,
+                               int if_not_exists) {
+    return cmd_bulk_insert_delimited_ex(db_root, object, filepath, delimiter, if_not_exists, 0);
 }
 
 /* In-memory variant — wire dispatch uses this for inline `data` so the
    request body doesn't round-trip through /tmp. Caller (wire dispatch)
    keeps ownership of the buffer and frees after this returns. */
+int cmd_bulk_insert_delimited_string_ex(const char *db_root, const char *object,
+                                          const char *data, size_t size,
+                                          char delimiter, int if_not_exists, int dry) {
+    return bulk_ins_delim_run(db_root, object, data, size, delimiter, if_not_exists, dry);
+}
 int cmd_bulk_insert_delimited_string(const char *db_root, const char *object,
                                        const char *data, size_t size,
                                        char delimiter, int if_not_exists) {
-    return bulk_ins_delim_run(db_root, object, data, size, delimiter, if_not_exists);
+    return cmd_bulk_insert_delimited_string_ex(db_root, object, data, size, delimiter,
+                                               if_not_exists, 0);
 }
 
 /* ========== BULK DELETE ========== */
@@ -1577,13 +1596,27 @@ static int bulk_delete_run(const char *db_root, const char *object,
             if (*p == '"') {
                 p++;
                 const char *start = p;
-                while (*p && !(*p == '"' && *(p-1) != '\\')) p++;
+                while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
                 size_t klen = p - start;
+                /* JSON key list: keys are decoded exactly like every other
+                   JSON key (escapes, surrogate pairs); NUL / control bytes /
+                   bad escapes are an `invalid key` request error. The newline
+                   file form below stays raw (documented escape hatch). */
+                char *dkey = NULL; size_t dklen = 0;
+                int drc = json_unescape_key(start, klen, &dkey, &dklen, 1);
+                if (drc) {
+                    for (int k = 0; k < key_count; k++) free(keys[k]);
+                    free(keys); free(raw);
+                    OUT(drc == -2 ? "{\"error\":\"out of memory\"}\n"
+                                  : "{\"error\":\"invalid key\"}\n");
+                    return 1;
+                }
                 if (key_count >= key_cap) {
                     key_cap *= 2;
                     /* Plain realloc + walk: keys[] holds heap-malloc'd entries. */
                     char **t = realloc(keys, key_cap * sizeof(char *));
                     if (!t) {
+                        free(dkey);
                         for (int k = 0; k < key_count; k++) free(keys[k]);
                         free(keys);
                         keys = NULL;
@@ -1592,9 +1625,7 @@ static int bulk_delete_run(const char *db_root, const char *object,
                     }
                     keys = t;
                 }
-                keys[key_count] = malloc(klen + 1);
-                memcpy(keys[key_count], start, klen);
-                keys[key_count][klen] = '\0';
+                keys[key_count] = dkey;
                 key_count++;
                 if (*p == '"') p++;
             } else p++;

@@ -1,0 +1,20 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":8,"value_size":42,"fields":4,"storage_version":2,"streams":8}
+B tab+CRLF: {"inserted":0}
+B get t2: {"error":"Not found"}
+C bulk quote key: {"inserted":1}
+C single quote key: {"status":"inserted","key":"q\"2"}
+C keys: ["q\\\"2","q\"1"]
+C get bulk q1: {"error":"Not found"}
+C get single q2: {"name":null,"age":7,"req":"r","n2":1}
+D bulk NUL: {"inserted":1}
+D get NUL: {"error":"Not found"}
+D delete NUL: {"status":"not_found","key":"a\u0000b"}
+D count: 3
+D keys: ["a\u0000b","q\\\"2","q\"1"]
+D vacuum: {"status":"vacuumed","cleaned":0}
+D count after vacuum: 3
+E key number: {"inserted":0,"skipped":0,"errors":1,"error":"some_records_dropped"}
+E old id/data: {"inserted":0,"skipped":0,"errors":1,"error":"some_records_dropped"}
+E too-long key: {"inserted":0,"skipped":0,"errors":1,"error":"some_records_dropped"}
+E mixed good/bad: {"inserted":2,"skipped":0,"errors":1,"error":"some_records_dropped"}
+E keys g/b: {"g1":true,"b1":false,"g2":true}

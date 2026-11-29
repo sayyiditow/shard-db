@@ -7,6 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 typedef struct ReadPart {struct ReadPart *next;char *data;size_t len;} ReadPart;
+/* Key rejected by the request-key decoder (bad escape, NUL, control byte).
+ * Darwin has no EKEYREJECTED; the value only needs to be distinct from the
+ * other codes read_error maps. */
+#ifndef EKEYREJECTED
+#define EKEYREJECTED 129
+#endif
 typedef struct {
     const FieldSchema *fs;const Schema *schema;const TypedReadOptions *options;
     ReadPart *head,*tail;size_t retained,count;int error,rows,dict,csv,found;
@@ -21,6 +27,7 @@ static int read_error(FILE *out,int code){
         "{\"error\":\"query memory buffer exceeded or allocation failed\"}\n":
         code==ETIMEDOUT?"{\"error\":\"query timed out\"}\n":
         code==ENOENT?"{\"error\":\"Not found\"}\n":
+        code==EKEYREJECTED?"{\"error\":\"invalid key\"}\n":
         code==EIO||code==EILSEQ?"{\"error\":\"corrupt record or storage read failed\"}\n":
         "{\"error\":\"invalid read request\"}\n";
     size_t n=strlen(message);
@@ -344,7 +351,7 @@ static int read_keys_json(ReadCommand *c,SlotcaskDb *db){
         }
         ReadEntry *e=&entries[count];
         if(batch_take(&memory,raw+1)){c->error=errno;break;}
-        if(json_unescape_string(start,raw,&e->wire,&e->wirelen)){c->error=errno?errno:EINVAL;break;}
+        {int krc=json_unescape_key(start,raw,&e->wire,&e->wirelen,1);if(krc){c->error=krc==-2?ENOMEM:EKEYREJECTED;break;}}
         e->wirecharge=raw+1;count++;
         if(!e->wirelen||e->wirelen>maxwire){c->error=EINVAL;break;}
         e->klen=e->wirelen;

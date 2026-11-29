@@ -595,6 +595,108 @@ char *json_obj_strdup_unescaped(const JsonObj *o, const char *key, size_t *out_l
     return buf;
 }
 
+/* Key decoder (slice 2). Decodes JSON escapes into exact key bytes. A valid
+   surrogate-pair escape becomes one 4-byte UTF-8 sequence (so the escaped and
+   raw spellings of one character are one key); a lone surrogate is invalid.
+   validate: 0 = none, 1 = reject NUL and bytes < 0x20, 2 = reject NUL only.
+   Returns 0 ok, -1 invalid input, -2 out of memory (errno ENOMEM). *out is NULL
+   on failure. */
+int json_unescape_key(const char *in, size_t in_len, char **out, size_t *out_len,
+                      int validate) {
+    if (!out || !out_len) return -1;
+    *out = NULL; *out_len = 0;
+    char *buf = malloc(in_len + 1);
+    if (!buf) { errno = ENOMEM; return -2; }
+    size_t op = 0;
+    for (size_t i = 0; i < in_len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        unsigned cp;
+        if (c != '\\') {
+            if ((validate == 1 && c < 0x20) || (validate && c == 0)) goto bad;
+            buf[op++] = (char)c;
+            continue;
+        }
+        if (i + 1 >= in_len) goto bad;
+        char e = in[++i];
+        switch (e) {
+            case '"':  cp = '"';  break;
+            case '\\': cp = '\\'; break;
+            case '/':  cp = '/';  break;
+            case 'b':  cp = '\b'; break;
+            case 'f':  cp = '\f'; break;
+            case 'n':  cp = '\n'; break;
+            case 'r':  cp = '\r'; break;
+            case 't':  cp = '\t'; break;
+            case 'u': {
+                if (i + 4 >= in_len) goto bad;
+                int h[4];
+                for (int k = 0; k < 4; k++) {
+                    h[k] = hex_nibble_u8(in[i + 1 + k]);
+                    if (h[k] < 0) goto bad;
+                }
+                cp = ((unsigned)h[0] << 12) | ((unsigned)h[1] << 8) |
+                     ((unsigned)h[2] << 4) | (unsigned)h[3];
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    /* High surrogate: a low-surrogate escape must follow. */
+                    if (i + 6 >= in_len || in[i + 1] != '\\' || in[i + 2] != 'u') goto bad;
+                    int l[4];
+                    for (int k = 0; k < 4; k++) {
+                        l[k] = hex_nibble_u8(in[i + 3 + k]);
+                        if (l[k] < 0) goto bad;
+                    }
+                    unsigned lo = ((unsigned)l[0] << 12) | ((unsigned)l[1] << 8) |
+                                  ((unsigned)l[2] << 4) | (unsigned)l[3];
+                    if (lo < 0xDC00 || lo > 0xDFFF) goto bad;
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    i += 6;
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    goto bad;
+                }
+                break;
+            }
+            default: goto bad;
+        }
+        if ((validate == 1 && cp < 0x20) || (validate && cp == 0)) goto bad;
+        if (cp < 0x80) {
+            buf[op++] = (char)cp;
+        } else if (cp < 0x800) {
+            buf[op++] = (char)(0xC0 | (cp >> 6));
+            buf[op++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            buf[op++] = (char)(0xE0 | (cp >> 12));
+            buf[op++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            buf[op++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            buf[op++] = (char)(0xF0 | (cp >> 18));
+            buf[op++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            buf[op++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            buf[op++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    buf[op] = '\0';
+    *out = buf; *out_len = op;
+    return 0;
+bad:
+    free(buf);
+    return -1;
+}
+
+/* Request-key accessor: 1 present and valid, 0 absent, -1 invalid, -2 OOM. */
+int json_obj_key_unescaped(const JsonObj *o, const char *name, char **out,
+                           size_t *out_len, int validate) {
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    const char *v; size_t vl;
+    if (!json_obj_unquoted(o, name, &v, &vl)) return 0;
+    char *buf = NULL; size_t bl = 0;
+    int rc = json_unescape_key(v, vl, &buf, &bl, validate);
+    if (rc) return rc;
+    if (out) *out = buf; else free(buf);
+    if (out_len) *out_len = bl;
+    return 1;
+}
+
 int json_obj_int(const JsonObj *o, const char *key, int fallback) {
     const char *v; size_t vl;
     if (!json_obj_unquoted(o, key, &v, &vl) || vl == 0) return fallback;

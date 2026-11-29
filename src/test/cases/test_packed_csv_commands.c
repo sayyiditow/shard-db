@@ -50,12 +50,12 @@ static int c_seed(CFixture *f,const void *key,size_t klen,const char *json,uint8
 }
 static char *c_call(CFixture *f,int multi,const char *keys,const char *fields,
     const char *cursor,int offset,int limit,int total,size_t budget,char delimiter,int *status){
+    (void)multi;
     char *text=NULL;size_t n=0;FILE *out=open_memstream(&text,&n);
     ASSERT_NOT_NULL(out,"command output");if(!out)return NULL;
     PackedCsvOptions options={.fields=fields,.delimiter=delimiter,.buffer_budget=budget};
     ASSERT_EQ_INT(objlock_rdlock(f->root,"obj"),0,"caller read lock");
-    *status=multi?packed_csv_get_multi(&f->db,&f->fs,&f->sc,keys,&options,out):
-        packed_csv_fetch(&f->db,&f->fs,offset,limit,cursor,total,&options,out);
+    *status=packed_csv_fetch(&f->db,&f->fs,offset,limit,cursor,total,&options,out);
     objlock_rdunlock(f->root,"obj");
     ASSERT_EQ_INT(slotcask_write_reservation_held(&f->db),0,"no reservation leak");
     ASSERT_EQ_INT(fclose(out),0,"close command output");return text;
@@ -70,16 +70,11 @@ static void c_routes(void){
     CFixture f;if(c_open(&f,0)){c_close(&f);return;}int rc=0;
     char *text=c_call(&f,0,NULL,NULL,NULL,0,10,0,4096,',',&rc);
     ASSERT_EQ_INT(rc,0,"empty fetch");ASSERT_EQ_STR(text,"key,f0,f1,f2\n","empty fetch header");free(text);
-    text=c_call(&f,1,"[]",NULL,NULL,0,10,0,4096,',',&rc);
-    ASSERT_EQ_INT(rc,0,"empty multi-get");ASSERT_EQ_STR(text,"key,f0,f1,f2\n","empty multi header");free(text);
     const char *a="{\"f0\":\"1234567890123456.1234567890\",\"f1\":\"a\\u0000b\\\\u0000\",\"f2\":\"1.2300\"}";
     c_seed(&f,"a",1,a,PKR_FLAGS);
     c_seed(&f,"b",1,"{\"f0\":2,\"f1\":\"b,\\\"\\n\",\"f2\":null}",PKR_FLAGS);
     const char *arow="a,1234567890123456.1234567890,a\\u0000b\\\\u0000,1.2300\n";
     const char *brow="b,2.0000000000,\"b,\"\"\\u000a\",\n";
-    char expected[512];snprintf(expected,sizeof(expected),"key,f0,f1,f2\n%smissing,,,\n%s%s",arow,arow,brow);
-    text=c_call(&f,1,"[\"a\",\"missing\",\"a\",\"b\"]",NULL,NULL,0,10,0,4096,',',&rc);
-    ASSERT_EQ_INT(rc,0,"multi-get CSV");ASSERT_EQ_STR(text,expected,"request order, duplicate, missing and exact values");free(text);
     text=c_call(&f,0,NULL,NULL,NULL,0,10,0,4096,',',&rc);
     ASSERT_EQ_INT(rc,0,"fetch CSV");ASSERT_TRUE(text&&strstr(text,arow)&&strstr(text,brow),"fetch complete exact rows");free(text);
     char *first=c_call(&f,0,NULL,"f2,f1+f0",NULL,0,1,0,4096,'|',&rc);
@@ -89,13 +84,8 @@ static void c_routes(void){
     c_error(&f,0,NULL,NULL,"junk",0,0,4096);c_error(&f,0,NULL,NULL,"-1",0,0,4096);
     c_error(&f,0,NULL,NULL,"9223372036854775807",1,0,4096);
     c_error(&f,0,NULL,NULL,NULL,0,1,4096);c_error(&f,0,NULL,NULL,NULL,0,0,1);
-    c_error(&f,1,"[\"a\",0]",NULL,NULL,0,0,4096);c_error(&f,1,"{}",NULL,NULL,0,0,4096);
-    c_error(&f,1,"[\"a\"] trailing",NULL,NULL,0,0,4096);c_error(&f,1,"[\"a\"]",NULL,NULL,0,0,64);
     c_seed(&f,"a",1,a,SREC_FLAG_NULLMAP);c_error(&f,0,NULL,NULL,NULL,0,0,4096);
-    c_error(&f,1,"[\"a\"]",NULL,NULL,0,0,4096);c_seed(&f,"a",1,a,PKR_FLAGS);
-    const char binary[]={'x',0,'z'};c_seed(&f,binary,sizeof(binary),a,PKR_FLAGS);
-    text=c_call(&f,1,"[\"x\\u0000z\"]",NULL,NULL,0,10,0,4096,',',&rc);
-    ASSERT_EQ_INT(rc,0,"binary-key lookup");ASSERT_TRUE(text&&strstr(text,"x\\u0000z,1234567890123456.1234567890"),"binary key length preserved");free(text);
+    c_seed(&f,"a",1,a,PKR_FLAGS);
     c_close(&f);
 }
 static void c_auto(void){
@@ -103,26 +93,16 @@ static void c_auto(void){
     f.sc.auto_key=AK_UUID;f.fs.auto_key=AK_UUID;f.fs.auto_key_schema_snapshot=f.sc;
     uint8_t uuid[16];ASSERT_EQ_INT(parse_uuid_string("00112233-4455-6677-8899-aabbccddeeff",uuid),0,"UUID key");
     c_seed(&f,uuid,16,"{\"f0\":1}",PKR_FLAGS);
-    char *text=c_call(&f,1,"[\"00112233-4455-6677-8899-aabbccddeeff\"]",NULL,NULL,0,10,0,4096,',',&rc);
-    ASSERT_EQ_INT(rc,0,"UUID multi-get");ASSERT_TRUE(text&&strstr(text,"00112233-4455-6677-8899-aabbccddeeff,1.0000000000,,"),"UUID storage lookup and display");free(text);
-    char escaped[256];size_t pos=0;escaped[pos++]='[';escaped[pos++]='"';
     const char *uuid_text="00112233-4455-6677-8899-aabbccddeeff";
-    for(size_t i=0;i<strlen(uuid_text);i++)pos=tappendf(escaped,sizeof(escaped),pos,"\\u%04x",(unsigned char)uuid_text[i]);
-    escaped[pos++]='"';escaped[pos++]=']';escaped[pos]=0;
-    text=c_call(&f,1,escaped,NULL,NULL,0,10,0,4096,',',&rc);
-    ASSERT_EQ_INT(rc,0,"escaped UUID uses text bound rather than binary width");
-    ASSERT_TRUE(text&&strstr(text,"00112233-4455-6677-8899-aabbccddeeff,1.0000000000"),"escaped UUID exact lookup");free(text);
-    text=c_call(&f,0,NULL,NULL,NULL,0,10,0,4096,',',&rc);
+    char *text=c_call(&f,0,NULL,NULL,NULL,0,10,0,4096,',',&rc);
     ASSERT_EQ_INT(rc,0,"UUID fetch");ASSERT_TRUE(text&&strstr(text,uuid_text),"UUID fetch uses stored-key display formatter");free(text);
-    c_error(&f,1,"[\"broken\"]",NULL,NULL,0,0,4096);c_close(&f);
+    c_close(&f);
     if(c_open(&f,0)){c_close(&f);return;}
     f.sc.auto_key=AK_SEQ;f.sc.max_key=8;f.fs.auto_key=AK_SEQ;f.fs.auto_key_schema_snapshot=f.sc;
     uint8_t seq[8];memset(seq,255,8);c_seed(&f,seq,8,"{\"f2\":\"-0.5000\"}",PKR_FLAGS);
-    text=c_call(&f,1,"[\"-1\",\"2\"]",NULL,NULL,0,10,0,4096,',',&rc);
-    ASSERT_EQ_INT(rc,0,"sequence multi-get");ASSERT_EQ_STR(text,"key,f0,f1,f2\n-1,,,-0.5000\n2,,,\n","sequence/missing key CSV");free(text);
     text=c_call(&f,0,NULL,NULL,NULL,0,10,0,4096,',',&rc);
     ASSERT_EQ_INT(rc,0,"sequence fetch");ASSERT_TRUE(text&&strstr(text,"-1,,,-0.5000"),"sequence fetch formatting");free(text);
-    c_error(&f,1,"[\"01\"]",NULL,NULL,0,0,4096);c_close(&f);
+    c_close(&f);
 }
 typedef struct {CFixture *fixture;char bytes[4096];size_t n,allow;int held;} CWriter;
 static ssize_t c_write(void *ptr,const char *text,size_t n){

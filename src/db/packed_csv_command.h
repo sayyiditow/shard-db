@@ -17,6 +17,4 @@ typedef struct {
    workspaces; this is not a total peak-memory cap. No public activation. */
 int packed_csv_fetch(SlotcaskDb *db,const FieldSchema *fs,int offset,int limit,
     const char *cursor,int want_total,const PackedCsvOptions *options,FILE *out);
-int packed_csv_get_multi(SlotcaskDb *db,const FieldSchema *fs,const Schema *schema,
-    const char *keys_json,const PackedCsvOptions *options,FILE *out);
 #endif

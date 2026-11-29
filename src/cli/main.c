@@ -16,6 +16,21 @@
 
 static CliConn *g_conn = NULL;
 
+/* The CLI links no daemon source: JSON-escape a typed key for a request. */
+static void cli_json_key(const char *in, char *out, size_t cap) {
+    static const char hex[] = "0123456789abcdef";
+    size_t o = 0;
+    for (; *in && o + 7 < cap; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
+        else if (c < 0x20) {
+            out[o++] = '\\'; out[o++] = 'u'; out[o++] = '0'; out[o++] = '0';
+            out[o++] = hex[c >> 4]; out[o++] = hex[c & 15];
+        } else out[o++] = (char)c;
+    }
+    out[o] = 0;
+}
+
 static CliConn *get_conn(void) {
     if (g_conn) return g_conn;
     g_conn = cli_connect(g_cli_host, g_cli_port);
@@ -414,10 +429,11 @@ static void query_insert(CliConn *c) {
         if (tui_form(title, fs, nf) != 0) { free(fs); return; }
         if (!fs[0].value[0]) { tui_alert("insert", "key required"); continue; }
 
+        char ekey[8192]; cli_json_key(fs[0].value, ekey, sizeof(ekey));
         size_t cap = 4096; char *req = malloc(cap); size_t off = 0;
         SB_APPEND(req, off, cap,
             "{\"mode\":\"insert\",\"dir\":\"%s\",\"object\":\"%s\",\"key\":\"%s\",\"data\":{",
-            oi.dir, oi.object, fs[0].value);
+            oi.dir, oi.object, ekey);
         int emitted = 0;
         int oom = 0;
         for (int i = 0; i < oi.nfields; i++) {
@@ -462,10 +478,11 @@ static void query_single_key(CliConn *c, const char *mode, const char *result_ti
         if (tui_form(title, fs, 1) != 0) return;  /* ← in form → exit op */
         if (!fs[0].value[0]) { tui_alert(mode, "key required"); continue; }
 
-        char req[1024];
+        char ekey[8192]; cli_json_key(fs[0].value, ekey, sizeof(ekey));
+        char req[9300];
         snprintf(req, sizeof(req),
             "{\"mode\":\"%s\",\"dir\":\"%s\",\"object\":\"%s\",\"key\":\"%s\"}",
-            mode, oi.dir, oi.object, fs[0].value);
+            mode, oi.dir, oi.object, ekey);
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) { tui_alert("error", mode); continue; }
         show_response(result_title, resp);
@@ -560,10 +577,11 @@ static void query_delete(CliConn *c) {
         snprintf(prompt, sizeof(prompt), "delete '%s' from %s/%s?",
                  fs[0].value, oi.dir, oi.object);
         if (!tui_confirm(prompt)) continue;
-        char req[1024];
+        char ekey[8192]; cli_json_key(fs[0].value, ekey, sizeof(ekey));
+        char req[9300];
         snprintf(req, sizeof(req),
             "{\"mode\":\"delete\",\"dir\":\"%s\",\"object\":\"%s\",\"key\":\"%s\"}",
-            oi.dir, oi.object, fs[0].value);
+            oi.dir, oi.object, ekey);
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) { tui_alert("error", "delete failed"); continue; }
         show_response("delete result", resp);
@@ -591,10 +609,11 @@ static void query_update(CliConn *c) {
         if (tui_form(title, fs, nf) != 0) { free(fs); return; }
         if (!fs[0].value[0]) { tui_alert("update", "key required"); continue; }
 
+        char ekey[8192]; cli_json_key(fs[0].value, ekey, sizeof(ekey));
         size_t cap = 4096; char *req = malloc(cap); size_t off = 0;
         SB_APPEND(req, off, cap,
             "{\"mode\":\"update\",\"dir\":\"%s\",\"object\":\"%s\",\"key\":\"%s\",\"value\":{",
-            oi.dir, oi.object, fs[0].value);
+            oi.dir, oi.object, ekey);
         int emitted = 0;
         int oom = 0;
         for (int i = 0; i < oi.nfields; i++) {
