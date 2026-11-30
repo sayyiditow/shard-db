@@ -839,7 +839,12 @@ static int bulk_from_matched(BulkRows *b,const BulkOpts *o){
     b->count=b->seen=o->nm;
     return 0;
 }
+/* Private errno sentinel for a failed storage read; EREMOTEIO is Linux-only. */
+#ifdef EREMOTEIO
 #define BULK_E_STORAGE EREMOTEIO
+#else
+#define BULK_E_STORAGE ENOLINK
+#endif
 
 static int typed_bulk_command(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
