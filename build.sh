@@ -419,6 +419,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_single_write_key_validation.c \
     src/test/cases/test_key_escape_roundtrip.c \
     src/test/cases/test_key_invalid_escape.c \
+    src/test/cases/test_key_control_byte_hatch.c \
     src/test/cases/test_bulk_insert_error_groups.c \
     src/test/cases/test_bulk_insert_delimited_shape.c \
     src/test/cases/test_bulk_insert_dry_run.c \
