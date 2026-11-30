@@ -64,8 +64,8 @@ static int test_bulk_update_json_packed_run(void) {
     ASSERT_CONTAINS(resp, "\"skipped\":1", "skipped=1");
     free(resp); resp = NULL;
 
-    /* Per-record CAS (`if`) blocks dropped: packed bulk conditions are
-       unimplemented ("packed bulk conditions await integration"). */
+    /* Per-record CAS (`if`) now works on packed (slice 3): covered by
+       test-bulk-update-criteria and test-typed-bulk-update. */
 
     tc_request(tc,
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\","
@@ -170,7 +170,7 @@ static int test_bulk_update_json_packed_run(void) {
     ASSERT_CONTAINS(resp, "invalid packed bulk input", "scalar records → error");
     free(resp); resp = NULL;
 
-    /* Criteria form dropped: packed refuses criteria updates
+    /* Criteria form dropped: packed once refused criteria updates (now implemented, see test-bulk-update-criteria)
        (AUD-PACKED-BULKUPDATE). */
 
     tc_close(tc);

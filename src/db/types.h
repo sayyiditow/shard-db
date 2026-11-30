@@ -1575,6 +1575,8 @@ int cmd_bulk_insert_delimited(const char *db_root, const char *object,
                               int if_not_exists);
 int cmd_bulk_delete(const char *db_root, const char *object, const char *input);
 int cmd_bulk_delete_string(const char *db_root, const char *object, char *keys_str);
+int cmd_bulk_delete_ex(const char *db_root, const char *object, const char *input, int dry);
+int cmd_bulk_delete_string_ex(const char *db_root, const char *object, char *keys_str, int dry);
 int cmd_bulk_update_delimited_string(const char *db_root, const char *object,
                                        const char *data, size_t size,
                                        char delimiter);
@@ -1603,6 +1605,15 @@ int cmd_bulk_update_json(const char *db_root, const char *object,
                           const char *input);
 int cmd_bulk_update_json_string(const char *db_root, const char *object,
                                  char *json_str);
+int cmd_bulk_update_json_ex(const char *db_root, const char *object, const char *input,
+                            const char *if_json, int dry);
+int cmd_bulk_update_json_string_ex(const char *db_root, const char *object, char *json_str,
+                                    const char *if_json, int dry);
+int cmd_bulk_update_delimited_ex(const char *db_root, const char *object,
+                                  const char *filepath, char delimiter, int dry);
+int cmd_bulk_update_delimited_string_ex(const char *db_root, const char *object,
+                                          const char *data, size_t size,
+                                          char delimiter, int dry);
 int cmd_bulk_delete_criteria(const char *db_root, const char *object,
                              const char *criteria_json, const char *if_json,
                              int limit, int dry_run);

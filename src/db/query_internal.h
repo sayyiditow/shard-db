@@ -214,6 +214,8 @@ typedef struct {
     _Atomic int budget_exceeded;
     pthread_mutex_t lock;
     int predicate_error;
+    size_t *klens;   /* key lengths, parallel to keys[] (keys may hold 0x00) */
+    size_t *vlens;   /* stored value length of each match (chunk sizing) */
 } BulkCriteriaCtx;
 
 /* ========== Joins ========== */
@@ -300,6 +302,7 @@ int read_record_ref_try(const char *db_root, const char *object,
                         RecordRef *out);
 
 /* query.c — bulk criteria (used by query_bulk.c::cmd_bulk_delete_criteria) */
+int bulk_criteria_append(BulkCriteriaCtx *bc, const void *key, size_t klen, size_t vlen);
 int bulk_delete_phase1_indexed(const char *db_root, const char *object,
                                const Schema *sch, FieldSchema *fs,
                                CriteriaNode *tree, int limit,

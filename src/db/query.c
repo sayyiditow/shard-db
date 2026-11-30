@@ -9223,6 +9223,55 @@ static KeySet *build_keyset_from_plan(const FilterPlan *fp,
     return ks;
 }
 
+/* Append one matched key (+ its stored value length) to a BulkCriteriaCtx under
+   the ctx mutex. Keys are length-delimited (a stored key may contain 0x00); a
+   trailing NUL is kept only for legacy readers. Returns 1 to stop the walk
+   (limit / budget reached), 0 to continue. */
+int bulk_criteria_append(BulkCriteriaCtx *bc, const void *key, size_t klen, size_t vlen) {
+    char *k = malloc(klen + 1);
+    if (!k) { pthread_mutex_lock(&bc->lock); bc->budget_exceeded = 1; pthread_mutex_unlock(&bc->lock); return 1; }
+    memcpy(k, key, klen);
+    k[klen] = '\0';
+    pthread_mutex_lock(&bc->lock);
+    if (bc->budget_exceeded || (bc->limit > 0 && bc->count >= bc->limit)) {
+        pthread_mutex_unlock(&bc->lock);
+        free(k);
+        return 1;
+    }
+    /* Per match: the key copy, the three parallel arrays held here, plus the
+       sorted BulkMatch row (32 B) and the keys/klens arrays (16 B) that criteria
+       bulk-update builds from them before chunking, so the cap covers the peak. */
+    size_t key_bytes = sizeof(char *) + 2 * sizeof(size_t) + klen + 1 + 56;
+    if (bc->buffer_bytes + key_bytes > g_query_buffer_max_bytes) {
+        bc->budget_exceeded = 1;
+        pthread_mutex_unlock(&bc->lock);
+        free(k);
+        return 1;
+    }
+    if (bc->count >= bc->cap) {
+        int new_cap = bc->cap ? bc->cap * 2 : 1024;
+        char **nk = realloc(bc->keys, (size_t)new_cap * sizeof(char *));
+        if (nk) bc->keys = nk;
+        size_t *nl = nk ? realloc(bc->klens, (size_t)new_cap * sizeof(size_t)) : NULL;
+        if (nl) bc->klens = nl;
+        size_t *nv = nl ? realloc(bc->vlens, (size_t)new_cap * sizeof(size_t)) : NULL;
+        if (nv) bc->vlens = nv;
+        if (!nk || !nl || !nv) {
+            bc->budget_exceeded = 1;
+            pthread_mutex_unlock(&bc->lock);
+            free(k);
+            return 1;
+        }
+        bc->cap = new_cap;
+    }
+    bc->buffer_bytes += key_bytes;
+    bc->klens[bc->count] = klen;
+    bc->vlens[bc->count] = vlen;
+    bc->keys[bc->count++] = k;
+    pthread_mutex_unlock(&bc->lock);
+    return 0;
+}
+
 /* SlotcaskScanCb for bulk_delete_phase1_indexed: receives key + value from a
    slotcask_bulk_resolve_and_fetch call, re-verifies the full criteria tree,
    and appends the key to the BulkCriteriaCtx if it matches. Same locking and
@@ -9243,40 +9292,7 @@ static int bulk_criteria_indexed_cb(const uint8_t hash16[16],
         int error=errno?errno:EILSEQ;pthread_mutex_lock(&bc->lock);bc->predicate_error=error;pthread_mutex_unlock(&bc->lock);return 1;}
     if(!matched)return 0;
 
-    char *k = malloc(klen + 1);
-    if (!k) return 0;
-    memcpy(k, key, klen);
-    k[klen] = '\0';
-
-    pthread_mutex_lock(&bc->lock);
-    if (bc->budget_exceeded || (bc->limit > 0 && bc->count >= bc->limit)) {
-        pthread_mutex_unlock(&bc->lock);
-        free(k);
-        return 0;
-    }
-    size_t key_bytes = sizeof(char *) + klen + 1;
-    if (bc->buffer_bytes + key_bytes > g_query_buffer_max_bytes) {
-        bc->budget_exceeded = 1;
-        pthread_mutex_unlock(&bc->lock);
-        free(k);
-        return 0;
-    }
-    bc->buffer_bytes += key_bytes;
-    if (bc->count >= bc->cap) {
-        int new_cap = bc->cap ? bc->cap * 2 : 64;
-        char **nk = realloc(bc->keys, (size_t)new_cap * sizeof(char *));
-        if (!nk) {
-            bc->budget_exceeded = 1;
-            pthread_mutex_unlock(&bc->lock);
-            free(k);
-            return 0;
-        }
-        bc->keys = nk;
-        bc->cap  = new_cap;
-    }
-    bc->keys[bc->count++] = k;
-    pthread_mutex_unlock(&bc->lock);
-    return 0;
+    return bulk_criteria_append(bc, key, klen, vlen);
 }
 
 /* Index-aware Phase 1 for cmd_bulk_delete_criteria.

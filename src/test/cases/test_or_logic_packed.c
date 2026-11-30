@@ -1,7 +1,7 @@
 /* Packed copy of test_or_logic.c (class K original stays legacy until T3).
  * Every find/count/aggregate/bulk-delete/nested-OR assertion is copied; the
- * criteria bulk-update block is dropped (packed refuses it, pinned by
- * test-packed-bulk-update-criteria-refused).
+ * criteria bulk-update block is not copied (now implemented, covered by
+ * test-bulk-update-criteria).
  */
 #include "test_runner.h"
 #include "test_assert.h"

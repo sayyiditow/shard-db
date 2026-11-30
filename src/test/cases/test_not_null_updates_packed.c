@@ -2,8 +2,8 @@
  * until T3).
  * Kept: single-update NULL refusal, per-record JSON bulk update, delimited
  * update carry-forward, removed-field null on single/per-record updates.
- * Dropped: the two criteria-form bulk-update blocks (packed refuses criteria
- * updates, AUD-PACKED-BULKUPDATE) and the delimited-insert empty-cell block
+ * Dropped: the two criteria-form bulk-update blocks (criteria update is now
+ * implemented, see test-bulk-update-criteria) and the delimited-insert empty-cell block
  * (packed drops a row whose CSV cell is empty where legacy zero-filled;
  * recorded packed gap). The rows that the delimited-update block needs are
  * seeded with plain inserts instead.
@@ -73,7 +73,7 @@ static int test_not_null_updates_packed_run(void) {
     free(resp); resp = NULL;
 
     /* 2. (criteria-form bulk update dropped: packed refusal pinned by
-       test-packed-bulk-update-criteria-refused.) State is unchanged. */
+       test-bulk-update-criteria.) State is unchanged. */
     tc_request(tc, "{\"mode\":\"get\",\"dir\":\"default\",\"object\":\"u1p\","
                    "\"key\":\"k1\"}", &resp);
     ASSERT_CONTAINS(resp, "\"amount\":2", "k1 state after single update");
@@ -90,8 +90,8 @@ static int test_not_null_updates_packed_run(void) {
                    "{\"key\":\"k1\",\"value\":{\"amount\":\"3.00\"}},"
                    "{\"key\":\"k2\",\"value\":{\"amount\":null}}]}", &resp);
     ASSERT_CONTAINS(resp, "\"updated\":1", "one record updated");
-    ASSERT_CONTAINS(resp, "invalid packed update",
-                    "NULL patch is reported as a packed error entry");
+    ASSERT_CONTAINS(resp, "\"errors\":[",
+                    "NULL patch is reported as a row error entry");
     ASSERT_TRUE(SAFE_STRSTR(resp, "\"errors\":[") != NULL,
                 "NULL patch is an error entry (packed reports errors, not skipped)");
     free(resp); resp = NULL;
@@ -166,12 +166,18 @@ static int test_not_null_updates_packed_run(void) {
     ASSERT_TRUE(resp && SAFE_STRSTR(resp, "\"error\"") == NULL,
                 "single update without the removed field succeeds");
     free(resp); resp = NULL;
-    /* criteria-form bulk update dropped (packed refusal). */
+    /* A removed field named in a patch is an unknown field (strict, like single
+       writes): the row is rejected and reported, nothing is written. */
     tc_request(tc, "{\"mode\":\"bulk-update\",\"dir\":\"default\","
                    "\"object\":\"u2p\",\"records\":["
                    "{\"key\":\"r1\",\"value\":{\"n\":6,\"x\":null}}]}", &resp);
+    ASSERT_CONTAINS(resp, "unknown field 'x'", "per-record bulk rejects removed-field null");
+    free(resp); resp = NULL;
+    tc_request(tc, "{\"mode\":\"bulk-update\",\"dir\":\"default\","
+                   "\"object\":\"u2p\",\"records\":["
+                   "{\"key\":\"r1\",\"value\":{\"n\":6}}]}", &resp);
     ASSERT_TRUE(resp && SAFE_STRSTR(resp, "\"error\"") == NULL,
-                "per-record bulk ignores removed-field null");
+                "per-record bulk update without the removed field applies");
     free(resp); resp = NULL;
     tc_request(tc, "{\"mode\":\"get\",\"dir\":\"default\",\"object\":\"u2p\","
                    "\"key\":\"r1\"}", &resp);

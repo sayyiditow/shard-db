@@ -1,0 +1,50 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":8,"value_size":38,"fields":3,"storage_version":2,"streams":8}
+D1 keys dry_run: {"deleted":2}
+D1 count after (6 = honoured, 4 = ignored): 4
+D2 keys with missing: {"deleted":1}
+D3 criteria dry_run: {"matched":4,"deleted":0,"skipped":0,"dry_run":true}
+D3 count: 6
+D4 criteria limit 2: {"matched":2,"deleted":2,"skipped":0}
+D4 count: 4
+D5 criteria limit -1: {"matched":6,"deleted":6,"skipped":0}
+D5 count: 0
+D6 criteria limit abc: {"matched":6,"deleted":6,"skipped":0}
+D6 count: 0
+D7 criteria + if: {"matched":6,"deleted":1,"skipped":5}
+D7 count: 5
+D8 bad criteria: {"matched":0,"deleted":0,"skipped":0}
+D9 empty criteria []: {"error":"Missing criteria"}
+D9 count (0 = deleted everything): 6
+D10 keys not array: {"deleted":0}
+D11 keys + criteria both: {"matched":1,"deleted":1,"skipped":0}
+D11 count: 5
+D12 keys empty array: 
+D13 keys dup: {"deleted":2}
+U1 criteria update: {"error":"packed criteria updates await query integration"}
+U2 records dict: {"matched":2,"updated":1,"skipped":1}
+U2 get k1: {"name":"u1","age":10,"req":"r"}
+U3 records dry_run: {"matched":1,"updated":1,"skipped":0}
+U3 get k2 (dry = n2): {"name":"dry","age":20,"req":"r"}
+U4 unknown field in patch: {"matched":1,"updated":1,"skipped":0}
+U5 null into not_null: {"matched":1,"updated":0,"skipped":0,"errors":[{"key":"k3","error":"invalid packed update"}]}
+U6 array if ok / miss: {"error":"packed bulk conditions await integration"}
+U7 dup keys: {"error":"duplicate key in records"}
+U8 limit on records: {"matched":2,"updated":2,"skipped":0}
+U9 criteria dry_run: {"error":"packed criteria updates await query integration"}
+U10 criteria value empty: {"error":"packed criteria updates await query integration"}
+U11 criteria missing value: {"error":"Missing value"}
+U12 criteria value non-object: {"error":"packed criteria updates await query integration"}
+U13 criteria value computed: {"error":"packed criteria updates await query integration"}
+U14 key invalid escape: {"matched":1,"updated":0,"skipped":1}
+L1 inline two rows: {"matched":1,"updated":0,"skipped":1}
+L1 get k1: {"name":"n1","age":10,"req":"r"}
+L1 get k2: {"name":"n2","age":20,"req":"r"}
+L2 dry_run: {"matched":1,"updated":0,"skipped":1}
+L2 get k3: {"name":"n3","age":30,"req":"r"}
+L3 default delimiter: {"matched":1,"updated":0,"skipped":1}
+L3 get k4: {"name":"n4","age":40,"req":"r"}
+L4 tab escape: {"matched":1,"updated":0,"skipped":1}
+L4 get k5: {"name":"n5","age":50,"req":"r"}
+L5 missing key + extra cells: {"matched":1,"updated":0,"skipped":1}
+L6 empty data: {"matched":0,"updated":0,"skipped":0}
+L7 file missing: {"error":"Cannot open file"}

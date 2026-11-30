@@ -907,7 +907,8 @@ listed. No code deleted.
   documents it as supported. Per-key (array) bulk-update is separate. Packed computed
   updates (`$incr` on numeric renders `136.00`, different error texts) also differ from the
   legacy route. Needs a feature plan; the legacy-removal refactor pins the refusal with a test
-  and does not fix it. Add to the slice-3 (bulk-update) walkthrough.
+  and does not fix it. **CLOSED in slice 3** (criteria `bulk-update`, per-record `if`, computed
+  patches implemented; `test-bulk-update-criteria`).
 
 - **AUD-PACKED-GAPS (found at legacy-removal T0.5, 2026-11-27; packed behaviours that differ
   from the legacy route, none fixed by the refactor; pinned or recorded in the `-packed` test

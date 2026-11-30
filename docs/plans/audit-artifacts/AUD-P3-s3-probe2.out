@@ -1,0 +1,26 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":8,"value_size":38,"fields":3,"storage_version":2,"streams":8}
+X1 dup delete: {"deleted":2}
+X1 count (5 expected): 5
+X1 orphaned (1 expected): 1
+F1 delimited file: {"matched":3,"updated":1,"skipped":2}
+F1 get k1: {"error":"Not found"}
+F1 get k2: {"name":"fnew2","age":99,"req":"r"}
+F1 get k3: {"name":"n3","age":30,"req":"r"}
+F2 delimited file default delim: {"matched":2,"updated":2,"skipped":0}
+F2 get k4: {"name":"c4","age":40,"req":"r"}
+I1 inline single row no newline: {"matched":1,"updated":0,"skipped":1}
+I1 get k6: {"name":"n6","age":60,"req":"r"}
+F3 dry_run file: {"matched":1,"updated":1,"skipped":0}
+F3 get k6: {"name":"DRY6","age":60,"req":"r"}
+F4 bulk-update file: {"matched":2,"updated":2,"skipped":0}
+F4 get k4: {"name":"jf4","age":40,"req":"r"}
+F5 bulk-delete file: {"deleted":2}
+F5 count: 3
+F6 bulk-delete newline file: {"deleted":1}
+F6 count: 2
+C1 bulk-delete criteria indexed field: {"matched":4,"deleted":4,"skipped":0}
+C1 find age>=30 (0 expected): []
+C1 find age>=0: [{"key":"k2","value":{"name":"n2","age":20,"req":"r"}},{"key":"k1","value":{"name":"n1","age":10,"req":"r"}}]
+C2 bad op: {"error":"bad criteria: invalid criterion: missing field, op or value"}
+C3 criteria not array: {"error":"bad criteria: criteria must be array or object"}
+K1 bulk-delete invalid key: {"error":"invalid key"}

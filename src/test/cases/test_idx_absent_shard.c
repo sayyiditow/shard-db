@@ -556,12 +556,15 @@ static int test_idx_absent_shard_run(void) {
         check_shape(&s, b0, b1);
         /* State must agree with what the armed attempt reported: an error
            means nothing was applied; an applied answer means it was. */
+        /* delete: an applied answer leaves no a==1 record (an error leaves 1);
+           update (now implemented on packed): an applied answer leaves one b==2
+           record (an error leaves none). */
         snprintf(req, sizeof(req),
                  "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"%s\","
-                 "\"criteria\":[{\"field\":\"a\",\"op\":\"eq\",\"value\":1}]}",
-                 o1);
+                 "\"criteria\":[{\"field\":\"%s\",\"op\":\"eq\",\"value\":%d}]}",
+                 o1, k == 0 ? "a" : "b", k == 0 ? 1 : 2);
         char *after = ask(tc, req);
-        int expect = is_error_resp(b1) ? 1 : 0;
+        int expect = k == 0 ? (is_error_resp(b1) ? 1 : 0) : (is_error_resp(b1) ? 0 : 1);
         ASSERT_EQ_INT(after ? atoi(after) : -1, expect,
                       "bulk: stored state matches the armed answer");
         free(b0); free(b1); free(after);

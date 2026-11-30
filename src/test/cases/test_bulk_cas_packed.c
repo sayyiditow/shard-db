@@ -156,7 +156,7 @@ static int test_bulk_cas_packed_run(void) {
     free(resp); resp = NULL;
 
     /* Criteria bulk-update + `if` replaced with equivalent per-key updates:
-       packed refuses criteria updates and bulk conditions. */
+       packed once refused criteria updates (now implemented, see test-bulk-update-criteria) and bulk conditions. */
     tc_request(tc,
         "{\"mode\":\"bulk-update\",\"dir\":\"default\",\"object\":\"castestp\",\"records\":["
         "{\"key\":\"k1\",\"value\":{\"status\":\"processing\"}},"
@@ -284,8 +284,8 @@ static int test_bulk_cas_packed_run(void) {
     }
     free(resp); resp = NULL;
 
-    /* Dry-run criteria bulk-update dropped: packed refuses criteria updates
-       (pinned by test-packed-bulk-update-criteria-refused). */
+    /* Dry-run criteria bulk-update dropped: packed once refused criteria updates (now implemented, see test-bulk-update-criteria)
+       (pinned by test-bulk-update-criteria). */
 
     tc_request(tc,
         "{\"mode\":\"bulk-delete\",\"dir\":\"default\",\"object\":\"castestp\","

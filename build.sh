@@ -324,7 +324,11 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_slotcask_cas.c \
     src/test/cases/test_slotcask_v2_wire.c \
     src/test/cases/test_slotcask_v2_query.c \
-    src/test/cases/test_packed_bulk_update_criteria_refused.c \
+    src/test/cases/test_bulk_update_criteria.c \
+    src/test/cases/test_bulk_delete_slice3.c \
+    src/test/cases/test_bulk_update_slice3.c \
+    src/test/cases/test_bulk_update_chunking.c \
+    src/test/cases/test_bulk_update_faults.c \
     src/test/cases/test_slotcask_v2_bulk_packed.c \
     src/test/cases/test_bulk_delete_criteria_indexed.c \
     src/test/cases/test_slotcask_v2_parity.c \
@@ -415,6 +419,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_single_write_key_validation.c \
     src/test/cases/test_key_escape_roundtrip.c \
     src/test/cases/test_key_invalid_escape.c \
+    src/test/cases/test_key_control_byte_hatch.c \
     src/test/cases/test_bulk_insert_error_groups.c \
     src/test/cases/test_bulk_insert_delimited_shape.c \
     src/test/cases/test_bulk_insert_dry_run.c \

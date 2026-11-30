@@ -46,10 +46,10 @@ static int run(void) {
     ASSERT_CONTAINS(resp, "\"error\":\"invalid key\",\"keys\":[null]", "invalid key group shows null");
     /* more than 8 keys per group: capped with `more` */
     {
-        char req[2048]; size_t off = snprintf(req, sizeof(req), "{\"mode\":\"bulk-insert\"," OBJ ",\"records\":{");
+        char req[2048]; size_t off = 0; tu_appendf(req, sizeof(req), &off, "{\"mode\":\"bulk-insert\"," OBJ ",\"records\":{");
         for (int i = 0; i < 12; i++)
-            off += snprintf(req + off, sizeof(req) - off, "%s\"k%02d\":{\"zz\":1,\"req\":\"r\"}", i ? "," : "", i);
-        snprintf(req + off, sizeof(req) - off, "}}");
+            tu_appendf(req, sizeof(req), &off, "%s\"k%02d\":{\"zz\":1,\"req\":\"r\"}", i ? "," : "", i);
+        tu_appendf(req, sizeof(req), &off, "}}");
         DO(req);
         ASSERT_CONTAINS(resp, "\"errors\":12", "12 rejected");
         ASSERT_CONTAINS(resp, "\"more\":4", "group lists 8 keys and counts the rest");

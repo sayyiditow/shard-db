@@ -1,0 +1,17 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":8,"value_size":38,"fields":3,"storage_version":2,"streams":8}
+N1 delete unknown field op=neq: {"matched":0,"deleted":0,"skipped":0}
+N1 count: 6
+N1 delete unknown field op=not_in: {"matched":0,"deleted":0,"skipped":0}
+N1 count: 6
+N1 delete unknown field op=not_exists: {"matched":6,"deleted":6,"skipped":0}
+N1 count: 0
+N1 delete unknown field op=not_like: {"matched":0,"deleted":0,"skipped":0}
+N1 count: 6
+N1 delete unknown field op=not_contains: {"matched":0,"deleted":0,"skipped":0}
+N1 count: 6
+N2 find unknown field neq: {"error":"unknown field 'nofield' in criteria"}
+N3 update-delimited dry_run with real tab? skip: 6
+N4 delete criteria value wrong type: {"error":"invalid criteria value"}
+N4 count: 6
+N5 delete criteria or-tree: {"matched":2,"deleted":2,"skipped":0}
+N5 count: 4

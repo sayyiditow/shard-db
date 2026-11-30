@@ -2,7 +2,7 @@
  * test_index_varchar_unescape.c (class K original stays legacy until T3).
  * Sites 9 (insert), 4 (single update), 8 (per-record bulk update) and 7
  * (malformed NOT_IN) are copied. Site 5 (criteria bulk-update atomicity) is
- * dropped: packed refuses criteria updates (AUD-PACKED-BULKUPDATE).
+ * dropped: packed once refused criteria updates (now implemented, see test-bulk-update-criteria) (AUD-PACKED-BULKUPDATE).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

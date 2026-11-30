@@ -1,8 +1,8 @@
 /* Packed copy of test_regex.c (class K original stays legacy until T3).
  * Covers every regex / not_regex assertion that does not use the legacy-only
  * route. The original's criteria `bulk-update` block is dropped: packed
- * objects refuse criteria updates (AUD-PACKED-BULKUPDATE), pinned by
- * test-packed-bulk-update-criteria-refused.
+ * objects once refused criteria updates (AUD-PACKED-BULKUPDATE, now implemented), pinned by
+ * test-bulk-update-criteria.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

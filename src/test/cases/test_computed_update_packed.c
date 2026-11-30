@@ -205,7 +205,7 @@ static int test_computed_update_packed_run(void) {
         "\"value\":{\"balance\":{\"$incr\":1}}}]}", &resp);
     ASSERT_CONTAINS(resp, "\"errors\":1", "bulk-insert record rejected");
     free(resp); resp = NULL;
-    /* Criteria bulk-update dropped: packed refuses criteria updates
+    /* Criteria bulk-update dropped: packed once refused criteria updates (now implemented, see test-bulk-update-criteria)
        (AUD-PACKED-BULKUPDATE). */
 
     /* 10. Negative int/short decode and decimal padding regressions. */

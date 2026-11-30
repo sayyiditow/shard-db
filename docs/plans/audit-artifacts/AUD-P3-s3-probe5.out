@@ -1,0 +1,10 @@
+create sq: {"status":"created","object":"sq","dir":"d","splits":8,"max_key":8,"value_size":6,"fields":1,"storage_version":2,"streams":8}
+create uq: {"status":"created","object":"uq","dir":"d","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}
+sq keys ['1', '2', '3']
+S1 criteria delete on seq-key object n>=2: {"matched":2,"deleted":0,"skipped":2}
+S1 count (1 expected): 3
+S1 keys: ["3","2","1"]
+S2 key-list delete seq key '1': {"deleted":0}
+S2 count: 3
+U1 criteria delete on uuid-key object: {"matched":1,"deleted":1,"skipped":0}
+U1 count (1 expected): 1

@@ -116,9 +116,9 @@ static int test_cas_tree_if_packed_run(void) {
     ASSERT_CONTAINS(resp, "\"status\":\"deleted\"", "nested delete applies");
     free(resp); resp = NULL;
 
-    /* 8. Bulk per-record `if` with trees dropped: packed bulk conditions
-          are not implemented ("packed bulk conditions await integration");
-          single-record `if` trees above still cover the tree semantics. */
+    /* 8. Bulk per-record `if` (criteria trees) works on packed (slice 3); the
+          bulk forms are covered by test-bulk-update-criteria and
+          test-bulk-update-slice3, the tree semantics by the cases above. */
 
     /* 9. eq_field works in a write condition. */
     tc_request(tc, "{\"mode\":\"insert\",\"dir\":\"default\",\"object\":\"tip\","

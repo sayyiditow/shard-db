@@ -35,8 +35,8 @@ computed occurrence is validated, including one later overwritten by a literal.
 Memory admission covers retained payload owners, OLD numeric validation,
 generated text plus its copied payload, and aligned decimal/result workspace
 before allocation. Allocation failures preserve their resource-error identity. Criteria-form bulk
-update remains a packed gap (`packed criteria updates await query integration`);
-per-key JSON bulk updates keep their literal/`if` contract. Packed bulk input rejects repeated
+update and per-record `if` are implemented on packed objects (audit slice 3, see
+[bulk.md](../query-protocol/bulk.md)); computed `$incr`/`$copy` patches work in every bulk-update form. Packed bulk input rejects repeated
 normalized storage keys before request submission. Auto-key bulk
 inserts return generated keys in input order. Generator/sequence gaps after a
 failed command are allowed; consumed sequence numbers are never rolled back.
