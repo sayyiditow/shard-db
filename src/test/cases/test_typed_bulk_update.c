@@ -5,6 +5,7 @@
 #include "test_runner.h"
 #include "test_assert.h"
 #include "typed_bulk_insert.h"
+#include "shard_test_ctl.h"
 #include <errno.h>
 #include <ftw.h>
 #include <stdlib.h>
@@ -129,9 +130,14 @@ static void u_routes(void){
     free(invalid_before);free(invalid_after);
     u_reject(&f,"{\"a\":{\"f1\":\"duplicate patch\"},\"\\u0061\":{\"f3\":999}}");
     u_reject(&f,"{\"a\":{\"f3\":2147483648}}");
-    u_reject(&f,"{\"a\":{\"f3\":{\"$incr\":1}}}");
+    /* Computed patches ($incr/$copy) are supported in bulk update (slice 3). */
+    ASSERT_EQ_INT(u_json(&f,"{\"a\":{\"f3\":{\"$incr\":5}}}",&out),0,"computed $incr in bulk update");
+    if(out){ASSERT_CONTAINS(out,"\"updated\":1","$incr updated one row");free(out);}
+    s=u_get(&f,"a",&n);ASSERT_NOT_NULL(s,"incremented row");if(s){ASSERT_CONTAINS(s,"\"f3\":15","$incr applied to OLD");free(s);}
     u_reject(&f,"[{\"key\":\"a\",\"value\":{}},{\"key\":\"\\u0061\",\"value\":null}]");
-    u_reject(&f,"[{\"key\":\"a\",\"value\":{\"f3\":11},\"if\":[]},{\"key\":\"b\",\"value\":{\"f3\":23}}]");
+    /* Per-record `if` is supported (slice 3); an empty `if` is a vacuous pass. */
+    ASSERT_EQ_INT(u_json(&f,"[{\"key\":\"a\",\"value\":{\"f3\":11},\"if\":[]},{\"key\":\"b\",\"value\":{\"f3\":22}}]",&out),0,"per-record if [] passes");
+    if(out){ASSERT_CONTAINS(out,"\"updated\":2","both rows updated");free(out);}
     u_reject(&f,"{\"a\":{\"f1\":\"ok\"},\"b\":{\"f1\":\"\\uZZZZ\"}}");
     f.ts->fields[1].not_null=1;u_reject(&f,"{\"a\":{\"f1\":null}}");f.ts->fields[1].not_null=0;
     ASSERT_EQ_INT(slotcask_sum_kf_totals(&f.db,&t2,&d2),0,"counts after updates");ASSERT_TRUE(total==t2&&deleted==d2,"updates never insert/delete");
@@ -220,5 +226,59 @@ static void u_concurrent(void){
     ASSERT_EQ_INT(a.rc,0,"first bulk patch commits");ASSERT_EQ_INT(c.rc,0,"second bulk patch commits");free(a.out);free(c.out);
     size_t n=0;char *s=u_get(&f,"a",&n);ASSERT_NOT_NULL(s,"concurrent result");if(s){ASSERT_CONTAINS(s,"writer","first disjoint patch kept");ASSERT_CONTAINS(s,"\"f3\":123","second disjoint patch kept");free(s);}u_close(&f);
 }
-static int test_typed_bulk_update_run(void){u_routes();u_delimited();u_files_guards();u_maximum();u_concurrent();return t_ctx->failed?1:0;}
+/* Criteria update: the engine re-checks the criteria and `if` against the locked OLD
+ * record, so a key that no longer matches is skipped and left untouched. Drives
+ * typed_bulk_update_matched directly with keys that were never matched. */
+static void u_matched(void){
+    UFixture f;if(u_open(&f,0)){u_close(&f);return;}
+    ASSERT_EQ_INT(u_seed(&f,"{\"a\":{\"f3\":10},\"b\":{\"f3\":20},\"c\":{\"f3\":10}}"),0,"matched seed");
+    FieldSchema fs;memset(&fs,0,sizeof(fs));fs.ts=f.ts;
+    const char *perr=NULL;CriteriaNode *crit=parse_criteria_tree("[{\"field\":\"f3\",\"op\":\"eq\",\"value\":10}]",&perr);
+    ASSERT_TRUE(crit&&!perr,"criteria parsed");if(!crit){u_close(&f);return;}
+    ASSERT_EQ_INT(compile_criteria_tree_checked(crit,f.ts,NULL,0),0,"criteria compiled");
+    char cerr[128]={0};
+    CriteriaNode *cas=cas_prepare_tree("[{\"field\":\"f1\",\"op\":\"eq\",\"value\":\"never\"}]",f.ts,1,cerr,sizeof(cerr));
+    ASSERT_NOT_NULL(cas,"if compiled");
+    char *keys[3]={"a","b","c"};size_t klens[3]={1,1,1};
+    BulkUpdAgg agg;memset(&agg,0,sizeof(agg));
+    /* criteria only: a and c match, b (f3=20) no longer matches the locked OLD */
+    int rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,3,"{\"f3\":99}",crit,&fs,NULL,&fs,0,&agg);
+    ASSERT_EQ_INT(rc,0,"matched update runs");
+    ASSERT_EQ_INT((int)agg.updated,2,"matching keys updated");
+    ASSERT_EQ_INT((int)agg.skipped,1,"non-matching key skipped");
+    ASSERT_EQ_INT((int)agg.errors,0,"a skip is not an error");
+    size_t n=0;char *s=u_get(&f,"b",&n);ASSERT_NOT_NULL(s,"b readable");
+    if(s){ASSERT_CONTAINS(s,"\"f3\":20","non-matching record untouched");free(s);}
+    s=u_get(&f,"a",&n);if(s){ASSERT_CONTAINS(s,"\"f3\":99","matching record updated");free(s);}
+    bulk_upd_agg_free(&agg);
+    /* `if` that does not hold: every row skipped, nothing written */
+    memset(&agg,0,sizeof(agg));
+    rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,3,"{\"f3\":1}",NULL,&fs,cas,&fs,0,&agg);
+    ASSERT_EQ_INT(rc,0,"if update runs");
+    ASSERT_EQ_INT((int)agg.updated,0,"failing if updates nothing");
+    ASSERT_EQ_INT((int)agg.skipped,3,"failing if skips every row");
+    s=u_get(&f,"c",&n);if(s){ASSERT_CONTAINS(s,"\"f3\":99","c unchanged by the failing if");free(s);}
+    bulk_upd_agg_free(&agg);
+    free_criteria_tree(crit);free_criteria_tree(cas);u_close(&f);
+}
+static void u_pending(void){
+    UFixture f;if(u_open(&f,0)){u_close(&f);return;}
+    ASSERT_EQ_INT(u_seed(&f,"{\"a\":{\"f3\":10},\"b\":{\"f3\":10}}"),0,"pending seed");
+    FieldSchema fs;memset(&fs,0,sizeof(fs));fs.ts=f.ts;
+    char *keys[2]={"a","b"};size_t klens[2]={1,1};
+    BulkUpdAgg agg;memset(&agg,0,sizeof(agg));
+    /* a persistent fault after the marker is published defeats the inline replay: the
+       commit is irrevocable but unconfirmed, so the chunk reports pending, never
+       a plain failure that a client would retry. */
+    g_shard_test_fail_phase=SHARD_TEST_PHASE_K;g_shard_test_fail_occurrence=1;
+    g_shard_test_fail_sticky=1;
+    int rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,2,"{\"f3\":99}",NULL,&fs,NULL,&fs,0,&agg);
+    g_shard_test_fail_phase=-1;g_shard_test_fail_sticky=0;
+    ASSERT_TRUE(rc!=0,"pending chunk is not success");
+    ASSERT_TRUE(agg.pending,"unconfirmed commit is flagged pending");
+    ASSERT_EQ_INT((int)agg.errors,0,"pending is not a per-row error");
+    bulk_upd_agg_free(&agg);
+    u_close(&f);
+}
+static int test_typed_bulk_update_run(void){u_routes();u_delimited();u_files_guards();u_maximum();u_concurrent();u_matched();u_pending();return t_ctx->failed?1:0;}
 TEST_REGISTER("test-typed-bulk-update",test_typed_bulk_update_run)

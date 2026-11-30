@@ -1,8 +1,7 @@
 # Slice 3 fixes: bulk-delete / bulk-update audit findings (plan)
 
 Status: DRAFT, converged (round 2: 0 blockers, 0 silent-damage majors; its clarity items are folded in the
-"Round 2 amendments" section, which is binding and overrides earlier text). Awaiting human approval; one
-decision is `NEEDS YOU`. Branch `fix/bulk-delete-update-audit-slice3`.
+"Round 2 amendments" section, which is binding and overrides earlier text). Human decided 2026-11-29: IMPLEMENT criteria-driven bulk-update and per-record `if` (amendment A9 replaces T6; the refusal-text approach is withdrawn). Amendment A9 needs a blind delta review round before execution. Branch `fix/bulk-delete-update-audit-slice3`.
 Findings: `2026-11-29-audit-bulk-delete-update.md` (AUD-P3-18..31).
 
 ## Brief
@@ -39,7 +38,7 @@ criteria delete treat stored keys as C strings (`strlen`, text hashing), so they
 | `dry_run` for key-list delete, per-key update (inline + file) and delimited update | reject the flag | user | DEFAULT (user) |
 | Criteria field names validated like `find` in every bulk form that takes `criteria` | leave | user: same behaviour across modes | DEFAULT (user) |
 | Unknown/removed field names in per-key update patches rejected per row, like insert/delete | ignore | user | DEFAULT (user) |
-| Criteria-driven `bulk-update` and array-form per-record `if` stay unsupported on packed objects: docs corrected, explicit refusal texts | implement both (large: criteria scan + per-record typed update + index delta + CAS under window locks) | not answered yet by the human | NEEDS YOU |
+| Criteria-driven `bulk-update` and array-form per-record `if` are IMPLEMENTED on packed objects (A9); nothing is removed or refused | docs-only fix | human decision 2026-11-29 | DEFAULT (user) |
 | `limit`: absent = unlimited (as today and as the CLI labels it, `0 = all`, never `GLOBAL_LIMIT`); a JSON integer or a digit-only string in `[0, INT_MAX]` is accepted (`5` and `"5"` are the same after reading, intended); anything else (negative, fractional, exponent, `null`, `true`, blank, overflow) is `invalid limit`; rejected when no `criteria` is present | keep atoi | silent unlimited delete on bad input | DEFAULT |
 | Selector conflicts are request errors `conflicting selectors`: `criteria` with `keys`/`file`/`records`/`data`, `keys` with `file`, `records` with `file`, `data` with `file`; a present member counts even when `null`; `if` and `value`/`limit` without `criteria` are `unexpected member 'if'` etc. | criteria wins silently | silent ignore of caller input | DEFAULT |
 | Key list elements must all be JSON strings; otherwise `{"error":"invalid key"}` and nothing is deleted (inline `keys` and the JSON array file). The newline-separated `file` form stays (documented) | tolerate | non-string elements delete other records | DEFAULT |
@@ -63,10 +62,9 @@ criteria delete start working on auto-key objects. Consumers: text protocol `bul
 **Test strategy.** One red-first test per finding; full suite `--jobs 8`; ASan+UBSan and TSan once at
 the end (touches parallel bulk paths, adds no locks).
 
-**Out of scope.** Engine workers/windows/markers beyond the key-length change; implementing criteria
-update (pending decision); auth/caps under load; the macOS CI hang (deferred to the pre-release workflow pass).
+**Out of scope.** Engine workers/windows/markers beyond the key-length change; auth/caps under load; the macOS CI hang (deferred to the pre-release workflow pass).
 
-**Review log.** Round 1 (Opus blind): 0 blockers, 10 majors, ~10 minors, folded here. Round 2 (Opus, blind delta): 0 blockers, 0 silent-damage majors, 3 clarity majors + minors, see amendments.
+**Review log.** Round 1 (Opus blind): 0 blockers, 10 majors, ~10 minors, folded here. Round 2 (Opus, blind delta): 0 blockers, 0 silent-damage majors, 3 clarity majors + minors, see amendments. Round 3 (Opus, A9): 0 blockers, 1 silent-damage major (race test), 4 clarity majors, ~10 minors, folded in A10.
 
 ## Plan
 
@@ -80,7 +78,7 @@ updated with the reason recorded; none deleted or loosened silently.
 `compile_criteria_tree_checked`, call `validate_criteria_tree_fields(tree, fs.ts, verr, sizeof verr)` and
 reply `{"error":"<verr>"}` exactly as `cmd_find` does (nothing deleted; free what was allocated).
 `cmd_bulk_update`: replicate the parse then validate then refuse order (parse error `bad criteria: …`,
-then unknown field, then the refusal of T6); server.c's `Missing value` check still runs first. Test
+then unknown field, then `value must be an object`, then `invalid if condition`; A10 fixes this order); server.c's `Missing value` check still runs first. Test
 `test-bulk-delete-criteria-validation`: unknown field with `not_exists`/`neq`/`not_in`/`eq` (object
 unchanged each time), an escaped quote in a criteria field name (reply is valid JSON), a valid criteria
 still deletes.
@@ -110,7 +108,7 @@ keys+file, `[{"key":"a"}]` and `[["a"]]` (nothing deleted, `invalid key`), `[1]`
   `!b.count` early return emits the dry shape when `dry`. `typed_bulk_command` is the single place for the
   inline, file and delimited forms (`format` 0/1), so one branch covers all three.
 - `server.c` handlers read `dry_run` for `bulk-delete` keys/file, `bulk-update` records/file and
-  `bulk-update-delimited`; criteria update keeps the refusal. A dry run on a bmfix-disabled object stays
+  `bulk-update-delimited`; criteria update (A9) reads `dry_run` too. A dry run on a bmfix-disabled object stays
   refused by the write gate (documented).
 Tests `test-bulk-delete-dry-run`, `test-bulk-update-dry-run` (inline dict + array records, file, delimited
 file + inline): reply counts, nothing written (get, count, `size` after warming every shard with an
@@ -134,7 +132,7 @@ limit now report their own text in update mode too). `bulk_reject` in update mod
 Tests (in `test-bulk-update-request-shape`): unknown/removed field text with a quote in the name
 (valid JSON reply), NOT NULL text, `{"key":"k","data":{}}`, dict `{"k":5}`, missing `key` member, extra
 cells; update `test_not_null_updates_packed.c` (asserts the old generic `invalid packed update`).
-**T6 refusal texts.** `cmd_bulk_update` and the update-with-`if` path: replace `packed criteria updates await
+**T6 (WITHDRAWN, replaced by A9; do not add refusal texts).** `cmd_bulk_update` and the update-with-`if` path: replace `packed criteria updates await
 query integration` / `packed bulk conditions await integration` with `bulk-update with criteria is not
 supported on this object layout` / `per-record if is not supported on this object layout`. Key the
 second text to the update+`if` cause with a flag set in `bulk_json` (not to any `ENOTSUP` errno on the
@@ -152,7 +150,7 @@ variants such as upper/lower case uuid dedupe to one), criteria delete including
 bytes) and many uuid keys; counts and `find` agree afterwards.
 **T8 docs.** `bulk.md` (dry_run for every form and reply shapes, `limit` rule, selector conflicts, stray
 `if`/`value`, key list must be an array of strings, newline file form, unknown fields, criteria update and
-per-record `if` unsupported with their texts, auto-key keys), `docs/concepts/ordinary-type-integration.md` (quotes
+per-record `if` (supported, A9/A10: reply shapes, `limit` order, memory/chunking), auto-key keys), `docs/concepts/ordinary-type-integration.md` (quotes
 the old refusal text), `error-codes.md`, `changelog.md` (breaking entries), audit index rows.
 
 ## Review ledger
@@ -218,3 +216,165 @@ Round 2 (Opus, blind delta): 0 blockers, 0 silent-damage majors, 3 clarity major
   `cannot read file`, and deduped `deleted` counts. T3 documents that a key longer than `max_key` is simply
   not found (no error) in the dry run, as live. Adjust the comment in `test_computed_update_packed.c`.
 
+
+## Amendment A9 (binding; replaces T6): implement criteria update and per-record `if`
+
+Nothing is removed. Both documented forms work on packed objects, sharing the existing update pipeline
+(`typed_bulk_command`, update mode).
+
+- **Phase 1 (matching).** Factor the match collection of `cmd_bulk_delete_criteria` (parse, T1 validation,
+  compile, `bulk_delete_phase1_indexed` else `scan_dispatch`, predicate-error / timeout / budget replies, `limit`)
+  into one static helper used by delete and update, so both behave identically (including T7 key lengths).
+  `cmd_bulk_update(criteria, value, if, limit, dry)`: `value` must be a JSON object (`value must be an object`),
+  `if` via `cas_prepare_tree(allow_empty=1)` (`invalid if condition`), empty criteria `Missing criteria`.
+- **Phase 2 (patch).** New `typed_bulk_update_matched(root,object,sc,ts,keys,klens,n,patch,crit,crit_fs,cas,cas_fs,dry)`
+  in typed_bulk_insert.c. Split `typed_bulk_command` into a parse stage and a shared run stage (normalize/dedupe,
+  dry branch, engine, response); the matched form builds `BulkRow`s straight from the key array (stored key bytes,
+  so `bulk_normalize` skips auto-key text parsing via a `stored_keys` flag; keys are already unique). The shared
+  patch lives once in `BulkShared.patch` (rows keep `json==NULL`; `bulk_value` reads `r->json?r->json:x->patch`;
+  `bulk_free` never frees it). The patch goes through the strict constructor, so unknown fields, NOT NULL
+  violations and `$incr/$copy` behave exactly as in per-key update.
+- **Re-verify under the kf lock.** `BulkShared` gains `crit`, `crit_fs`, `cas`, `cas_fs` (shared, read-only, same
+  pattern as the delete workers). In `bulk_value`'s update branch, after OLD is typed-opened and before the
+  constructor: `criteria_match_tree_checked(old, ...)` then the `if` trees via `cas_match_tree_checked`; an
+  evaluation error is a row error (`r->error`, `W_CTOR` text `typed condition evaluation failed`); a non-match
+  returns non-zero with `r->error==0`, which the engine records as `status -2` and the response counts as
+  `skipped` (verified in slotcask.c: value_compute != 0 gives -2). The executor confirms
+  `typed_bulk_index_compute` propagates a non-zero return with no error set; if not, halt per the plan rules.
+- **Per-record `if` (array form).** `bulk_json` update branch: replace the `ENOTSUP` failure by compiling the row's
+  `if` array with `cas_prepare_tree`; a compile failure is a reported row error (`invalid if condition`, key kept);
+  the compiled tree is owned by the row (`BulkRow.cas`, freed in `bulk_free`) and evaluated in `bulk_value`
+  with the shared `cas_fs`. A top-level `if` next to `records`/`file` (A7 matrix: now allowed there) is compiled
+  once into `BulkShared.cas` and ANDed with the row's own `if`. Delimited update and key-list delete take no `if`
+  (`unexpected member 'if'`).
+- **Dry run and replies.** Criteria update dry run flows through the update dry branch (T3): phase 1 + OLD read +
+  constructors + re-verify, reply `{"dry_run":true,"matched":N,"would_update":U,"skipped":S[,"errors":[...]]}`;
+  live reply `{"matched":N,"updated":U,"skipped":S[,"errors":[...]]}`; exit code 1 if `errors` is non-empty.
+  `limit` applies in phase 1 (first N matches), as for delete.
+- **Memory.** Phase 1 key buffer and the update row array are each bounded by `QUERY_BUFFER_MB`; the executor
+  frees the phase-1 buffer as soon as rows own copies (worst case 2x briefly; documented in limits.md).
+- **Tests (red first).** `test-bulk-update-criteria`: eq / range / indexed field criteria update (indexes agree via
+  `find` afterwards), `limit`, `dry_run` (nothing written, counts equal live run), top-level `if`, empty criteria,
+  unknown criteria field, `value` not an object, unknown field in `value`, `$incr`, auto-key uuid and seq objects,
+  patch violating NOT NULL (row errors listed), 0 matches. `test-bulk-update-record-if`: per-record `if` pass/fail
+  (skipped counted), invalid `if` (row error, others proceed), `if` + top-level `if` AND, concurrent change between
+  phase 1 and phase 2 (record changed to no longer match is skipped; create via a hook-free test by running
+  update twice in sequence with a criteria that the first run invalidates). Update `test-packed-bulk-update-
+  criteria-refused` (rename to a positive test), the comments in `test_bulk_update_json_packed.c` /
+  `test_cas_tree_if_packed.c`, and `docs` (bulk.md becomes accurate as written; add reply shapes, error texts,
+  `limit`, memory note; `ordinary-type-integration.md`, `error-codes.md`, changelog entry "criteria bulk-update and
+  per-record `if` now work on packed objects"; audit index AUD-PACKED-BULKUPDATE closed).
+
+## Amendment A10 (binding; round 3 findings on A9)
+
+- **Brief/matrix consistency.** A7's matrix is amended: the per-key `bulk-update` form allows `records` XOR `file`,
+  `dry_run` and `if` (top-level). `test-bulk-update-request-shape` drops "`if` stray" for the per-key form (it stays
+  stray for key-list delete, delimited update, and criteria-less `value`/`limit`). Blast radius adds: criteria
+  update and `if` now WRITE where they used to refuse; new `_ex` signatures below.
+- **M1 race test.** Test the re-check directly: call `typed_bulk_update_matched` with keys whose stored record does
+  not match `crit` (and one whose `if` fails): expect `skipped`, record unchanged. Prove red by disabling the
+  re-check, then restore. The two-sequential-runs test stays only as a smoke test.
+- **M2 dry branch.** The update dry branch treats `vrc!=0 && r->error==0 && r->why==0` as `skipped++` (no error
+  entry), never as an error (do not copy the insert branch). On a non-match `bulk_value` releases `r->charged`, frees
+  `r->owned`, and leaves `rec->value` untouched.
+- **M3 memory (DEFAULT, no refusal).** Rows are processed in chunks: the matched key array is split into chunks
+  whose row metadata plus worst-case NEW record reservation fit half of `QUERY_BUFFER_MB`; each chunk is its own
+  engine request, its rows (incl. `r->owned`) freed before the next. Replies aggregate `matched/updated/skipped/errors`
+  over chunks (errors array capped, see M4); a failed chunk stops the loop and the reply states `error` with the
+  counts so far (`"error":"bulk update failed; outcome may be partial"`, as today). limits.md documents the bound. A
+  single record that cannot fit one chunk is a row error as today.
+- **M4 patch validation.** Before phase 1, validate `value` once: it must be an object, field names must exist and not
+  be removed, `$incr/$copy` shape is checked with the strict constructor against an empty-defaults dummy where
+  possible; failure is a whole-request error (same text the per-key form gives) with nothing matched. Checks needing
+  OLD (NOT NULL, overflow) stay per row. The criteria-form `errors` array lists at most 100 entries, then
+  `"errors_more":N`; `errors` count is exact. Zero matches with a valid patch = `matched:0`.
+- **M5 plumbing.** New `_ex` variants with an `if_json` (raw top-level `if`, NULL = none): `cmd_bulk_update_json_ex`,
+  `cmd_bulk_update_json_string_ex` (types.h, query_bulk.c), `typed_bulk_update_source_ex`,
+  `typed_bulk_update_command_ex` (typed_bulk_insert.h/.c); originals wrap with NULL so `test_typed_bulk_update.c`
+  keeps compiling. `typed_bulk_command` gains a request-options struct (`BulkOpts{ if_not_exists, update, dry,
+  if_json, matched mode }`) instead of more int parameters. `bulk_json` receives the `TypedSchema*` and a
+  `FieldSchema*` (created once in the parse stage with `init_field_schema`, owned by the request); each row `if` is
+  copied to a NUL-terminated buffer before `cas_prepare_tree`.
+- **Minors folded.** (1) `bulk_value` computes `source` and branch selection from ONE `effective_patch` variable.
+  (2) Per-row CAS trees and top-level trees are counted by a fixed per-tree charge to `b->memory`. (3) `bulk_json`:
+  `if` may precede `key`, so the row error is decided at object end; a duplicate `if` frees the earlier tree;
+  `bulk_add` takes the `cas` pointer and frees it on reject; the error goes through A1's reject list.
+  (4) matched rows get `ordinal=i`. (5) rows take ownership of the phase-1 key pointers (no copy);
+  `bulk_normalize`'s stored-keys path still sets shard/`r->memory` and keeps the EEXIST check as an assertion.
+  (6) the deadline covers matching only; documented. (7) `limit` selects an arbitrary N in scan order; documented.
+  (8) stale text edited (done above). (9) restore the dropped criteria/`if` blocks in `test_bulk_cas_packed.c`,
+  and update comments in `test_not_null_updates_packed.c`, `test_regex_packed.c`, `test_or_logic_packed.c`.
+  (10) `cmd_bulk_update` error order: `bad criteria`, `Missing criteria`, unknown criteria field, `invalid criteria
+  value`, `value must be an object`/patch validation, `invalid if condition`.
+
+## Amendment A11 (binding; round 4 findings on A9/A10; round cap reached)
+
+- **Pending chunk.** A chunk whose engine request reports durability pending stops the loop and the reply is
+  `{"error":"durability outcome pending; do not retry blindly"}` plus `"completed":{"matched":..,"updated":..,"skipped":..}`
+  for earlier (final) chunks; the pending chunk's rows are never counted. Any other chunk failure stops the loop and
+  replies with the counts so far, `"not_attempted":K` (matched keys never sent), and
+  `"error":"bulk update failed; outcome may be partial"`. `matched` = phase-1 N, so
+  `updated+skipped+errors+not_attempted = matched` on every reply. Exit code 1.
+- **Chunk sizing.** Phase 1 records each match's stored value length next to `klens` (`hdr->value_len` in
+  `bulk_criteria_scan_cb`, fetched vlen in `bulk_criteria_indexed_cb`). Chunks are sized from the real
+  `8*(base+vlen)+4096` per row plus row metadata, index-bridge bytes and per-shard input arrays, up to half
+  `QUERY_BUFFER_MB`. Keys are sorted by shard before chunking. A record that grew between phases falls back to
+  the ordinary per-row `out of memory` error. A single record too large for one chunk is a row error only when its
+  real size exceeds the budget (never an estimate from `max_value`).
+- **Duplicates.** One sort+unique over the whole matched array before chunking (scan path included).
+- **Ownership.** `cmd_bulk_update` runs the chunk loop and owns `keys/klens/vlens`; `typed_bulk_update_matched`
+  handles ONE chunk, copies nothing it does not need, and never frees caller arrays (rows reference slices;
+  `bulk_free` skips them via a `borrowed_key` flag). It takes the optional `borrowed SlotcaskDb*` like the other
+  entry points. The phase-1 buffer stays alive for the whole loop (peak ~1.5x, sustained; limits.md says so,
+  replacing the "2x briefly" wording).
+- **Patch validation (replaces M4's dummy-OLD wording).** A dedicated OLD-free validator `typed_update_patch_check`
+  checks: the value is a JSON object; every member names an existing, non-removed field; member values are
+  well-formed JSON scalars/null. NOT NULL, NULL target, overflow and scalar decode errors stay per row.
+  Whole-request error on failure, nothing matched. `errors` array cap 100 entries across all chunks, exact count in
+  `"error_count":N`, remainder `"errors_more":N`.
+- **Computed patches (`$incr`/`$copy`): NEEDS YOU.** Per-key bulk update rejects them today (cas.md:189; single
+  `update` only). DEFAULT: criteria update behaves the same (a patch containing `$incr`/`$copy` is the
+  whole-request error `computed updates are not supported in bulk-update`; every other behaviour of the form is
+  implemented). Reason: a chunked mass `$incr` is not safe to retry after a partial failure. The `$incr` bullet in
+  A9's test list becomes this rejection test. Override = support computed patches via
+  `typed_update_computed_alloc_ex` with retry guidance in bulk.md.
+- **Edge cases.** `if:[]` (per-record or top-level) is a vacuous pass (`cas_err[0]=0` before the call; only a
+  non-empty `cas_err` is `invalid if condition`). Per-key form has `crit==NULL`: the criteria re-check is skipped.
+- **Tests added.** M1 also on an indexed object (index entry unchanged for the skipped key); chunking test with a
+  small `QUERY_BUFFER_MB` in an isolated daemon (>= 2 chunks, combined counts, indexes agree, the identity
+  `updated+skipped+errors+not_attempted = matched`); pending/failed-chunk replies documented as not testable
+  without fault injection (reply builder unit-tested directly).
+
+## Amendment A12 (binding; human decision 2026-11-29; overrides the A11 computed-patch default)
+
+`$incr` / `$copy` are SUPPORTED in every `bulk-update` form (criteria `value`, `records` dict/array, `file`), with
+the single-update semantics of cas.md (exactly one operator, numeric types, exact scaling, overflow-checked, NULL
+target/source rejected per row, `$copy` same type and non-computed source, evaluated from OLD under the kf lock, `if`
+sees the pre-image, `auto_update` stamps after). Nothing is removed or refused.
+- `bulk_value` update branch uses `typed_update_computed_alloc_ex` (the constructor `storage.c` uses for single
+  update) when the patch contains a computed member; the strict literal path is used otherwise. Per-row failures
+  (NULL target, overflow, bad `$copy` source) are reported row errors with the constructor text, not whole-request
+  errors (rows are independent in bulk; single update stays whole-request).
+- `typed_update_patch_check` (A11) additionally validates computed members OLD-free: exactly one of `$incr`/`$copy`,
+  `$incr` literal is a JSON number, `$copy` names an existing non-removed sibling of matching type, target field is a
+  supported numeric type; failures are whole-request errors before matching.
+- The T5 `cas.md` sentence "bulk forms reject or skip the offending record" and the D8 note are updated to the new
+  behaviour; `test_computed_update_packed.c`'s "dropped gap" comment and any assertion on the old rejection are
+  converted to positive tests.
+- Tests: criteria `$incr` (many records, indexed numeric field, index agrees), `$copy`, `$incr` with `if`
+  (pre-image; non-matching skipped), NULL target row error while other rows update, overflow row error,
+  per-key records form with `$incr`, dry run (counts, nothing written), duplicates-free retry note.
+- Docs (bulk.md, cas.md): partial-failure retry guidance: a reply with `error` "outcome may be partial" plus
+  `not_attempted` must not be retried blindly for computed patches (already-committed records would apply again);
+  literal patches are idempotent and safe to retry.
+
+## Amendment A13 (binding; human question 2026-11-29: retry must not redo finished work)
+
+The database never retries or restarts by itself; a re-send is the client's. To make a resend touch only unfinished
+records, a partial or failed bulk-update reply names them: `errors` already lists failed keys (per-row status is
+exact for every non-pending record); add `"not_attempted_keys":[...]` (capped at 100, remainder in
+`"not_attempted_more":N`) for keys never sent to the engine after a stopped chunk loop. The client retries by sending
+just those keys with the same patch in the `records` form (computed patches included). A pending chunk
+("durability outcome pending") is the one case with no per-record answer; it is completed exactly once by startup
+forward-replay (replay re-applies the recorded NEW bytes, it does not re-evaluate `$incr`), so the client must wait
+and re-read, never resend. bulk.md documents this recipe. Test: reply builder unit test for the capped key lists.

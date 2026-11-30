@@ -1,6 +1,6 @@
 /* Packed copy of test_index_oversized_varchar.c (class K original stays
- * legacy until T3). The criteria bulk-update form is dropped (packed refuses
- * criteria updates, AUD-PACKED-BULKUPDATE); every other oversize route is
+ * legacy until T3). The criteria bulk-update form is not copied (criteria update
+ * is now implemented, see test-bulk-update-criteria); every other oversize route is
  * copied, including per-key and delimited bulk updates.
  */
 #include "test_runner.h"

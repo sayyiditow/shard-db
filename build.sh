@@ -324,7 +324,11 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_slotcask_cas.c \
     src/test/cases/test_slotcask_v2_wire.c \
     src/test/cases/test_slotcask_v2_query.c \
-    src/test/cases/test_packed_bulk_update_criteria_refused.c \
+    src/test/cases/test_bulk_update_criteria.c \
+    src/test/cases/test_bulk_delete_slice3.c \
+    src/test/cases/test_bulk_update_slice3.c \
+    src/test/cases/test_bulk_update_chunking.c \
+    src/test/cases/test_bulk_update_faults.c \
     src/test/cases/test_slotcask_v2_bulk_packed.c \
     src/test/cases/test_bulk_delete_criteria_indexed.c \
     src/test/cases/test_slotcask_v2_parity.c \

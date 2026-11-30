@@ -77,7 +77,7 @@ generated key. Two records with the same key in one request fail the whole reque
 
 ### Dry run
 
-`"dry_run":true` validates and counts without writing anything (no records, indexes, markers or
+`dry_run` accepts only `true`, `false`, `"true"` or `"false"` (anything else is `{"error":"invalid dry_run"}`, on every write mode, so a mistyped value never turns a dry run into a write). `"dry_run":true` validates and counts without writing anything (no records, indexes, markers or
 sequence values): the reply is
 `{"dry_run":true,"would_insert":N,"would_update":M,"skipped":S,"errors":E}`, plus `error_groups` when
 `E > 0`. It uses the same constructors as a real run and reads existing records without the
@@ -154,7 +154,7 @@ CSV-style flat files. Faster to generate than JSON for large exports.
   nullable; else `""` if it is a `not_null` varchar; else the row is rejected. Delimited input cannot
   express `""` for a nullable varchar.
 - `dry_run` is supported (see above).
-- Default delimiter: `,`. `"delimiter"` is JSON-decoded (`"\t"` is a tab), exactly one byte; `""` means the default.
+- Default delimiter: `,`. `"delimiter"` is JSON-decoded (`"\t"` is a tab), exactly one byte and not NUL, `\n` or `\r`; `""` means the default.
 
 Example file (delimiter `|`):
 ```
@@ -197,9 +197,22 @@ Or from file:
 {"mode":"bulk-delete","dir":"<dir>","object":"<obj>","file":"/path/to/keys.json"}
 ```
 
-File = JSON array of keys.
+File = JSON array of keys, or newline-separated keys (a leading `[` selects the JSON form).
 
-Response: `{"deleted": <N>}` (keys that weren't present are silently skipped).
+- `keys` must be a JSON array of strings (`keys must be an array` otherwise). Every element must
+  be a string: a number, object, array or `null` element is `{"error":"invalid key"}` and nothing is
+  deleted. The newline-separated file form takes raw lines, split on `\n` only (a trailing `\r` is part of the key; the escape hatch for keys with control bytes).
+- Keys are JSON-decoded like every other key (see [bulk-insert keys](#keys)); `auto_key` objects
+  take the wire spelling (36-character UUID or decimal sequence number), which is normalised to the
+  stored key, so upper- and lower-case UUID spellings of one key are the same key.
+- Duplicate keys are deleted and counted once. `keys: []` replies `{"deleted":0}`.
+- Response: `{"deleted": <N>}` (keys that weren't present are silently skipped; `N` is the number
+  of distinct keys actually deleted).
+- `dry_run:true` reads but never writes: `{"matched":N,"deleted":0,"skipped":M,"dry_run":true}`
+  (`N` distinct existing keys, `M` absent). A storage read error is `{"error":"storage read failed"}`.
+- Exactly one selector: `keys`, `file` or `criteria`; more than one is `{"error":"conflicting selectors"}`
+  (a present member counts even when `null`). A `limit` or `if` without `criteria`, and a `value` on any bulk-delete, is
+  `{"error":"unexpected member '<name>'"}`.
 
 ### By criteria
 
@@ -218,13 +231,21 @@ Response (dry run):
 ```json
 {"matched":437,"deleted":0,"skipped":0,"dry_run":true}
 ```
+A dry run reports the records the criteria match; the optional `if` is validated but, like every `if`, evaluated per record only at write time, so `skipped` is always 0 here.
 
 Response (actual):
 ```json
 {"matched":437,"deleted":437,"skipped":0}
 ```
 
-- `limit` caps the number of deletions (defensive — prevents runaway deletes).
+- Criteria field names are validated exactly like `find`: an unknown field is
+  `{"error":"unknown field '<name>'"}` and nothing is deleted (a typo with `not_exists` can no longer
+  match every record).
+- `limit` caps the number of deletions (defensive — prevents runaway deletes). It is a JSON integer or a
+  digit-only string in `[0, 2147483647]`; `0`/absent = unlimited. Anything else (negative, fractional,
+  `null`, overflow, text) is `{"error":"invalid limit"}`. Which records a limit selects is arbitrary
+  (scan order).
+- Works on `auto_key` objects (stored keys are handled as bytes, including 0x00 bytes).
 - `skipped` counts records that matched the criteria but failed an `if` check (not shown above, but possible when combined).
 - Always dry-run first for criteria-based deletes in production.
 
@@ -247,11 +268,40 @@ Response (actual):
 ```
 
 - Updates every record matching `criteria` by merging `value` into the existing record.
-- Per-record CAS applies: `auto_update` fields bump, indexes stay in sync.
-- `dry_run:true` returns the match count without writing.
-- `limit` caps the update.
+  `value` must be a JSON object naming live fields (`value must be an object`, `unknown field 'x'`
+  otherwise, before anything is matched). Computed members work as in single `update`:
+  `{"balance":{"$incr":-50}}` adds to the current value, `{"copy":{"$copy":"other"}}` copies a sibling
+  (same type; the source may not itself be computed in the same patch).
+- Criteria field names are validated like `find`; an optional top-level `if` (criteria grammar) is
+  evaluated against each record's current value.
+- Every matched record is **re-checked under the kf-shard lock** against the criteria and `if`: a record
+  that changed since matching is `skipped`. `auto_update` fields bump, indexes stay in sync.
+- `limit` caps the update (same rules as bulk-delete; arbitrary selection).
+- Very large updates run in several internal chunks sized to `QUERY_BUFFER_MB` (chunks are estimated at half the
+  buffer, but each may use up to the full budget); the reply is one aggregate. The query timeout applies
+  to matching and to each chunk separately, and one request can transiently hold up to about twice
+  `QUERY_BUFFER_MB` (matched keys plus the chunk being written).
+- `dry_run:true` runs matching, the constructors and the re-checks without writing:
+  `{"dry_run":true,"matched":2450,"would_update":2450,"skipped":0}`.
 
-Response: `{"matched":2450, "updated":2450, "skipped":0}`.
+Response: `{"matched":2450, "updated":2450, "skipped":0}`; `errors`: see below.
+
+**Failure and retry.** Rows are independent (there is no batch-wide transaction). A row error (NOT NULL
+violation, `$incr` on a NULL, overflow, ...) is reported in `errors` and the other rows proceed. If the
+request itself fails part-way (a storage error), the reply carries `"error":"bulk update failed; outcome
+may be partial"`, `not_attempted` (+ `not_attempted_keys`, first 100) for keys never sent to the engine, and
+the failed keys in `errors`. The key lists show at most 100 keys (the counts are exact); when more remain, a literal patch is safe to re-run with the same criteria, a computed one is not. Resend only the listed keys with the same `value` using the `records` form;
+re-sending the whole criteria request would apply a computed patch (`$incr`) again to records already
+updated. `{"error":"durability outcome pending; do not retry blindly"}` means one chunk's commit is
+durable but unconfirmed and is being completed by startup replay: wait and re-read; never resend that
+chunk. The reply carries `completed` (`matched`/`updated`/`skipped` of the chunks finished before it),
+`pending_rows` (the size of the unconfirmed chunk) and, for keys never sent to the engine because the
+request stopped, `not_attempted` / `not_attempted_keys` / `not_attempted_more`. Those not-attempted keys
+are safe to resend (with the `records` form for a computed patch); the pending chunk's own keys are not.
+
+`errors` (all update forms): `"errors":[{"key":"k","error":"..."}]` lists at most 100 entries, with the exact
+count in `error_count` and the remainder in `errors_more`. The exit code is non-zero whenever `errors` is
+non-empty.
 
 ### Per-key partial update — inline records
 
@@ -282,7 +332,15 @@ Or the array form:
 ```
 
 - Updates each named key by merging the inner object into the existing record. **Only fields present overwrite**; absent fields are kept as-is.
-- Missing keys count toward `skipped`, not `updated`.
+- Unknown or removed field names in a patch are row errors (`unknown field 'x'`), like single writes. Computed
+  members (`$incr`/`$copy`) are supported.
+- Missing keys count toward `skipped`, not `updated`. Rows rejected at parse time (missing/invalid/over-long key,
+  non-object value, the old `id`/`data` shape) are also counted in `skipped` and reported in `errors`
+  (`key` is `null` when there is none). `matched` counts only records that parsed, so `skipped` can exceed
+  `matched` (`[{"id":"k"}]` replies `matched` 0, `skipped` 1).
+- A top-level `"if":[...]` applies to every record (ANDed with a record's own `if`). `dry_run:true` replies
+  `{"dry_run":true,"matched":N,"would_update":U,"skipped":S}` and writes nothing.
+- Exactly one of `records` / `file` / `criteria`; stray `limit`/`value` are `unexpected member`.
 - Indexes stay in sync.
 
 #### Per-record CAS (array form only)
@@ -305,11 +363,20 @@ Each array record may include an `if` condition using the standard criteria gram
 ```
 
 - A matching CAS commits the update; a non-matching CAS skips the record (included in `skipped`).
-- A syntactically invalid per-record `if` also rejects only that record: it is included in `matched` and `skipped`, and reported in an `errors` array so the caller can distinguish malformed input from a valid CAS miss.
+- A syntactically invalid per-record `if` rejects only that record (`invalid if condition`): it is counted in `skipped` and reported in `errors`, so the caller can distinguish malformed input from a valid CAS miss. `"if":[]` is a vacuous pass.
 - Duplicate keys in the array form are rejected as a request-level input error before any write starts.
 - The dictionary form and delimited form do not support per-record CAS.
 - There is no batch-wide transaction across keys.
 - The `errors` member is a new optional response field; existing clients that only read `matched`/`updated`/`skipped` remain compatible.
+
+### Delimited partial update (`bulk-update-delimited`)
+
+`{"mode":"bulk-update-delimited","dir":"<dir>","object":"<obj>","data":"k1|a|3\nk2||5\n","delimiter":"|"}`
+(or `"file":"/path"`). Row = key, then cells in `fields.conf` order; a blank or missing cell leaves the field
+alone. `data` must be a JSON string (decoded like `bulk-insert-delimited`: `\n`, `\t`, `\"`; otherwise
+`{"error":"invalid data"}`), `delimiter` is JSON-decoded and exactly one byte, never NUL, `\n` or `\r` (default `,`). More cells than
+live fields is a row error (`row has too many cells`). `dry_run:true` replies like the per-key form.
+`data` with `file` is `conflicting selectors`.
 
 ### Per-key partial update — from a file
 

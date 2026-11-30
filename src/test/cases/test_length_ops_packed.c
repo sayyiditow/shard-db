@@ -1,6 +1,6 @@
 /* Packed copy of test_length_ops.c (class K original stays legacy until T3).
  * The original's criteria `bulk-update` block is dropped: packed objects
- * refuse criteria updates (AUD-PACKED-BULKUPDATE).
+ * once refused criteria updates (AUD-PACKED-BULKUPDATE, now implemented).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

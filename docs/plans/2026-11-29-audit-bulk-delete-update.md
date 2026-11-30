@@ -1,6 +1,6 @@
 # Phase 3 slice 3: bulk delete / bulk update (bulk-delete, bulk-update, bulk-update-delimited)
 
-Status: FRONT-END PROBED (AUD-P3-18..31) (request parsing, validation, response shapes, dry_run, limit, `if`).
+Status: FRONT-END PROBED AND FIXED on `fix/bulk-delete-update-audit-slice3` (plan 2026-11-29-audit-slice3-bulk-delete-update-fixes.md; uncommitted until review) (AUD-P3-18..31) (request parsing, validation, response shapes, dry_run, limit, `if`).
 Engine chunk (`bulk_del_shard_worker_v2`, `bulk_del_crit_*` workers, `v2_bulk_del_*` windows,
 `typed_bulk_update_command` commit path) NOT yet walked; Phase 2 area 1 covered K re-entry and
 markers (`2026-11-25-audit-storage-k-reentry.md`, AUD-BULK-DEL-K). No source edits yet.

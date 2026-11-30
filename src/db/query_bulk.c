@@ -1386,6 +1386,7 @@ typedef struct {
     Schema *sch;
     /* Keys for this shard */
     char **keys;
+    size_t *klens;
     uint8_t (*hashes)[16];
     int *shard_slots;
     int key_count;
@@ -1518,7 +1519,7 @@ static void *bulk_del_shard_worker_v2(BulkDelShardWork *sw) {
 
     for (int ki = 0; ki < sw->key_count; ki++) {
         batch[ki].key       = sw->keys[ki];
-        batch[ki].klen      = strlen(sw->keys[ki]);
+        batch[ki].klen      = sw->klens[ki];
         batch[ki].value     = NULL;
         batch[ki].vlen      = 0;
         batch[ki].user_ctx  = NULL;
@@ -1571,91 +1572,157 @@ static void *bulk_del_shard_worker(void *arg) {
     return bulk_del_shard_worker_v2(sw);
 }
 
-/* Internal: takes a malloc'd buffer of keys (JSON array OR newline-separated)
-   and runs the parse + parallel tombstone. Always frees `raw` before
-   returning. Both cmd_bulk_delete (file/stdin path) and
-   cmd_bulk_delete_string (in-memory path from wire dispatch) call this so
-   the inline path doesn't need a /tmp round-trip. */
-static int bulk_delete_run(const char *db_root, const char *object,
-                            char *raw, size_t len) {
-    if (!raw) { fprintf(stderr, "Error: Cannot read input\n"); return 1; }
-    (void)len;
+/* A wire key -> stored key bytes. Plain objects store the text as given; auto-key
+   objects store the 16-byte UUID / 8-byte BE seq value. Returns 0, or -1 for a
+   key that does not parse (caller replies `invalid key`). `text` is NUL-terminated
+   and may not contain an interior NUL. */
+static int bulk_key_to_storage(const Schema *sc, const char *text, size_t len,
+                               uint8_t out[16], size_t *outlen) {
+    if (sc->auto_key == AK_NONE || strlen(text) != len) return -1;
+    if (sc->auto_key == AK_UUID) {
+        if (parse_uuid_string(text, out)) return -1;
+        *outlen = 16;
+        return 0;
+    }
+    int64_t n;
+    if (parse_seq_key(text, &n)) return -1;
+    for (int j = 7; j >= 0; j--) { out[j] = (uint8_t)(uint64_t)n; n = (int64_t)((uint64_t)n >> 8); }
+    *outlen = 8;
+    return 0;
+}
 
-    /* Parse all keys */
-    char **keys = NULL;
-    int key_count = 0, key_cap = 1024;
-    keys = malloc(key_cap * sizeof(char *));
+typedef struct { char *key; size_t len; } BulkDelKey;
+static int bulk_delkey_cmp(const void *a, const void *b) {
+    const BulkDelKey *x = a, *y = b;
+    if (x->len != y->len) return x->len < y->len ? -1 : 1;
+    return memcmp(x->key, y->key, x->len);
+}
+
+static void bulk_delete_dry_reply(size_t matched, size_t skipped) {
+    OUT("{\"matched\":%zu,\"deleted\":0,\"skipped\":%zu,\"dry_run\":true}\n", matched, skipped);
+}
+
+/* Internal: takes a malloc'd buffer of keys and runs parse + parallel tombstone.
+   `source` 0 = inline `keys` (must be a JSON array of strings), 1 = file body
+   (JSON array of strings, or newline-separated). Always frees `raw`. Both
+   cmd_bulk_delete (file/stdin path) and cmd_bulk_delete_string (in-memory path
+   from wire dispatch) call this. */
+static int bulk_delete_run(const char *db_root, const char *object,
+                            char *raw, size_t len, int source, int dry) {
+    (void)len;
+    if (!raw) { OUT("{\"error\":\"cannot read file\"}\n"); return 1; }
+
+    BulkDelKey *dk = NULL;
+    size_t key_count = 0, key_cap = 0;
+    Schema sch = load_schema(db_root, object);
+    const char *err = NULL;
+
+#define BD_PUSH(KEY, LEN) do { \
+        if (key_count == key_cap) { \
+            size_t nc = key_cap ? key_cap * 2 : 1024; \
+            BulkDelKey *t = realloc(dk, nc * sizeof(*dk)); \
+            if (!t) { free(KEY); err = "out of memory"; goto parse_fail; } \
+            dk = t; key_cap = nc; \
+        } \
+        dk[key_count].key = (KEY); dk[key_count].len = (LEN); key_count++; \
+    } while (0)
 
     const char *p = json_skip(raw);
     if (*p == '[') {
         p++;
-        while (*p) {
+        p = json_skip(p);
+        while (*p != ']') {
+            if (*p != '"') { err = "invalid key"; goto parse_fail; }
+            p++;
+            const char *start = p;
+            while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
+            if (*p != '"') { err = "invalid key"; goto parse_fail; }
+            char *dkey = NULL; size_t dklen = 0;
+            int drc = json_unescape_key(start, (size_t)(p - start), &dkey, &dklen, 1);
+            if (drc || !dklen) { free(dkey); err = drc == -2 ? "out of memory" : "invalid key"; goto parse_fail; }
+            p++;
+            BD_PUSH(dkey, dklen);
             p = json_skip(p);
-            if (*p == ']') break;
-            if (*p == ',') { p++; continue; }
-            if (*p == '"') {
-                p++;
-                const char *start = p;
-                while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
-                size_t klen = p - start;
-                /* JSON key list: keys are decoded exactly like every other
-                   JSON key (escapes, surrogate pairs); NUL / control bytes /
-                   bad escapes are an `invalid key` request error. The newline
-                   file form below stays raw (documented escape hatch). */
-                char *dkey = NULL; size_t dklen = 0;
-                int drc = json_unescape_key(start, klen, &dkey, &dklen, 1);
-                if (drc) {
-                    for (int k = 0; k < key_count; k++) free(keys[k]);
-                    free(keys); free(raw);
-                    OUT(drc == -2 ? "{\"error\":\"out of memory\"}\n"
-                                  : "{\"error\":\"invalid key\"}\n");
-                    return 1;
-                }
-                if (key_count >= key_cap) {
-                    key_cap *= 2;
-                    /* Plain realloc + walk: keys[] holds heap-malloc'd entries. */
-                    char **t = realloc(keys, key_cap * sizeof(char *));
-                    if (!t) {
-                        free(dkey);
-                        for (int k = 0; k < key_count; k++) free(keys[k]);
-                        free(keys);
-                        keys = NULL;
-                        key_count = 0;
-                        break;
-                    }
-                    keys = t;
-                }
-                keys[key_count] = dkey;
-                key_count++;
-                if (*p == '"') p++;
-            } else p++;
+            if (*p == ',') { p = json_skip(p + 1); if (*p == ']') { err = "invalid key"; goto parse_fail; } }
+            else if (*p != ']') { err = "invalid key"; goto parse_fail; }
         }
+        if (*json_skip(p + 1)) { err = "invalid key"; goto parse_fail; }   /* trailing garbage */
+    } else if (source == 0) {
+        err = "keys must be an array";
+        goto parse_fail;
     } else {
-        char *_line_save = NULL; char *line = strtok_r(raw, "\n", &_line_save);
+        /* File form, newline separated: raw bytes (documented escape hatch). */
+        char *save = NULL; char *line = strtok_r(raw, "\n", &save);
         while (line) {
             if (line[0] != '\0') {
-                if (key_count >= key_cap) {
-                    key_cap *= 2;
-                    /* Plain realloc + walk: keys[] holds heap-malloc'd entries. */
-                    char **t = realloc(keys, key_cap * sizeof(char *));
-                    if (!t) {
-                        for (int k = 0; k < key_count; k++) free(keys[k]);
-                        free(keys);
-                        keys = NULL;
-                        key_count = 0;
-                        break;
-                    }
-                    keys = t;
-                }
-                keys[key_count++] = strdup(line);
+                size_t ll = strlen(line);
+                if (ll) { char *c = strdup(line); if (!c) { err = "out of memory"; goto parse_fail; } BD_PUSH(c, ll); }
             }
-            line = strtok_r(NULL, "\n", &_line_save);
+            line = strtok_r(NULL, "\n", &save);
         }
     }
+#undef BD_PUSH
 
-    if (key_count == 0) { free(keys); free(raw); return 0; }
+    /* Wire -> stored form (auto-key objects), BEFORE dedupe so spelling variants merge. */
+    if (sch.auto_key != AK_NONE) {
+        for (size_t i = 0; i < key_count; i++) {
+            uint8_t sb[16]; size_t sl = 0;
+            if (bulk_key_to_storage(&sch, dk[i].key, dk[i].len, sb, &sl)) { err = "invalid key"; goto parse_fail; }
+            char *nk = malloc(sl + 1);
+            if (!nk) { err = "out of memory"; goto parse_fail; }
+            memcpy(nk, sb, sl); nk[sl] = '\0';
+            free(dk[i].key); dk[i].key = nk; dk[i].len = sl;
+        }
+    }
+    /* Dedupe: a key listed twice is deleted and counted once. */
+    if (key_count > 1) {
+        qsort(dk, key_count, sizeof(*dk), bulk_delkey_cmp);
+        size_t w = 1;
+        for (size_t i = 1; i < key_count; i++) {
+            if (!bulk_delkey_cmp(&dk[w - 1], &dk[i])) { free(dk[i].key); continue; }
+            dk[w++] = dk[i];
+        }
+        key_count = w;
+    }
 
-    Schema sch = load_schema(db_root, object);
+    if (key_count == 0) {
+        if (dry) bulk_delete_dry_reply(0, 0); else OUT("{\"deleted\":0}\n");
+        free(dk); free(raw);
+        return 0;
+    }
+
+    if (dry) {
+        SlotcaskSchemaInfo dinfo = { .splits = sch.splits, .slot_size = sch.slot_size, .streams = sch.streams };
+        SlotcaskDb *dsdb SDB_REG_REF = slotcask_registry_get(db_root, object, &dinfo);
+        size_t found = 0;
+        int bad = !dsdb;
+        for (size_t i = 0; !bad && i < key_count; i++) {
+            int ex = slotcask_exists(dsdb, dk[i].key, dk[i].len);
+            if (ex < 0) bad = 1; else found += (size_t)ex;
+        }
+        if (bad) OUT("{\"error\":\"storage read failed\"}\n");
+        else bulk_delete_dry_reply(found, key_count - found);
+        for (size_t i = 0; i < key_count; i++) free(dk[i].key);
+        free(dk); free(raw);
+        return bad ? 1 : 0;
+    }
+    if (key_count > (size_t)INT_MAX) { err = "out of memory"; goto parse_fail; }
+
+    char **keys = malloc(key_count * sizeof(char *));
+    size_t *klens = malloc(key_count * sizeof(size_t));
+    if (!keys || !klens) { free(keys); free(klens); err = "out of memory"; goto parse_fail; }
+    for (size_t i = 0; i < key_count; i++) { keys[i] = dk[i].key; klens[i] = dk[i].len; }
+    free(dk); dk = NULL;
+    int key_count_i = (int)key_count;
+    goto parsed;
+
+parse_fail:
+    for (size_t i = 0; i < key_count; i++) free(dk[i].key);
+    free(dk); free(raw);
+    OUT("{\"error\":\"%s\"}\n", err ? err : "invalid key");
+    return 1;
+
+parsed:;
     char idx_fields[MAX_FIELDS][256];
     int nidx = load_index_fields(db_root, object, idx_fields, MAX_FIELDS);
     for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';  /* re-term for static analyzer; see storage.c:991 comment */
@@ -1667,18 +1734,18 @@ static int bulk_delete_run(const char *db_root, const char *object,
        Was insertion sort O(n²) — at 10K keys with random shard distribution
        that's ~50M swaps before parallel_for even starts. Bucket-sort is
        O(n + splits), matches the bulk-insert / bulk-update pattern. */
-    uint8_t (*hashes)[16] = malloc(key_count * sizeof(uint8_t[16]));
-    int *shard_ids = malloc(key_count * sizeof(int));
-    int *start_slots = malloc(key_count * sizeof(int));
+    uint8_t (*hashes)[16] = malloc(key_count_i * sizeof(uint8_t[16]));
+    int *shard_ids = malloc(key_count_i * sizeof(int));
+    int *start_slots = malloc(key_count_i * sizeof(int));
 
-    for (int i = 0; i < key_count; i++) {
-        compute_hash_raw(keys[i], strlen(keys[i]), hashes[i]);
+    for (int i = 0; i < key_count_i; i++) {
+        compute_hash_raw(keys[i], klens[i], hashes[i]);
         shard_ids[i] = compute_record_shard(hashes[i], sch.splits);
         start_slots[i] = 0;
     }
 
     int *shard_counts = calloc(sch.splits, sizeof(int));
-    for (int i = 0; i < key_count; i++) shard_counts[shard_ids[i]]++;
+    for (int i = 0; i < key_count_i; i++) shard_counts[shard_ids[i]]++;
     int *worker_shards = NULL, *shard_to_worker = NULL;
     int nshard_groups = build_shard_worker_map(shard_counts, sch.splits,
                                                 &worker_shards, &shard_to_worker);
@@ -1692,6 +1759,7 @@ static int bulk_delete_run(const char *db_root, const char *object,
         workers[g].object = object;
         workers[g].sch = &sch;
         workers[g].keys = malloc(cnt * sizeof(char *));
+        workers[g].klens = malloc(cnt * sizeof(size_t));
         workers[g].hashes = malloc(cnt * sizeof(uint8_t[16]));
         workers[g].shard_slots = malloc(cnt * sizeof(int));
         workers[g].key_count = 0;
@@ -1708,10 +1776,11 @@ static int bulk_delete_run(const char *db_root, const char *object,
         }
     }
     /* Single pass — place each record into its bucket's next slot. */
-    for (int i = 0; i < key_count; i++) {
+    for (int i = 0; i < key_count_i; i++) {
         int w = shard_to_worker[shard_ids[i]];
         int slot = workers[w].key_count++;
         workers[w].keys[slot] = keys[i];
+        workers[w].klens[slot] = klens[i];
         memcpy(workers[w].hashes[slot], hashes[i], 16);
         workers[w].shard_slots[slot] = start_slots[i];
     }
@@ -1770,6 +1839,7 @@ static int bulk_delete_run(const char *db_root, const char *object,
     /* Cleanup workers */
     for (int g = 0; g < nshard_groups; g++) {
         free(workers[g].keys);
+        free(workers[g].klens);
         free(workers[g].hashes);
         free(workers[g].shard_slots);
         for (int fi = 0; fi < nidx; fi++) {
@@ -1790,12 +1860,12 @@ static int bulk_delete_run(const char *db_root, const char *object,
         OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");
     else
         OUT("{\"deleted\":%d}\n", total_deleted);
-    for (int i = 0; i < key_count; i++) free(keys[i]);
-    free(keys); free(hashes); free(shard_ids); free(start_slots); free(raw);
+    for (int i = 0; i < key_count_i; i++) free(keys[i]);
+    free(keys); free(klens); free(hashes); free(shard_ids); free(start_slots); free(raw);
     return any_durability_degraded ? 1 : 0;
 }
 
-int cmd_bulk_delete(const char *db_root, const char *object, const char *input) {
+int cmd_bulk_delete_ex(const char *db_root, const char *object, const char *input, int dry) {
     size_t len = 0;
     char *raw = NULL;
     if (input) {
@@ -1817,17 +1887,22 @@ int cmd_bulk_delete(const char *db_root, const char *object, const char *input) 
             if (raw) { raw[pos] = '\0'; len = pos; }
         }
     }
-    return bulk_delete_run(db_root, object, raw, len);
+    return bulk_delete_run(db_root, object, raw, len, 1, dry);
+}
+int cmd_bulk_delete(const char *db_root, const char *object, const char *input) {
+    return cmd_bulk_delete_ex(db_root, object, input, 0);
 }
 
 /* In-memory variant — wire dispatch uses this for inline `keys` to avoid
-   the /tmp round-trip cmd_bulk_delete used to do. Mirrors
-   cmd_bulk_insert_string. Takes ownership of `keys_str` (frees inside
-   bulk_delete_run via free(raw)). */
-int cmd_bulk_delete_string(const char *db_root, const char *object,
-                            char *keys_str) {
+   the /tmp round-trip. Takes ownership of `keys_str` (freed inside
+   bulk_delete_run). */
+int cmd_bulk_delete_string_ex(const char *db_root, const char *object,
+                               char *keys_str, int dry) {
     size_t len = keys_str ? strlen(keys_str) : 0;
-    return bulk_delete_run(db_root, object, keys_str, len);
+    return bulk_delete_run(db_root, object, keys_str, len, 0, dry);
+}
+int cmd_bulk_delete_string(const char *db_root, const char *object, char *keys_str) {
+    return cmd_bulk_delete_string_ex(db_root, object, keys_str, 0);
 }
 
 /* ========== BULK-UPDATE / BULK-DELETE WITH CRITERIA ========== */
@@ -1852,64 +1927,9 @@ static int bulk_criteria_scan_cb(const SlotHeader *hdr, const uint8_t *block, vo
         int error=errno?errno:EILSEQ;pthread_mutex_lock(&bc->lock);bc->predicate_error=error;pthread_mutex_unlock(&bc->lock);return 1;}
     if(!matched)return 0;
 
-    /* Match — grow array and append under internal mutex. criteria_match_tree
-       above runs lock-free; only the shared-state mutation is serialized. */
-    size_t key_bytes = sizeof(char *) + hdr->key_len + 1;
-    char *key = malloc(hdr->key_len + 1);
-    memcpy(key, block, hdr->key_len);
-    key[hdr->key_len] = '\0';
-
-    pthread_mutex_lock(&bc->lock);
-    if (bc->budget_exceeded || (bc->limit > 0 && bc->count >= bc->limit)) {
-        pthread_mutex_unlock(&bc->lock);
-        free(key);
-        return 1;
-    }
-    if (bc->buffer_bytes + key_bytes > g_query_buffer_max_bytes) {
-        bc->budget_exceeded = 1;
-        pthread_mutex_unlock(&bc->lock);
-        free(key);
-        return 1;
-    }
-    bc->buffer_bytes += key_bytes;
-    if (bc->count >= bc->cap) {
-        int new_cap = bc->cap ? bc->cap * 2 : 1024;
-        char **t = xrealloc_or_free(bc->keys, (size_t)new_cap * sizeof(char *));
-        if (!t) {
-            bc->keys = NULL;
-            bc->count = 0;
-            bc->cap = 0;
-            bc->budget_exceeded = 1;
-            pthread_mutex_unlock(&bc->lock);
-            free(key);
-            return 1;
-        }
-        bc->keys = t;
-        bc->cap = new_cap;
-    }
-    bc->keys[bc->count++] = key;
-    pthread_mutex_unlock(&bc->lock);
-    return 0;
+    return bulk_criteria_append(bc, block, hdr->key_len, hdr->value_len);
 }
 
-
-int cmd_bulk_update(const char *db_root, const char *object,
-                    const char *criteria_json, const char *value_json,
-                    const char *if_json, int limit, int dry_run) {
-    (void)criteria_json; (void)value_json; (void)if_json;
-    (void)limit; (void)dry_run;
-    TypedSchema *ts = load_typed_schema(db_root, object);
-    if (!ts) {
-        /* Same text the bulk-update dispatch in server.c emits for an object
-           whose fields.conf is missing. */
-        OUT("{\"error\":\"Object [%s] not found. Use create-object first.\"}\n", object);
-        return 1;
-    }
-    /* Packed criteria updates are a pre-existing product gap (AUD-PACKED-
-       BULKUPDATE), pinned by test-packed-bulk-update-criteria-refused. */
-    OUT("{\"error\":\"packed criteria updates await query integration\"}\n");
-    return 1;
-}
 
 /* Shared body for bulk-update-delimited (file + inline string entry points).
    Caller owns `data`/`size` lifetime — this helper doesn't free them, just
@@ -1917,7 +1937,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
    error after writing the appropriate JSON response. */
 static int bulk_upd_delim_run(const char *db_root, const char *object,
                                const char *data, size_t size,
-                               char delimiter) {
+                               char delimiter, int dry) {
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {
         OUT("{\"error\":\"Delimited update requires typed fields (fields.conf)\"}\n");
@@ -1928,12 +1948,12 @@ static int bulk_upd_delim_run(const char *db_root, const char *object,
         return 1;
     }
     Schema sc = load_schema(db_root, object);
-    return typed_bulk_update_command(db_root, object, &sc, ts, NULL, data, size,
-                                     1, delimiter);
+    return typed_bulk_update_command_ex(db_root, object, &sc, ts, NULL, data, size,
+                                        1, delimiter, NULL, dry);
 }
 
-int cmd_bulk_update_delimited(const char *db_root, const char *object,
-                               const char *filepath, char delimiter) {
+int cmd_bulk_update_delimited_ex(const char *db_root, const char *object,
+                               const char *filepath, char delimiter, int dry) {
     if (!filepath) { OUT("{\"error\":\"file is required\"}\n"); return 1; }
 
     int ifd = open(filepath, O_RDONLY);
@@ -1960,7 +1980,7 @@ int cmd_bulk_update_delimited(const char *db_root, const char *object,
     }
     close(ifd);
 
-    int rc = bulk_upd_delim_run(db_root, object, data, (size_t)st.st_size, delimiter);
+    int rc = bulk_upd_delim_run(db_root, object, data, (size_t)st.st_size, delimiter, dry);
 
     if (data_mmaped) munmap((void *)data, st.st_size);
     else free((void *)data);
@@ -1970,10 +1990,19 @@ int cmd_bulk_update_delimited(const char *db_root, const char *object,
 /* In-memory variant — wire dispatch uses this for inline `data` so the
    request body doesn't round-trip through /tmp. Caller (wire dispatch)
    keeps ownership of `data` and frees it after this returns. */
+int cmd_bulk_update_delimited(const char *db_root, const char *object,
+                               const char *filepath, char delimiter) {
+    return cmd_bulk_update_delimited_ex(db_root, object, filepath, delimiter, 0);
+}
+int cmd_bulk_update_delimited_string_ex(const char *db_root, const char *object,
+                                          const char *data, size_t size,
+                                          char delimiter, int dry) {
+    return bulk_upd_delim_run(db_root, object, data, size, delimiter, dry);
+}
 int cmd_bulk_update_delimited_string(const char *db_root, const char *object,
                                        const char *data, size_t size,
                                        char delimiter) {
-    return bulk_upd_delim_run(db_root, object, data, size, delimiter);
+    return bulk_upd_delim_run(db_root, object, data, size, delimiter, 0);
 }
 
 /* ===== bulk-update JSON form =====
@@ -1989,23 +2018,32 @@ int cmd_bulk_update_delimited_string(const char *db_root, const char *object,
 
 
 static int bulk_upd_json_run(const char *db_root, const char *object,
-                              const char *input, int input_is_file) {
+                              const char *input, int input_is_file,
+                              const char *if_json, int dry) {
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {
         OUT("{\"error\":\"bulk-update-json requires typed fields (fields.conf)\"}\n");
         return 1;
     }
     Schema sc = load_schema(db_root, object);
-    return typed_bulk_update_source(db_root, object, &sc, ts, NULL, input,
-                                    input_is_file);
+    return typed_bulk_update_source_ex(db_root, object, &sc, ts, NULL, input,
+                                       input_is_file, if_json, dry);
 }
 
+int cmd_bulk_update_json_ex(const char *db_root, const char *object, const char *input,
+                            const char *if_json, int dry) {
+    return bulk_upd_json_run(db_root, object, input, 1, if_json, dry);
+}
+int cmd_bulk_update_json_string_ex(const char *db_root, const char *object, char *json_str,
+                                    const char *if_json, int dry) {
+    return bulk_upd_json_run(db_root, object, json_str, 0, if_json, dry);
+}
 int cmd_bulk_update_json(const char *db_root, const char *object, const char *input) {
-    return bulk_upd_json_run(db_root, object, input, 1);
+    return bulk_upd_json_run(db_root, object, input, 1, NULL, 0);
 }
 
 int cmd_bulk_update_json_string(const char *db_root, const char *object, char *json_str) {
-    return bulk_upd_json_run(db_root, object, json_str, 0);
+    return bulk_upd_json_run(db_root, object, json_str, 0, NULL, 0);
 }
 
 /* === v2 bulk-delete-criteria parallel-shard infrastructure ===
@@ -2033,6 +2071,7 @@ typedef struct {
     int             nidx;
     /* per-shard records */
     char          **keys;
+    size_t         *klens;
     uint8_t       (*hashes)[16];
     int             count;
     /* result */
@@ -2162,7 +2201,7 @@ static void *bulk_del_crit_shard_worker(void *arg) {
         ctxs[i].w  = w;
         ctxs[i].ki = i;
         batch[i].key       = w->keys[i];
-        batch[i].klen      = strlen(w->keys[i]);
+        batch[i].klen      = w->klens[i];
         batch[i].value     = NULL;
         batch[i].vlen      = 0;
         batch[i].user_ctx  = &ctxs[i];
@@ -2216,14 +2255,25 @@ static void bulk_del_crit_finish_request(BulkDelCritShardWork *w) {
     w->batch = NULL; w->ctxs = NULL;
 }
 
-int cmd_bulk_delete_criteria(const char *db_root, const char *object,
-                             const char *criteria_json, const char *if_json,
-                             int limit, int dry_run) {
-    Schema sch = load_schema(db_root, object);
+static void bulk_criteria_free(BulkCriteriaCtx *c) {
+    for (int i = 0; i < c->count; i++) free(c->keys[i]);
+    free(c->keys); free(c->klens); free(c->vlens);
+    c->keys = NULL; c->klens = NULL; c->vlens = NULL; c->count = 0; c->cap = 0;
+}
+
+/* Shared phase 1 of criteria bulk-delete and bulk-update, in two steps so
+   bulk-update can validate its patch between them. Prepare: parse, validate the
+   field names exactly like `find`, compile. Error order: bad criteria, Missing
+   criteria, unknown field, invalid criteria value. On failure a reply has been
+   printed and nothing is left allocated (return 1). */
+static int bulk_criteria_prepare(const char *db_root, const char *object,
+                                 const char *criteria_json, FieldSchema *fs,
+                                 CriteriaNode **tree_out) {
     const char *perr = NULL;
     CriteriaNode *tree = parse_criteria_tree(criteria_json, &perr);
+    *tree_out = NULL;
     if (perr) {
-        OUT("{\"error\":\"bad criteria: %s\"}\n", perr);
+        OUT_ERR_ESC("{\"error\":\"bad criteria: %s\"}\n", perr);
         free_criteria_tree(tree);
         return 1;
     }
@@ -2231,11 +2281,76 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         OUT("{\"error\":\"Missing criteria\"}\n");
         return 1;
     }
+    init_field_schema(fs, db_root, object);
+    {
+        char verr[256];
+        if (validate_criteria_tree_fields(tree, fs->ts, verr, sizeof(verr)) < 0) {
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n", verr);
+            free_criteria_tree(tree);
+            return 1;
+        }
+    }
+    if (compile_criteria_tree_checked(tree, fs->ts, NULL, 0)) {
+        free_criteria_tree(tree);
+        OUT("{\"error\":\"invalid criteria value\"}\n");
+        return 1;
+    }
+    *tree_out = tree;
+    return 0;
+}
 
-    /* Optional `if` for per-record CAS, re-verified under wrlock in phase 2. */
+/* Run: collect the matching keys (indexed path first, full scan fallback). On
+   failure a reply has been printed and BOTH ctx and tree are released (return 1);
+   on success the caller frees both. */
+static int bulk_criteria_run(const char *db_root, const char *object,
+                             const Schema *sch, CriteriaNode *tree, FieldSchema *fs,
+                             int limit, const char *what, QueryDeadline *dl,
+                             BulkCriteriaCtx *ctx) {
+    char data_dir[PATH_MAX];
+    snprintf(data_dir, sizeof(data_dir), "%s/%s/data", db_root, object);
+    *dl = (QueryDeadline){ now_ms_coarse(), resolve_timeout_ms(), 0 };
+    *ctx = (BulkCriteriaCtx){ .tree = tree, .fs = fs, .limit = limit, .deadline = dl,
+                              .lock = PTHREAD_MUTEX_INITIALIZER };
+    if (!bulk_delete_phase1_indexed(db_root, object, sch, fs, tree, limit, dl, ctx))
+        scan_dispatch(db_root, object, sch, data_dir, bulk_criteria_scan_cb, ctx);
+    pthread_mutex_destroy(&ctx->lock);
+    if (ctx->predicate_error) {
+        int error = ctx->predicate_error;
+        bulk_criteria_free(ctx); free_criteria_tree(tree);
+        OUT("{\"error\":\"invalid typed record\"}\n"); errno = error;
+        return 1;
+    }
+    if (dl->timed_out) {
+        LOG_WARN(LOG_SUB_QUERY, "%s: query deadline exceeded while matching criteria", what);
+        OUT("{\"error\":\"query_timeout\"}\n");
+        bulk_criteria_free(ctx); free_criteria_tree(tree);
+        return 1;
+    }
+    if (ctx->budget_exceeded) {
+        LOG_WARN(LOG_SUB_QUERY, "%s: query buffer cap exceeded while matching criteria", what);
+        OUT(QUERY_BUFFER_ERR);
+        bulk_criteria_free(ctx); free_criteria_tree(tree);
+        return 1;
+    }
+    return 0;
+}
+
+int cmd_bulk_delete_criteria(const char *db_root, const char *object,
+                             const char *criteria_json, const char *if_json,
+                             int limit, int dry_run) {
+    Schema sch = load_schema(db_root, object);
+    FieldSchema fs;
+    CriteriaNode *tree = NULL;
+    QueryDeadline dl;
+    BulkCriteriaCtx ctx;
+    if (bulk_criteria_prepare(db_root, object, criteria_json, &fs, &tree)) return 1;
+
+    /* Optional `if` for per-record CAS, re-verified under wrlock in phase 2.
+       Validated before the scan so a bad condition costs nothing. */
     FieldSchema cas_fs;
     init_field_schema(&cas_fs, db_root, object);
     char cas_err[256];
+    cas_err[0] = 0;
     CriteriaNode *cas_tree = NULL;
     if (if_json && if_json[0]) {
         cas_tree = cas_prepare_tree(if_json, cas_fs.ts, 1, cas_err, sizeof(cas_err));
@@ -2245,52 +2360,16 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
             return 1;
         }
     }
-
-    /* Phase 1: resolve matching keys — indexed path first, full scan fallback */
-    FieldSchema fs;
-    init_field_schema(&fs, db_root, object);
-    char data_dir[PATH_MAX];
-    snprintf(data_dir, sizeof(data_dir), "%s/%s/data", db_root, object);
-
-    if(compile_criteria_tree_checked(tree,fs.ts,NULL,0)){free_criteria_tree(cas_tree);free_criteria_tree(tree);OUT("{\"error\":\"invalid criteria value\"}\n");return -1;}
-    QueryDeadline dl = { now_ms_coarse(), resolve_timeout_ms(), 0 };
-    BulkCriteriaCtx ctx = { tree, &fs, NULL, 0, 0, limit, &dl, 0, 0, 0,
-                            PTHREAD_MUTEX_INITIALIZER, 0 };
-    if (!bulk_delete_phase1_indexed(db_root, object, &sch, &fs,
-                                     tree, limit, &dl, &ctx)) {
-        scan_dispatch(db_root, object, &sch, data_dir, bulk_criteria_scan_cb, &ctx);
+    if (bulk_criteria_run(db_root, object, &sch, tree, &fs, limit, "bulk-delete", &dl, &ctx)) {
+        free_criteria_tree(cas_tree);
+        return 1;
     }
-    pthread_mutex_destroy(&ctx.lock);
     int matched = ctx.count;
-    if(ctx.predicate_error){
-        int error=ctx.predicate_error;free_criteria_tree(cas_tree);
-        for(int i=0;i<matched;i++){free(ctx.keys[i]);}
-        free(ctx.keys);free_criteria_tree(tree);
-        OUT("{\"error\":\"invalid typed record\"}\n");errno=error;return -1;
-    }
-
-    if (dl.timed_out) {
-        LOG_WARN(LOG_SUB_QUERY, "bulk-delete: query deadline exceeded while matching criteria");
-        OUT("{\"error\":\"query_timeout\"}\n");
-        free_criteria_tree(cas_tree);
-        for (int i = 0; i < matched; i++) free(ctx.keys[i]);
-        free(ctx.keys); free_criteria_tree(tree);
-        return -1;
-    }
-    if (ctx.budget_exceeded) {
-        LOG_WARN(LOG_SUB_QUERY, "bulk-delete: query buffer cap exceeded while matching criteria");
-        OUT(QUERY_BUFFER_ERR);
-        free_criteria_tree(cas_tree);
-        for (int i = 0; i < matched; i++) free(ctx.keys[i]);
-        free(ctx.keys); free_criteria_tree(tree);
-        return -1;
-    }
 
     if (dry_run) {
         OUT("{\"matched\":%d,\"deleted\":0,\"skipped\":0,\"dry_run\":true}\n", matched);
         free_criteria_tree(cas_tree);
-        for (int i = 0; i < matched; i++) free(ctx.keys[i]);
-        free(ctx.keys); free_criteria_tree(tree);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree);
         return 0;
     }
 
@@ -2322,8 +2401,7 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         OUT("{\"matched\":%d,\"deleted\":0,\"skipped\":%d}\n",
             matched, sdb ? 0 : matched);
         free_criteria_tree(cas_tree);
-        for (int i = 0; i < matched; i++) free(ctx.keys[i]);
-        free(ctx.keys); free_criteria_tree(tree);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree);
         return 0;
     }
 
@@ -2336,12 +2414,11 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         free(hashes); free(shard_ids);
         OUT("{\"error\":\"oom: bulk_delete_criteria\"}\n");
         free_criteria_tree(cas_tree);
-        for (int i = 0; i < matched; i++) free(ctx.keys[i]);
-        free(ctx.keys); free_criteria_tree(tree);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree);
         return 1;
     }
     for (int i = 0; i < matched; i++) {
-        compute_hash_raw(ctx.keys[i], strlen(ctx.keys[i]), hashes[i]);
+        compute_hash_raw(ctx.keys[i], ctx.klens[i], hashes[i]);
         shard_ids[i] = compute_record_shard(hashes[i], sch.splits);
     }
 
@@ -2350,8 +2427,7 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         free(hashes); free(shard_ids);
         OUT("{\"error\":\"oom: bulk_delete_criteria buckets\"}\n");
         free_criteria_tree(cas_tree);
-        for (int i = 0; i < matched; i++) free(ctx.keys[i]);
-        free(ctx.keys); free_criteria_tree(tree);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree);
         return 1;
     }
     for (int i = 0; i < matched; i++) shard_counts[shard_ids[i]]++;
@@ -2366,8 +2442,7 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         free(shard_counts); free(hashes); free(shard_ids);
         OUT("{\"error\":\"oom: bulk_delete_criteria workers\"}\n");
         free_criteria_tree(cas_tree);
-        for (int i = 0; i < matched; i++) free(ctx.keys[i]);
-        free(ctx.keys); free_criteria_tree(tree);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree);
         return 1;
     }
     for (int g = 0; g < nshard_groups; g++) {
@@ -2386,6 +2461,7 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         workers[g].idx_types  = idx_types;
         workers[g].nidx       = nidx;
         workers[g].keys   = malloc((size_t)cnt * sizeof(char *));
+        workers[g].klens  = malloc((size_t)cnt * sizeof(size_t));
         workers[g].hashes = malloc((size_t)cnt * sizeof(uint8_t[16]));
         workers[g].count  = 0;
     }
@@ -2393,6 +2469,7 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         int w = shard_to_worker[shard_ids[i]];
         int slot = workers[w].count++;
         workers[w].keys[slot] = ctx.keys[i];   /* shallow ref; freed once below */
+        workers[w].klens[slot] = ctx.klens[i];
         memcpy(workers[w].hashes[slot], hashes[i], 16);
     }
 
@@ -2432,6 +2509,7 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         errors += workers[g].errors;
         any_durability_degraded |= workers[g].durability_degraded;
         free(workers[g].keys);
+        free(workers[g].klens);
         free(workers[g].hashes);
     }
     free(workers); free(hashes); free(shard_ids);
@@ -2453,9 +2531,140 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
             matched, deleted, skipped);
 
     free_criteria_tree(cas_tree);
-    for (int i = 0; i < matched; i++) free(ctx.keys[i]);
-    free(ctx.keys); free_criteria_tree(tree);
+    bulk_criteria_free(&ctx); free_criteria_tree(tree);
     return any_durability_degraded || errors ? 1 : 0;
+}
+
+/* ===== criteria-driven bulk-update =====
+   Phase 1 matches keys exactly like criteria bulk-delete. Phase 2 patches them in
+   chunks sized to the query memory budget (typed_bulk_update_matched): every row is
+   re-checked against the criteria and `if` under the kf-shard lock, so a record that
+   changed since matching is skipped. Replies aggregate over chunks. */
+typedef struct { char *key; size_t klen, vlen; int shard; } BulkMatch;
+static int bulk_match_cmp(const void *a, const void *b) {
+    const BulkMatch *x = a, *y = b;
+    if (x->shard != y->shard) return x->shard < y->shard ? -1 : 1;
+    if (x->klen != y->klen) return x->klen < y->klen ? -1 : 1;
+    return memcmp(x->key, y->key, x->klen);
+}
+
+int cmd_bulk_update(const char *db_root, const char *object,
+                    const char *criteria_json, const char *value_json,
+                    const char *if_json, int limit, int dry_run) {
+    TypedSchema *ts = load_typed_schema(db_root, object);
+    if (!ts) {
+        OUT("{\"error\":\"Object [%s] not found. Use create-object first.\"}\n", object);
+        return 1;
+    }
+    Schema sch = load_schema(db_root, object);
+    FieldSchema fs;
+    CriteriaNode *tree = NULL;
+    if (bulk_criteria_prepare(db_root, object, criteria_json, &fs, &tree)) return 1;
+    {
+        char perr[256];
+        if (typed_update_patch_check(ts, value_json, perr, sizeof(perr))) {
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n", perr);
+            free_criteria_tree(tree);
+            return 1;
+        }
+    }
+    FieldSchema cas_fs;
+    init_field_schema(&cas_fs, db_root, object);
+    CriteriaNode *cas = NULL;
+    if (if_json && if_json[0]) {
+        char cas_err[256]; cas_err[0] = 0;
+        cas = cas_prepare_tree(if_json, ts, 1, cas_err, sizeof(cas_err));
+        if (!cas && cas_err[0]) {
+            OUT("{\"error\":\"invalid if condition\"}\n");
+            free_criteria_tree(tree);
+            return 1;
+        }
+    }
+    QueryDeadline dl;
+    BulkCriteriaCtx ctx;
+    if (bulk_criteria_run(db_root, object, &sch, tree, &fs, limit, "bulk-update", &dl, &ctx)) {
+        free_criteria_tree(cas);
+        return 1;
+    }
+    size_t n = (size_t)ctx.count;
+
+    /* One sort by (shard, key) over the whole matched set: chunks then touch a
+       contiguous run of shards, and any duplicate is dropped before chunking. */
+    BulkMatch *m = n ? malloc(n * sizeof(*m)) : NULL;
+    BulkUpdAgg agg;
+    memset(&agg, 0, sizeof(agg));
+    agg.dry = dry_run;
+    int rc = 0;
+    if (n && !m) {
+        OUT("{\"error\":\"out of memory\"}\n");
+        bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
+        return 1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        uint8_t h[16];
+        compute_hash_raw(ctx.keys[i], ctx.klens[i], h);
+        m[i] = (BulkMatch){ ctx.keys[i], ctx.klens[i], ctx.vlens[i], compute_record_shard(h, sch.splits) };
+    }
+    if (n > 1) {
+        qsort(m, n, sizeof(*m), bulk_match_cmp);
+        size_t w = 1;
+        for (size_t i = 1; i < n; i++) {
+            if (!bulk_match_cmp(&m[i - 1], &m[i])) continue;   /* duplicate: keep the first */
+            m[w++] = m[i];
+        }
+        n = w;
+    }
+    char **keys = n ? malloc(n * sizeof(char *)) : NULL;
+    size_t *klens = n ? malloc(n * sizeof(size_t)) : NULL;
+    if (n && (!keys || !klens)) {
+        free(keys); free(klens); free(m);
+        OUT("{\"error\":\"out of memory\"}\n");
+        bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
+        return 1;
+    }
+    char idx_fields[MAX_FIELDS][256];
+    int nidx = load_index_fields(db_root, object, idx_fields, MAX_FIELDS);
+    if (nidx < 0) nidx = 0;
+    size_t patch_len = strlen(value_json);
+    size_t per_row = 512 + patch_len + 256 + (nidx ? typed_bulk_index_bridge_bytes(1) : 0);
+    size_t cap = g_query_buffer_max_bytes / 2;
+    size_t pos = 0, start_of_last = 0;
+    while (pos < n) {
+        size_t end = pos, acc = 0;
+        while (end < n) {
+            size_t cost = per_row + m[end].vlen + m[end].klen;
+            if (end > pos && acc + cost > cap) break;
+            acc += cost; end++;
+        }
+        size_t start = pos;
+        start_of_last = start;
+        for (size_t i = pos; i < end; i++) { keys[i] = m[i].key; klens[i] = m[i].klen; }
+        rc = typed_bulk_update_matched(db_root, object, &sch, ts, NULL, keys + pos, klens + pos,
+                                       end - pos, value_json, tree, &fs, cas, &cas_fs,
+                                       dry_run, &agg);
+        pos = end;
+        if (agg.pending || agg.global_error || rc) {
+            agg.global_error |= !agg.pending;
+            /* A chunk that failed before reaching the engine ran no row: its keys
+               are unattempted, so they must show up in not_attempted_keys. */
+            if (agg.fatal && !agg.pending) pos = start;
+            break;
+        }
+    }
+    /* Unreached keys are reported on every outcome, pending included: they were
+       never sent to the engine, so they are safe to resend. A pending chunk's own
+       rows are unknown (counted in pending_rows) and must not be resent blindly. */
+    for (size_t i = pos; i < n; i++)
+        bulk_upd_agg_not_attempted(&agg, &sch, m[i].key, m[i].klen);
+    if (agg.pending) agg.pending_rows = pos - start_of_last;
+    else agg.matched = n;
+    int exit_rc = bulk_upd_agg_print(&agg);
+    LOG_INFO(LOG_SUB_QUERY, "BULK-UPDATE %s matched=%zu updated=%zu skipped=%zu errors=%zu",
+             object, agg.matched, agg.updated, agg.skipped, agg.errors);
+    bulk_upd_agg_free(&agg);
+    free(keys); free(klens); free(m);
+    bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
+    return exit_rc;
 }
 
 /* ========== VACUUM ========== */

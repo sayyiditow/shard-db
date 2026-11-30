@@ -1,6 +1,7 @@
 #include "schema_wire.h"
 #include "types.h"
 #include "nql.h"
+#include <limits.h>
 #ifndef EMBED_NO_TLS
 #include "tls.h"
 #else
@@ -870,6 +871,99 @@ static int server_paths_allowed(const char *client_ip, JsonObj *req) {
     int ok = auth && is_token_valid(auth);
     free(auth);
     return ok;
+}
+
+/* ===== bulk request validation (bulk-delete / bulk-update / bulk-update-delimited) =====
+   Only the selector universe below is policed; other top-level members (token,
+   timeout_ms, ...) are not this check's business. A present member counts even
+   when its value is null. */
+enum { BK_DELETE = 0, BK_UPDATE = 1, BK_UPD_DELIM = 2 };
+static int bulk_req_has(const JsonObj *req, const char *name) {
+    for (int i = 0; i < req->n; i++)
+        if (req->f[i].nlen == strlen(name) && !memcmp(req->f[i].name, name, req->f[i].nlen)) return 1;
+    return 0;
+}
+/* Returns 0 and fills criteria, limit and dry, or prints the request error and returns 1. */
+static int bulk_req_check(const JsonObj *req, int kind, int *criteria, int *limit, int *dry) {
+    static const char *const universe[] = { "criteria", "keys", "file", "records", "data", "value", "if", "limit" };
+    const char *sel[3]; int nsel = 0;
+    if (kind == BK_DELETE)      { sel[0] = "criteria"; sel[1] = "keys";    sel[2] = "file"; nsel = 3; }
+    else if (kind == BK_UPDATE) { sel[0] = "criteria"; sel[1] = "records"; sel[2] = "file"; nsel = 3; }
+    else                        { sel[0] = "data";     sel[1] = "file";                     nsel = 2; }
+    int present = 0;
+    for (int i = 0; i < nsel; i++) present += bulk_req_has(req, sel[i]);
+    if (present > 1) { OUT("{\"error\":\"conflicting selectors\"}\n"); return 1; }
+    *criteria = kind != BK_UPD_DELIM && bulk_req_has(req, "criteria");
+    for (size_t u = 0; u < sizeof(universe) / sizeof(universe[0]); u++) {
+        const char *n = universe[u];
+        if (!bulk_req_has(req, n)) continue;
+        int ok = 0;
+        for (int i = 0; i < nsel; i++) if (!strcmp(sel[i], n)) ok = 1;
+        if (!strcmp(n, "if")) ok = kind == BK_UPDATE || (kind == BK_DELETE && *criteria);
+        else if (!strcmp(n, "limit")) ok = *criteria;
+        else if (!strcmp(n, "value")) ok = kind == BK_UPDATE && *criteria;
+        if (!ok) { OUT("{\"error\":\"unexpected member '%s'\"}\n", n); return 1; }
+    }
+    /* limit: absent = unlimited; JSON integer or digit-only string in [0, INT_MAX] */
+    *limit = 0;
+    const char *lv; size_t ll;
+    if (json_obj_get(req, "limit", &lv, &ll)) {
+        if (ll >= 2 && lv[0] == '"' && lv[ll - 1] == '"') { lv++; ll -= 2; }
+        int ok = ll > 0 && ll <= 10;
+        long long n = 0;
+        for (size_t i = 0; ok && i < ll; i++) {
+            if (lv[i] < '0' || lv[i] > '9') ok = 0; else n = n * 10 + (lv[i] - '0');
+        }
+        if (!ok || n > INT_MAX) { OUT("{\"error\":\"invalid limit\"}\n"); return 1; }
+        *limit = (int)n;
+    }
+    *dry = json_obj_is_true(req, "dry_run");
+    return 0;
+}
+/* `dry_run` is a write-suppressing switch: anything other than absent, true, false,
+   "true" or "false" is refused, so a mistyped value can never turn a dry run into a
+   real write. 1 = reply printed. */
+static int dry_run_invalid(const JsonObj *req, const char *mode) {
+    static const char *const takes[] = { "insert", "update", "delete", "bulk-insert",
+        "bulk-insert-delimited", "bulk-delete", "bulk-update", "bulk-update-delimited" };
+    int hit = 0;
+    for (size_t i = 0; i < sizeof(takes) / sizeof(*takes); i++)
+        if (strcmp(mode, takes[i]) == 0) hit = 1;
+    const char *v; size_t vl;
+    if (!hit || !json_obj_get(req, "dry_run", &v, &vl)) return 0;
+    if ((vl == 4 && !memcmp(v, "true", 4)) || (vl == 5 && !memcmp(v, "false", 5)) ||
+        (vl == 6 && !memcmp(v, "\"true\"", 6)) || (vl == 7 && !memcmp(v, "\"false\"", 7))) return 0;
+    OUT("{\"error\":\"invalid dry_run\"}\n");
+    return 1;
+}
+/* `delimiter`: JSON-decoded, exactly one byte; absent or "" = ','. */
+static int bulk_delim_parse(const JsonObj *req, char *out) {
+    *out = ',';
+    char *delim = json_obj_strdup(req, "delimiter");
+    int bad = 0;
+    { const char *dv; size_t dl;
+      if (json_obj_get(req, "delimiter", &dv, &dl) && !(dl >= 2 && dv[0] == '"')) bad = 1; }
+    if (delim && delim[0]) {
+        char *dd = NULL; size_t ddl = 0;
+        if (json_unescape_string(delim, strlen(delim), &dd, &ddl) != 0 || ddl != 1 ||
+            dd[0] == '\0' || dd[0] == '\n' || dd[0] == '\r') bad = 1;
+        else *out = dd[0];
+        free(dd);
+    }
+    free(delim);
+    if (bad) { OUT("{\"error\":\"delimiter must be a single character\"}\n"); return 1; }
+    return 0;
+}
+/* Inline `data` must be a JSON string. 0 = ok (*data NULL when the member is absent),
+   1 = reply printed. */
+static int bulk_data_parse(const JsonObj *req, char **data, size_t *len) {
+    *data = NULL; *len = 0;
+    const char *dv; size_t dl;
+    if (!json_obj_get(req, "data", &dv, &dl)) return 0;
+    if (dl < 2 || dv[0] != '"') { OUT("{\"error\":\"invalid data\"}\n"); return 1; }
+    *data = json_obj_strdup_unescaped(req, "data", len);
+    if (!*data) { OUT("{\"error\":\"invalid data\"}\n"); return 1; }
+    return 0;
 }
 
 void dispatch_json_query(const char *raw_db_root, const char *json, const char *client_ip) {
@@ -1893,7 +1987,16 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         int is_write_mode = strcmp(mode, "insert") == 0 ||
                             strcmp(mode, "update") == 0 ||
                             strcmp(mode, "delete") == 0;
-        if (is_write_mode) {
+        if (is_write_mode && dry_run_invalid(&req, mode)) {
+            /* reply printed; refuse before reserving or evaluating the guard */
+            free(guard_json);
+            guard_json = NULL;
+            slotcask_write_reservation_end(&guard_res);
+            if (took_wrlock) objlock_wrunlock(db_root, object);
+            else objlock_rdunlock(db_root, object);
+            free(mode); free(dir); free(object);
+            return;
+        } else if (is_write_mode) {
             const char *key_span; size_t key_len;
             int key_present = json_obj_get(&req, "key", &key_span, &key_len);
             char *gkey = key_present ? req_key_dup(&req) : NULL;
@@ -1961,7 +2064,9 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         }
     }
 
-    if (strcmp(mode, "get") == 0) {
+    if (dry_run_invalid(&req, mode)) {
+        /* reply printed */
+    } else if (strcmp(mode, "get") == 0) {
         char *key = req_key_dup(&req);
         char *keys = json_obj_strdup_raw(&req, "keys");
         char *fields = json_obj_string_or_array(&req, "fields");
@@ -2243,28 +2348,15 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         free(file);
     } else if (strcmp(mode, "bulk-insert-delimited") == 0) {
         char *file  = json_obj_strdup(&req, "file");
-        char *delim = json_obj_strdup(&req, "delimiter");
-        /* `data` is a JSON string — strip surrounding quotes AND decode
-           the standard JSON escapes (\n, \r, \t, \\, \", \uXXXX) so the
-           delimiter parser sees real newlines between records. The
-           original strdup_raw left the literal `\n` 2-char sequence in
-           the payload, which silently broke every inline multi-row
-           import. */
+        /* `data` is a JSON string: decoded (\n, \t, \", \uXXXX) so the parser sees
+           real newlines; a non-string or undecodable `data` is `invalid data`
+           (never a silent fall-through to `file`). */
         size_t data_len = 0;
-        char *data = json_obj_strdup_unescaped(&req, "data", &data_len);
+        char *data = NULL;
         int ifne = json_obj_is_true(&req, "if_not_exists");
         int dry = json_obj_is_true(&req, "dry_run");
         char d = ',';
-        int delim_bad = 0;
-        if (delim) {
-            /* `delimiter` is JSON-decoded: "\\t" is a tab. Empty = default ','. */
-            char *dd = NULL; size_t ddl = 0;
-            if (json_unescape_string(delim, strlen(delim), &dd, &ddl) != 0 || ddl > 1) delim_bad = 1;
-            else if (ddl == 1) d = dd[0];
-            free(dd);
-        }
-        if (delim_bad) {
-            OUT("{\"error\":\"delimiter must be a single character\"}\n");
+        if (bulk_data_parse(&req, &data, &data_len) || bulk_delim_parse(&req, &d)) {
             free(data);
         } else if (data) {
             cmd_bulk_insert_delimited_string_ex(db_root, object, data, data_len, d, ifne, dry);
@@ -2276,83 +2368,82 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         } else {
             OUT("{\"error\":\"Missing file or data\"}\n");
         }
-        free(file); free(delim);
+        free(file);
     } else if (strcmp(mode, "bulk-delete") == 0) {
-        char *crit_json = json_obj_strdup_raw(&req, "criteria");
-        if (crit_json) {
-            /* Criteria-based bulk delete */
-            char *lim_s = json_obj_strdup(&req, "limit");
+        int crit = 0, lim = 0, dry = 0;
+        if (bulk_req_check(&req, BK_DELETE, &crit, &lim, &dry)) {
+            /* reply printed */
+        } else if (crit) {
+            char *crit_json = json_obj_strdup_raw(&req, "criteria");
             char *if_json = json_obj_strdup_raw(&req, "if");
-            int lim = lim_s ? atoi(lim_s) : 0;
-            int dry = json_obj_is_true(&req, "dry_run");
             cmd_bulk_delete_criteria(db_root, object, crit_json, if_json, lim, dry);
-            free(crit_json); free(lim_s); free(if_json);
+            free(crit_json); free(if_json);
         } else {
             /* Key-list bulk delete. Inline `keys` go straight through the
-               in-memory path — no /tmp round-trip. */
+               in-memory path (a JSON array of strings). */
             char *file = json_obj_strdup(&req, "file");
             char *keys = json_obj_strdup_raw(&req, "keys");
             if (keys) {
-                cmd_bulk_delete_string(db_root, object, keys);
+                cmd_bulk_delete_string_ex(db_root, object, keys, dry);
                 /* keys ownership transferred — bulk_delete_run frees it. */
             } else if (file && !server_paths_allowed(client_ip, &req)) {
                 OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
             } else if (file) {
-                cmd_bulk_delete(db_root, object, file);
+                cmd_bulk_delete_ex(db_root, object, file, dry);
             } else {
                 OUT("{\"error\":\"bulk-delete requires keys or file\"}\n");
             }
             free(file);
         }
     } else if (strcmp(mode, "bulk-update") == 0) {
-        /* Three shapes share this mode:
-             criteria + value             → criteria-driven mass update
-             records:[{id,data},...]      → JSON per-key partial update (inline)
-             file:"path/to/array.json"    → JSON per-key partial update (file)
-           Dispatch by which field is present; criteria wins if both happen
-           to be set so existing callers keep working. */
-        char *crit_json = json_obj_strdup_raw(&req, "criteria");
-        if (crit_json) {
+        /* Shapes (exactly one selector): criteria + value (mass update), records
+           (inline per-key patches), file (per-key patches from a file). A top-level
+           `if` applies to every record. */
+        int crit = 0, lim = 0, dry = 0;
+        if (bulk_req_check(&req, BK_UPDATE, &crit, &lim, &dry)) {
+            /* reply printed */
+        } else if (crit) {
+            char *crit_json = json_obj_strdup_raw(&req, "criteria");
             char *value = json_obj_strdup_raw(&req, "value");
-            char *lim_s = json_obj_strdup(&req, "limit");
             char *if_json = json_obj_strdup_raw(&req, "if");
-            int lim = lim_s ? atoi(lim_s) : 0;
-            int dry = json_obj_is_true(&req, "dry_run");
             if (value)
                 cmd_bulk_update(db_root, object, crit_json, value, if_json, lim, dry);
             else
                 OUT("{\"error\":\"Missing value\"}\n");
-            free(value); free(lim_s); free(if_json);
+            free(crit_json); free(value); free(if_json);
         } else {
             char *records = json_obj_strdup_raw(&req, "records");
             char *file = json_obj_strdup(&req, "file");
+            char *if_json = json_obj_strdup_raw(&req, "if");
             if (records)
-                cmd_bulk_update_json_string(db_root, object, records);
+                cmd_bulk_update_json_string_ex(db_root, object, records, if_json, dry);
             else if (file && !server_paths_allowed(client_ip, &req))
                 OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
             else if (file)
-                cmd_bulk_update_json(db_root, object, file);
+                cmd_bulk_update_json_ex(db_root, object, file, if_json, dry);
             else
                 OUT("{\"error\":\"bulk-update requires criteria+value, records, or file\"}\n");
-            free(records); free(file);
+            free(records); free(file); free(if_json);
         }
-        free(crit_json);
     } else if (strcmp(mode, "bulk-update-delimited") == 0) {
+        int crit = 0, lim = 0, dry = 0;
         char *file = json_obj_strdup(&req, "file");
-        char *delim = json_obj_strdup(&req, "delimiter");
-        char *data  = json_obj_strdup_raw(&req, "data");
-        char d = (delim && delim[0]) ? delim[0] : ',';
-        if (data) {
-            cmd_bulk_update_delimited_string(db_root, object, data, strlen(data), d);
-            free(data);
+        size_t data_len = 0;
+        char *data = NULL;
+        char d = ',';
+        if (bulk_req_check(&req, BK_UPD_DELIM, &crit, &lim, &dry) ||
+            bulk_data_parse(&req, &data, &data_len) || bulk_delim_parse(&req, &d)) {
+            /* reply printed */
+        } else if (data) {
+            cmd_bulk_update_delimited_string_ex(db_root, object, data, data_len, d, dry);
         } else if (file && !server_paths_allowed(client_ip, &req)) {
             OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
         } else if (file) {
-            cmd_bulk_update_delimited(db_root, object, file, d);
+            cmd_bulk_update_delimited_ex(db_root, object, file, d, dry);
         } else {
             OUT("{\"error\":\"Missing file or data\"}\n");
         }
-        free(file); free(delim);
+        free(data); free(file);
     } else if (strcmp(mode, "vacuum") == 0) {
         /* Optional flags: "compact":true and "splits":N route to rebuild_object;
            no flags means fast in-place tombstone reclaim. */

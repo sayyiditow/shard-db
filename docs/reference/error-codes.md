@@ -110,7 +110,7 @@ clean-open evidence.
 | `invalid guard criteria` | `if_match`/`if_no_match` guard is empty, unknown-field, malformed, or both guards were supplied non-null. | Fix or drop the guard (see [cas.md](../query-protocol/cas.md#object-scope-guards-if_match--if_no_match)). |
 | `guard check failed` | The guard search could not prove a verdict (index unreadable, corrupt record, scan failure). Always fail-closed — nothing was written. | Retry; investigate the object if persistent. |
 | `guards are not supported on bulk operations` | A `bulk-*` mode carried `if_match`/`if_no_match`. | Move the guard to the single-write path. |
-| `computed updates are only valid on update` | A `{"$incr":…}`/`{"$copy":…}` span appeared on `insert` or a criteria-form `bulk-update` value. | Compute after an initial insert, or use single `update`. |
+| `computed updates are only valid on update` | A `{"$incr":…}`/`{"$copy":…}` span appeared on `insert`. (`bulk-update`, criteria form included, supports them.) | Compute after an initial insert, or use `update`/`bulk-update`. |
 | `field '<name>' is NULL; cannot apply computed update` | `$incr` target, `$copy` target, or `$copy` source is NULL on the current record — copying never silently clears NULL. | Set the field first, or use `if` to gate on non-NULL. |
 | `field '<name>' is not finite; cannot apply computed update` | `$copy` source float/double holds NaN/Infinity — non-finite bytes never move between fields. | Repair the source value first. |
 | `field '<name>': computed update overflows <type>` | `$incr` literal or result exceeds the field's range/scale. | Smaller literal. |
@@ -195,3 +195,23 @@ Some responses look error-ish but are normal:
 3. **For mysterious hangs** — `./shard-db stats` shows in-flight writes and active threads.
 4. **For slow queries** — `slow-YYYY-MM-DD.log` + the in-memory ring via `stats`.
 5. **For suspected corruption** — stop the server, run `vacuum-check`, back up before any repair attempts.
+
+## Bulk delete / bulk update request errors (audit slice 3)
+
+| Error | Cause | Fix |
+|---|---|---|
+| `conflicting selectors` | More than one of `keys`/`file`/`criteria` (bulk-delete), `records`/`file`/`criteria` (bulk-update) or `data`/`file` (bulk-update-delimited) is present (a `null` counts). | Send exactly one selector. |
+| `unexpected member '<name>'` | A member that does not belong to the chosen form (`limit`/`if`/`value` without `criteria`, `data` on bulk-delete, ...). | Remove it. |
+| `invalid limit` | `limit` is not an integer / digit string in `[0, 2147483647]`. | Fix or drop it (absent = unlimited). |
+| `keys must be an array` | Inline `keys` is not a JSON array. | Send `["k1","k2"]`. |
+| `invalid key` | A key-list element is not a string, is empty, has control bytes, or an `auto_key` object key does not parse. | Fix the element. |
+| `invalid data` | `bulk-*-delimited` `data` is not a JSON string. | Send a JSON string. |
+| `delimiter must be a single character` | `delimiter` decodes to other than one byte, or to NUL, `\n` or `\r`. | Use one other character (`"\t"` is a tab). |
+| `invalid dry_run` | `dry_run` is not `true`, `false`, `"true"` or `"false"` on a write mode. | Send a JSON boolean. |
+| `unknown field '<name>'` | A criteria field or a patch member names no live field. | Fix the name. |
+| `value must be an object` | bulk-update `value` is not a JSON object. | Send `{"field":...}`. |
+| `copy source is computed: '<field>'` | A `$copy` source is itself a computed member of the same patch. | Use separate requests. |
+| `storage read failed` | A dry run could not read a record (I/O error). | Retry; check the disk. |
+| `cannot read file` | The `bulk-delete` file could not be read. | Check the path and permissions. |
+| `bulk update failed; outcome may be partial` | A chunk of a criteria update failed; see `not_attempted_keys` and `errors`. | Resend only those keys (see [bulk.md](../query-protocol/bulk.md#criteria-driven-mass-update)). |
+

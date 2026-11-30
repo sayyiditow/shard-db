@@ -6,6 +6,37 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**Breaking: bulk delete and bulk update (audit slice 3).**
+- **Criteria `bulk-update` and per-record `if` now work on packed objects** (they answered
+  `packed criteria updates await query integration` / `packed bulk conditions await integration`).
+  `$incr`/`$copy` computed patches work in every `bulk-update` form; matched records are re-checked
+  under the lock; large updates run in memory-bounded chunks with one aggregate reply and a
+  resend-safe partial-failure report (`not_attempted_keys`, failed keys in `errors`).
+- **Criteria field names are validated** in `bulk-delete`/`bulk-update` like `find` (`unknown field`);
+  a typo plus `not_exists` used to delete every record.
+- **`dry_run` is honoured by every bulk-delete/bulk-update form** (key list, per-key update, delimited
+  update used to write). Key-list dry run: `{"matched","deleted":0,"skipped","dry_run":true}`; update:
+  `{"dry_run":true,"matched","would_update","skipped"}`.
+- **Strict requests:** `limit` must be an integer or digit string in `[0, 2^31-1]` (`invalid limit`; bad
+  values used to mean "unlimited"); conflicting selectors (`keys`+`criteria`, `records`+`file`, ...)
+  are `conflicting selectors`; stray `if`/`value`/`limit` are `unexpected member`; `keys` must be an
+  array of strings (`invalid key` for any other element, which used to delete other records);
+  `keys:[]` replies `{"deleted":0}`; duplicate keys are counted once. A top-level `if` now applies
+  to `records`/`file` updates.
+- **Update row errors are reported:** unknown/removed fields in a patch, NOT NULL violations
+  (field-specific text), extra cells, and rows rejected at parse (counted in `skipped` as before)
+  appear in `errors` (max 100, `error_count`, `errors_more`); exit code is non-zero when `errors` is
+  non-empty. Rows with more cells than live fields are rejected (trailing-delimiter files used to work).
+- **`bulk-update-delimited` inline `data` works** (it was read raw and never matched a key); `data`
+  must be a JSON string, `delimiter` JSON-decoded and one byte (`"\t"` is a tab, `"||"` is an error).
+- **`dry_run` is strict on every record write mode** (`insert`, `update`, `delete` and all `bulk-*`; the `edit-field` schema dry run keeps its own `1` spelling): only
+  `true`, `false`, `"true"` or `"false"` are accepted; anything else is `invalid dry_run` (`1`, `"yes"`
+  used to mean "not a dry run" and wrote). `delimiter` may not be NUL, `\n` or `\r`. A pending
+  durability reply from a chunked criteria update now also carries `pending_rows` and the
+  `not_attempted` keys that were never sent. The criteria `bulk-delete` `if` is validated before the scan.
+- **`bulk-delete` works on `auto_key` objects** (key-list and criteria; seq keys and uuid keys with a
+  0x00 byte used to be undeletable).
+
 **Breaking: bulk insert and key encoding (audit slice 2).**
 - **Keys are JSON-decoded in every mode.** `insert`, `get`, `update`, `delete`, `exists`,
   `get`/`exists` with `keys`, `bulk-delete` (JSON key list), `find` `cursor` and `excludedKeys`
@@ -71,9 +102,8 @@ start it once to completion against the DB_ROOT (it converts legacy objects and
 rebuilds BTRI indexes), stop it cleanly, then install this version. `restore`
 refuses a backup that is not a packed v2 object with
 `backup is not a packed v2 object; restore with shard-db 2026.11.2 first`.
-`bulk-update` with `criteria` still returns
-`packed criteria updates await query integration` (pre-existing packed gap,
-pinned by a test). The full refusal strings are in
+(`bulk-update` with `criteria` answered a refusal at that point; it is
+implemented later in this release, see the slice 3 entry.) The full refusal strings are in
 [error codes](error-codes.md#layout-and-startup-compatibility).
 
 **Fix: restore commits atomically, rolls back cleanly, and no longer loses `fields.conf`.**

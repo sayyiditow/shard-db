@@ -40,6 +40,12 @@ typedef struct BulkShared {
     const Schema *sc;
     const char *root,*object;
     const char (*indexes)[256];const enum IndexType *index_types;int nidx;
+    /* Criteria-update request constants (all read-only, shared by the parallel
+     * shard tasks like the criteria-delete workers do). patch is the one JSON
+     * patch applied to every matched row (rows then carry no json). */
+    const char *patch;size_t patch_len;
+    CriteriaNode *crit;FieldSchema *crit_fs;   /* re-checked against locked OLD */
+    CriteriaNode *cas;FieldSchema *cas_fs;     /* top-level `if` (ANDed with a row's own) */
 } BulkShared;
 typedef struct {
     char *key,*json;
@@ -50,15 +56,24 @@ typedef struct {
     char *errtext;                 /* constructor text of a failed row; charged strlen+1 */
     int shard,error,generated;
     uint8_t why;
+    uint8_t borrowed;               /* key belongs to the caller (matched mode) */
     uint8_t *owned;
+    CriteriaNode *cas;              /* this row's own `if` (update), freed with the row */
     const struct BulkShared *x;     /* request-wide constants shared by every row */
 } BulkRow;
+/* Parse-time rejection of an update row, reported in the `errors` array. */
+typedef struct {size_t ordinal;char *key;size_t klen;const char *text;} BulkUpdReject;
+#define BULK_CAS_CHARGE 4096
 typedef struct {char *key;size_t len;} BulkKey;
 typedef struct {
     BulkRow *rows;size_t count,cap,errors,skipped;
     BulkKey *keys;size_t nkeys,key_cap;
     int update;BulkMemory memory;
+    int stored;                    /* matched mode: keys are stored bytes (no normalisation) */
+    BulkUpdReject *urej;size_t nurej,urej_cap;
+    CriteriaNode *top_cas;FieldSchema cas_fs;
     size_t seen;                   /* input ordinal counter (every record) */
+    size_t cas_charge;             /* budget taken for the `if` tree being added (released on reject) */
     size_t *dropped,ndropped,dropped_cap; /* ordinals rejected before the engine */
     BulkErrGroup groups[BULK_GROUPS];size_t ngroups;int groups_truncated;
 } BulkRows;
@@ -73,7 +88,9 @@ static char *bulk_copy(const char *p,size_t n){
     memcpy(s,p,n);s[n]=0;return s;
 }
 static void bulk_free(BulkRows *b){
-    for(size_t i=0;i<b->count;i++){free(b->rows[i].key);free(b->rows[i].json);free(b->rows[i].owned);free(b->rows[i].errtext);}
+    for(size_t i=0;i<b->count;i++){if(!b->rows[i].borrowed)free(b->rows[i].key);free(b->rows[i].json);free(b->rows[i].owned);free(b->rows[i].errtext);free_criteria_tree(b->rows[i].cas);}
+    for(size_t i=0;i<b->nurej;i++)free(b->urej[i].key);
+    free(b->urej);free_criteria_tree(b->top_cas);
     for(size_t g=0;g<b->ngroups;g++)for(size_t k=0;k<BULK_GROUP_KEYS&&k<b->groups[g].n;k++)free(b->groups[g].keys[k]);
     free(b->dropped);
     for(size_t i=0;i<b->nkeys;i++)free(b->keys[i].key);
@@ -131,15 +148,34 @@ static int bulk_drop_ord(BulkRows *b,size_t ord){
 /* A record rejected before the engine: counted, grouped, its ordinal kept so
  * the auto-key `keys` array stays aligned with the input. Update mode keeps
  * its existing `skipped` accounting and records nothing else. */
-static int bulk_reject(BulkRows *b,const Schema *sc,int why,size_t ord,const char *key,size_t kn){
-    if(b->update){b->skipped++;return 0;}
+static int bulk_reject_text(BulkRows *b,const Schema *sc,const char *text,size_t ord,const char *key,size_t kn){
+    if(b->update){
+        /* Update keeps counting the row as `skipped` and also reports it in the
+         * errors array (key null when it has none). The entry is charged to the
+         * request budget; text is a static string. */
+        b->skipped++;
+        if(b->nurej==b->urej_cap){
+            size_t cap=b->urej_cap?b->urej_cap*2:16;
+            if(cap>SIZE_MAX/sizeof(*b->urej)||bulk_take(&b->memory,(cap-b->urej_cap)*sizeof(*b->urej)))return -1;
+            BulkUpdReject *n=realloc(b->urej,cap*sizeof(*n));if(!n)return -1;
+            b->urej=n;b->urej_cap=cap;
+        }
+        char *copy=NULL;
+        if(key){copy=bulk_copy_b(b,key,kn);if(!copy)return -1;}
+        b->urej[b->nurej++]=(BulkUpdReject){ord,copy,kn,text};
+        return 0;
+    }
     b->errors++;
-    bulk_note(b,sc,0,bulk_why_text[why],key,kn);
+    bulk_note(b,sc,0,text,key,kn);
     return bulk_drop_ord(b,ord);
+}
+static int bulk_reject(BulkRows *b,const Schema *sc,int why,size_t ord,const char *key,size_t kn){
+    return bulk_reject_text(b,sc,bulk_why_text[why],ord,key,kn);
 }
 static int bulk_track_key(BulkRows *b,const char *key,size_t len);
 static int bulk_add(BulkRows *b,char *key,size_t kn,char *json,
-    const char *line,size_t ln,const Schema *sc,int invalid,int key_only){
+    const char *line,size_t ln,const Schema *sc,int invalid,int key_only,
+    CriteriaNode *cas,const char *ctext){
     size_t ord=b->seen++;
     int why=0;
     /* A provided auto-key that does not parse is a row error (insert only; update keeps
@@ -154,12 +190,13 @@ static int bulk_add(BulkRows *b,char *key,size_t kn,char *json,
     else if(kn>(sc->auto_key==AK_NONE?(size_t)sc->max_key:MAX_KEY_CEILING))why=W_KEY_LONG;
     else if(key_only)why=W_FEW;   /* a bare key is never a record: row error before the engine */
     else if(!json&&!line)why=W_NOT_OBJECT;
-    if(why){
+    if(why||ctext){
         /* Ownership transfers only on success: a failed bookkeeping step (budget,
-         * allocation) returns -1 with key/json still owned by the caller. */
-        int rc=bulk_reject(b,sc,why,ord,key,kn);   /* key is NULL when it could not be decoded */
+         * allocation) returns -1 with key/json/cas still owned by the caller. */
+        int rc=why?bulk_reject(b,sc,why,ord,key,kn):bulk_reject_text(b,sc,ctext,ord,key,kn);   /* key is NULL when it could not be decoded */
         if(rc)return rc;
-        free(key);free(json);return 0;
+        if(cas)bulk_release(&b->memory,b->cas_charge);
+        free(key);free(json);free_criteria_tree(cas);return 0;
     }
     /* Insert: only rows that passed the key checks take part in duplicate detection, so
      * rejected rows (invalid/too-long/not-an-object) are row errors, never a whole-request
@@ -175,7 +212,7 @@ static int bulk_add(BulkRows *b,char *key,size_t kn,char *json,
     }
     uint8_t hash[16]={0};if(key&&kn)compute_hash_raw(key,kn,hash);
     b->rows[b->count]=(BulkRow){.key=key,.klen=kn,.json=json,.line=line,.line_len=ln,
-        .ordinal=ord,.shard=compute_record_shard(hash,sc->splits)};
+        .ordinal=ord,.shard=compute_record_shard(hash,sc->splits),.cas=cas};
     b->count++;return 0;
 }
 /* Track every update storage key before patch/key-size validation. Partial
@@ -233,7 +270,7 @@ static int bulk_expired(const QueryDeadline *d){
 }
 /* Whole-document validation happens before this collector; skip_value never
  * sees malformed input. Non-object values are row errors, not partial JSON. */
-static int bulk_json(BulkRows *b,const char *text,const Schema *sc,QueryDeadline *dl){
+static int bulk_json(BulkRows *b,const char *text,const Schema *sc,const TypedSchema *ts,QueryDeadline *dl){
     if(typed_json_validate(text))return -1;
     const char *p=bulk_space(text);int dict=*p=='{';
     if(!dict&&*p!='[')return bulk_fail(EINVAL);
@@ -241,7 +278,7 @@ static int bulk_json(BulkRows *b,const char *text,const Schema *sc,QueryDeadline
     while(*p!=close){
         if(bulk_expired(dl))return bulk_fail(ETIMEDOUT);
         char *key=NULL,*value=NULL;size_t kn=0;int invalid=0;
-        const char *v=NULL,*ve=NULL,*end=NULL;
+        const char *v=NULL,*ve=NULL,*end=NULL,*ifs=NULL,*ife=NULL;
         if(dict){
             end=json_skip_value(p);
             if(bulk_key(b,p,end,&key,&kn,1,&invalid))return -1;
@@ -258,9 +295,7 @@ static int bulk_json(BulkRows *b,const char *text,const Schema *sc,QueryDeadline
                         free(key);key=NULL;kn=0;invalid=0;
                         if(bulk_key(b,x,xe,&key,&kn,1,&invalid)){free(name);return -1;}
                     }else if(nn==5&&!memcmp(name,"value",5)){v=x;ve=xe;}
-                    else if(b->update&&nn==2&&!memcmp(name,"if",2)){
-                        free(name);free(key);return bulk_fail(ENOTSUP);
-                    }
+                    else if(b->update&&nn==2&&!memcmp(name,"if",2)){ifs=x;ife=xe;}
                     free(name);q=bulk_space(xe);if(*q==',')q=bulk_space(q+1);
                 }
             }
@@ -271,7 +306,24 @@ static int bulk_json(BulkRows *b,const char *text,const Schema *sc,QueryDeadline
             value=bulk_copy_b(b,v,(size_t)(ve-v));
             if(!value){free(key);return -1;}
         }
-        if(bulk_add(b,key,kn,value,NULL,0,sc,invalid,0)){free(key);free(value);return -1;}
+        /* Per-record `if` (update): compiled once per row; an invalid condition is a
+         * reported row error, never a request failure. `[]` is a vacuous pass. */
+        CriteriaNode *cas=NULL;const char *ctext=NULL;
+        if(ifs){
+            size_t il=(size_t)(ife-ifs);
+            char *ibuf=bulk_copy_b(b,ifs,il);
+            if(!ibuf){free(key);free(value);return -1;}
+            char cerr[256];cerr[0]=0;
+            cas=cas_prepare_tree(ibuf,(TypedSchema*)ts,1,cerr,sizeof(cerr));
+            free(ibuf);bulk_release(&b->memory,il+1);
+            if(!cas&&cerr[0])ctext="invalid if condition";
+            else if(cas){
+                /* a compiled tree grows with its text (an `in` list of thousands of values) */
+                b->cas_charge=BULK_CAS_CHARGE+8*il;
+                if(bulk_take(&b->memory,b->cas_charge)){free_criteria_tree(cas);free(key);free(value);return -1;}
+            }
+        }
+        if(bulk_add(b,key,kn,value,NULL,0,sc,invalid,0,cas,ctext)){free_criteria_tree(cas);free(key);free(value);return -1;}
         p=bulk_space(p);if(*p==',')p=bulk_space(p+1);
     }
     return 0;
@@ -297,7 +349,7 @@ static int bulk_delimited(BulkRows *b,const char *data,size_t len,
         if(b->update&&bulk_track_key(b,key,key_end-start)){free(key);return -1;}
         const char *line=key_only?NULL:data+key_end+1;
         size_t ln=key_only?0:(size_t)((data+end)-line);
-        if(bulk_add(b,key,key_end-start,NULL,line,ln,sc,invalid,key_only)){free(key);return -1;}
+        if(bulk_add(b,key,key_end-start,NULL,line,ln,sc,invalid,key_only,NULL,NULL)){free(key);return -1;}
     }
     return 0;
 }
@@ -329,11 +381,30 @@ static void bulk_set_errtext(BulkRow *r,const char *text){
 static void bulk_clear_errtext(BulkRow *r){
     if(r->errtext){bulk_release(r->memory,strlen(r->errtext)+1);free(r->errtext);r->errtext=NULL;}
 }
+/* Re-check of the matched criteria and `if` conditions against the locked OLD
+ * record (criteria update and per-record/top-level `if`). Returns 0 with *skip
+ * set when a condition does not hold, or an errno for an evaluation failure. */
+static int bulk_recheck(const BulkRow *r,const SlotcaskOldRecord *old,int *skip){
+    const BulkShared *x=r->x;*skip=0;
+    if(x->crit){
+        int m=0;
+        if(criteria_match_tree_checked(old->value,old->vlen,x->crit,x->crit_fs,old->hdr2,&m))return errno?errno:EILSEQ;
+        if(!m){*skip=1;return 0;}
+    }
+    CriteriaNode *trees[2]={x->cas,r->cas};
+    for(int i=0;i<2;i++)if(trees[i]){
+        int m=cas_match_tree_checked(old->value,old->vlen,trees[i],x->cas_fs,old->hdr2);
+        if(m<0)return errno?errno:EILSEQ;
+        if(!m){*skip=1;return 0;}
+    }
+    return 0;
+}
 static int bulk_value(const SlotcaskOldRecord *old,SlotcaskBulkRec *rec){
     BulkCell *cell=rec->user_ctx;BulkRow *r=cell->row;
     free(r->owned);r->owned=NULL;r->error=0;r->why=0;bulk_clear_errtext(r);
     if(r->charged){bulk_release(r->memory,r->charged);r->charged=0;}
-    size_t source=r->json?strlen(r->json):r->line_len;
+    const char *patch=r->json?r->json:r->x->patch;   /* one effective patch for size and branch */
+    size_t source=r->json?strlen(r->json):patch?r->x->patch_len:r->line_len;
     size_t base=(size_t)r->x->ts->packed.prefix+r->x->ts->packed.directory;
     if(old&&old->vlen>SIZE_MAX-base){r->error=EOVERFLOW;return -1;}
     if(old)base+=old->vlen;
@@ -357,11 +428,31 @@ static int bulk_value(const SlotcaskOldRecord *old,SlotcaskBulkRec *rec){
     size_t len=0;int rc;char eb[288];eb[0]=0;
     unsigned prep=TYPED_PREP_STRICT|(cell->dry?TYPED_PREP_DRY_DEFAULTS:0);
     if(cell->update&&!old){r->error=EILSEQ;bulk_release(r->memory,r->charged);r->charged=0;return -1;}
-    if(r->json){
-        if(cell->update)rc=typed_update_json_alloc(r->x->ts,old,r->json,&r->owned,&len,NULL,0);
-        else rc=typed_insert_alloc_ex(r->x->ts,old,r->json,r->x->root,r->x->object,prep,&r->owned,&len,eb,sizeof(eb));
+    if(cell->update){
+        /* A condition that no longer holds under the lock skips the row (non-zero
+         * return with no error set: the engine records it as `skipped`). */
+        int skip=0,e=bulk_recheck(r,old,&skip);
+        if(e){
+            r->error=e;r->why=W_CTOR;bulk_set_errtext(r,"typed condition evaluation failed");
+            bulk_release(r->memory,r->charged);r->charged=0;return -1;
+        }
+        if(skip){bulk_release(r->memory,r->charged);r->charged=0;return -1;}
+    }
+    if(patch){
+        /* Update patches go through the computed-capable strict constructor: literals
+         * behave as before, `$incr`/`$copy` are evaluated against the locked OLD. */
+        if(cell->update)rc=typed_update_computed_alloc_ex(r->x->ts,old,patch,TYPED_PREP_STRICT,&r->owned,&len,eb,sizeof(eb));
+        else rc=typed_insert_alloc_ex(r->x->ts,old,patch,r->x->root,r->x->object,prep,&r->owned,&len,eb,sizeof(eb));
     }
     else if(cell->update){
+        /* Partial rows are fine; cells beyond the schema are a row error. */
+        size_t want=0,cells=1;
+        for(int i=0;i<r->x->ts->nfields;i++)if(!r->x->ts->fields[i].removed)want++;
+        for(size_t k=0;k<r->line_len;k++)if(r->line[k]==cell->delimiter)cells++;
+        if(cells>want){
+            r->error=EINVAL;r->why=W_MANY;
+            bulk_release(r->memory,r->charged);r->charged=0;return -1;
+        }
         TypedInput inputs[MAX_FIELDS]={0};size_t at=0;
         for(int i=0;i<r->x->ts->nfields;i++){
             if(r->x->ts->fields[i].removed)continue;
@@ -369,7 +460,7 @@ static int bulk_value(const SlotcaskOldRecord *old,SlotcaskBulkRec *rec){
             size_t n=at-begin;if(at<r->line_len)at++;
             inputs[i]=(TypedInput){r->line+begin,n,(uint8_t)(n!=0),0,0};
         }
-        rc=typed_update_alloc(r->x->ts,old,inputs,1,&r->owned,&len,NULL,0);
+        rc=typed_update_alloc(r->x->ts,old,inputs,1,&r->owned,&len,eb,sizeof(eb));
     }
     else{
         /* Positional insert: exactly one cell per non-removed field. An empty
@@ -421,26 +512,6 @@ static void bulk_quote(const char *s,size_t n){
     }
     OUT("\"");
 }
-static void bulk_update_response(const BulkRows *b,size_t updated,size_t skipped,int global_error){
-    OUT("{\"matched\":%zu,\"updated\":%zu,\"skipped\":%zu",b->count,updated,skipped);
-    int first=1;
-    for(size_t i=0;i<b->count;i++)if(b->rows[i].error){
-        const BulkRow *r=&b->rows[i];
-        OUT("%s",first?",\"errors\":[":",");first=0;
-        OUT("{\"key\":");
-        if(r->x->sc&&r->x->sc->auto_key!=AK_NONE){
-            char wire[MAX_KEY_CEILING+1];int n=format_wire_key(r->x->sc,r->key,r->klen,wire,sizeof(wire));
-            if(n<0)bulk_quote("",0);else bulk_quote(wire,(size_t)n);
-        }else bulk_quote(r->key,r->klen);
-        const char *why=r->error==ENOMEM?"out of memory":r->error==EILSEQ?
-            "invalid OLD record":r->error==E2BIG?"record exceeds storage bound":
-            r->error==EIO?"bulk update failed":"invalid packed update";
-        OUT(",\"error\":\"%s\"}",why);
-    }
-    if(!first)OUT("]");
-    if(global_error)OUT(",\"error\":\"bulk update failed; outcome may be partial\"");
-    OUT("}\n");
-}
 static int bulk_row_key_order(const void *a,const void *b){
     const BulkRow *x=*(const BulkRow*const*)a,*y=*(const BulkRow*const*)b;
     size_t n=x->klen<y->klen?x->klen:y->klen;int c=memcmp(x->key,y->key,n);
@@ -468,7 +539,7 @@ static int bulk_normalize(BulkRows *b,const Schema *sc,const char *root,const ch
     size_t generated=0;
     for(size_t i=0;i<b->count;i++){
         BulkRow *r=&b->rows[i];
-        if(sc->auto_key!=AK_NONE){
+        if(sc->auto_key!=AK_NONE&&!b->stored){
             uint8_t bytes[16];size_t width=sc->auto_key==AK_UUID?16:8;
             r->generated=!r->klen;
             if(r->klen&&strlen(r->key)!=r->klen){free(uuids);return bulk_fail(EINVAL);}
@@ -493,7 +564,7 @@ static int bulk_normalize(BulkRows *b,const Schema *sc,const char *root,const ch
         r->shard=compute_record_shard(hash,sc->splits);r->memory=&b->memory;
     }
     free(uuids);
-    if(b->count>1){
+    if(b->count>1&&!b->stored){
         if(b->count>SIZE_MAX/sizeof(BulkRow*)||bulk_take(&b->memory,b->count*sizeof(BulkRow*)))return -1;
         BulkRow **order=malloc(b->count*sizeof(*order));if(!order)return -1;
         size_t norder=0;
@@ -586,39 +657,251 @@ static int bulk_dry_response(BulkRows *b,size_t would_insert,size_t would_update
     return errors||ferror(out)||fflush(out)?1:0;
 }
 
+/* ---- update reply aggregation (one printer for every update form and chunk) ---- */
+static void bulk_agg_err(BulkUpdAgg *g,const char *key,size_t klen,int is_null,const char *text){
+    g->errors++;
+    if(g->nerr>=BULK_UPD_ERRS)return;
+    BulkUpdErr *e=&g->err[g->nerr];
+    e->key=NULL;e->klen=klen;e->key_null=is_null;
+    if(!is_null){e->key=malloc(klen+1);if(e->key){memcpy(e->key,key,klen);e->key[klen]=0;}else e->key_null=1;}
+    e->text=strdup(text);   /* NULL on OOM; the printer falls back to a fixed text */
+    g->nerr++;
+}
+void bulk_upd_agg_free(BulkUpdAgg *g){
+    for(size_t i=0;i<g->nerr;i++){free(g->err[i].key);free(g->err[i].text);}
+    for(size_t i=0;i<g->nna;i++)free(g->na[i]);
+    memset(g,0,sizeof(*g));
+}
+void bulk_upd_agg_not_attempted(BulkUpdAgg *g,const Schema *sc,const char *key,size_t klen){
+    g->not_attempted++;
+    if(g->nna>=BULK_UPD_ERRS)return;
+    char wire[MAX_KEY_CEILING+1];const char *src=key;size_t n=klen;
+    if(sc&&sc->auto_key!=AK_NONE){
+        int w=format_wire_key(sc,key,klen,wire,sizeof(wire));
+        if(w<0)return;   /* binary bytes never reach the reply; counted only */
+        src=wire;n=(size_t)w;
+    }
+    char *c=malloc(n+1);if(!c)return;
+    memcpy(c,src,n);c[n]=0;g->na[g->nna++]=c;
+}
+/* Engine-time row error text (fixed cause text wins over an errno mapping). */
+static const char *bulk_upd_text(const BulkRow *r){
+    if(r->why==W_CTOR)return r->errtext?r->errtext:"invalid packed update";
+    if(r->why)return bulk_why_text[r->why];
+    return r->error==ENOMEM?"out of memory":r->error==EILSEQ?"invalid OLD record":
+        r->error==E2BIG?"record exceeds storage bound":r->error==EIO?"bulk update failed":"invalid packed update";
+}
+/* Fold one run's parse-time rejects and engine rows into the aggregate, merged
+ * by input ordinal. wire keys: auto-key objects are formatted. */
+static void bulk_agg_collect(BulkUpdAgg *g,BulkRows *b,const Schema *sc){
+    if(b->count)qsort(b->rows,b->count,sizeof(*b->rows),bulk_ordinal_order);
+    size_t u=0,r=0;
+    for(;;){
+        while(r<b->count&&!b->rows[r].error)r++;
+        int have_u=u<b->nurej,have_r=r<b->count;
+        if(!have_u&&!have_r)break;
+        if(have_u&&(!have_r||b->urej[u].ordinal<b->rows[r].ordinal)){
+            bulk_agg_err(g,b->urej[u].key,b->urej[u].klen,!b->urej[u].key,b->urej[u].text);u++;
+        }else{
+            const BulkRow *row=&b->rows[r++];
+            char wire[MAX_KEY_CEILING+1];const char *key=row->key;size_t kn=row->klen;int isnull=0;
+            if(sc&&sc->auto_key!=AK_NONE){
+                int w=format_wire_key(sc,row->key,row->klen,wire,sizeof(wire));
+                if(w<0)isnull=1;else{key=wire;kn=(size_t)w;}
+            }
+            bulk_agg_err(g,key,kn,isnull,bulk_upd_text(row));
+        }
+    }
+}
+static void bulk_agg_errors_out(const BulkUpdAgg *g){
+    if(g->nerr){
+        OUT(",\"errors\":[");
+        for(size_t i=0;i<g->nerr;i++){
+            OUT("%s{\"key\":",i?",":"");
+            if(g->err[i].key_null||!g->err[i].key)OUT("null");else bulk_quote(g->err[i].key,g->err[i].klen);
+            const char *t=g->err[i].text?g->err[i].text:"invalid packed update";
+            OUT(",\"error\":");bulk_quote(t,strlen(t));OUT("}");
+        }
+        OUT("],\"error_count\":%zu",g->errors);
+        if(g->errors>g->nerr)OUT(",\"errors_more\":%zu",g->errors-g->nerr);
+    }
+}
+static void bulk_agg_na_out(const BulkUpdAgg *g){
+    if(!g->not_attempted)return;
+    OUT(",\"not_attempted\":%zu",g->not_attempted);
+    if(g->nna){
+        OUT(",\"not_attempted_keys\":[");
+        for(size_t i=0;i<g->nna;i++){if(i)OUT(",");bulk_quote(g->na[i],strlen(g->na[i]));}
+        OUT("]");
+        if(g->not_attempted>g->nna)OUT(",\"not_attempted_more\":%zu",g->not_attempted-g->nna);
+    }
+}
+/* Prints the reply for any bulk-update form; returns the exit code. */
+int bulk_upd_agg_print(const BulkUpdAgg *g){
+    if(g->pending){
+        OUT("{\"error\":\"durability outcome pending; do not retry blindly\"");
+        OUT(",\"completed\":{\"matched\":%zu,\"updated\":%zu,\"skipped\":%zu}",g->matched,g->updated,g->skipped);
+        bulk_agg_errors_out(g);
+        if(g->pending_rows)OUT(",\"pending_rows\":%zu",g->pending_rows);
+        bulk_agg_na_out(g);
+        OUT("}\n");return 1;
+    }
+    if(g->dry)OUT("{\"dry_run\":true,\"matched\":%zu,\"would_update\":%zu,\"skipped\":%zu",g->matched,g->would,g->skipped);
+    else OUT("{\"matched\":%zu,\"updated\":%zu,\"skipped\":%zu",g->matched,g->updated,g->skipped);
+    bulk_agg_errors_out(g);
+    bulk_agg_na_out(g);
+    if(g->fatal)OUT(",\"error\":\"%s\"",g->fatal);
+    else if(g->global_error)OUT(",\"error\":\"bulk update failed; outcome may be partial\"");
+    OUT("}\n");
+    FILE *out=g_out?g_out:stdout;
+    return g->errors||g->global_error||ferror(out)||fflush(out)?1:0;
+}
+
+static int patch_err(char *err,size_t cap,const char *fmt,const char *name){
+    if(err&&cap)snprintf(err,cap,fmt,name);
+    return -1;
+}
+static const TypedField *patch_field(const TypedSchema *ts,const char *name,size_t n){
+    /* A JSON-escaped name (\"na\\u006de\") names the same field as its decoded form,
+     * exactly as the row constructor reads it. */
+    char *dec=NULL;size_t dl=0;
+    if(memchr(name,'\\',n)){
+        if(json_unescape_string(name,n,&dec,&dl)!=0||!dec)return NULL;
+        name=dec;n=dl;
+    }
+    const TypedField *hit=NULL;
+    for(int i=0;i<ts->nfields&&!hit;i++){
+        const TypedField *f=&ts->fields[i];
+        if(!f->removed&&strlen(f->name)==n&&!memcmp(f->name,name,n))hit=f;
+    }
+    free(dec);
+    return hit;
+}
+static int patch_numeric(enum FieldType t){
+    return t==FT_SHORT||t==FT_INT||t==FT_LONG||t==FT_NUMERIC||t==FT_FLOAT||t==FT_DOUBLE;
+}
+int typed_update_patch_check(const TypedSchema *ts,const char *patch,char *err,size_t cap){
+    if(err&&cap)err[0]=0;
+    const char *p=patch?bulk_space(patch):"";
+    JsonObj *o=malloc(sizeof(*o)),*in=malloc(sizeof(*in));
+    int rc=-1;
+    if(!o||!in){patch_err(err,cap,"%s","out of memory");goto done;}
+    if(*p!='{'||typed_json_validate(patch)||json_parse_object(patch,strlen(patch),o)<0){
+        patch_err(err,cap,"%s","value must be an object");goto done;
+    }
+    for(int i=0;i<o->n;i++){
+        char name[260];size_t nl=o->f[i].nlen;
+        if(nl>=sizeof(name))nl=sizeof(name)-1;
+        memcpy(name,o->f[i].name,nl);name[nl]=0;
+        const TypedField *f=patch_field(ts,o->f[i].name,o->f[i].nlen);
+        if(!f){patch_err(err,cap,"unknown field '%s'",name);goto done;}
+        const char *v=o->f[i].val;size_t vl=o->f[i].vlen;
+        if(vl&&v[0]=='['){patch_err(err,cap,"invalid value for field '%s'",name);goto done;}
+        if(vl&&v[0]=='{'){
+            /* computed operation: exactly one of $incr / $copy */
+            if(json_parse_object(v,vl,in)!=1){patch_err(err,cap,"invalid computed update for field '%s'",name);goto done;}
+            if(!patch_numeric(f->type)){patch_err(err,cap,"computed update needs a numeric field: '%s'",name);goto done;}
+            const JsonField *c=&in->f[0];
+            if(c->nlen==5&&!memcmp(c->name,"$incr",5)){
+                if(!c->vlen||(c->val[0]!='-'&&c->val[0]!='+'&&(c->val[0]<'0'||c->val[0]>'9'))){
+                    patch_err(err,cap,"invalid increment for field '%s'",name);goto done;}
+            }else if(c->nlen==5&&!memcmp(c->name,"$copy",5)){
+                if(c->vlen<2||c->val[0]!='"'){patch_err(err,cap,"invalid copy source for field '%s'",name);goto done;}
+                const TypedField *src=patch_field(ts,c->val+1,c->vlen-2);
+                if(!src||src->type!=f->type){patch_err(err,cap,"invalid copy source for field '%s'",name);goto done;}
+                for(int k=0;k<o->n;k++)
+                    if(o->f[k].vlen&&o->f[k].val[0]=='{'&&patch_field(ts,o->f[k].name,o->f[k].nlen)==src){
+                        patch_err(err,cap,"copy source is computed: '%s'",name);goto done;}
+            }else{patch_err(err,cap,"invalid computed update for field '%s'",name);goto done;}
+        }
+    }
+    rc=0;
+done:
+    free(o);free(in);return rc;
+}
+
+typedef struct {
+    int if_not_exists,update,dry;
+    const char *if_json;                 /* top-level `if` (raw array), update only */
+    char **mkeys;const size_t *mklens;size_t nm;   /* matched mode: stored key bytes */
+    const char *patch;
+    CriteriaNode *crit;FieldSchema *crit_fs;
+    CriteriaNode *cas;FieldSchema *cas_fs;
+    BulkUpdAgg *agg;                     /* accumulate instead of printing (matched mode) */
+} BulkOpts;
+
+static int bulk_from_matched(BulkRows *b,const BulkOpts *o){
+    if(o->nm>SIZE_MAX/sizeof(*b->rows)||bulk_take(&b->memory,o->nm*sizeof(*b->rows))){errno=ENOMEM;return -1;}
+    b->rows=calloc(o->nm,sizeof(*b->rows));if(!b->rows)return -1;
+    b->cap=o->nm;b->stored=1;
+    for(size_t i=0;i<o->nm;i++)
+        b->rows[i]=(BulkRow){.key=o->mkeys[i],.klen=o->mklens[i],.ordinal=i,.borrowed=1};
+    b->count=b->seen=o->nm;
+    return 0;
+}
+#define BULK_E_STORAGE EREMOTEIO
+
 static int typed_bulk_command(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
-    const char *data,size_t len,int format,char delimiter,int if_not_exists,int update,int dry){
-    if(!root||!object||!sc||!ts||!data||format<0||format>1||!ts->packed.nfields||
+    const char *data,size_t len,int format,char delimiter,const BulkOpts *o){
+    int if_not_exists=o->if_not_exists,update=o->update,dry=o->dry;
+    if(!root||!object||!sc||!ts||(!data&&!o->nm)||format<0||format>1||!ts->packed.nfields||
         ts->nfields<1||ts->nfields>MAX_FIELDS||ts->packed.nfields!=(uint32_t)ts->nfields||
         sc->splits<1||sc->splits>MAX_SPLITS||sc->streams<1||sc->slot_size<32||sc->max_key<1||
         sc->max_value<0||ts->total_size>sc->max_value||
         (borrowed&&(borrowed->num_shards!=sc->splits||borrowed->slot_size!=sc->slot_size))){
-        errno=EINVAL;OUT("{\"error\":\"invalid packed bulk input\"}\n");return 1;
+        errno=EINVAL;
+        if(o->agg){o->agg->fatal="invalid packed bulk input";o->agg->global_error=1;return 1;}
+        OUT("{\"error\":\"invalid packed bulk input\"}\n");return 1;
     }
     char indexes[MAX_FIELDS][256];enum IndexType index_types[MAX_FIELDS];
     int nidx=load_index_fields(root,object,indexes,MAX_FIELDS);
-    if(nidx<0){OUT("{\"error\":\"cannot load indexes\"}\n");return 1;}
+    if(nidx<0){
+        if(o->agg){o->agg->fatal="cannot load indexes";o->agg->global_error=1;return 1;}
+        OUT("{\"error\":\"cannot load indexes\"}\n");return 1;
+    }
     load_index_types(root,object,index_types,MAX_FIELDS);
     SlotcaskDb *owned SDB_REG_REF=NULL;
-    BulkShared shared={ts,sc,root,object,(const char (*)[256])indexes,index_types,nidx};
     BulkRows b={.update=update};b.memory.limit=g_query_buffer_max_bytes;
     atomic_init(&b.memory.used,0);char *json=NULL;
+    BulkShared shared={.ts=ts,.sc=sc,.root=root,.object=object,.indexes=(const char (*)[256])indexes,
+        .index_types=index_types,.nidx=nidx,.patch=o->patch,.patch_len=o->patch?strlen(o->patch):0,
+        .crit=o->crit,.crit_fs=o->crit_fs,.cas=o->cas,.cas_fs=o->cas_fs};
     QueryDeadline dl={now_ms_coarse(),resolve_timeout_ms(),0};
     int rc;
-    if(len==SIZE_MAX||bulk_take(&b.memory,len+1))goto fail;
-    if(!format){
-        if(memchr(data,0,len)){errno=EINVAL;goto fail;}
-        json=bulk_copy_b(&b,data,len);if(!json)goto fail;
-        rc=bulk_json(&b,json,sc,&dl);
-    }else rc=bulk_delimited(&b,data,len,sc,delimiter,&dl);
-    if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
+    BulkUpdAgg local={0};BulkUpdAgg *agg=o->agg?o->agg:&local;agg->dry=dry;
+    if(update&&!o->nm){
+        init_field_schema(&b.cas_fs,root,object);shared.cas_fs=&b.cas_fs;
+        if(o->if_json&&o->if_json[0]){
+            /* Top-level `if`: compiled once, ANDed with each row's own. `[]` passes. */
+            char cerr[256];cerr[0]=0;
+            b.top_cas=cas_prepare_tree(o->if_json,(TypedSchema*)ts,1,cerr,sizeof(cerr));
+            if(!b.top_cas&&cerr[0]){OUT("{\"error\":\"invalid if condition\"}\n");bulk_free(&b);return 1;}
+            shared.cas=b.top_cas;
+        }
+    }
+    if(o->nm){
+        if(bulk_from_matched(&b,o))goto fail;
+    }else{
+        if(len==SIZE_MAX||bulk_take(&b.memory,len+1))goto fail;
+        if(!format){
+            if(memchr(data,0,len)){errno=EINVAL;goto fail;}
+            json=bulk_copy_b(&b,data,len);if(!json)goto fail;
+            rc=bulk_json(&b,json,sc,ts,&dl);
+        }else rc=bulk_delimited(&b,data,len,sc,delimiter,&dl);
+        if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
+    }
     if(bulk_check_duplicates(&b)||bulk_normalize(&b,sc,root,object,dry))goto fail;
     if(b.count>SIZE_MAX/sizeof(SlotcaskBulkRec)||b.count>SIZE_MAX/sizeof(BulkCell)){
         errno=EOVERFLOW;goto fail;
     }
     if(!b.count){
-        if(update){bulk_update_response(&b,0,b.skipped,0);bulk_free(&b);free(json);return 0;}
+        if(update){
+            agg->skipped+=b.skipped;bulk_agg_collect(agg,&b,sc);
+            int urc=o->agg?0:bulk_upd_agg_print(agg);
+            if(!o->agg)bulk_upd_agg_free(agg);
+            bulk_free(&b);free(json);return urc;
+        }
         int rrc=dry?bulk_dry_response(&b,0,0,0,b.errors):bulk_insert_response(&b,sc,0,0,0,b.errors);
         bulk_free(&b);free(json);return rrc;
     }
@@ -638,28 +921,42 @@ static int typed_bulk_command(const char *root,const char *object,
             int exists=0;
             if(!r->generated){
                 /* slotcask_exists tells "missing" (0) from a storage read error
-                 * (-1); get_ex alone cannot. A read error is a row error, never
-                 * "not found, would insert". */
+                 * (-1); get_ex alone cannot. */
                 int ex=slotcask_exists(ddb,r->key,r->klen);
                 if(ex<0){
+                    if(update){errno=BULK_E_STORAGE;goto fail;}
                     r->error=EIO;r->why=W_CTOR;bulk_set_errtext(r,"storage read failed");
                     b.errors++;continue;
                 }
                 exists=ex==1&&slotcask_get_ex(ddb,r->key,r->klen,&ov,&ovl,&oh)==0;
                 if(ex==1&&!exists){
+                    if(update){errno=BULK_E_STORAGE;goto fail;}
                     r->error=EIO;r->why=W_CTOR;bulk_set_errtext(r,"storage read failed");
                     b.errors++;continue;
                 }
             }
+            if(update&&!exists){dskipped++;free(ov);continue;}
             if(exists&&if_not_exists){dskipped++;free(ov);continue;}
             SlotcaskOldRecord orec={.value=ov,.vlen=ovl,.hdr2=oh};
-            BulkCell cell={r,delimiter,0,1};
+            BulkCell cell={r,delimiter,(uint8_t)update,1};
             SlotcaskBulkRec rec={.user_ctx=&cell};
             int vrc=bulk_value(exists?&orec:NULL,&rec);
             free(ov);free(r->owned);r->owned=NULL;
             if(r->charged){bulk_release(r->memory,r->charged);r->charged=0;}
-            if(vrc){if(!r->error)r->error=EINVAL;b.errors++;}
+            if(vrc){
+                /* update: a non-zero return with no error is a condition that does not
+                 * hold (skipped), never an error. */
+                if(update&&!r->error&&!r->why)dskipped++;
+                else{if(!r->error)r->error=EINVAL;b.errors++;}
+            }
             else if(exists)would_update++;else would_insert++;
+        }
+        if(update){
+            agg->matched+=b.count;agg->would+=would_update;agg->skipped+=b.skipped+dskipped;
+            bulk_agg_collect(agg,&b,sc);
+            int urc=o->agg?0:bulk_upd_agg_print(agg);
+            if(!o->agg)bulk_upd_agg_free(agg);
+            bulk_free(&b);free(json);return urc;
         }
         bulk_collect_groups(&b,sc,1);
         int drc=bulk_dry_response(&b,would_insert,would_update,dskipped,b.errors);
@@ -731,9 +1028,16 @@ static int typed_bulk_command(const char *root,const char *object,
     if(global_error)errors++;
     free(inputs);free(cells);free(recs);
     if(update){
-        if(pending)OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");
-        else bulk_update_response(&b,updated,skipped,global_error);
-        bulk_free(&b);free(json);return pending||errors?1:0;
+        int urc;
+        if(pending){agg->pending=1;urc=o->agg?1:bulk_upd_agg_print(agg);}
+        else{
+            agg->matched+=b.count;agg->updated+=updated;agg->skipped+=skipped;
+            if(global_error)agg->global_error=1;
+            bulk_agg_collect(agg,&b,sc);
+            urc=o->agg?(global_error?1:0):bulk_upd_agg_print(agg);
+        }
+        if(!o->agg)bulk_upd_agg_free(agg);
+        bulk_free(&b);free(json);return pending||urc||global_error?1:0;
     }
     if(pending){bulk_free(&b);free(json);OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");return 1;}
     bulk_collect_groups(&b,sc,0);
@@ -741,26 +1045,45 @@ static int typed_bulk_command(const char *root,const char *object,
     bulk_free(&b);free(json);return response;
 fail:{
     int saved=errno?errno:EINVAL;bulk_free(&b);free(json);errno=saved;
-    OUT("{\"error\":\"%s\"}\n",saved==ENOMEM?"out of memory":saved==ETIMEDOUT?"query_timeout":
-        saved==ENOTSUP?"packed bulk conditions await integration":
-        saved==EEXIST?"duplicate key in records":"invalid packed bulk input");
+    const char *text=saved==ENOMEM?"out of memory":saved==ETIMEDOUT?"query_timeout":
+        saved==BULK_E_STORAGE?"storage read failed":
+        saved==EEXIST?"duplicate key in records":"invalid packed bulk input";
+    if(o->agg){o->agg->fatal=text;o->agg->global_error=1;return 1;}   /* the chunk loop prints */
+    OUT("{\"error\":\"%s\"}\n",text);
     return 1;
 }}
 
 int typed_bulk_insert_command_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter,int if_not_exists,int dry){
-    return typed_bulk_command(root,object,sc,ts,borrowed,data,len,format,delimiter,if_not_exists,0,dry);
+    BulkOpts o={.if_not_exists=if_not_exists,.dry=dry};
+    return typed_bulk_command(root,object,sc,ts,borrowed,data,len,format,delimiter,&o);
 }
 int typed_bulk_insert_command(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter,int if_not_exists){
     return typed_bulk_insert_command_ex(root,object,sc,ts,borrowed,data,len,format,delimiter,if_not_exists,0);
 }
+int typed_bulk_update_command_ex(const char *root,const char *object,
+    const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
+    const char *data,size_t len,int format,char delimiter,const char *if_json,int dry){
+    BulkOpts o={.update=1,.dry=dry,.if_json=if_json};
+    return typed_bulk_command(root,object,sc,ts,borrowed,data,len,format,delimiter,&o);
+}
 int typed_bulk_update_command(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter){
-    return typed_bulk_command(root,object,sc,ts,borrowed,data,len,format,delimiter,0,1,0);
+    return typed_bulk_update_command_ex(root,object,sc,ts,borrowed,data,len,format,delimiter,NULL,0);
+}
+/* One chunk of a criteria update: keys are stored bytes owned by the caller and
+ * outlive the call; counts and row errors accumulate into agg (nothing printed). */
+int typed_bulk_update_matched(const char *root,const char *object,const Schema *sc,
+    const TypedSchema *ts,SlotcaskDb *borrowed,char **keys,const size_t *klens,size_t n,
+    const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
+    int dry,BulkUpdAgg *agg){
+    BulkOpts o={.update=1,.dry=dry,.mkeys=keys,.mklens=klens,.nm=n,.patch=patch,
+        .crit=crit,.crit_fs=crit_fs,.cas=cas,.cas_fs=cas_fs,.agg=agg};
+    return typed_bulk_command(root,object,sc,ts,borrowed,NULL,0,0,0,&o);
 }
 /* File and inline JSON meet here before any legacy parser/default/index access.
  * A short read is a request failure; the full buffer lives through execute. */
@@ -802,11 +1125,11 @@ int typed_bulk_insert_source_ex(const char *root,const char *object,const Schema
     int saved=errno;free(data);errno=saved;return rc;
 }
 
-int typed_bulk_update_source(const char *root,const char *object,
+int typed_bulk_update_source_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
-    const char *input,int is_file){
+    const char *input,int is_file,const char *if_json,int dry){
     if(!input){errno=EINVAL;OUT("{\"error\":\"invalid packed update source\"}\n");return 1;}
-    if(!is_file)return typed_bulk_update_command(root,object,sc,ts,borrowed,input,strlen(input),0,0);
+    if(!is_file)return typed_bulk_update_command_ex(root,object,sc,ts,borrowed,input,strlen(input),0,0,if_json,dry);
     int fd=open(input,O_RDONLY);char *data=NULL;size_t len=0;int saved=0;
     if(fd<0)goto failed;
     struct stat st;
@@ -824,13 +1147,18 @@ int typed_bulk_update_source(const char *root,const char *object,
         if(n<=0||(size_t)n>want){saved=n<0?errno:EIO;goto failed;}at+=(size_t)n;   /* read() never returns more than asked; reject a lying return */
     }
     if(close(fd)){fd=-1;goto failed;}fd=-1;data[len]=0;
-    int rc=typed_bulk_update_command(root,object,sc,ts,borrowed,data,len,0,0);
+    int rc=typed_bulk_update_command_ex(root,object,sc,ts,borrowed,data,len,0,0,if_json,dry);
     saved=errno;free(data);errno=saved;return rc;
 failed:
     if(!saved)saved=errno?errno:EIO;
     if(fd>=0)close(fd);
     free(data);errno=saved;
     OUT("{\"error\":\"%s\"}\n",saved==ENOMEM?"out of memory":"cannot read packed update source");return 1;
+}
+int typed_bulk_update_source(const char *root,const char *object,
+    const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
+    const char *input,int is_file){
+    return typed_bulk_update_source_ex(root,object,sc,ts,borrowed,input,is_file,NULL,0);
 }
 int typed_bulk_insert_source(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,const char *input,int format,char delimiter,int if_not_exists){
