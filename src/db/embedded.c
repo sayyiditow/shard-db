@@ -342,6 +342,7 @@ static int db_root_is_filesystem_empty(const char *db_root) {
     for (struct dirent *de = readdir(dir); de; de = readdir(dir)) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
             strcmp(de->d_name, ".shard-db.lock") == 0 ||
+            strcmp(de->d_name, "schema.conf.lock") == 0 ||
             strcmp(de->d_name, "dirs.conf") == 0 ||
             strcmp(de->d_name, "tokens.conf") == 0 ||
             strcmp(de->d_name, "allowed_ips.conf") == 0)
@@ -1121,7 +1122,8 @@ ShardDb *shard_db_open(const char *db_root) {
     g_shard_db_instance = db;
 
     int markers_replayed = 0;
-    if (shard_db_recover_before_stamp(db_root, &markers_replayed) != 0 ||
+    if (drop_recover_all(db_root) != 0 ||
+        shard_db_recover_before_stamp(db_root, &markers_replayed) != 0 ||
         shard_db_validate_before_stamp(db_root) != 0) {
         fprintf(stderr,
                 "shard_db_open: refusing to open: startup preparation failed\n");

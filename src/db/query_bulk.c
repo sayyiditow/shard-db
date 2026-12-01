@@ -1133,7 +1133,7 @@ static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
        btree_bulk_merge's rename-published shards are already durable; their
        recorded touch re-fdatasyncs an already-clean file, which is cheap
        and keeps one uniform rule. Never-touched shards are never synced, so
-       bt_acquire(writer)'s O_CREAT can no longer materialize empty .idx
+       bt_acquire(writer)'s atomic shard creation can no longer materialize empty .idx
        files (index.c warns about exactly this). */
     /* Bitmap touches MUST be recorded here, not in prepare_window: the
        coordinator installs the TLS touch collector only around apply_window,

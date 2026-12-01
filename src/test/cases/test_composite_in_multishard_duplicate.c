@@ -477,7 +477,10 @@ static int test_composite_in_multishard_duplicate_failed_reopen_run(void) {
         _exit(1);
     }
 
-    btree_test_fail_next_range_open_shard(target_idx);
+    /* The walk's reopen after the release only reopens the cursor that is
+       still live: the other index shard (F=3). The target shard's cursor is
+       exhausted after F=1/F=2, so arming target_idx never fires. Arm the shard the reopen actually opens. */
+    btree_test_fail_next_range_open_shard(other_idx);
 
     QueryArgs writer = {
         .db = db, .dir = dir, .object = object, .writer_key = writer_key, .role = 2
@@ -507,26 +510,23 @@ static int test_composite_in_multishard_duplicate_failed_reopen_run(void) {
         _exit(1);
     }
 
-    ASSERT_EQ_INT(reader.rc, 0, "OP_IN reader request succeeds");
+    /* Contract: a failed reopen after a release fails the
+       walk. The read reports failure and its streamed array is left
+       unterminated; it is never a complete, silently short result. */
+    ASSERT_TRUE(reader.rc != 0, "failed reopen fails the OP_IN walk");
+    ASSERT_TRUE(!reader.response || strchr(reader.response, ']') == NULL,
+                "failed-reopen response is not a complete array");
     ASSERT_EQ_INT(writer.rc, 0, "indexed writer request succeeds");
-
-    ASSERT_EQ_INT(count_occurrences(reader.response, seed_key), 1,
-                  "F=1 record appears exactly once");
-    ASSERT_EQ_INT(count_occurrences(reader.response, k2_key), 1,
-                  "F=2 record appears exactly once");
-    ASSERT_EQ_INT(count_occurrences(reader.response, k3_key), 1,
-                  "F=3 record appears exactly once");
-
+    ASSERT_TRUE(count_occurrences(reader.response, seed_key) <= 1,
+                "F=1 record not duplicated");
+    ASSERT_TRUE(count_occurrences(reader.response, k2_key) <= 1,
+                "F=2 record not duplicated");
+    ASSERT_TRUE(count_occurrences(reader.response, k3_key) <= 1,
+                "F=3 record not duplicated");
     if (first_filler_key[0]) {
         ASSERT_EQ_INT(count_occurrences(reader.response, first_filler_key), 0,
                       "stale filler not emitted after failed reopen");
     }
-
-    const char *p1 = reader.response ? strstr(reader.response, seed_key) : NULL;
-    const char *p2 = reader.response ? strstr(reader.response, k2_key) : NULL;
-    const char *p3 = reader.response ? strstr(reader.response, k3_key) : NULL;
-    ASSERT_TRUE(p1 && p2 && p3 && p1 < p2 && p2 < p3,
-                "records returned in F order (1, 2, 3)");
 
     free(reader.response);
     free(writer.response);

@@ -222,7 +222,7 @@ static int find_hash_on_idx_shard(uint8_t out[16], int wanted_idx,
     return 0;
 }
 
-static int test_ordered_walk_failed_reopen_stays_retired_run(void) {
+static int test_ordered_walk_failed_reopen_fails_walk_run(void) {
     char root[] = "/tmp/shard-db-ordered-reopen-XXXXXX";
     char *made = mkdtemp(root);
     ASSERT_NOT_NULL(made, "create ordered-reopen fixture");
@@ -255,15 +255,20 @@ static int test_ordered_walk_failed_reopen_stays_retired_run(void) {
                   0, "insert F=2 on shard whose reopen will fail");
 
     ReopenRetryCtx ctx = { .fail_shard = 1 };
-    btree_idx_walk_ordered(root, object, field, SKIP_SPLITS,
+    errno = 0;
+    int wrc = btree_idx_walk_ordered(root, object, field, SKIP_SPLITS,
                            "0", 1, 0, "9", 1, 0, 0,
                            reopen_retry_cb, &ctx);
+    int werr = errno;
     ctx.seen[ctx.count] = '\0';
 
-    /* First release: shard 1's reopen fails. Second release: the failed
-       shard must stay retired; otherwise it reopens and emits F=2 after F=3. */
-    ASSERT_EQ_STR(ctx.seen, "13",
-                  "failed reopen stays retired for the rest of the walk");
+    /* First release: shard 1's reopen fails. The walk fails closed with the
+       open error; it neither retires the shard (short page presented as
+       success) nor delivers anything after the failure. */
+    ASSERT_EQ_INT(wrc, -1, "failed reopen fails the walk");
+    ASSERT_TRUE(werr != 0, "errno kept from the failed reopen");
+    ASSERT_EQ_STR(ctx.seen, "1",
+                  "nothing is delivered after the failed reopen");
 
     btree_test_fail_next_range_open_shard(-1);
     btree_idx_unlink_all(root, object, field, SKIP_SPLITS);
@@ -591,31 +596,24 @@ static int test_ordered_walk_multishard_skip_failed_reopen_run(void) {
         _exit(1);
     }
 
-    ASSERT_EQ_INT(reader.rc, 0, "ordered reader request succeeds");
+    /* The failed reopen fails the request: the response is the rows
+       already delivered, left UNTERMINATED (no closing bracket, no error
+       object), never a short page presented as a complete result. */
+    ASSERT_EQ_INT(reader.rc, -1, "ordered reader request fails on the failed reopen");
     ASSERT_EQ_INT(writer.rc, 0, "indexed writer request succeeds");
-
-    ASSERT_CONTAINS(reader.response, seed_key, "reader returns F=1 seed record");
-    ASSERT_CONTAINS(reader.response, k2_key, "reader returns F=2 record");
-    ASSERT_CONTAINS(reader.response, k3_key, "reader returns F=3 record");
-    ASSERT_EQ_INT(count_occurrences(reader.response, seed_key), 1,
-                  "F=1 record appears exactly once");
-    ASSERT_EQ_INT(count_occurrences(reader.response, k2_key), 1,
-                  "F=2 record appears exactly once");
-    ASSERT_EQ_INT(count_occurrences(reader.response, k3_key), 1,
-                  "F=3 record appears exactly once");
-
-    /* The failed-reopen regression: the first filler key's shard failed to
-       reopen, so its stale buffered head must not appear in the response. */
-    if (first_filler_key[0]) {
-        ASSERT_EQ_INT(count_occurrences(reader.response, first_filler_key), 0,
-                      "stale filler not emitted after failed reopen");
+    ASSERT_NOT_NULL(reader.response, "reader wrote its delivered prefix");
+    if (reader.response) {
+        size_t rl = strlen(reader.response);
+        ASSERT_TRUE(rl > 0 && strchr(reader.response, ']') == NULL,
+                    "response is unterminated (no closing bracket)");
+        ASSERT_TRUE(strstr(reader.response, "\"error\"") == NULL,
+                    "no error object after rows were streamed");
+        ASSERT_EQ_INT(count_occurrences(reader.response, seed_key), 1,
+                      "the rows delivered before the release are present once");
+        if (first_filler_key[0])
+            ASSERT_EQ_INT(count_occurrences(reader.response, first_filler_key), 0,
+                          "stale filler not emitted after failed reopen");
     }
-
-    const char *p1 = reader.response ? strstr(reader.response, seed_key) : NULL;
-    const char *p2 = reader.response ? strstr(reader.response, k2_key) : NULL;
-    const char *p3 = reader.response ? strstr(reader.response, k3_key) : NULL;
-    ASSERT_TRUE(p1 && p2 && p3 && p1 < p2 && p2 < p3,
-                "records returned in F order (1, 2, 3)");
 
     free(reader.response);
     free(writer.response);
@@ -635,5 +633,5 @@ TEST_REGISTER("test-ordered-walk-multishard-skip",
               test_ordered_walk_multishard_skip_run)
 TEST_REGISTER("test-ordered-walk-multishard-skip-failed-reopen",
               test_ordered_walk_multishard_skip_failed_reopen_run)
-TEST_REGISTER("test-ordered-walk-failed-reopen-stays-retired",
-              test_ordered_walk_failed_reopen_stays_retired_run)
+TEST_REGISTER("test-ordered-walk-failed-reopen-fails-walk",
+              test_ordered_walk_failed_reopen_fails_walk_run)

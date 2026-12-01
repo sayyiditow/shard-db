@@ -2647,7 +2647,7 @@ void cmd_explain(const char *db_root, const char *object, const char *criteria_j
         const TypedField *leaf_tf = resolve_idx_field(fs.ts, leaf->field);
         CardEst est = card_est_leaf(db_root, object, sch.splits, leaf,
                                     leaf_tf, selectivity_budget((size_t)table_rows));
-        size_t est_rows = est.k;  /* CardEst.k is the estimated match count */
+        size_t est_rows = est.walk_err ? (size_t)table_rows : est.k;  /* walk failed: table-row bound, not a partial count */
 
         if (i > 0) OUT(",");
         OUT("{\"field\":\"%s\",\"op\":\"%s\",\"index\":\"%s\",\"role\":\"seed\",\"estimated_rows\":%zu}",
@@ -2849,7 +2849,7 @@ CardEst card_est_leaf(const char *db_root, const char *object,
                              int splits, const SearchCriterion *leaf,
                              const TypedField *tf, size_t cap) {
     const TypedSchema *literal_schema=load_typed_schema(db_root,object);
-    CardEst e = { 0, 0, 0 };
+    CardEst e = { 0, 0, 0, 0 };
     int it = pick_index_for_leaf(db_root, object, leaf);
     if (it < 0) return e;              /* not indexed -> not estimable */
     e.estimable = 1;
@@ -2887,12 +2887,16 @@ CardEst card_est_leaf(const char *db_root, const char *object,
         size_t  len1 = 0,   len2 = 0;
 
         CardCountCtx cctx = { 0, cap };
+        int walk_failed = 0;
+        /* A callback stop at cap returns 0 (not an error); any nonzero return
+           is a failed walk whose partial count must not be used. */
+#define CARD_WALK(...) do { if (btree_idx_walk_ordered(__VA_ARGS__) != 0) walk_failed = 1; } while (0)
 
         switch (leaf->op) {
             case OP_EQUAL:
                 if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(leaf),strlen(search_criterion_value(leaf)),buf1,sizeof(buf1),&len1)<0){e.estimable=0;return e;}
                 if (len1 == 0) { e.estimable = 0; return e; }
-                btree_idx_walk_ordered(db_root, object, leaf->field, splits,
+                CARD_WALK(db_root, object, leaf->field, splits,
                                        (const char *)buf1, len1, 0,
                                        (const char *)buf1, len1, 0,
                                        0, card_count_cb, &cctx);
@@ -2901,7 +2905,7 @@ CardEst card_est_leaf(const char *db_root, const char *object,
             case OP_GREATER_EQ:
                 if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(leaf),strlen(search_criterion_value(leaf)),buf1,sizeof(buf1),&len1)<0){e.estimable=0;return e;}
                 if (len1 == 0) { e.estimable = 0; return e; }
-                btree_idx_walk_ordered(db_root, object, leaf->field, splits,
+                CARD_WALK(db_root, object, leaf->field, splits,
                                        (const char *)buf1, len1, 0,
                                        "\xff\xff\xff\xff", 4, 0,
                                        0, card_count_cb, &cctx);
@@ -2910,7 +2914,7 @@ CardEst card_est_leaf(const char *db_root, const char *object,
             case OP_GREATER:
                 if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(leaf),strlen(search_criterion_value(leaf)),buf1,sizeof(buf1),&len1)<0){e.estimable=0;return e;}
                 if (len1 == 0) { e.estimable = 0; return e; }
-                btree_idx_walk_ordered(db_root, object, leaf->field, splits,
+                CARD_WALK(db_root, object, leaf->field, splits,
                                        (const char *)buf1, len1, 1,
                                        "\xff\xff\xff\xff", 4, 0,
                                        0, card_count_cb, &cctx);
@@ -2919,7 +2923,7 @@ CardEst card_est_leaf(const char *db_root, const char *object,
             case OP_LESS_EQ:
                 if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(leaf),strlen(search_criterion_value(leaf)),buf1,sizeof(buf1),&len1)<0){e.estimable=0;return e;}
                 if (len1 == 0) { e.estimable = 0; return e; }
-                btree_idx_walk_ordered(db_root, object, leaf->field, splits,
+                CARD_WALK(db_root, object, leaf->field, splits,
                                        "", 0, 0,
                                        (const char *)buf1, len1, 0,
                                        0, card_count_cb, &cctx);
@@ -2928,7 +2932,7 @@ CardEst card_est_leaf(const char *db_root, const char *object,
             case OP_LESS:
                 if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(leaf),strlen(search_criterion_value(leaf)),buf1,sizeof(buf1),&len1)<0){e.estimable=0;return e;}
                 if (len1 == 0) { e.estimable = 0; return e; }
-                btree_idx_walk_ordered(db_root, object, leaf->field, splits,
+                CARD_WALK(db_root, object, leaf->field, splits,
                                        "", 0, 0,
                                        (const char *)buf1, len1, 1,
                                        0, card_count_cb, &cctx);
@@ -2938,7 +2942,7 @@ CardEst card_est_leaf(const char *db_root, const char *object,
                 if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(leaf),strlen(search_criterion_value(leaf)),buf1,sizeof(buf1),&len1)<0){e.estimable=0;return e;}
                 if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value2(leaf),strlen(search_criterion_value2(leaf)),buf2,sizeof(buf2),&len2)<0){e.estimable=0;return e;}
                 if (len1 == 0 || len2 == 0) { e.estimable = 0; return e; }
-                btree_idx_walk_ordered(db_root, object, leaf->field, splits,
+                CARD_WALK(db_root, object, leaf->field, splits,
                                        (const char *)buf1, len1, leaf->min_exclusive,
                                        (const char *)buf2, len2, leaf->max_exclusive,
                                        0, card_count_cb, &cctx);
@@ -2951,7 +2955,7 @@ CardEst card_est_leaf(const char *db_root, const char *object,
                     if (cctx.n > cap) break;
                     if(encode_criterion_value_checked(literal_schema,tf,leaf->in_values[iv],strlen(leaf->in_values[iv]),buf1,sizeof(buf1),&len1)<0){e.estimable=0;return e;}
                     if (len1 == 0) continue;
-                    btree_idx_walk_ordered(db_root, object, leaf->field, splits,
+                    CARD_WALK(db_root, object, leaf->field, splits,
                                            (const char *)buf1, len1, 0,
                                            (const char *)buf1, len1, 0,
                                            0, card_count_cb, &cctx);
@@ -2978,7 +2982,7 @@ CardEst card_est_leaf(const char *db_root, const char *object,
                 }
                 memcpy(buf2, buf1, plen);
                 memset(buf2 + plen, 0xff, 4);
-                btree_idx_walk_ordered(db_root, object, leaf->field, splits,
+                CARD_WALK(db_root, object, leaf->field, splits,
                                        (const char *)buf1, plen, 0,
                                        (const char *)buf2, plen + 4, 0,
                                        0, card_count_cb, &cctx);
@@ -2993,6 +2997,15 @@ CardEst card_est_leaf(const char *db_root, const char *object,
                 return e;
         }
 
+#undef CARD_WALK
+        if (walk_failed) {
+            /* Unknown, never the partial count: it would under-estimate and
+               pick a worse plan. explain prints the table-row bound. */
+            LOG_WARN(LOG_SUB_QUERY, "card_est_leaf: index walk failed on %s.%s; estimate unknown",
+                     object, leaf->field);
+            e.k = 0; e.saturated = 0; e.estimable = 0; e.walk_err = 1;
+            return e;
+        }
         e.k         = cctx.n;
         e.saturated = (cctx.n > cap) ? 1 : 0;
         return e;
@@ -3166,7 +3179,7 @@ static int most_selective_indexed(const char *db_root, const char *object,
     size_t budget = selectivity_budget(N);
     for (int i = 0; i < n; i++) {
         int it = pick_index_for_leaf_schema(fs->ts,db_root, object, leaves[i]);
-        if (it < 0) { est[i] = (CardEst){0,0,0}; continue; }     /* not indexed */
+        if (it < 0) { est[i] = (CardEst){0,0,0,0}; continue; }     /* not indexed */
         const TypedField *tf = resolve_idx_field(fs->ts, leaves[i]->field);
         est[i] = card_est_leaf(db_root, object, splits, leaves[i], tf, budget);
         if (best < 0) { best = i; continue; }
@@ -3608,7 +3621,7 @@ FilterPlan plan_filter(CriteriaNode *tree, const char *db_root,
     if (skip_est) {
         for (int i = 0; i < nL; i++) {
             int it_i = pick_index_for_leaf_schema(fs?fs->ts:NULL,db_root, object, leaves[i]);
-            if (it_i < 0) { est[i] = (CardEst){0,0,0}; continue; }
+            if (it_i < 0) { est[i] = (CardEst){0,0,0,0}; continue; }
             if (it_i == IT_BITMAP) {
                 const TypedField *tf_i = resolve_idx_field(fs->ts, leaves[i]->field);
                 est[i] = card_est_leaf(db_root, object, splits, leaves[i],
@@ -3976,7 +3989,7 @@ order_overlay:
             /* prim is always ≥0 here (guarded by `if (prim < 0) return` above);
              * the explicit check keeps -Wmaybe-uninitialized quiet across the
              * added composite branches without changing behaviour. */
-            CardEst se = (prim >= 0) ? est[prim] : (CardEst){0, 0, 0};
+            CardEst se = (prim >= 0) ? est[prim] : (CardEst){0, 0, 0, 0};
             fp.order = pick_sort_or_walk(db_root, object, order_by, se, N, 0, limit,
                                         (prim >= 0) ? (prim_it == IT_BITMAP) : 0);
         }

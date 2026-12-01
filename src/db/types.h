@@ -974,6 +974,28 @@ int schema_tail_layout(const char *tail, int *out);
    0 when the object has no line or the root is outside DB_ROOT), -1 when
    schema.conf is unreadable, -2 for a malformed token. *out is 0 on error. */
 int schema_conf_layout(const char *effective_root, const char *object, int *out);
+
+/* The only writer of $DB_ROOT/schema.conf (create, drop, restore install,
+   reshard / rebuild rollback). Serialised by a dedicated lock file
+   $DB_ROOT/schema.conf.lock (never schema.conf itself, whose inode every
+   rewrite replaces) and published by tmp + durability_publish_replace.
+   `db_root` is the real DB root, never derived from g_db_root.
+     SCO_ADD_IF_ABSENT          append `dir:object:splits:max_key:2:streams<tail>`
+                                unless the line exists (spec->tail starts with ':')
+     SCO_REMOVE                 strip the line; an absent line/file is success
+     SCO_UPDATE_SPLITS_STREAMS  replace splits and/or streams (0 = keep),
+                                preserving every trailing token; an absent
+                                line returns 0 with a warning
+   Returns 0; -1 with errno on failure (the old file is intact); 1 when the
+   change is visible but the parent-directory sync failed. */
+typedef enum { SCO_ADD_IF_ABSENT, SCO_REMOVE, SCO_UPDATE_SPLITS_STREAMS } SchemaConfOp;
+typedef struct { int splits, max_key, streams; const char *tail; } SchemaConfSpec;
+int schema_conf_edit(const char *db_root, SchemaConfOp op, const char *dir,
+                     const char *object, const SchemaConfSpec *spec);
+/* Split <real root>/<dir> into the real root (copied to `root`) and `dir`
+   (pointer into the input). 0, or -1 with errno. */
+int schema_conf_split_root(const char *tenant_root, char *root, size_t rsz,
+                           const char **dir);
 /* Uncached packed builder used by create-object. */
 int typed_schema_build_packed(const char *const *lines, size_t nlines,
                               TypedSchema *out, char *err, size_t errsz);
@@ -1685,6 +1707,11 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
    the call idempotent (no-op if the object is already gone). */
 int cmd_drop_object(const char *db_root, const char *dir, const char *object,
                     int if_exists);
+/* Startup replay of the drop-object journal (the .drop files under $DB_ROOT/.trash) plus
+   the sweep of schema.conf.tmp.* and orphaned .trash entries. Runs under the
+   single-instance lock, before any recovery touches an object. 0, or -1 when
+   the journal cannot be finished (start is refused). */
+int drop_recover_all(const char *db_root);
 
 /* Object discovery — used by shard-cli to populate menus. Both are read-level
    operations: list-objects needs tenant scope (or broader); describe-object

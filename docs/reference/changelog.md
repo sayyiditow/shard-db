@@ -6,6 +6,72 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**Audit leftovers: `drop-object` journal, shared `schema.conf` writer, restore geometry (docs/plans/2026-12-01-audit-leftovers-fix.md).**
+- **Breaking: `restore` refuses a backup whose `splits` / `max_key` differ from the live `schema.conf` line, or that has more
+  streams than the live line, even with `force:true`.** `force` used to restore the data and keep the live line, leaving
+  shards routed by the wrong `hash % splits`. To restore such a backup, copy it out of the object tree first (`drop-object` deletes the
+  tree, backups included), `drop-object`, `create-object` with the backup's geometry, copy it
+  back, then restore with `force:true` (the recreated object's `data/` is not empty). A backup taken before an auto-reshard widened the live splits can only be restored that way
+  (it never could be restored correctly under `force`).
+- **`drop-object` is journalled.** It used to remove the tree first and rewrite `schema.conf` afterwards without checking
+  the result, so a failed or interrupted rewrite left a dead line that resurrected into the next `create-object` of the
+  name. Now a durable intent (`$DB_ROOT/.trash/<nonce>.drop`) is written, the line is stripped first (a failure aborts the
+  drop with the object untouched), the tree is renamed into `.trash/` and removed, and the intent is deleted; startup
+  replays a leftover intent forward (new `.trash/` directory under `DB_ROOT`; older binaries ignore it). New errors:
+  `drop failed: cannot record intent`, `drop failed: cannot update schema.conf`.
+- **One locked `schema.conf` writer** (`$DB_ROOT/schema.conf.lock`, tmp + durable publish) now serves `create-object`,
+  `drop-object`, restore's line install and reshard/rebuild rollback. `create-object` used to append unlocked and the
+  other writers flocked a file that the rename replaced, so a concurrent create/restore/reshard line could be lost.
+  `create-object` now also takes the object lock for its name and rejects a `dir` with a leading dot or other unsafe
+  characters (`invalid dir name`), because `.trash` is reserved.
+- A `drop-object` / `create-object` cycle with different fields no longer inherits the dropped object's cached schema
+  (the drop invalidated the caches under the wrong key).
+- **Single insert/update/delete reply `durability outcome pending; do not retry blindly` whenever their own commit
+  marker was published and could not be converged.** The pending branch used to sit behind the generic failure branch, so
+  a published-but-unconfirmed write answered `upsert failed` / `update failed` / `delete failed` and a client retried a
+  write that could still be applied by recovery. A write that failed at the marker gate (another write's retained
+  marker on the same keyfile shard; this write was never applied) keeps the retryable `... failed` reply.
+- **A failed reopen inside an ordered index walk (cursor find, order-index find, composite prefix) now fails the request**
+  instead of retiring that index shard and returning a short, apparently complete page. When rows were already streamed
+  the response ends unterminated (the existing mid-stream failure convention); otherwise the usual `{"error":...}`.
+- **An abandoned write reservation keeps its key's own tombstone location** (stream/file/offset) instead of zeroing it, so
+  the startup free-pool rebuild (which re-checks flag and hash before pooling) can still recover that dead segment
+  record without a vacuum.
+- **Indexed-path error replies name the cause.** The `count failed:` / `indexed find failed:` replies that said only
+  `index storage error` now say `query memory buffer exceeded; narrow the query or raise QUERY_BUFFER_MB` for a memory-budget
+  refusal and `index storage error: <strerror>` for other I/O errors (the prefixes are unchanged).
+- **Btree index shards are created atomically; a zero-size or zero-magic shard is now an error, not "empty".** A new
+  `<NNN>.idx` / `<NNN>.tg` used to be `open(O_CREAT)`ed, then sized and stamped later, so a crash in between (or a
+  damaged file) left a zero-size or magic-0 shard that every reader treated as an empty shard: queries silently returned
+  short results. A shard is now written as a unique `<shard>.new.<pid>.<n>` temp (initialised and fsynced), published with
+  `link()`+`unlink()` (a no-replace rename, `renameat2(RENAME_NOREPLACE)` / `renamex_np(RENAME_EXCL)`, where hard links are unavailable; creation fails closed with `ENOTSUP` on a filesystem with neither), and the parent directory fsynced; a lost
+  creation race adopts the winner's file. Readers and writers, and the O_DIRECT full-leaf scan, now fail with `EINVAL`
+  on a zero-size or magic-0 shard instead of reading it as empty or re-initialising it over the damage. **Crash
+  leftovers:** a zero-size or magic-0 shard written by an older binary (that crashed mid-create) read as absent before
+  and is now refused until `reindex` rebuilds the object; interrupted creations of this version leave only
+  `*.idx.new.*` / `*.tg.new.*` temps, which startup removes together with `.rebuild-*` leftovers (daemon and embedded
+  open). Valid shards from earlier binaries are unaffected.
+
+- **Breaking: `add-token` over a token that already exists in a different scope is refused** (`token exists in another
+  scope; remove it first`). It used to overwrite the in-memory scope but rewrote only the new scope's `tokens.conf`, so the
+  old file kept the token and a restart resurrected it (or left it duplicated). Move a token with `remove-token` then
+  `add-token`. A same-scope `add-token` still changes the perm; the new perm is now written to `tokens.conf` first and only
+  then published (a failed save leaves the old perm effective in memory and on disk, reply `token not persisted`), and the
+  perm is published with an atomic store that every auth reader loads with acquire, so a concurrent request sees the
+  old or the new perm. A token duplicated across hand-edited `tokens.conf` files still resolves to the last file loaded,
+  scope and perm together.
+- **`shard-cli` insert sent the record under `data`; the daemon requires `value`** and answered `Missing value`, so no TUI
+  insert ever stored a record. Fixed, and the form now JSON-escapes the key, field names and field values (a quote or
+  backslash in a typed value used to produce a malformed request). The request builder lives in `src/cli/req.c`.
+- **`shard-cli` update** now builds its request through the same escaping builder (names, key and values were sent raw, so a
+  quote or backslash in a typed value produced a malformed request or a mangled value).
+- **Smaller durability syncs, no behaviour change.** A kf sync that changed the header now flushes the header page plus the
+  touched-slot range instead of everything from page 0 to the last touched slot, and segment compaction syncs only the kf
+  shards its donor's records were repointed in (it synced every shard per donor).
+- **`docs/reference/error-codes.md` now covers every `{"error":"..."}` string the daemon emits** (about 220 were missing),
+  grouped by mode. `scripts/check-error-docs.sh` fails when a literal's static prefix is absent from that file; it is opt-in
+  (`CHECK_DOCS=1 ./build.sh`, or run it directly) and not a CI gate.
+
 **Breaking: bulk delete and bulk update (audit slice 3).**
 - **Criteria `bulk-update` and per-record `if` now work on packed objects** (they answered
   `packed criteria updates await query integration` / `packed bulk conditions await integration`).

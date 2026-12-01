@@ -130,7 +130,7 @@ Vacuum (`vacuum`, no flags) sweeps each stream and pair-merges sparse non-active
 1. Stat the seg's live count (segs cache the live count in-memory; recomputed on open if unknown).
 2. Pick the two sparsest non-active segs as a (donor, recipient) pair.
 3. For every live record in the donor: migrate its bytes into a tombstoned hole in the recipient via `kf_repoint_at_slot`, atomically updating the keyfile slot to point at the new location.
-4. When the donor is fully drained, unlink the file (`munmap` first, then `close + unlink + fsync` on the parent dir).
+4. When the donor is fully drained, make the repointed keyfile shards durable (only the shards that received a repoint are `msync`ed), then unlink the file (`munmap` first, then `close + unlink + fsync` on the parent dir).
 
 The active seg of each stream is never touched, so concurrent appends after vacuum returns are unaffected. This is the primary disk-reclaim path for delete-heavy workloads — the snake-game free pool reuses tombstone holes *within* the active seg, but only Direction-C compacts across segs.
 
@@ -172,7 +172,7 @@ The slotcask engine is "commit on atomic 8B store" — every other byte may be i
 - **A crash mid-resplit** → the `.kf.new` staging file is unlinked on startup before any shard is touched. Original kf stays intact.
 - **A crash mid-Direction-C compaction** → either the kf slot's atomic store landed (donor record is now in the recipient) or it didn't (still in the donor). The startup recovery scan reads each segment's flags and rebuilds the free pool; no inconsistency window.
 
-On startup, the daemon's `validate_metadata` pass sweeps `.shard-db.lock` (refuses two daemons on one root), validates that every object in `schema.conf` has a `fields.conf` + `data/` tree, and unlinks stale `.new`/`.old` rebuild artifacts.
+On startup, the daemon's `validate_metadata` pass sweeps `.shard-db.lock` (refuses two daemons on one root), validates that every object in `schema.conf` has a `fields.conf` + `data/` tree, and unlinks stale `.new`/`.old` rebuild artifacts. Before any other recovery it replays the `drop-object` journal (`$DB_ROOT/.trash/*.drop`) forward and deletes stray `schema.conf.tmp.*`, `.trash/*.drop.tmp` and orphaned `.trash` entries.
 
 Indexed writes add a durable KFM2 batch commit-intent marker in `data/kf/`
 before applying secondary-index changes, published via

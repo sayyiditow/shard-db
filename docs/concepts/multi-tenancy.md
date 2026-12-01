@@ -42,6 +42,8 @@ Admin commands themselves have a scope. A token needs `rwx` AND scope at least a
 
 **Token management is always server-admin** — tenant admins cannot issue new tokens. The platform operator owns all credential issuance.
 
+A token string belongs to exactly one scope. `add-token` on an existing token in the same scope changes its perm (persisted first, then applied); on a token in another scope it is refused (`token exists in another scope; remove it first`) — remove it, then add it again. If hand-edited `tokens.conf` files list the same token in two scopes, the file loaded last (global, then `dirs.conf` order, then objects) wins, scope and perm together.
+
 ## Precedence on each request
 
 1. Trusted IP (global `allowed_ips.conf`) → bypass all token checks.

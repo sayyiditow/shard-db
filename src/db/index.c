@@ -1050,8 +1050,8 @@ typedef struct {
    responsibility (bm_sync runs inside the bitmap apply paths while the
    writer handle is open) — callers must filter them out.
    Callers must pass only fields that actually received entries this op:
-   bt_acquire(writer) O_CREATs missing files, so syncing a never-written
-   field would materialize an empty .idx/.tg.
+   bt_acquire(writer) creates (atomically, initialised) any missing shard, so
+   syncing a never-written field would materialize an empty .idx/.tg.
    Returns 0, or -1 if any flush failed — errno is set on the calling
    thread to the failing flush's real errno (or EIO if none was captured)
    before returning, since errno is thread-local and the flushes may have
@@ -1746,6 +1746,13 @@ static index_build_result index_conf_append_unique(const char *conf_path,
     return result;
 }
 
+/* A leftover of an interrupted shard creation: `<NNN>.idx.new.<pid>.<n>` or
+   `<NNN>.tg.new.<pid>.<n>` (btree.c bt_create_shard_file). Never matches a
+   live shard (`NNN.idx` / `NNN.tg`). */
+static int index_is_shard_create_temp(const char *name) {
+    return strstr(name, ".idx.new.") != NULL || strstr(name, ".tg.new.") != NULL;
+}
+
 static int index_sweep_generated_files(int dirfd, const char *prefix,
                                        int descend_fields) {
     /* dup() shares the directory stream offset with dirfd. The caller runs
@@ -1778,7 +1785,10 @@ static int index_sweep_generated_files(int dirfd, const char *prefix,
             if (close(fieldfd) != 0 && !result) result = errno;
             continue;
         }
-        if (!S_ISREG(st.st_mode) || strncmp(entry->d_name, prefix, strlen(prefix)) != 0)
+        if (!S_ISREG(st.st_mode)) continue;
+        if (strncmp(entry->d_name, prefix, strlen(prefix)) != 0 &&
+            !(strcmp(prefix, ".rebuild-") == 0 &&
+              index_is_shard_create_temp(entry->d_name)))
             continue;
         if (unlinkat(dirfd, entry->d_name, 0) != 0 && errno != ENOENT && !result)
             result = errno;

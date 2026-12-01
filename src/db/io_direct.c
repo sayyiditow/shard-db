@@ -1366,7 +1366,8 @@ static int btree_decode_leaves_in_range(const uint8_t *range, size_t range_len,
     if (start_off == 0 && range_len >= sizeof(BtFileHeader)) {
         const BtFileHeader *fh = (const BtFileHeader *)range;
         uint32_t magic; memcpy(&magic, &fh->magic, 4);
-        if (magic == 0) { *stop_out = 1; return 0; }  /* creating writer has not stamped it yet: empty */
+        /* Shards are created atomically (initialised before they are
+           published), so a magic-0 header is damage, not a writer mid-stamp. */
         if (magic != BT_MAGIC) return -EINVAL;
         uint64_t ec; memcpy(&ec, &fh->entry_count, 8);
         if (ec == 0) { *stop_out = 1; return 0; }   /* empty btree → done */
@@ -1445,7 +1446,9 @@ int btree_leaf_scan_o_direct(const char *btree_path,
 
     int page_sz = bt_page_size;
     if (page_sz < 512) page_sz = 4096;
-    if (file_size < (off_t)page_sz) return 0;
+    /* A valid shard is at least header + root leaf (2 pages); a zero-size
+       or truncated file is damage (creation is atomic), not "absent". */
+    if (file_size < (off_t)page_sz) return -EINVAL;
 
     int fd = od_open(btree_path);
     if (fd < 0) return -errno;

@@ -708,6 +708,11 @@ extern int g_marker_recovery_ran;
    durability_fsync call made inside the NEXT schema.conf rewrite to fail
    with EIO; no-op at 0. */
 void schema_conf_test_fsync_fail_call(int n);
+/* Test-only (db.env DROP_TEST_EXIT_AFTER_STEP / DROP_TEST_FAIL_STEP): the
+   daemon _exit()s after drop-object step n; the listed steps (1 intent,
+   3 strip, 4 rename, 6 intent unlink) are forced to fail. */
+void drop_test_exit_after_step(int n);
+void drop_test_fail_steps(const char *csv);
 #endif
 
 #endif /* SHARD_DB_INTERNAL_H */

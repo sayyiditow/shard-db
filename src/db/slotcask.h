@@ -351,6 +351,14 @@ void slotcask_test_radix_sort_sizes(size_t *a, size_t *scratch, size_t n);
 int slotcask_test_kfcache_resident(const char *path);
 /* Clear the process-wide pending-directory-sync table (AUD-KF-DIRSYNC). */
 void slotcask_test_kf_dirsync_reset(void);
+/* Bytes msync'd by kfcache_sync_slots_locked since the last reset. */
+void slotcask_test_kf_sync_bytes_reset(void);
+uint64_t slotcask_test_kf_sync_bytes(void);
+/* kf shards msync'd by segment compaction since the last reset. */
+void slotcask_test_compact_kf_syncs_reset(void);
+uint64_t slotcask_test_compact_kf_syncs(void);
+/* Fail the next n deferred finalize attempts after the kf apply succeeded. */
+void slotcask_test_finalize_fail_after_kf(int n);
 #endif
 
 /* Sum the per-shard kf headers into total/deleted. live = total - deleted.
@@ -693,6 +701,12 @@ typedef struct {
        converged synchronously. The caller must return the distinct pending
        outcome; it must not report a successful mutation. */
     int                      *out_durability_degraded;
+    /* Single-write plumbing: set to 1 only when THIS call's own commit marker
+       was published and could not be converged or cleared (replay failed).
+       Distinct from out_durability_degraded, which is also raised on a
+       marker-gate failure where another write's marker is retained and this
+       write was never applied. */
+    int                      *out_published;
     /* Segment header byte 19 for the NEW record: 0 for legacy, NULLMAP
        for current typed encoders, NULLMAP|PACKED only for validated packed
        payloads. The codec is inactive in public object creation; recognizing
@@ -894,6 +908,12 @@ typedef struct {
     /* When non-NULL, set to 1 if kf+index converged but marker clear failed
        (safe degraded state). Caller propagates to wire response. */
     int                         *out_durability_degraded;
+    /* Single-write plumbing: set to 1 only when THIS call's own commit marker
+       was published and could not be converged or cleared (replay failed).
+       Distinct from out_durability_degraded, which is also raised on a
+       marker-gate failure where another write's marker is retained and this
+       write was never applied. */
+    int                         *out_published;
 } SlotcaskBulkOpts;
 
 /* Record one (field, idx shard) index file the current bulk window mutated,
@@ -969,6 +989,12 @@ typedef struct {
     void                                  *bulk_hook_ctx;
     int                                    has_indexed_fields;
     int                                   *out_durability_degraded;
+    /* Single-write plumbing: set to 1 only when THIS call's own commit marker
+       was published and could not be converged or cleared (replay failed).
+       Distinct from out_durability_degraded, which is also raised on a
+       marker-gate failure where another write's marker is retained and this
+       write was never applied. */
+    int                                   *out_published;
 } SlotcaskBulkDeleteOpts;
 
 int slotcask_bulk_delete_in_kfshard(SlotcaskDb *db, int kf_shard_id,
@@ -1124,6 +1150,12 @@ typedef struct {
     slotcask_delete_abort_fn   abort_commit;
     int                        has_indexed_fields;
     int                       *out_durability_degraded;
+    /* Single-write plumbing: set to 1 only when THIS call's own commit marker
+       was published and could not be converged or cleared (replay failed).
+       Distinct from out_durability_degraded, which is also raised on a
+       marker-gate failure where another write's marker is retained and this
+       write was never applied. */
+    int                       *out_published;
 } SlotcaskDeleteOpts;
 
 typedef struct {

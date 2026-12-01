@@ -4285,7 +4285,7 @@ static void *igb_pass1_worker(void *arg) {
     build_idx_path(idx_path, sizeof(idx_path), w->db_root, w->object,
                    w->gfield, w->shard_id);
     /* Stat-first: create-object-declared index shards are created
-       lazily (btree.c O_CREAT), so ENOENT is a legitimate empty shard
+       lazily (btree.c bt_create_shard_file), so ENOENT is a legitimate empty shard
        (agg_walk_worker's template); an open failure on an EXISTING
        shard fails closed. The failure is normalized to EIO because the
        error map renders a raw EACCES as the misleading "invalid typed

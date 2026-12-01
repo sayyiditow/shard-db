@@ -1301,6 +1301,10 @@ static void rsc_plant_startup_siblings(const char *root) {
         snprintf(path, sizeof(path), "%s/d/sweep/indexes/%s/.rebuild-abandoned",
                  root, fields[i]);
         (void)rsc_touch(path);
+        /* interrupted atomic shard creations (btree.c bt_create_shard_file) */
+        snprintf(path, sizeof(path), "%s/d/sweep/indexes/%s/000.%s.new.4242.7",
+                 root, fields[i], i == 1 ? "tg" : "idx");
+        (void)rsc_touch(path);
     }
     snprintf(path, sizeof(path), "%s/d/sweep/indexes/.index-conf-abandoned", root);
     (void)rsc_touch(path);
@@ -1323,7 +1327,16 @@ static void rsc_assert_startup_siblings_swept(const char *root,
         snprintf(assertion, sizeof(assertion),
                  "%s startup removes %s generated sibling", startup, fields[i]);
         ASSERT_TRUE(access(path, F_OK) != 0, assertion);
+        snprintf(path, sizeof(path), "%s/d/sweep/indexes/%s/000.%s.new.4242.7",
+                 root, fields[i], i == 1 ? "tg" : "idx");
+        snprintf(assertion, sizeof(assertion),
+                 "%s startup removes %s interrupted shard-create temp", startup, fields[i]);
+        ASSERT_TRUE(access(path, F_OK) != 0, assertion);
     }
+    snprintf(path, sizeof(path), "%s/d/sweep/indexes/tree/000.idx", root);
+    snprintf(assertion, sizeof(assertion),
+             "%s startup retains the live shard file", startup);
+    ASSERT_TRUE(access(path, F_OK) == 0, assertion);
     snprintf(path, sizeof(path), "%s/d/sweep/indexes/.index-conf-abandoned", root);
     snprintf(assertion, sizeof(assertion),
              "%s startup removes generated metadata sibling", startup);

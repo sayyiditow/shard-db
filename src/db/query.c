@@ -26,6 +26,31 @@
    else (rows out, or not reported) leaves the response unterminated. */
 static __thread long t_find_rows_emitted = -1;
 
+/* strerror_r is the GNU (char *) variant on glibc and the XSI (int) variant
+   elsewhere; pick the matching adapter by the call's actual return type. */
+static const char *idx_serr_gnu(const char *r, char *b) { (void)b; return r; }
+static const char *idx_serr_xsi(int r, char *b) { return r ? "" : b; }
+#define IDX_STRERROR_R(e, b, n) \
+    _Generic(strerror_r((e), (b), (n)), int: idx_serr_xsi, default: idx_serr_gnu) \
+        (strerror_r((e), (b), (n)), (b))
+
+const char *idx_err_text(int e) {
+    static __thread char buf[160];
+    if (e == ENOBUFS)
+        return "query memory buffer exceeded; narrow the query or raise QUERY_BUFFER_MB";
+    if (e == 0) return "index storage error";
+    char em[96];
+    em[0] = 0;
+    const char *m = IDX_STRERROR_R(e, em, sizeof(em));
+    snprintf(buf, sizeof(buf), "index storage error: %s", m ? m : "");
+    return buf;
+}
+
+/* Reply an indexed-path failure as a complete JSON error object. */
+static void idx_err_reply(const char *prefix, int e) {
+    OUT("{\"error\":\"%s%s\"}\n", prefix, idx_err_text(e));
+}
+
 #ifdef TEST_BUILD
 static void bm_defer_gate_park(void);   /* defined with the find-flush gate */
 
@@ -6844,7 +6869,7 @@ void cmd_explain_tree(const char *db_root, const char *object, CriteriaNode *tre
             (leaf->op == OP_CONTAINS) ? "contains" : (leaf->op == OP_STARTS_WITH) ? "starts" :
             (leaf->op == OP_BETWEEN) ? "between" : (leaf->op == OP_IN) ? "in" :
             (leaf->op == OP_EXISTS) ? "exists" : "other",
-            it_str, est.k);
+            it_str, est.walk_err ? (size_t)table_rows : est.k);
     }
     OUT("],\"postfilter\":[");
 
@@ -7347,8 +7372,7 @@ static int cmd_count_with_tree(const char *db_root, const char *object,
                     return 0;
                 }
                 if (errno && !dl.timed_out) {
-                    OUT("{\"error\":\"count failed: index storage "
-                        "error\"}\n");
+                    idx_err_reply("count failed: ", errno);
                     return -1;
                 }
                 OUT("0\n");
@@ -10718,6 +10742,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                 fp.composite_field, fp.source_leaves, fp.n_source,
                 tree, &excluded, offset, limit,
                 proj_fields, proj_count, dict_fmt, &dl) < 0) {
+            int cerr = errno;
             LOG_WARN(LOG_SUB_QUERY, "cmd_find_do: composite-exact walk "
                                     "failed (object=%s)", object);
             if (t_find_rows_emitted != 0) {
@@ -10726,8 +10751,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             }
             FIND_CLOSE_ENVELOPE();
             free_excluded(&excluded); free_joins(joins, njoins);
-            OUT("{\"error\":\"indexed find failed: index storage "
-                "error\"}\n");
+            idx_err_reply("indexed find failed: ", cerr);
             return -1;
         }
         size_t ex_total = 0; int ex_null = 1;
@@ -11435,13 +11459,13 @@ find_ordered_fallback: ;
                 if (want_total) find_total_null = 1;
                 goto find_full_scan;
             }
+            int ierr = errno;
             LOG_WARN(LOG_SUB_QUERY,
                      "cmd_find_do: intersect keyset build failed (object=%s)",
                      object);
             FIND_CLOSE_ENVELOPE();
             free_excluded(&excluded); free_joins(joins, njoins);
-            OUT("{\"error\":\"indexed find failed: index storage "
-                "error\"}\n");
+            idx_err_reply("indexed find failed: ", ierr);
             return -1;
         }
         /* decline rides find_total_null ALONE (the slot keeps
@@ -11530,10 +11554,10 @@ find_ordered_fallback: ;
                 /* Hard build failure (unreadable trigram shard, OOM): not an
                    empty result. Nothing but the prefix is out, so close it
                    and render a complete error. */
+                int terr2 = errno;
                 FIND_CLOSE_ENVELOPE();
                 free_excluded(&excluded); free_joins(joins, njoins);
-                OUT("{\"error\":\"indexed find failed: index storage "
-                    "error\"}\n");
+                idx_err_reply("indexed find failed: ", terr2);
                 return -1;
             }
             goto find_emit_close;

@@ -21,6 +21,9 @@ Clients should match on the `error` string, not on the full message.
 | `Request too large (max N bytes)` | JSON request exceeded `MAX_REQUEST_SIZE`. | Split into smaller requests, or raise `MAX_REQUEST_SIZE`. |
 | `query_timeout` | Query exceeded `TIMEOUT` (db.env) or per-request `timeout_ms`. | Add filters, add an index, raise the timeout. |
 | `query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor` | Query intermediate buffers crossed `QUERY_BUFFER_MB`. | Narrow `criteria`, add `limit`, or stream via `fetch` + cursor. |
+| `query memory buffer exceeded; narrow the query or raise QUERY_BUFFER_MB` | The indexed-path reply (`count failed: ` / `indexed find failed: ` prefix) when an index walk or candidate build was refused by the `QUERY_BUFFER_MB` budget. | Narrow `criteria`, add `limit`, or raise `QUERY_BUFFER_MB`. |
+| `count failed: index storage error: <strerror>` / `indexed find failed: index storage error: <strerror>` | An index shard could not be opened or read (the OS error text follows the colon). | Check disk/permissions; `reindex` if the shard is damaged. |
+| `count failed: index storage error: Invalid argument` / `indexed find failed: index storage error: Invalid argument` (and the same on writes) | An index shard file is zero-size, has an all-zero header, or a non-current format. Shards are created atomically, so this is damage (for example a crash-leftover shard from an older binary), not an empty shard. | `reindex` the object (it rebuilds each shard into a fresh file). |
 | `durability outcome pending; do not retry blindly` | The server durably published an indexed mutation marker but could not synchronously converge it. | Do not retry the mutation. The retained marker blocks later writes on that shard until synchronous replay or startup recovery completes. |
 | `object writes disabled: bitmap repair failed at startup; run reindex` | The object's bitmap repair failed at startup and the escape flag (`indexes/.bmfix-disabled`) is set: reads fall back to btree or scan, but every record mutation and every schema/maintenance mode (insert/update/delete/bulk-*, add-field, edit-field, rename-field, remove-field, add-index, remove-index, vacuum, truncate) is refused up front. | Run a full (non-composites-only) `reindex` — it repairs, clears the flag and re-enables writes. |
 
@@ -135,6 +138,24 @@ The `remove-index` response `{"status":"not_indexed","field":"x"}` is **not an e
 | `some_records_dropped` | `bulk-insert` rejected some records (type mismatch, missing required). Response includes `errors` count. | Check logs for detail; re-submit rejected rows. |
 | `Missing criteria or value` | `bulk-update` without both. | Provide both. |
 
+### Drop and create object
+
+`drop-object` is journalled (an intent file under `$DB_ROOT/.trash/`, see
+[schema-mutations.md](../query-protocol/schema-mutations.md)); `create-object` serialises with it.
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `drop failed: cannot record intent` | `drop-object` could not write its durable intent file under `$DB_ROOT/.trash/`. Nothing was changed. | Check disk space and permissions on `$DB_ROOT`, then retry. |
+| `drop failed: cannot update schema.conf` | The `schema.conf` line could not be removed (publish or sync failure). The object tree was not touched and the object stays usable. | Fix the disk/permission problem and retry. |
+| `cannot clear a stale drop intent for this object` (optionally followed by `; a previous drop did not finish removing its tree, re-run drop-object or restart the daemon to finish it`) | `create-object` found a leftover `.trash/*.drop` intent for the same name and could not remove it, or the previous drop left the object tree on disk (the intent is kept so replay can finish it). | Check permissions on `$DB_ROOT/.trash/`; with the suffix, re-run `drop-object` or restart the daemon, then retry. |
+| `invalid dir name (no /,\\, :, leading dot, control chars; max 64 bytes)` | `create-object` with a `dir` that is not a plain tenant name (a leading dot is reserved, e.g. `.trash`; `* ? " < > |` and `..` are also refused). | Use a plain tenant name. |
+| `objlock_wrlock failed for create-object` | The object lock could not be taken. | Retry. |
+
+Startup refusals (on stderr and in the log): `DROP-RECOVER: malformed drop intent <path>` (a final `.drop` file
+that does not parse, only possible by hand damage; inspect and remove it) and
+`DROP-RECOVER <dir>/<object>: cannot update schema.conf` (the interrupted drop could not be finished because
+`schema.conf` cannot be rewritten; fix permissions/disk and start again, the intent is replayed), `DROP-RECOVER <dir>/<object>: cannot remove the object tree` (the tree could not be deleted; fix permissions and start again, the intent is kept), and `DROP-RECOVER <dir>/<object>: cannot stat tree` / `cannot stat fields.conf: <err>` (an unexpected filesystem error while identifying the tree; fix it and start again).
+
 ### Restore (2026.11.3)
 
 Restore is stage-then-swap with a durable commit point; see
@@ -153,7 +174,7 @@ staging layout and manual recovery.
 | `files/ is not empty (use force=true to overwrite)` | The backup governs `files/` and live `files/` is non-empty. | Pass `force:true`. |
 | `backup has no layout metadata (object.json); restore refused` | The backup predates layout capture. | Restore it with the release that wrote it. |
 | `backup layout (<a>) does not match the live object's layout (<b>); restore refused — …` | A pre-migration backup into a migrated object. | Restore into a scratch object, then migrate. |
-| `schema mismatch: live splits=… max_key=…, backup splits=… max_key=… (use force=true to overwrite)` | Layout differs and `force` was not set. | Pass `force:true` (the live sizing is kept). |
+| `schema mismatch: live splits=… max_key=… streams=…, backup splits=… max_key=… streams=…; restore refused — copy the backup directory out of the object tree first (drop-object deletes it), drop the object, recreate it with the backup's geometry, put the backup back, then restore with force=true` | The backup's `splits` or `max_key` differs from the live `schema.conf` line, or the backup has more streams than the live line. Refused **even with `force`**: shards are routed by `hash % splits`, so data restored under another geometry would be unreachable. Nothing was changed. | Copy `<dir>/<object>/backup/<ts>` out of the tree (`drop-object` deletes it), `drop-object`, `create-object` with the backup's `splits`/`max_key`, copy the backup back, then restore with `force:true`. A backup with more streams than this host's stream count is not restorable here. |
 | `live fields.conf is not a regular file; restore refused` | `fields.conf` exists but is not a regular file. | Repair the object directory. |
 | `fields.conf differs between live and backup (use force=true to overwrite)` | Field sets differ and `force` was not set. | Pass `force:true`. |
 | `cannot read schema.conf: <errno>; restore refused` | `schema.conf` is unreadable. | Check permissions/disk. |
@@ -175,6 +196,8 @@ object if it cannot finish it (`RESTORE-RECOVER …: startup refused`).
 | `object scope requires dir` | `add-token` with `object` but no `dir`. | Provide both. |
 | `invalid perm: must be r, rw, or rwx` | `add-token` with an unrecognized perm. | Use `r`, `rw`, or `rwx`. |
 | `object not found: <dir>/<obj>` | `add-token` referencing a non-existent object. | Create the object first. |
+| `token exists in another scope; remove it first` | `add-token` for a token string that is already issued in a different scope (global, tenant or object). | `remove-token` it, then `add-token` in the new scope. A same-scope `add-token` just changes the perm. |
+| `token not persisted: <strerror>` | `add-token` could not write the scope's `tokens.conf`; nothing changed in memory (a new token is not added, an existing token keeps its old perm). | Fix the file-system error (permissions, space) and retry. |
 | `invalid dir name (no /,\\,..,control chars; max 64 bytes)` | `add-dir` with an unsafe name. | Use `[a-zA-Z0-9_-]`, ≤ 64 bytes. |
 | `dir is not empty — drop objects first or pass check_empty:false` | `remove-dir` while objects still live under the tenant. | Truncate/remove objects, or pass `check_empty:false`. |
 
@@ -214,4 +237,288 @@ Some responses look error-ish but are normal:
 | `storage read failed` | A dry run could not read a record (I/O error). | Retry; check the disk. |
 | `cannot read file` | The `bulk-delete` file could not be read. | Check the path and permissions. |
 | `bulk update failed; outcome may be partial` | A chunk of a criteria update failed; see `not_attempted_keys` and `errors`. | Resend only those keys (see [bulk.md](../query-protocol/bulk.md#criteria-driven-mass-update)). |
+
+
+## Complete per-mode error reference
+
+Every `{"error":"..."}` literal in the daemon has a row here or in the sections above. `scripts/check-error-docs.sh` (run with `CHECK_DOCS=1 ./build.sh` or directly) fails when a literal's static prefix (text up to the first `%` or escape) is missing from this file. Placeholders in angle brackets stand for runtime values.
+
+### Request envelope and dispatch (`server.c`)
+
+Raised before a mode runs.
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `unauthorized` | A request that needs an admin or trusted caller (server-local file paths, token management) came from an untrusted address without a global token. | Use a global `rwx` token or a trusted IP. |
+| `server at capacity` plus `max_concurrent_queries` | `MAX_CONCURRENT_QUERIES` queries are already running. | Retry with backoff, or raise `MAX_CONCURRENT_QUERIES`. |
+| `request too long` | The CLI built a `get-file` request longer than its buffer (dir/object/filename too long). | Shorten the names. |
+| `Unknown mode: <mode>` | `mode` names no known command. | Fix the spelling; see the mode list in [overview](../query-protocol/overview.md). |
+| `Missing mode, dir, or object` | The request lacks one of the three required members. | Add it. |
+| `Missing dir` | `dir` absent where required. | Add `dir`. |
+| `dir is required` | A schema mode (for example `list-objects`, `create-object`) had no `dir`. | Add `dir`. |
+| `object is required` | A schema/maintenance mode had no `object`. | Add `object`. |
+| `unknown dir`, `"dir":"<name>"` | `dir` is not in `dirs.conf`. | `add-dir` it, or fix the name. |
+| `object not open` | The object exists in `schema.conf` but its slotcask handle is not open (it failed to load at startup). | Check the startup log; `reindex` or restore the object. |
+| `object lock unavailable` | The per-object lock could not be taken for the request. | Retry. |
+| `objlock_rdlock failed for <mode>` | The shared object lock could not be taken (shutdown in progress or resource exhaustion). | Retry. |
+| `objlock_rdlock failed for describe-object` | `describe-object` could not take the shared object lock. | Retry. |
+| `objlock_wrlock failed for drop-object` | `drop-object` could not take the exclusive object lock. | Retry. |
+| `offset must not be negative` | `offset` below zero on a read mode. | Send `0` or a positive offset. |
+| `json build failed` | The CLI could not assemble a JSON request or response (allocation failure). | Retry; check memory. |
+| `cannot connect to port <N>` | The CLI could not reach the daemon. | Check `./shard-db status` and `PORT`. |
+| `cannot open output <path>` | The CLI `get-file` could not create its output file. | Check the path and permissions. |
+| `source file not found: <path>` | The CLI `put-file` source path does not exist. | Fix the path. |
+| `server-local file paths require a trusted address or a global admin token; send the data inline` | `path`/`file` (server-local file) was supplied by an untrusted caller. | Send the data inline, or use a trusted address or global admin token. |
+| `out of memory` | An allocation failed while serving the request (also used by many query and schema paths). | Reduce the request size; check server memory. |
+| `oom` | Same, from a path that does not name its site. | Same. |
+| `invalid base64 in response` | The CLI could not decode a `get-file` response. | Retry; report if reproducible. |
+
+### Single-record writes and reads (insert / update / delete / get / exists)
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `Missing key` | `insert`/`update`/`delete`/`get` without `key`. | Add `key`. |
+| `Missing key or value` | A write without `key` or `value`. | Add both. |
+| `Missing value` | `insert`/`update` without `value` (the CLI used to send `data`; the field is `value`). | Send `value`. |
+| `Missing keys` | A multi-key read without `keys`. | Add `keys`. |
+| `Missing key or keys` | `get`/`exists` with neither `key` nor `keys`. | Provide one. |
+| `Missing key for auto_key=uuid object` | `update`/`delete` (or an insert with a CAS guard) on an `auto_key=uuid` object without a key. | Send the key; only `insert` can omit it. |
+| `Missing key for auto_key=seq object` | Same for `auto_key=seq(...)`. | Send the key. |
+| `Missing key for update (auto_key never fires on update)` | `update` always needs the key, even on an auto-key object. | Send the key. |
+| `Invalid key for auto_key=uuid: must be 36-char dashed UUID` | A supplied key on an `auto_key=uuid` object is not a dashed UUID. | Use the 36-character form. |
+| `Invalid key for auto_key=seq(...): must be strict decimal int64` | A supplied key on an `auto_key=seq` object is not a strict decimal int64. | Send digits only. |
+| `if predicate not compatible with auto-generated key` | An `if` guard that needs an existing record was combined with a key the server must generate. | Supply the key, or drop the guard. |
+| `random source unavailable (uuid key generation failed)` | The OS random source failed while generating a UUID key. | Retry; check `/dev/urandom` access. |
+| `sequence_next failed for [<name>]` | The sequence file could not be advanced (lock or filesystem error). | Check `$DB_ROOT/<dir>/<obj>/sequences` permissions and space. |
+| `auto_key_generate called on AK_NONE object` | Internal: key generation was requested on an object without `auto_key`. | Report as a bug. |
+| `Not found` | `update` of a key that does not exist (missing handle or dry-run lookup; older plain-text form of the `not_found` status). | Treat as absent. |
+| `Object not found` | The object handle could not be resolved for a read. | Check the dir/object names. |
+| `upsert failed` | The single-write transaction did not commit and was safe to retry (no marker of this write was published). | Retry. |
+| `invalid OLD generation or value` | An `if` guard's old-value form could not be decoded. | Fix the guard (see [CAS](../query-protocol/cas.md)). |
+| `invalid typed condition` | An `if` guard condition is malformed for the field type. | Fix the condition. |
+| `invalid typed record` | A stored or supplied record does not match the object's packed schema. | Check the value; `vacuum-check` if stored data is suspect. |
+| `Cannot open shard` | The kf shard for the key could not be opened. | Check disk and permissions; restart. |
+| `corrupt record or storage read failed` | A read hit a malformed record or an I/O error. | Check the disk; `vacuum-check`. |
+| `invalid read request` | A typed read request had a malformed member. | Fix the request. |
+| `query timed out` | The read exceeded `TIMEOUT`/`timeout_ms` (this wording is used by the typed read and CSV paths). | Narrow the request or raise the timeout. |
+| `query memory buffer exceeded or allocation failed` | The typed read buffer crossed `QUERY_BUFFER_MB` or an allocation failed. | Request fewer fields/rows. |
+
+### Bulk insert, delete and update
+
+Complements the table above for bulk modes.
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `bulk-insert requires records or file` | Neither `records` nor `file` given. | Provide one. |
+| `bulk-delete requires keys or file` | Neither `keys`, `file` nor `criteria` given. | Provide one. |
+| `bulk-update requires criteria+value, records, or file` | None of the three bulk-update forms was given. | Provide one. |
+| `bulk-update-json requires typed fields (fields.conf)` | The object has no typed schema. | Create the object with `fields`. |
+| `Delimited import requires typed fields (fields.conf)` | Delimited bulk insert on an object without a typed schema. | Create the object with `fields`. |
+| `Delimited update requires typed fields (fields.conf)` | Same for delimited update. | Same. |
+| `file is required` | A file-based bulk mode had no `file`. | Add `file`. |
+| `Cannot open file` | The bulk `file` could not be opened. | Check path and permissions. |
+| `Cannot stat file` | The bulk `file` could not be stat'ed. | Check path and permissions. |
+| `Empty file` | The bulk file is empty. | Send data. |
+| `Empty input` | The bulk body is empty. | Send data. |
+| `invalid packed bulk input` | The packed bulk-insert parser rejected the payload. | Fix the records; see [bulk.md](../query-protocol/bulk.md). |
+| `invalid packed update source` | The packed update source is malformed. | Fix the source. |
+| `cannot read packed insert source within query memory limit` | The bulk source exceeds the memory budget. | Split the file. |
+| `cannot load indexes` | The index list for the object could not be loaded for the bulk write. | Check `index.conf`; `reindex`. |
+| `typed condition evaluation failed`, with `matched`/`deleted`/`skipped`/`errors` | A criteria evaluation failed part-way through a bulk delete. | Inspect the counters, then retry the remainder. |
+| `oom: bulk_delete_criteria` | Allocation failed while planning a criteria delete. | Narrow the criteria; retry. |
+| `oom: bulk_delete_criteria buckets` | Same, in the bucket table. | Same. |
+| `oom: bulk_delete_criteria workers` | Same, in the worker contexts. | Same. |
+| `bad criteria: <detail>` | The `criteria` tree failed to parse (shared by find, count, aggregate, bulk modes). | Fix the criteria. |
+
+### Find, count, fetch and cursor
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `cursor requires order_by` | `cursor` set without `order_by`. | Add an indexed `order_by`. |
+| `cursor requires order_by field to be indexed` | `order_by` is not an indexed field. | Add the index. |
+| `cursor with format=csv is not supported` | Cursor pagination cannot stream CSV. | Drop `format` or the cursor. |
+| `cursor with join is not supported` | Cursor pagination does not combine with `join`. | Drop one. |
+| `cursor pagination requires one shared order direction across all order_by fields` | Mixed `:asc`/`:desc` in a cursor request. | Use one direction. |
+| `cursor order_by value has a malformed JSON escape` | A cursor token's value could not be unescaped. | Use the cursor exactly as returned. |
+| `multi-field order_by requires a composite index` | No exact composite index for the `order_by` fields. | Create it with `add-index a+b`. |
+| `multi-field order_by requires all but the last field to be fixed-width (non-varchar)` | Variable-width leading fields cannot be cursor-ordered. | Reorder or drop the cursor. |
+| `format=dict is not supported with join` | `format:dict` with `join`. | Use the default or `rows` format. |
+| `total with format=csv is not supported` | `total` requested with CSV output. | Drop one. |
+| `invalid 'join' array` | `join` is not an array of join objects. | Fix the request. |
+| `invalid index criterion` | An indexed criterion could not be evaluated against its index. | `reindex` the field. |
+| `index candidate construction failed` | Building the candidate set from an index failed (allocation or shard error). | Retry; narrow the criteria. |
+| `bitmap index unavailable` | A bitmap-planned query lost its bitmap (repair disabled). | `reindex` the object. |
+| `ordered query failed: <strerror>` | An ordered index walk failed with the OS error shown. | Check the disk; `reindex` if the index is damaged. |
+| `query memory buffer exceeded; narrow the criteria` | A `find`/`count` buffer crossed `QUERY_BUFFER_MB`. | Narrow or paginate. |
+| `CSV response allocation or buffer limit exceeded` | The CSV buffer exceeded its limit. | Select fewer rows/fields. |
+| `CSV selector or key exceeds limit` | A CSV field selector or key is over the length limit. | Shorten it. |
+| `CSV storage read failed` | A record read failed while producing CSV. | Retry; check the disk. |
+| `invalid packed CSV record or schema` | A stored record does not decode against the packed schema. | `vacuum-check`. |
+| `invalid packed CSV request` | The CSV request has a malformed member. | Fix the request. |
+| `query memory buffer exceeded; reduce CSV rows or projection` | CSV output crossed `QUERY_BUFFER_MB`. | Reduce rows or fields. |
+
+### Joins
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `join 'as' [<as>] collides with driver object name` | A join alias equals the driver object's name. | Rename the alias. |
+| `duplicate join 'as' [<as>]` | Two joins share an alias. | Use distinct aliases. |
+| `join remote object [<obj>] not found` | The joined object does not exist. | Fix the name. |
+| `join remote field [<obj.field>] must be 'key' or indexed` | The remote join field is neither the key nor indexed. | Index it. |
+| `join field [<obj.field>] not found` | The join's driver field does not exist. | Fix the name. |
+| `composite projection field [<name>] not supported` | A composite-index field was named in the join projection. | Project the plain fields. |
+
+### Aggregate
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `Missing aggregates` | `aggregate` without `aggregates`. | Provide at least one. |
+| `No valid aggregates` | No entry of `aggregates` parsed. | Fix the entries. |
+| `unknown aggregate function '<fn>'` | Not one of count/sum/avg/min/max. | Fix the function. |
+| `bad having: <detail>` | `having` failed to parse. | Fix it. |
+| `invalid having condition` | A `having` condition is malformed. | Fix it. |
+| `order_by '<name>' ...` | An aggregate `order_by` names no output column. | Order by an alias or group field. |
+| `group_by value exceeds aggregate key limit (511 bytes per value, 4096 bytes per composite key) or contains NUL` | A group key is too long or has a NUL byte. | Group on a shorter field. |
+| `aggregate result out of range` | A sum/avg overflowed the result type. | Narrow the rows or cast to a wider type. |
+| `aggregate storage access failed` | A record read failed during the scan. | Retry; check the disk. |
+
+### Schema: create-object, fields and indexes
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `object already exists` | `create-object` for a name that has a `schema.conf` line or a leftover tree. | Pick another name or `drop-object` first. |
+| `fields is required — e.g. [...]` | `create-object` without `fields`. | Provide fields. |
+| `fields array is empty — at least one typed field required` | `fields` is `[]`. | Provide at least one. |
+| `invalid fields array, duplicate field or field definition longer than limit` | A field spec is malformed, duplicated or too long. | Fix the specs. |
+| `Missing 'fields' array` | `add-field`/`edit-field` batch without `fields`. | Add it. |
+| `No fields in 'fields' array` | Empty batch. | Add entries. |
+| `Missing field or fields` | `remove-field`/`rename-field` without a target. | Add one. |
+| `Missing 'old' or 'new' field name` | `rename-field` missing a name. | Add both. |
+| `Old and new names are identical` | `rename-field` to the same name. | Pick a new name. |
+| `No fields specified` | No field names supplied (index/field batch). | Add fields. |
+| `Invalid field name (no :, +, /, spaces)` | Reserved character in a field name. | Use `[a-zA-Z0-9_-]`. |
+| `Field name too long` | Field name over the limit. | Shorten it. |
+| `Invalid field declaration: <spec>` | A field declaration does not parse. | Fix the spec. |
+| `Invalid field line: <line>` | A `fields.conf` line does not parse. | Repair `fields.conf`. |
+| `Invalid field line, Duplicate field or field definition longer than limit` | A batch element failed the same checks. | Fix the batch. |
+| `Invalid packed field declarations: <detail>` | The declared fields cannot form a packed schema. | Fix the declarations. |
+| `invalid packed field declarations: <detail>` | Same, at `create-object`. | Same. |
+| `packed schema exceeds the maximum slot size` | The summed field widths exceed the slot-size limit. | Drop or shrink fields. |
+| `random(N) requires 1 <= N <= 256 in: <spec>` | `default=random(N)` out of range. | Use 1..256. |
+| `Duplicate field [<name>] in request` | The same name twice in one batch. | Remove the duplicate. |
+| `Field [<name>] already exists / is already removed / ...` | The named field already exists, was already removed, or is otherwise unusable for the operation (the message after the bracket says which). | Choose another name or skip the step. |
+| `Field '<name>' is NOT NULL and has no default; existing rows cannot be backfilled` | `add-field` of a NOT NULL field without a default on a non-empty object. | Give it a default. |
+| `Cannot add field with ':removed' marker` | A field spec carries the reserved `:removed` marker. | Remove the marker. |
+| `Cannot edit with ':removed' marker; use remove-field` | `edit-field` tried to tombstone a field. | Use `remove-field`. |
+| `Cross-type edit refused for [<name>]; ...` | `edit-field` changing the type family. | Add a new field and migrate. |
+| `Duplicate edit for field [<name>]` | Two edits for one field in a batch. | Merge them. |
+| `enum edit refused for [<name>]: ...` | An enum edit that removes/shrinks values or narrows 2 bytes to 1. | Append values only. |
+| `enum edit for [<name>]: internal value list corrupt at position N` | The stored enum list is inconsistent. | Restore from backup; report. |
+| `enum field [<name>]: default value "..." is not in the declared value list` | An enum default is not one of its values. | Fix the default. |
+| `Too many fields (max N)` | More than `MAX_FIELDS` fields. | Fewer fields. |
+| `Too many fields in one edit (max N)` | Batch over the per-edit limit. | Split it. |
+| `compact refused: every field is tombstoned; an object needs at least one field` | `vacuum`/compaction would leave zero live fields. | Add a field first. |
+| `fields.conf missing` | The object has no `fields.conf`. | Restore it from backup. |
+| `fields.conf missing for [<obj>]` | Same, named. | Same. |
+| `fields.conf not found for object [<obj>]` | Same, in the loader. | Same. |
+| `fields.conf line exceeds N bytes` | A line is over the length limit. | Shorten it. |
+| `fields.conf does not match the loaded schema; refusing to rebuild` | The on-disk `fields.conf` differs from the loaded schema. | Restart or `reindex`; do not hand-edit while running. |
+| `Cannot write fields.conf.new` | The temp file for a field edit could not be created. | Check space and permissions. |
+| `cannot write fields.conf` | `create-object` could not write `fields.conf`. | Same. |
+| `Failed to rename fields.conf` | The atomic replace failed. | Same. |
+| `Failed to rewrite fields.conf` | The rewrite failed. | Same. |
+| `fields.conf was replaced but its directory sync failed; durability unconfirmed, retry the edit` | The new file is in place but the directory fsync failed. | Retry the edit. |
+| `cannot write schema.conf` | The `schema.conf` editor could not publish the new line. | Check `DB_ROOT` space and permissions. |
+| `cannot open schema.conf` | `schema.conf` could not be opened for index metadata. | Check permissions. |
+| `invalid or unreadable schema declaration` | The schema declaration on `create-object` is malformed. | Fix the request. |
+| `invalid or unreadable index declaration` | The index declaration is malformed. | Fix it. |
+| `invalid dir name (no /,...)` | `create-object` `dir` is not a plain name. | Use a plain tenant name. |
+| `invalid object name` | Object name empty or reserved. | Pick another. |
+| `invalid object name (no /,...)` | Unsafe object name (slash, colon, leading dot, control chars, over 255 bytes). | Use a plain name. |
+| `storage_version is not configurable; objects are always v2 (slotcask)` | `create-object` set `storage_version`. | Omit it. |
+| `Unknown auto_key mode '<mode>'` | `auto_key` is not `uuid` or `seq(<name>)`. | Fix it. |
+| `Invalid auto_key=seq(...) form; expected seq(<name>)` | Malformed `seq(...)`. | Use `seq(name)`. |
+| `auto_key=seq(): sequence name is empty` | `seq()` without a name. | Name it. |
+| `Invalid sequence name in auto_key=seq(...)` | Disallowed characters in the sequence name. | Use `[a-zA-Z0-9_-]`. |
+| `auto_key=seq(<name>): name too long (max N)` | Sequence name over the limit. | Shorten it. |
+| `auto_key=seq(...) requires max_key>=8 (got N)` | Seq keys are 8 bytes. | Raise `max_key`. |
+| `auto_key=uuid requires max_key>=16 (got N)` | UUID keys are 16 bytes. | Raise `max_key`. |
+| `bitmap cap N out of range [2, M] in "<spec>"` | A bitmap `cap` is outside its allowed range. | Use a value in range. |
+| `bitmap index requires bool, varchar or enum field (got ...)` | A bitmap index on another type. | Use a btree index. |
+| `trigram index requires varchar field (got ...)` | Trigram on a non-varchar. | Use varchar. |
+| `composite indexes are btree-only (got ...)` | A composite index with a `:bitmap`/`:trigram` kind. | Use a btree composite. |
+| `index field "<f>" ...` | An index spec names a missing or unsuitable field. | Fix the spec. |
+| `invalid index spec "<s>"` | An index spec is malformed. | Fix it. |
+| `invalid index spec (empty or >255 chars)` | Empty or over-long spec. | Fix it. |
+| `too many index specs (max N)` | Over the per-request limit. | Split. |
+| `add-indexes: unknown field "<f>"` | `add-indexes` names a missing field. | Fix it. |
+| `unknown field "<f>"` | An index operation names a missing field. | Fix it. |
+| `OOM building bitmap prealloc task list` | Allocation failed while preparing bitmaps. | Retry. |
+| `Failed to open slotcask for pre-flight` | A pre-flight check on `edit-field` could not open the store. | Check the object. |
+| `slotcask_open failed for <obj>` | The store could not be opened. | Check the object directory. |
+| `slotcask open failed` | Same, in a maintenance mode. | Same. |
+| `Failed to begin rebuild transaction` | A field rebuild could not start its transaction directory. | Check space and permissions. |
+| `Object path too long` | Path exceeds the OS limit. | Shorten dir/object names. |
+| `Failed to rewrite index.conf` | `index.conf` could not be rewritten. | Check space. |
+| `Cannot write index.conf.new` | Temp file failed. | Same. |
+| `cannot read index metadata: <strerror>` | `index.conf` is unreadable. | Check permissions. |
+| `cannot allocate index build descriptors` | Allocation failure at `add-index`. | Retry. |
+| `cannot load object schema for index build` | The schema for the index build could not load. | Check the object. |
+| `index build failed for <field>: ...` | One field's build failed. | Retry; check the error text. |
+| `index build failed; index metadata was not changed; one or more shards may already have been published` | A multi-field build failed after publishing some shards; metadata unchanged. | Rerun `add-index`/`reindex`. |
+| `index shards published but index metadata update failed; retry add-index` | Shards are published but `index.conf` was not updated. | Retry `add-index`. |
+| `reindex failed` | The reindex run failed. | Check the log; retry. |
+
+### Maintenance (backup, vacuum, sequences, trigram)
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `backup failed: cannot create backup directory: <strerror>` | The backup directory could not be created. | Check space and permissions. |
+| `backup failed at <step>: <strerror>` | A backup step failed; the partial backup is removed. | Fix and retry. |
+| `keyfile compaction failed` | `vacuum`'s keyfile compaction failed. | Check the log; retry. |
+| `segment compaction failed` | Segment compaction failed. | Same. |
+| `recount failed` | `recount` failed. | Retry. |
+| `object has no typed schema` | A mode that needs `fields.conf` ran on an object without one. | Check the object. |
+| `Unknown sequence action: <a>` | `sequence` action is not a known one. | Fix it. |
+| `sequence reset failed: <strerror>` | The sequence file could not be reset. | Check permissions. |
+| `sequence: fopen(<path>) failed: <strerror>` | The sequence file could not be opened. | Same. |
+| `sequence: open(<path>) failed: <strerror>` | Same, low-level. | Same. |
+| `missing spec; expected <field>:trigram` | `add-index` form needs `<field>:trigram`. | Fix the spec. |
+| `only :trigram supported (got '<kind>')` | Unknown kind after the colon. | Use `:trigram`. |
+| `invalid field name in spec` | The spec's field name is invalid. | Fix it. |
+| `trigram requires varchar; field '<f>' ...` | Trigram on a non-varchar. | Use varchar. |
+| `fsync failed` | A file operation's fsync failed. | Retry; check the disk. |
+| `stat failed` | A file operation's `fstat` failed. | Retry. |
+| `stored but durability unconfirmed` | `put-file` stored the file but could not fsync it. | Retry the put. |
+| `deleted but durability unconfirmed`, `"filename"` | `delete-file` removed it but the directory sync failed. | Retry. |
+| `unlink failed: <strerror>, "filename"` | `delete-file` could not remove the file. | Check permissions. |
+| `put-file requires "data" (base64) or "path" (server-local)` | Neither source given. | Provide one. |
+| `Missing file or data` | A delimited `bulk-insert`/`bulk-update` request with neither `file` nor `data`. | Provide one. |
+| `invalid match mode (use prefix\|suffix\|contains\|glob)` | `list-files` `match` is not one of the four. | Use one. |
+
+### Auth, tenants and addresses
+
+| `error` | Cause | Recovery |
+|---|---|---|
+| `Missing token` | `add-token`/`remove-token` without `token`. | Add it. |
+| `Missing token or fingerprint` | `remove-token` needs one. | Add it. |
+| `ambiguous fingerprint — multiple tokens match` | A fingerprint prefix matches several tokens. | Use a longer prefix. |
+| `token store full (raise TOKEN_CAP)` | The token table is at `TOKEN_CAP`. | Raise `TOKEN_CAP`. |
+| `token not removed (could not persist): <strerror>` | The token was kept because `tokens.conf` could not be rewritten. | Fix the file system; retry. |
+| `Missing ip` | `add-ip`/`remove-ip` without `ip`. | Add it. |
+| `IP table full` | The trusted-IP table is full. | Remove an entry. |
+| `ip not persisted: <strerror>` | `add-ip` could not write `allowed_ips.conf`. | Fix the file system. |
+| `ip not removed (could not persist): <strerror>` | `remove-ip` could not write it. | Same. |
+| `Missing name or action` | `sequence` needs both. | Add them. |
+| `add-dir failed` | The tenant directory could not be created. | Check permissions. |
+| `remove-dir failed` | The tenant directory could not be removed. | Same. |
+| `imported stream count differs from this host; explicit geometry import awaits migration integration` | `create-object` carried `declaration_layout` together with a `streams` value that differs from this host's stream count. | Omit `streams`, or use this host's count. |
+
+### Dynamic error text (starts with a formatted value)
+
+Dynamic error text (starts with a formatted value): some replies are built entirely from a runtime string (`{"error":"%s"}`), so there is no stable prefix. The text always comes from one of the families above: a criteria or index error from the planner, a validation message from the packed row/bulk parser, a cursor or order_by diagnostic, or `<sub>/ is not empty (use force=true to overwrite)` from restore. Match on the substring, not the start.
+
+Replies whose text contains a pipe (cannot sit in a table cell):
+
+- `invalid match mode (use prefix|suffix|contains|glob)`: `list-files` `match` is not one of `prefix`, `suffix`, `contains`, `glob`. Use one.
 

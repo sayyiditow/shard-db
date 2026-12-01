@@ -57,6 +57,10 @@ jobs:
       # Test scratch dirs on RAM (Linux): disk-backed /tmp on shared runners
       # stalls msync/fsync-heavy rebuild cases past the watchdog.
       SHARD_TEST_TMPDIR: /dev/shm
+      # Reports (Linux only) when a test daemon restarted on its saved port passes the readiness probe but
+      # does not own its saved port (a parallel case took it). Costs one /proc
+      # read per start; silent when everything is fine.
+      SHARD_TEST_PORT_AUDIT: "1"
       # test-agg-packed-routes-extended: exceeds even the 1200s watchdog
       # under ASan on shared runners (370k-row fixture). Stays in the
       # local full-suite gate.

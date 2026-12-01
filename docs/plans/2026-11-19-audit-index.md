@@ -831,7 +831,7 @@ listed. No code deleted.
   OPEN from slice 1: AUD-P3-4 (find
   double-escapes keys; slices 8/10), AUD-P3-8 (pending-durability reply unreachable;
   needs a fault-injection repro and its own plan). Known unrelated bug noted:
-  `src/cli/main.c:419` builds the CLI single insert with `"data"` instead of `"value"`.
+  `src/cli/main.c:419` builds the CLI single insert with `"data"` instead of `"value"` (**fixed 2026-12-01, leftovers T11**).
   Detail: `2026-11-25-audit-single-writes.md`.
 - **Pending findings from the legacy-removal plan reviews (for the schema slice, 5):**
   AUD-P3-5 (silent-damage, pre-existing): `cmd_drop_object` removes the object
@@ -843,7 +843,7 @@ listed. No code deleted.
   **Fixed for the restore path 2026-11-26** (`2026-11-26-fix-restore-swap-and-kf-dirsync.md`):
   the line is installed only after the commit, and a manifest without a valid
   `storage_version`/`streams` is refused when the line must be recreated. The
-  drop-object half (AUD-P3-5) remains open.
+  drop-object half (AUD-P3-5) **fixed 2026-12-01** (leftovers T1/T2: journalled drop, shared `schema.conf` editor).
 - **Pre-merge blind review of the audit branch (2026-11-26), production diff:**
   confirmed by reading `query_maint.c` unless marked unverified.
   - AUD-RESTORE-B1 (blocker, silent-damage; mine, commit 8bbc821): restore success path
@@ -876,7 +876,7 @@ listed. No code deleted.
     **Fixed 2026-11-26** (`restore_invalidate_all` also calls `bm_cache_invalidate`).
   - AUD-BT-REOPEN (major, pre-existing; unverified): `btree_walk_ordered_ranges`
     retires a cursor silently when a reopen fails after a release; the walk returns 0
-    with a short page.
+    with a short page. **Fixed 2026-12-01 (leftovers T5): the walk now fails, errno kept.**
   - Minors (unverified): zeroed header read as absent shard (btree.c, io_direct.c);
     card_est ignores walk errors; ENOBUFS maps to "index storage error"; abandoned-
     reservation tombstone zeroes the location of a reused tombstone; resplit vs
@@ -893,7 +893,7 @@ listed. No code deleted.
     pruned for dropped objects (bounded at 64 entries + sticky overflow; perf only, out
     of scope).
 - **AUD-RESTORE-SPLITS (pre-existing, silent-damage; for the maintenance slice):** `cmd_restore`
-  with `force` and a backup whose splits/max_key differ copies the backup's keyfile shards under
+  (**fixed 2026-12-01, leftovers T3: refused even with `force`, breaking**) with `force` and a backup whose splits/max_key differ copies the backup's keyfile shards under
   the unchanged live schema line, silently breaking shard routing; refusing is not enough because
   auto-reshard widens splits nightly (default on), so older backups would become unrestorable;
   needs its own design (restore + reshard/reindex, or restore into a new object).
@@ -935,3 +935,32 @@ listed. No code deleted.
   intermittently. Neither is caused by the legacy-removal refactor (T0.5 converted those
   tests to packed without changing their pause/recovery logic). Root-cause or time-box and
   escalate before the next release; do not rerun until green.
+
+## Audit leftovers fix (plan `2026-12-01-audit-leftovers-fix.md`, branch `fix/audit-leftovers`, uncommitted)
+
+Source ledger: `2026-11-30-audit-leftovers-verified.md`. Every row in its "Still open" table is now fixed, except
+the items marked open below. Every row in its "Verified fixed or resolved" list (AUD-AUTH-1..4, AUD-CONN-1/2,
+AUD-FILE-1, AUD-CAP-1, AUD-NQL-DIR, AUD-BACKUP-SILENT, AUD-REPLAY-BOUNDS, AUD-COMPACT-ORDER, AUD-KF-RESPLIT-SYNC,
+AUD-VAC-KF-MARKER, AUD-BULK-DEL-K, AUD-BULK-OOM, AUD-QRY-17, AUD-RES-1, AUD-P3-4, token tombstone reuse, resplit
+vs pending markers) was verified fixed against the code on 2026-11-30.
+
+| id | status | task |
+|---|---|---|
+| AUD-P3-5 drop-object | fixed (uncommitted) | T1 shared `schema.conf` editor, T2 journalled drop (`.trash/<nonce>.drop`) |
+| AUD-RESTORE-SPLITS | fixed (breaking: refused even with `force`) | T3 |
+| AUD-P3-8 pending reply | fixed | T4 (`out_published`) |
+| AUD-BT-REOPEN | fixed | T5 (walk fails on a failed reopen) |
+| Zeroed btree header read as absent | fixed | T6 (atomic shard creation; zero header is `EINVAL`) |
+| ENOBUFS / errno text | fixed | T7 (`idx_err_text`) |
+| `card_est_leaf` ignores walk errors | fixed | T8 |
+| Reservation tombstone zeroes location | fixed | T9 |
+| add-token overwrite | fixed (breaking: cross-scope refused) | T10 |
+| CLI single insert `data` vs `value` | fixed (also `update`) | T11 |
+| Perf: msync prefix, `compact_sync_all_kf` | implemented, not benchmarked (the user runs benches) | T12 |
+| AUD-HARN-3 | fixed / already allowed: the oracle folds unacknowledged-but-applied writes via `aud_model_resolve_all_pending` (`aud_classify_observed`), pinned by `test_audit_oracle_strictness.c` scenario D; no test added | T13 diagnostic |
+| AUD-BULK-DEFER-CONT | covered: `test-deferred-dup-key-across-windows` (a request naming one key in two windows is rejected whole at request level, before any window plans) | T13 |
+| AUD-QRY-11, deferred `bulk_finalize_one_kf_window` retry | **COVERED**: TEST_BUILD seam `slotcask_test_finalize_fail_after_kf(n)` (db.env knob `FINALIZE_TEST_FAIL_AFTER_KF=n`, not a documented production setting) fails the first finalize attempt after the kf apply succeeded, so the in-place retry re-enters the applied commit. `test-deferred-finalize-retry-booked-once` (+ `-indexed`): request succeeds, count == records inserted, orphaned == 0, same after restart. Red when the `kf_commit_planned_slot` re-entry guard is disabled (count 16 vs 8) and when the second finalize attempt is removed (`durability outcome pending`). Also covered: `test-deferred-k-fault-booked-once` | T13 |
+| error-codes.md coverage | fixed: 301 prefixes, 0 undocumented; `scripts/check-error-docs.sh`, opt-in `CHECK_DOCS=1 ./build.sh` | T15 |
+| AUD-CI-FLAKES (rebuild/reindex family: `test-rebuild-txn-*` pause-miss on ASan/macOS, TSan `test-rebuild-validation` 1200 s watchdog, TSan `test-bmfix-test-knobs-independent` no reply 313 s, macOS `test-rebuild-recovery`/`-validation`) | **OPEN, cause unproven.** Evidence-only instrumentation added (`test_env_diag_port`, `SHARD_TEST_PORT_AUDIT=1`); not reproduced in 160 family runs under load (see `PLAN_NOTES.md`). Hypothesis (restart reuses a saved port whose 5 s reservation has expired and a parallel case takes it) neither confirmed nor killed. Do not mark fixed on a green rerun | T14 |
+
+T16 (this section, changelog, `AGENTS.md`) is the docs sync. ASan+UBSan and TSan gates are still to run once, after the last task.

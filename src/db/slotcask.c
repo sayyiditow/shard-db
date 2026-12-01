@@ -1525,6 +1525,15 @@ void slotcask_test_kf_dirsync_reset(void) {
 }
 #endif
 
+#ifdef TEST_BUILD
+static _Atomic uint64_t g_kf_slot_sync_bytes;
+#define KF_SYNC_BYTES_NOTE(n) atomic_fetch_add(&g_kf_slot_sync_bytes, (uint64_t)(n))
+void slotcask_test_kf_sync_bytes_reset(void) { atomic_store(&g_kf_slot_sync_bytes, 0); }
+uint64_t slotcask_test_kf_sync_bytes(void) { return atomic_load(&g_kf_slot_sync_bytes); }
+#else
+#define KF_SYNC_BYTES_NOTE(n) ((void)(n))
+#endif
+
 static int kfcache_sync_slots_locked_impl(SlotcaskKfHandle *h,
                               const size_t *slots, size_t nslots,
                               int header_changed) {
@@ -1542,11 +1551,16 @@ static int kfcache_sync_slots_locked_impl(SlotcaskKfHandle *h,
         return -1;
     if (nslots == 0 && !header_changed) return 0;
 
-    size_t range_lo = header_changed ? 0
-                     : SLOTCASK_KF_HDR_SIZE + lo * sizeof(SlotcaskKfEntry);
+    /* The 24-byte header lives on page 0. With header_changed, sync page 0 plus
+       the touched-slot range [lo, hi] rather than [0, hi]: callers pass every
+       kf slot they wrote in slots[] (invariant: every header_changed=1 caller
+       lists each slot it modified), so the pages
+       between are untouched by this commit. */
+    size_t range_lo = SLOTCASK_KF_HDR_SIZE + lo * sizeof(SlotcaskKfEntry);
     size_t range_hi_excl = nslots
         ? SLOTCASK_KF_HDR_SIZE + (hi + 1) * sizeof(SlotcaskKfEntry)
         : SLOTCASK_KF_HDR_SIZE;
+    if (!nslots) range_lo = 0;
 
     /* Resolve page size per call: request K flushes run concurrently across
        shards, so a lazily-written function-static cache would be a data race. */
@@ -1556,10 +1570,20 @@ static int kfcache_sync_slots_locked_impl(SlotcaskKfHandle *h,
     size_t aligned_lo = (range_lo / page) * page;
     size_t aligned_hi = ((range_hi_excl + page - 1) / page) * page;
     if (aligned_hi > h->map_size) aligned_hi = h->map_size;
-    if (aligned_lo >= aligned_hi) return 0;
+    if (header_changed && aligned_lo <= page) aligned_lo = 0;   /* header page adjoins/overlaps: one call */
+    int hdr_separate = header_changed && aligned_lo > 0;
+    if (!hdr_separate && aligned_lo >= aligned_hi) return 0;
 
-    return msync((uint8_t *)h->hdr + aligned_lo,
-                 aligned_hi - aligned_lo, MS_SYNC) == 0 ? 0 : -1;
+    if (hdr_separate) {
+        size_t hdr_hi = page < h->map_size ? page : h->map_size;
+        if (msync((uint8_t *)h->hdr, hdr_hi, MS_SYNC) != 0) return -1;
+        KF_SYNC_BYTES_NOTE(hdr_hi);
+    }
+    if (aligned_lo >= aligned_hi) return 0;
+    if (msync((uint8_t *)h->hdr + aligned_lo,
+              aligned_hi - aligned_lo, MS_SYNC) != 0) return -1;
+    KF_SYNC_BYTES_NOTE(aligned_hi - aligned_lo);
+    return 0;
 }
 
 int kfcache_sync_slots_locked(SlotcaskKfHandle *h,
@@ -3506,9 +3530,17 @@ static void kf_write_tombstone_at_slot(SlotcaskKfHandle *kh, size_t slot,
                                         uint8_t prior_flag) {
     SlotcaskKfEntry *t = &kh->map[slot];
     memcpy(t->hash, hash, 16);
-    t->stream_id = 0;
-    t->file_id = 0;
-    t->offset = 0;
+    /* A reservation reusing this key's OWN earlier tombstone (prior_flag 2,
+       hash already equal) keeps that tombstone's segment location: it still
+       names the dead record, and the startup pool rebuild re-validates the
+       flag and hash there before pooling it, so a stale pointer is rejected.
+       Zeroing it would strand that dead slot until a vacuum. A fresh (empty)
+       slot has no location to keep. */
+    if (prior_flag != 2) {
+        t->stream_id = 0;
+        t->file_id = 0;
+        t->offset = 0;
+    }
     __atomic_store_n(&t->flag, 2, __ATOMIC_RELEASE);
     if (kh->hdr && prior_flag != 2) {
         kh->hdr->total++;
@@ -7611,6 +7643,16 @@ static void bulk_mark_durability_degraded(BulkMutationShard *shard) {
     if (out) *out = 1;
 }
 
+/* Single-write caller flag: this window's own marker was published and
+   replay could not converge it. Never set on the marker-gate path (that
+   marker belongs to another write and this write was never applied). */
+static void bulk_mark_own_published(BulkMutationShard *shard) {
+    int *out = shard->kind == BULK_MUTATION_DELETE
+             ? (shard->delete_opts ? shard->delete_opts->out_published : NULL)
+             : (shard->upsert_opts ? shard->upsert_opts->out_published : NULL);
+    if (out) *out = 1;
+}
+
 static int bulk_commit_one_kf_window(BulkMutationTxn *txn,
                                      BulkMutationShard *shard,
                                      size_t begin, size_t end) {
@@ -7666,6 +7708,7 @@ replay:
     if (rc != 0) {
         errno = EINPROGRESS;
         bulk_mark_durability_degraded(shard);
+        if (published) bulk_mark_own_published(shard);
         rc = -2;  /* outcome pending */
     }
 out:
@@ -7902,6 +7945,13 @@ out:
     return rc;
 }
 
+#ifdef TEST_BUILD
+/* Fails the next n finalize attempts AFTER the kf apply succeeded, so the
+   forward retry re-enters an already-applied commit (AUD-QRY-11). */
+static _Atomic int g_finalize_fail_after_kf;
+void slotcask_test_finalize_fail_after_kf(int n) { atomic_store(&g_finalize_fail_after_kf, n); }
+#endif
+
 static int bulk_finalize_one_kf_window(BulkMutationTxn *txn,
                                        BulkMutationShard *shard,
                                        SlotcaskKfHandle *kh,
@@ -7911,6 +7961,13 @@ static int bulk_finalize_one_kf_window(BulkMutationTxn *txn,
     if (bulk_activate_new_payloads_locked(txn, &rw->plan) != 0) return -1;
     if (bulk_apply_and_sync_indexes_locked(txn, &rw->plan) != 0) return -1;
     if (bulk_apply_and_sync_kf_locked(txn, kh, &rw->plan) != 0) return -1;
+#ifdef TEST_BUILD
+    if (atomic_load(&g_finalize_fail_after_kf) > 0) {
+        atomic_fetch_sub(&g_finalize_fail_after_kf, 1);
+        errno = EIO;
+        return -1;
+    }
+#endif
     if (bulk_tombstone_old_payloads_locked(txn, &rw->plan) != 0) return -1;
     rw->converged = 1;
     return 0;
@@ -9769,6 +9826,8 @@ int slotcask_upsert_with_hooks(SlotcaskDb *db, int stream_id_hint,
     if (!opts) opts = &blank;
     if (opts->out_durability_degraded)
         *opts->out_durability_degraded = 0;
+    if (opts->out_published)
+        *opts->out_published = 0;
     if ((opts->new_from_old && opts->new_from_old_alloc) ||
         (opts->new_from_old_alloc_on_insert && !opts->new_from_old_alloc)) {
         errno = EINVAL;
@@ -9818,6 +9877,7 @@ int slotcask_upsert_with_hooks(SlotcaskDb *db, int stream_id_hint,
     bopts.bulk_hook_ctx = &actx;
     bopts.has_indexed_fields = opts->has_indexed_fields;
     bopts.out_durability_degraded = opts->out_durability_degraded;
+    bopts.out_published = opts->out_published;
     /* prepare_window/apply_window are only meaningful together (two-phase);
        the coordinator only runs the window-hook path when both are
        non-NULL. Applies to both fresh-insert and update-resolved records —
@@ -9912,6 +9972,8 @@ int slotcask_insert_with_hooks(SlotcaskDb *db, int stream_id_hint,
     if (!opts) opts = &blank;
     if (opts->out_durability_degraded)
         *opts->out_durability_degraded = 0;
+    if (opts->out_published)
+        *opts->out_published = 0;
     if ((opts->new_from_old && opts->new_from_old_alloc) ||
         (opts->new_from_old_alloc_on_insert && !opts->new_from_old_alloc)) {
         errno = EINVAL;
@@ -9952,6 +10014,7 @@ int slotcask_insert_with_hooks(SlotcaskDb *db, int stream_id_hint,
     bopts.bulk_hook_ctx = &actx;
     bopts.has_indexed_fields = opts->has_indexed_fields;
     bopts.out_durability_degraded = opts->out_durability_degraded;
+    bopts.out_published = opts->out_published;
     if (opts->prepare_commit && opts->apply_commit) {
         bopts.prepare_window = upsert_adapter_prepare_window;
         bopts.apply_window = upsert_adapter_apply_window;
@@ -10019,6 +10082,8 @@ int slotcask_bulk_upsert_in_kfshard(SlotcaskDb *db, int kf_shard_id,
     if (!opts) opts = &blank;
     if (opts->out_durability_degraded)
         *opts->out_durability_degraded = 0;
+    if (opts->out_published)
+        *opts->out_published = 0;
 
     /* Bulk equivalent of the single-record guard: fail loud rather than
        silently run an indexed window with half of the prepare_window/
@@ -10056,6 +10121,8 @@ int slotcask_bulk_delete_in_kfshard(SlotcaskDb *db, int kf_shard_id,
     if (!opts) opts = &blank;
     if (opts->out_durability_degraded)
         *opts->out_durability_degraded = 0;
+    if (opts->out_published)
+        *opts->out_published = 0;
 
     BulkMutationShard shard = {0};
     shard.kf_shard_id = kf_shard_id;
@@ -10608,6 +10675,8 @@ int slotcask_delete_with_hooks(SlotcaskDb *db,
     if (!opts) opts = &blank;
     if (opts->out_durability_degraded)
         *opts->out_durability_degraded = 0;
+    if (opts->out_published)
+        *opts->out_published = 0;
     /* When has_indexed_fields is set, apply_commit is mandatory and there is
        no legacy single-phase (pre_commit) path — same guard as before. */
     if (opts->has_indexed_fields &&
@@ -10642,6 +10711,7 @@ int slotcask_delete_with_hooks(SlotcaskDb *db,
     bopts.bulk_hook_ctx = &actx;
     bopts.has_indexed_fields = opts->has_indexed_fields;
     bopts.out_durability_degraded = opts->out_durability_degraded;
+    bopts.out_published = opts->out_published;
 
     SlotcaskBulkRec rec = {0};
     rec.key = key; rec.klen = klen;
@@ -11971,6 +12041,7 @@ typedef struct {
     size_t      free_next;   /* next index to try (cached linear scan position) */
     int         rc;
     uint32_t    kf_lookup_failed; /* live records where kf lookup returned -1 */
+    uint8_t    *touched_shards; /* per-kf-shard flag: a repoint landed there */
 } VarlenCompactCtx;
 
 /* Callback for varlen compaction: find a free recipient slot with capacity
@@ -12065,7 +12136,11 @@ static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
         return 0;
     }
     if ((int)cur_sid != c->stream_id || (uint32_t)cur_fid != c->donor_fid) {
-        /* Already repointed elsewhere (legitimate orphan). */
+        /* Already repointed elsewhere (legitimate orphan). That repoint may be
+           a page-cache-only one left by an earlier migration of this donor that
+           failed before its kf sync: mark the shard so this run syncs it
+           before the donor file is dropped. */
+        if (c->touched_shards) c->touched_shards[kfshard] = 1;
         kfcache_release(&kh);
         return 0;
     }
@@ -12089,6 +12164,7 @@ static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
 
     kf_repoint_at_slot(&kh, kf_slot_idx, (uint8_t)c->stream_id,
                         (uint16_t)c->recipient_fid, target_off);
+    if (c->touched_shards) c->touched_shards[kfshard] = 1;
     segcache_release(&rh);
     kfcache_release(&kh);
     durability_test_pause(c->db->data_dir, "compact-after-kf-repoint");
@@ -12102,7 +12178,8 @@ static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
 static int compact_migrate_records_varlen(SlotcaskDb *db, int stream_id,
                                            uint32_t donor_fid,
                                            uint32_t recipient_fid,
-                                           uint32_t *out_kf_failed) {
+                                           uint32_t *out_kf_failed,
+                                           uint8_t *touched_shards) {
     char donor_path[PATH_MAX], recipient_path[PATH_MAX];
     seg_path_for(donor_path, db->data_dir, stream_id, donor_fid);
     seg_path_for(recipient_path, db->data_dir, stream_id, recipient_fid);
@@ -12208,7 +12285,7 @@ static int compact_migrate_records_varlen(SlotcaskDb *db, int stream_id,
         .donor_fid = donor_fid, .recipient_fid = recipient_fid,
         .free_offs = free_offs, .free_caps = free_caps,
         .free_count = free_count, .free_next = 0, .rc = 0,
-        .kf_lookup_failed = 0,
+        .kf_lookup_failed = 0, .touched_shards = touched_shards,
     };
     snprintf(ctx.recipient_path, sizeof(ctx.recipient_path), "%s",
              recipient_path);
@@ -12233,13 +12310,21 @@ static int compact_migrate_records_varlen(SlotcaskDb *db, int stream_id,
 
 /* Evict from segcache (msync + munmap + close under entry wrlock), unlink,
    fsync parent dir, drop pool entries pointing at this file_id. */
-/* Make every keyfile shard's repointed entries durable. Compaction moved
+#ifdef TEST_BUILD
+static _Atomic uint64_t g_compact_kf_shard_syncs;
+void slotcask_test_compact_kf_syncs_reset(void) { atomic_store(&g_compact_kf_shard_syncs, 0); }
+uint64_t slotcask_test_compact_kf_syncs(void) { return atomic_load(&g_compact_kf_shard_syncs); }
+#endif
+
+/* Make the keyfile shards a donor's migration repointed durable (touched_shards,
+   one flag per shard; NULL = every shard). Compaction moved
    records out of a donor file by repointing kf entries in the mapping (page
    cache only); the donor is about to be unlinked, so a power loss before
    keyfile writeback would leave on-disk entries naming a deleted file
    (AUD-COMPACT-ORDER). Returns 0, or -1 with errno set. */
-static int compact_sync_all_kf(SlotcaskDb *db) {
+static int compact_sync_all_kf(SlotcaskDb *db, const uint8_t *touched_shards) {
     for (int s = 0; s < db->num_shards; s++) {
+        if (touched_shards && !touched_shards[s]) continue;
         char kf_path[PATH_MAX];
         kf_path_for(kf_path, db->data_dir, s);
         SlotcaskKfHandle kh;
@@ -12247,6 +12332,9 @@ static int compact_sync_all_kf(SlotcaskDb *db) {
         int rc = (kh.hdr && msync(kh.hdr, kh.map_size, MS_SYNC) != 0) ? -1 : 0;
         int saved = errno;
         kfcache_release(&kh);
+#ifdef TEST_BUILD
+        if (rc == 0) atomic_fetch_add(&g_compact_kf_shard_syncs, 1);
+#endif
         if (rc == 0 && kf_bmfix_fault(SHARD_TEST_BMFIX_COMPACT_KFSYNC)) { rc = -1; saved = EIO; }
         if (rc != 0) { errno = saved ? saved : EIO; return -1; }
     }
@@ -12282,6 +12370,8 @@ static int compact_drop_seg_file(SlotcaskDb *db, int stream_id,
 
 /* Direction-C compaction for one stream. Returns # of files dropped. */
 static int compact_one_stream(SlotcaskDb *db, int stream_id) {
+    uint8_t touched[MAX_SPLITS];   /* kf shards one donor's migration repointed */
+    if (db->num_shards <= 0 || db->num_shards > MAX_SPLITS) { errno = EINVAL; return -1; }
     char dir[PATH_MAX];
     stream_dir_for(dir, db->data_dir, stream_id);
 
@@ -12370,12 +12460,13 @@ static int compact_one_stream(SlotcaskDb *db, int stream_id) {
             files[j].total_slots - files[j].live_count;
         if (recipient_free >= files[i].live_count) {
             uint32_t kf_failed = 0;
+            memset(touched, 0, (size_t)db->num_shards);
             if (compact_migrate_records_varlen(db, stream_id,
                                                 files[i].file_id,
                                                 files[j].file_id,
-                                                &kf_failed) != 0 ||
+                                                &kf_failed, touched) != 0 ||
                 kf_failed != 0 ||
-                compact_sync_all_kf(db) != 0 ||
+                compact_sync_all_kf(db, touched) != 0 ||
                 compact_drop_seg_file(db, stream_id,
                                       files[i].file_id) != 0) {
                 free(files);

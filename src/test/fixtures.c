@@ -375,6 +375,186 @@ static void dump_daemon_log(const char *log_path) {
     fclose(f);
 }
 
+/* ── T14 evidence: who owns the port? ─────────────────────
+   Linux: /proc/net/tcp{,6} LISTEN rows for the port, then /proc/<pid>/fd
+   socket inodes. macOS: lsof. Never changes behaviour; only prints. */
+#ifdef __linux__
+static int diag_listen_inodes(int port, unsigned long *inodes, int max) {
+    static const char *const files[2] = { "/proc/net/tcp", "/proc/net/tcp6" };
+    int n = 0;
+    for (int fi = 0; fi < 2; fi++) {
+        FILE *f = fopen(files[fi], "r");
+        if (!f) continue;
+        char line[512];
+        if (!fgets(line, sizeof(line), f)) { fclose(f); continue; }
+        while (fgets(line, sizeof(line), f)) {
+            char local[128] = {0}, rem[128] = {0};
+            unsigned sl = 0, st = 0;
+            unsigned long inode = 0;
+            unsigned long lport = 0;
+            /* sl: local rem st tx:rx tr:when retrnsmt uid timeout inode */
+            if (sscanf(line, " %u: %127s %127s %x %*s %*s %*s %*s %*s %lu",
+                       &sl, local, rem, &st, &inode) < 5) continue;
+            char *colon = strrchr(local, ':');
+            if (!colon) continue;
+            lport = strtoul(colon + 1, NULL, 16);
+            if (st == 0x0A && (int)lport == port && n < max) inodes[n++] = inode;
+        }
+        fclose(f);
+    }
+    return n;
+}
+
+static void diag_inode_owners(unsigned long inode, pid_t daemon_pid, int *daemon_listens) {
+    char want[64];
+    snprintf(want, sizeof(want), "socket:[%lu]", inode);
+    DIR *proc = opendir("/proc");
+    if (!proc) return;
+    struct dirent *de;
+    int found = 0;
+    while ((de = readdir(proc))) {
+        char *end;
+        long pid = strtol(de->d_name, &end, 10);
+        if (*end || pid <= 0) continue;
+        char fdd[64];
+        snprintf(fdd, sizeof(fdd), "/proc/%ld/fd", pid);
+        DIR *fds = opendir(fdd);
+        if (!fds) continue;
+        struct dirent *fe;
+        while ((fe = readdir(fds))) {
+            if (fe->d_name[0] == '.') continue;
+            char lp[128], tgt[128];
+            snprintf(lp, sizeof(lp), "%s/%s", fdd, fe->d_name);
+            ssize_t r = readlink(lp, tgt, sizeof(tgt) - 1);
+            if (r <= 0) continue;
+            tgt[r] = '\0';
+            if (strcmp(tgt, want) != 0) continue;
+            char cm[128] = "?", cpath[64];
+            snprintf(cpath, sizeof(cpath), "/proc/%ld/comm", pid);
+            FILE *cf = fopen(cpath, "r");
+            if (cf) { if (fgets(cm, sizeof(cm), cf)) cm[strcspn(cm, "\n")] = 0; fclose(cf); }
+            fprintf(stderr, "  listener inode=%lu pid=%ld comm=%s%s\n", inode, pid, cm,
+                    (pid_t)pid == daemon_pid ? " (OUR DAEMON)" : "");
+            if ((pid_t)pid == daemon_pid) *daemon_listens = 1;
+            found = 1;
+            break;
+        }
+        closedir(fds);
+        if (found) break;
+    }
+    closedir(proc);
+    if (!found)
+        fprintf(stderr, "  listener inode=%lu owner not visible (other uid or exited)\n", inode);
+}
+#endif
+
+/* Opt-in (SHARD_TEST_PORT_AUDIT=1, Linux): after readiness succeeds, report
+   when the listener on the port is NOT the daemon this env started (the
+   readiness probe was answered by someone else). Print only. */
+static void fixture_audit_listener(const TestEnv *env, const char *label) {
+#ifdef __linux__
+    const char *a = getenv("SHARD_TEST_PORT_AUDIT");
+    if (!a || a[0] != '1' || !env || env->daemon_pid <= 0) return;
+    unsigned long inodes[16];
+    int n = diag_listen_inodes(env->port, inodes, 16);
+    int ours = 0;
+    for (int i = 0; i < n && !ours; i++) {
+        char want[64];
+        snprintf(want, sizeof(want), "socket:[%lu]", inodes[i]);
+        char fdd[64];
+        snprintf(fdd, sizeof(fdd), "/proc/%d/fd", (int)env->daemon_pid);
+        DIR *fds = opendir(fdd);
+        if (!fds) continue;
+        struct dirent *fe;
+        while ((fe = readdir(fds))) {
+            char lp[128], tgt[128];
+            if (fe->d_name[0] == '.') continue;
+            snprintf(lp, sizeof(lp), "%s/%s", fdd, fe->d_name);
+            ssize_t r = readlink(lp, tgt, sizeof(tgt) - 1);
+            if (r <= 0) continue;
+            tgt[r] = '\0';
+            if (strcmp(tgt, want) == 0) { ours = 1; break; }
+        }
+        closedir(fds);
+    }
+    if (!ours) {
+        fprintf(stderr, "PORT-AUDIT WRONG-LISTENER (%s): ready on port %d but pid %d does not listen\n",
+                label, env->port, (int)env->daemon_pid);
+        test_env_diag_port(env, label);
+    }
+#else
+    (void)env; (void)label;
+#endif
+}
+
+void test_env_diag_port(const TestEnv *env, const char *label) {
+    if (!env) return;
+    fprintf(stderr, "--- port diag (%s): port=%d daemon_pid=%d ---\n",
+            label ? label : "?", env->port, (int)env->daemon_pid);
+    int daemon_listens = 0;
+#ifdef __linux__
+    unsigned long inodes[16];
+    int n = diag_listen_inodes(env->port, inodes, 16);
+    if (n == 0) fprintf(stderr, "  nobody is listening on port %d\n", env->port);
+    for (int i = 0; i < n; i++) diag_inode_owners(inodes[i], env->daemon_pid, &daemon_listens);
+    if (env->daemon_pid > 0) {
+        char sp[64], st[256];
+        snprintf(sp, sizeof(sp), "/proc/%d/stat", (int)env->daemon_pid);
+        FILE *sf = fopen(sp, "r");
+        if (sf) {
+            if (fgets(st, sizeof(st), sf)) {
+                char *rp = strrchr(st, ')');
+                fprintf(stderr, "  our daemon pid=%d alive, state=%c\n",
+                        (int)env->daemon_pid, rp && rp[2] ? rp[2] : '?');
+            }
+            fclose(sf);
+        } else {
+            fprintf(stderr, "  our daemon pid=%d is gone\n", (int)env->daemon_pid);
+        }
+    } else {
+        fprintf(stderr, "  no daemon pid recorded\n");
+    }
+#else
+    {
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "lsof -nP -iTCP:%d -sTCP:LISTEN 2>&1", env->port);
+        FILE *p = popen(cmd, "r");
+        if (p) {
+            char line[256];
+            while (fgets(line, sizeof(line), p)) fprintf(stderr, "  %s", line);
+            pclose(p);
+        }
+    }
+    fprintf(stderr, "  our daemon pid=%d %s\n", (int)env->daemon_pid,
+            env->daemon_pid > 0 && kill(env->daemon_pid, 0) == 0 ? "alive" : "gone");
+#endif
+    fprintf(stderr, "  our daemon is a listener on the port: %s\n", daemon_listens ? "yes" : "no/unknown");
+    /* Tail of <base>/daemon.log (base = parent of db_root). */
+    char base[300];
+    snprintf(base, sizeof(base), "%s", env->db_root);
+    char *sl = strrchr(base, '/');
+    if (sl) {
+        *sl = '\0';
+        char lp[340];
+        snprintf(lp, sizeof(lp), "%s/daemon.log", base);
+        FILE *lf = fopen(lp, "r");
+        if (lf) {
+            char buf[3073];
+            fseek(lf, 0, SEEK_END);
+            long sz = ftell(lf);
+            long off = sz > 3072 ? sz - 3072 : 0;
+            fseek(lf, off, SEEK_SET);
+            size_t got = fread(buf, 1, 3072, lf);
+            buf[got] = '\0';
+            fclose(lf);
+            fprintf(stderr, "  daemon.log tail (%s):\n%s\n", lp, buf);
+        } else {
+            fprintf(stderr, "  no %s\n", lp);
+        }
+    }
+    fprintf(stderr, "--- end port diag ---\n");
+}
+
 static int rm_rf_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
     (void)st; (void)ftw;
     if (flag == FTW_DP || flag == FTW_D) return rmdir(path) != 0 && errno != ENOENT ? -1 : 0;
@@ -616,6 +796,7 @@ respawn:;
             "wait_daemon_ready: timeout on port %d (last_step=%d errno=%d %s)\n",
             env->port, g_wait_last_step, g_wait_last_errno,
             strerror(g_wait_last_errno));
+        test_env_diag_port(env, "wait_daemon_ready timeout (start)");
         /* Check whether daemon process is still alive — if it crashed,
            fixture_waitpid(WNOHANG) returns >0; if alive, returns 0. */
         int wstatus = 0;
@@ -823,6 +1004,11 @@ int test_env_start_at(TestEnv *env, const char *db_root, int port) {
        both provably exceed 30s on loaded CI runners. The wait does not
        weaken the production startup path. */
     if (wait_daemon_ready(env->port, FIXTURE_READY_WAIT_MS, env->daemon_pid) != 0) {
+        fprintf(stderr, "wait_daemon_ready: timeout on port %d (last_step=%d errno=%d %s)\n",
+                env->port, g_wait_last_step, g_wait_last_errno, strerror(g_wait_last_errno));
+        /* last_step 3 = the daemon exited by itself (an intentional refusal in
+           several cases): not the evidence this diagnostic is for. */
+        if (g_wait_last_step != 3) test_env_diag_port(env, "wait_daemon_ready timeout (restart)");
         (void)fixture_kill_reap(&env->daemon_pid);
         if (env->test_control_fd > 0) {
             close(env->test_control_fd);
@@ -830,6 +1016,7 @@ int test_env_start_at(TestEnv *env, const char *db_root, int port) {
         }
         return -1;
     }
+    fixture_audit_listener(env, "start_at");
     if (fixture_deadline_expired()) {
         (void)fixture_kill_reap(&env->daemon_pid);
         if (env->test_control_fd > 0) {

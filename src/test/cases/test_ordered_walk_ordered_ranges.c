@@ -2,7 +2,7 @@
  * Creates real temporary btree files, inserts known entries, then exercises
  * the unified range-set walker with explicit BtOrderedRangeSpec arrays.
  * Covers: globally merged ASC/DESC, different bounds per range, early stop,
- * release/resume, and forced reopen failure retirement. */
+ * release/resume, and forced reopen failure failing the walk. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -10,6 +10,7 @@
 #include "test_assert.h"
 #include "types.h"
 #include "btree.h"
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -320,9 +321,10 @@ static int test_range_release_resume(void) {
     return 0;
 }
 
-/* Test: failed reopen retirement — when one cursor fails to reopen, it stays
-   retired and other ranges continue normally. Uses btree_test_fail_next_range_open_shard
-   to force a reopen failure. */
+/* Test: failed reopen fails the walk — when a cursor cannot reopen after a
+   release, the walk returns -1 with errno set instead of retiring the cursor
+   and returning a short page as if it were complete. Uses
+   btree_test_fail_next_range_open_shard to force the reopen failure. */
 #ifdef TEST_BUILD
 typedef struct {
     CollectCtx collected;
@@ -344,7 +346,7 @@ static int failed_reopen_cb(const char *value, size_t vlen,
     return 0;
 }
 
-static int test_range_failed_reopen_retirement(void) {
+static int test_range_failed_reopen_fails_walk(void) {
     char dir[] = RANGE_TEST_DIR;
     ASSERT_NOT_NULL(mkdtemp(dir), "create temp dir");
 
@@ -352,8 +354,8 @@ static int test_range_failed_reopen_retirement(void) {
     snprintf(path_a, sizeof(path_a), "%s/000.idx", dir);
     snprintf(path_b, sizeof(path_b), "%s/001.idx", dir);
 
-    /* Cursor 0 survives with F=1,F=3. Cursor 1 owns F=2 and is forced to
-       fail its reopen after the callback releases both iterators at F=1. */
+    /* Cursor 1 owns F=2 and is forced to fail its reopen after the callback
+       releases both iterators at F=1. The walk must report the failure. */
     uint8_t h01a[16] = {0}; h01a[0] = 0x01;
     uint8_t h02b[16] = {0}; h02b[0] = 0x02;
     uint8_t h03a[16] = {0}; h03a[0] = 0x03;
@@ -372,17 +374,19 @@ static int test_range_failed_reopen_retirement(void) {
     };
 
     FailedReopenCtx ctx = {0};
-    btree_walk_ordered_ranges(ranges, 2, 0, failed_reopen_cb, &ctx);
+    errno = 0;
+    int wrc = btree_walk_ordered_ranges(ranges, 2, 0, failed_reopen_cb, &ctx);
+    int werr = errno;
     btree_test_fail_next_range_open_shard(-1);
 
     ASSERT_TRUE(ctx.released, "callback releases iterators before reopen");
-    ASSERT_EQ_INT(ctx.collected.count, 2,
-                  "failed range stays retired while surviving range continues");
+    ASSERT_EQ_INT(wrc, -1, "failed reopen fails the walk (not a short page)");
+    ASSERT_TRUE(werr != 0, "errno is preserved from the failed reopen");
+    ASSERT_EQ_INT(ctx.collected.count, 1,
+                  "only the row delivered before the release was emitted");
     ASSERT_TRUE(ctx.collected.vlens[0] == 2 &&
-                memcmp(ctx.collected.values[0], "01", 2) == 0 &&
-                ctx.collected.vlens[1] == 2 &&
-                memcmp(ctx.collected.values[1], "03", 2) == 0,
-                "failed reopen yields F=1,F=3 without stale F=2");
+                memcmp(ctx.collected.values[0], "01", 2) == 0,
+                "the delivered row is F=1; nothing is emitted after the failure");
 
     cleanup_range_files(dir, path_a, path_b);
     return 0;
@@ -395,5 +399,5 @@ TEST_REGISTER("test-range-different-bounds", test_range_different_bounds);
 TEST_REGISTER("test-range-early-stop", test_range_early_stop);
 TEST_REGISTER("test-range-release-resume", test_range_release_resume);
 #ifdef TEST_BUILD
-TEST_REGISTER("test-range-failed-reopen-retirement", test_range_failed_reopen_retirement);
+TEST_REGISTER("test-range-failed-reopen-fails-walk", test_range_failed_reopen_fails_walk);
 #endif
