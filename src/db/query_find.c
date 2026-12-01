@@ -548,121 +548,17 @@ int shard_group_batch(CollectedHash *batch, int batch_count,
     return n;
 }
 
-#ifdef TEST_BUILD
-static _Atomic int g_schema_conf_fsync_fail_call;
-void schema_conf_test_fsync_fail_call(int n) {
-    atomic_store_explicit(&g_schema_conf_fsync_fail_call, n > 0 ? n : 0,
-                          memory_order_release);
-}
-#endif
-
+/* Tenant-root form of schema_conf_edit(SCO_UPDATE_SPLITS_STREAMS): `db_root`
+   is the effective (tenant) root <real root>/<dir>. Returns 0 on success,
+   -1 on failure, including a visible-but-unsynced publish (rc 1). */
 int update_schema_conf_splits_streams(const char *db_root, const char *object,
                                              int new_splits, int new_streams) {
-    /* Derive dir name from db_root: db_root is $g_db_root/<dir> */
-    const char *dir = db_root + strlen(g_db_root);
-    if (*dir == '/') dir++;
-
-    char conf[PATH_MAX], tmp[PATH_MAX];
-    snprintf(conf, sizeof(conf), "%s/schema.conf", g_db_root);
-    snprintf(tmp,  sizeof(tmp),  "%s/schema.conf.tmp.%d", g_db_root, (int)getpid());
-
-    char prefix[512];
-    int pfxlen = snprintf(prefix, sizeof(prefix), "%s:%s:", dir, object);
-
-    FILE *fin = fopen(conf, "r");
-    if (!fin) {
-        LOG_ERROR(LOG_SUB_CONFIG, "update_schema_conf_splits_streams: fopen %s failed: %s", conf, strerror(errno));
-        return -1;
-    }
-    int lockfd = fileno(fin);
-    flock(lockfd, LOCK_EX);
-
-    FILE *fout = fopen(tmp, "w");
-    if (!fout) {
-        LOG_ERROR(LOG_SUB_CONFIG, "update_schema_conf_splits_streams: fopen %s failed: %s", tmp, strerror(errno));
-        flock(lockfd, LOCK_UN); fclose(fin); return -1;
-    }
-
-    char line[512];
-    int replaced = 0;
-    while (fgets(line, sizeof(line), fin)) {
-        if (strncmp(line, prefix, pfxlen) == 0 && !replaced) {
-            /* Format: dir:object:splits:max_key[:storage_version[:streams[:auto_key=...]]].
-               Preserve every trailing field so v2 objects don't silently
-               downgrade to v1 on a splits change, and so auto_key=... is
-               kept across vacuum-reshards. Also walk the line tail for
-               any unknown :tok= extension and re-emit it verbatim. */
-            line[strcspn(line, "\r\n")] = '\0';
-            int cur_splits = 0, max_key = 0;
-            int sv = 0, streams = 0;
-            int n = sscanf(line + pfxlen, "%d:%d:%d:%d",
-                            &cur_splits, &max_key, &sv, &streams);
-            int out_splits  = (new_splits  > 0) ? new_splits  : cur_splits;
-            int out_streams = (new_streams > 0) ? new_streams : streams;
-
-            /* Walk past splits[:max_key[:sv[:streams]]] to find any trailing
-               tokens (auto_key=... and future extensions) — re-emit them. */
-            char *scan = line + pfxlen;
-            int skips = n > 4 ? 4 : n;
-            for (int i = 0; i < skips; i++) {
-                char *next = strchr(scan, ':');
-                if (!next) { scan = NULL; break; }
-                scan = next + 1;
-            }
-            /* `scan` now points at the byte after the last consumed numeric
-               field. If there's more text, it begins with ':' separating
-               the next token from the streams field (which we just
-               consumed); skip that ':' before re-emitting. Actually no —
-               sscanf+strchr leaves scan PAST the colon, pointing at the
-               next field's first byte (or NUL if none). So `*scan` is
-               the next token, no leading colon. */
-            const char *tail = (scan && *scan) ? scan : NULL;
-
-            if (n >= 4) {
-                if (tail) fprintf(fout, "%s%d:%d:%d:%d:%s\n", prefix, out_splits, max_key, sv, out_streams, tail);
-                else      fprintf(fout, "%s%d:%d:%d:%d\n",    prefix, out_splits, max_key, sv, out_streams);
-            } else if (n >= 3) {
-                if (tail) fprintf(fout, "%s%d:%d:%d:%s\n", prefix, out_splits, max_key, sv, tail);
-                else      fprintf(fout, "%s%d:%d:%d\n",    prefix, out_splits, max_key, sv);
-            } else {
-                if (tail) fprintf(fout, "%s%d:%d:%s\n", prefix, out_splits, max_key, tail);
-                else      fprintf(fout, "%s%d:%d\n",    prefix, out_splits, max_key);
-            }
-            replaced = 1;
-        } else {
-            fputs(line, fout);
-        }
-    }
-    /* Checked publication: flush + close must succeed, then
-       fsync(tmp) → rename → fsync(parent) via the existing publisher. Any
-       failure leaves the original schema.conf in place (old-or-new). */
-    int ok = fflush(fout) == 0 && ferror(fout) == 0;
-    if (fclose(fout) != 0) ok = 0;
-#ifdef TEST_BUILD
-    {
-        int fail_call = atomic_exchange_explicit(&g_schema_conf_fsync_fail_call, 0,
-                                                 memory_order_acq_rel);
-        if (fail_call > 0) {
-            durability_test_fsync_reset();
-            durability_test_fsync_fail_on_call(fail_call, EIO);
-        }
-    }
-#endif
-    if (ok) {
-        int prc = durability_publish_replace(conf, tmp, NULL, NULL);
-        if (prc < 0) { unlink(tmp); ok = 0; }
-        else if (prc > 0) {
-            LOG_ERROR(LOG_SUB_CONFIG,
-                      "update_schema_conf_splits_streams: schema.conf renamed but parent-dir sync failed: %s",
-                      strerror(errno));
-            ok = 0;   /* new content is visible but not confirmed durable: report failure */
-        }
-    } else {
-        unlink(tmp);
-    }
-    flock(lockfd, LOCK_UN);
-    fclose(fin);
-    return ok ? 0 : -1;
+    char root[PATH_MAX];
+    const char *dir;
+    if (schema_conf_split_root(db_root, root, sizeof(root), &dir) != 0) return -1;
+    SchemaConfSpec spec = { .splits = new_splits, .streams = new_streams };
+    return schema_conf_edit(root, SCO_UPDATE_SPLITS_STREAMS, dir, object, &spec) == 0
+               ? 0 : -1;
 }
 
 

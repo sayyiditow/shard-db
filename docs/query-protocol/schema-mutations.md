@@ -25,7 +25,7 @@ Create a new typed object. See [Quick start](../getting-started/quickstart.md) f
 
 | Param | Required | Default | Meaning |
 |---|---|---|---|
-| `dir` | yes | — | Tenant dir. Auto-registered if new. |
+| `dir` | yes | — | Tenant dir. Auto-registered if new. Must be a plain tenant name (no `/`, `\`, `:`, control characters or `..`, no leading dot, at most 64 bytes); a leading dot is reserved for `$DB_ROOT/.trash`. |
 | `object` | yes | — | Object name. |
 | `splits` | no | `8` (`DEFAULT_SPLITS`) | Initial shard count. Must be a power of 2 in `[8, 4096]` (`MIN_SPLITS`–`MAX_SPLITS`). The default is tuned for sub-1M-row objects; pass `splits` explicitly for larger workloads. |
 | `max_key` | no | `64` | Max key length in bytes. Hard ceiling 1024 (`MAX_KEY_CEILING`). |
@@ -110,6 +110,28 @@ The dict form (`{"k1":{...},"k2":{...}}`) has keys baked into the wire shape —
 - `auto_key` is persisted as the trailing token on the schema.conf line: `dir:object:splits:max_key:2:streams:auto_key=...`.
 - **No retroactive enable** — auto_key can only be set at create-object. There is no schema mutation to add or change auto_key later. Revisit only if customers need it.
 - **Seq collisions** — for `seq` mode, if you manually insert records with numeric keys at or above the current sequence value, the next auto-generated insert can collide. Single insert returns `{"error":"condition_not_met"}` for that record; bulk-insert (JSON + delimited) skips just the colliding record (`skipped:N` in the response) and inserts every other auto-gen normally — the manual record's data is never silently overwritten. UUID collisions are effectively impossible at any realistic scale.
+
+## drop-object
+
+Remove an object entirely: data, indexes, metadata, files, `fields.conf` and its `schema.conf` line.
+
+```json
+{"mode":"drop-object","dir":"<dir>","object":"<obj>","if_exists":true}
+```
+
+Response: `{"status":"dropped","dir":"…","object":"…"}`, or `{"status":"not_found",…}` with `if_exists:true` when the object is already gone.
+
+The drop is **journalled** so a crash at any point either leaves the object whole or completes the drop:
+a durable intent file is written to `$DB_ROOT/.trash/<nonce>.drop` first (it records the object tree's
+identity), the `schema.conf` line is stripped **before** any data is removed, the tree is renamed into
+`.trash/` and removed, and the intent is deleted. A failure to record the intent or to update
+`schema.conf` aborts the drop with the object untouched (`drop failed: cannot record intent` /
+`drop failed: cannot update schema.conf`). At startup, before any other recovery, a leftover intent is
+replayed forward; it acts only on the tree it recorded, never on a same-named object created later. An
+intent left for a name is also removed by the next `create-object` of that name. Concurrent
+`create-object`, `restore`, `vacuum --splits` and drops all edit `schema.conf` through one locked,
+atomically-published writer (`$DB_ROOT/schema.conf.lock`), so none can lose another's line. Held under
+the object's `objlock_wrlock`; `create-object` takes the same lock for its name.
 
 ## add-field
 
@@ -444,6 +466,7 @@ Backup holds the object's exclusive lock for the whole copy — every request on
 | `truncate` | `objlock_wrlock` | Same. |
 | `add-index`, `remove-index` | `objlock_wrlock` | Same — both unlink()+rebuild index files in place; needs exclusivity against concurrent on-the-fly index writes (2026.07.1). |
 | `backup` | `objlock_wrlock` | All other ops on this object (reads + writes). |
+| `create-object`, `drop-object` | `objlock_wrlock` (own name) | All other ops on that object name. |
 | `recount` | `objlock_rdlock` | Only schema mutations. |
 | Normal CRUD / queries | `objlock_rdlock` | Only schema mutations. |
 

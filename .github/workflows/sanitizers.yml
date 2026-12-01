@@ -57,12 +57,21 @@ jobs:
       # Test scratch dirs on RAM (Linux): disk-backed /tmp on shared runners
       # stalls msync/fsync-heavy rebuild cases past the watchdog.
       SHARD_TEST_TMPDIR: /dev/shm
+      # Reports (Linux only) when a test daemon restarted on its saved port passes the readiness probe but
+      # does not own its saved port (a parallel case took it). Costs one /proc
+      # read per start; silent when everything is fine.
+      SHARD_TEST_PORT_AUDIT: "1"
       # test-agg-packed-routes-extended: exceeds even the 1200s watchdog
       # under ASan on shared runners (370k-row fixture). Stays in the
       # local full-suite gate.
       SHARD_TEST_EXCLUDE: "test-auto-reshard-throttle,test-auto-reshard,test-auto-vacuum,test-startup-refuses-unreadable-kf-maintenance,test-startup-refuses-unreadable-kf-count,test-rebuild-legacy-ambiguous-refuses-start,test-parallel-index-integrity,test-durability-corrupt-marker-policy,test-auto-reshard-shutdown-race,test-rebuild-txn-crash-after-walk,test-topn-stream-count-no-criteria,test-runner-parallel,test-agg-packed-routes-extended,test-bitmap-keyset-capacity-race,test-bitmap-candidate-floor,test-bitmap-capacity-fallback-shapes,test-bitmap-agg-topn-deadline,test-bitmap-candidate-budget"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install gdb (hang diagnostics)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdb
 
       - name: Build (BUILD_MODE=asan)
         run: SKIP_TESTS=1 ./build.sh && cp build/bin/shard-db ./shard-db

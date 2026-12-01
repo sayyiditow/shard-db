@@ -250,6 +250,9 @@ void btree_test_fail_nth_range_open_shard(int shard, int skip);
    disarms it. */
 void btree_test_fail_walk_open_shard(int shard);
 int btree_test_walk_open_fails(const char *path);
+/* Number of shard temp files actually created (fsync work done) so far by
+   the atomic shard-creation helper; an existing shard must never bump it. */
+int btree_test_shard_create_count(void);
 #endif
 
 /* Streaming bulk build — same output as btree_bulk_build but accepts entries
@@ -366,7 +369,8 @@ void btree_ordered_walk_release_for_blocking(BtOrderedWalkHandle *handle);
    locks through the handle before a blocking nested fetch; the walk
    reopens and resumes after the last delivered (value,hash) pair.
    Returns 0 on completion or callback stop, -1 (errno set) when a shard
-   could not be opened or memory ran out — the walk stops and the caller
+   could not be opened (on the first pass or on a reopen after a release)
+   or memory ran out — the walk stops and the caller
    must not treat what was delivered as a complete result. */
 int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
                                size_t range_count,

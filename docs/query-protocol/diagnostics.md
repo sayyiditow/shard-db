@@ -289,6 +289,8 @@ Token + IP management. Always **server-admin scope** — callable only from a tr
 
 Default `perm` is `rw` (least-privilege — admins opt into `rwx`). Valid values: `r`, `rw`, `rwx`. `object` scope requires `dir`.
 
+Calling `add-token` with a token that already exists **in the same scope** changes its perm: the new perm is written to that scope's `tokens.conf` first and takes effect only if the write succeeded (otherwise `{"error":"token not persisted: ..."}` and the old perm stays in force). Calling it with a token that exists in a **different scope** is refused with `{"error":"token exists in another scope; remove it first"}`; use `remove-token` then `add-token` to move a token.
+
 `list-tokens` returns one entry per token:
 
 ```json

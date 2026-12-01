@@ -3,6 +3,12 @@
 #include "types.h"
 #include <pthread.h>
 
+/* Reply text for an indexed-path failure given its errno. ENOBUFS (a query
+ * memory-budget refusal) names the budget; errno 0 keeps the generic text;
+ * anything else appends strerror. Per-thread buffer: the pointer is valid
+ * until the calling thread's next call. */
+const char *idx_err_text(int e);
+
 #ifdef TEST_BUILD
 typedef void (*order_walk_test_pause_fn)(void *ctx);
 void order_walk_test_set_pause_hook(order_walk_test_pause_fn fn, void *ctx);
@@ -634,7 +640,11 @@ void emit_joined_columns(const char *driver_object,
 int adv_search_cb(const SlotHeader *hdr, const uint8_t *block, void *ctx);
 
 /* query_plan.c — criteria compilation (used by query.c) */
-typedef struct { size_t k; int saturated; int estimable; } CardEst;
+/* walk_err = 1 means an index walk failed while estimating (estimable is
+   then 0): k is a partial count and must not be shown or used as an estimate.
+   Distinct from an unestimable operator, which is estimable == 0 with
+   walk_err == 0. */
+typedef struct { size_t k; int saturated; int estimable; int walk_err; } CardEst;
 
 void compile_one(CompiledCriterion *cc, const SearchCriterion *c,
                  const TypedSchema *ts);

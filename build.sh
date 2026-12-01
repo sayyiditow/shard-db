@@ -160,7 +160,7 @@ NCURSES_LDFLAGS="-lncursesw"
 case "$(uname)" in
     Darwin) NCURSES_LDFLAGS="-lncurses" ;;
 esac
-gcc $MODE_CFLAGS -o shard-cli src/cli/main.c src/cli/widgets.c src/cli/views.c src/cli/conn.c -Isrc/cli $OSSL_CFLAGS $OSSL_LDFLAGS $MODE_LDFLAGS $NCURSES_LDFLAGS -lssl -lcrypto
+gcc $MODE_CFLAGS -o shard-cli src/cli/main.c src/cli/widgets.c src/cli/views.c src/cli/conn.c src/cli/req.c -Isrc/cli $OSSL_CFLAGS $OSSL_LDFLAGS $MODE_LDFLAGS $NCURSES_LDFLAGS -lssl -lcrypto
 [ "$DO_STRIP" = 1 ] && strip shard-cli
 
 # shard-db-test-server — TEST_BUILD-only daemon for deterministic
@@ -311,6 +311,10 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_backup_files.c \
     src/test/cases/test_backup_copy_sparse.c \
     src/test/cases/test_restore_tokens.c \
+    src/test/cases/test_token_overwrite.c \
+    src/test/cases/test_cli_insert_request.c \
+    src/test/cases/test_kfcache_sync_range.c \
+    src/test/cases/test_deferred_window_faults.c \
     src/test/cases/test_shard_stats_hint.c \
     src/test/cases/test_startup_validator.c \
     src/test/cases/test_legacy_root_refused.c \
@@ -409,6 +413,14 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_decnum_core.c \
     src/test/cases/test_scalar_grammar_core.c \
     src/test/cases/test_layout_manifest.c \
+    src/test/cases/test_schema_conf_editor.c \
+    src/test/cases/test_drop_object_journal.c \
+    src/test/cases/test_restore_geometry_refused.c \
+    src/test/cases/test_single_write_pending.c \
+    src/test/cases/test_idx_err_text.c \
+    src/test/cases/test_btree_atomic_create.c \
+    src/test/cases/test_tombstone_keeps_location.c \
+    src/test/cases/test_explain_walk_error.c \
     src/test/cases/test_decimal_order_decode.c \
     src/test/cases/test_agg_exact_core.c \
     src/test/cases/test_packed_record_codec.c \
@@ -584,7 +596,8 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/db/type_desc.c \
     src/db/embedded.c \
     src/db/nql.c \
-    -Isrc/db -Isrc/test -Isrc/bench \
+    src/cli/req.c \
+    -Isrc/db -Isrc/test -Isrc/bench -Isrc/cli \
     $OSSL_CFLAGS $OSSL_LDFLAGS $MODE_LDFLAGS -lpthread -lssl -lcrypto
 [ "$DO_STRIP" = 1 ] && strip shard-db-test
 
@@ -768,6 +781,15 @@ export TLS_SKIP_VERIFY=0
 EOF
 
 echo "Built: build/bin/"
+
+# Opt-in documentation gate (not part of CI): CHECK_DOCS=1 fails the build when
+# an {"error":"..."} literal in src/db/*.c is missing from
+# docs/reference/error-codes.md.
+if [ "${CHECK_DOCS:-}" = "1" ]; then
+    echo ""
+    echo "Checking error-code docs..."
+    sh scripts/check-error-docs.sh || { echo "BUILD FAILED: undocumented error strings" >&2; exit 1; }
+fi
 
 # Run the C test suite after every build unless explicitly skipped.
 # Each test self-spawns its own daemon (fork+exec) on a free port and

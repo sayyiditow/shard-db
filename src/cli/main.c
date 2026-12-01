@@ -16,21 +16,6 @@
 
 static CliConn *g_conn = NULL;
 
-/* The CLI links no daemon source: JSON-escape a typed key for a request. */
-static void cli_json_key(const char *in, char *out, size_t cap) {
-    static const char hex[] = "0123456789abcdef";
-    size_t o = 0;
-    for (; *in && o + 7 < cap; in++) {
-        unsigned char c = (unsigned char)*in;
-        if (c == '"' || c == '\\') { out[o++] = '\\'; out[o++] = (char)c; }
-        else if (c < 0x20) {
-            out[o++] = '\\'; out[o++] = 'u'; out[o++] = '0'; out[o++] = '0';
-            out[o++] = hex[c >> 4]; out[o++] = hex[c & 15];
-        } else out[o++] = (char)c;
-    }
-    out[o] = 0;
-}
-
 static CliConn *get_conn(void) {
     if (g_conn) return g_conn;
     g_conn = cli_connect(g_cli_host, g_cli_port);
@@ -429,30 +414,15 @@ static void query_insert(CliConn *c) {
         if (tui_form(title, fs, nf) != 0) { free(fs); return; }
         if (!fs[0].value[0]) { tui_alert("insert", "key required"); continue; }
 
-        char ekey[8192]; cli_json_key(fs[0].value, ekey, sizeof(ekey));
-        size_t cap = 4096; char *req = malloc(cap); size_t off = 0;
-        SB_APPEND(req, off, cap,
-            "{\"mode\":\"insert\",\"dir\":\"%s\",\"object\":\"%s\",\"key\":\"%s\",\"data\":{",
-            oi.dir, oi.object, ekey);
-        int emitted = 0;
-        int oom = 0;
-        for (int i = 0; i < oi.nfields; i++) {
-            if (!fs[1 + i].value[0]) continue;  /* skip empty — defaults apply */
-            size_t need = 64 + strlen(oi.fields[i].name) + strlen(fs[1 + i].value);
-            if (off + need >= cap) {
-                while (cap < off + need + 1) cap *= 2;
-                char *t = xrealloc_or_free(req, cap);
-                if (!t) { req = NULL; oom = 1; break; }
-                req = t;
-            }
-            SB_APPEND(req, off, cap,
-                "%s\"%s\":\"%s\"",
-                emitted ? "," : "",
-                oi.fields[i].name, fs[1 + i].value);
-            emitted++;
+        const char **names = malloc((size_t)oi.nfields * sizeof(*names) + 1);
+        const char **vals  = malloc((size_t)oi.nfields * sizeof(*vals) + 1);
+        char *req = NULL;
+        if (names && vals) {
+            for (int i = 0; i < oi.nfields; i++) { names[i] = oi.fields[i].name; vals[i] = fs[1 + i].value; }
+            req = cli_build_insert_request(oi.dir, oi.object, fs[0].value, oi.nfields, names, vals);
         }
-        if (oom) { tui_alert("error", "out of memory"); continue; }
-        SB_APPEND(req, off, cap, "}}");
+        free(names); free(vals);
+        if (!req) { tui_alert("error", "out of memory"); continue; }
 
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "insert failed");
@@ -609,29 +579,15 @@ static void query_update(CliConn *c) {
         if (tui_form(title, fs, nf) != 0) { free(fs); return; }
         if (!fs[0].value[0]) { tui_alert("update", "key required"); continue; }
 
-        char ekey[8192]; cli_json_key(fs[0].value, ekey, sizeof(ekey));
-        size_t cap = 4096; char *req = malloc(cap); size_t off = 0;
-        SB_APPEND(req, off, cap,
-            "{\"mode\":\"update\",\"dir\":\"%s\",\"object\":\"%s\",\"key\":\"%s\",\"value\":{",
-            oi.dir, oi.object, ekey);
-        int emitted = 0;
-        int oom = 0;
-        for (int i = 0; i < oi.nfields; i++) {
-            if (!fs[1 + i].value[0]) continue;
-            size_t need = 64 + strlen(oi.fields[i].name) + strlen(fs[1 + i].value);
-            if (off + need >= cap) {
-                while (cap < off + need + 1) cap *= 2;
-                char *t = xrealloc_or_free(req, cap);
-                if (!t) { req = NULL; oom = 1; break; }
-                req = t;
-            }
-            SB_APPEND(req, off, cap,
-                "%s\"%s\":\"%s\"",
-                emitted ? "," : "", oi.fields[i].name, fs[1 + i].value);
-            emitted++;
+        const char **names = malloc((size_t)oi.nfields * sizeof(*names) + 1);
+        const char **vals  = malloc((size_t)oi.nfields * sizeof(*vals) + 1);
+        char *req = NULL;
+        if (names && vals) {
+            for (int i = 0; i < oi.nfields; i++) { names[i] = oi.fields[i].name; vals[i] = fs[1 + i].value; }
+            req = cli_build_update_request(oi.dir, oi.object, fs[0].value, oi.nfields, names, vals);
         }
-        if (oom) { tui_alert("error", "out of memory"); continue; }
-        SB_APPEND(req, off, cap, "}}");
+        free(names); free(vals);
+        if (!req) { tui_alert("error", "out of memory"); continue; }
 
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "update failed");

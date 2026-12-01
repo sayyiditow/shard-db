@@ -224,12 +224,23 @@ static void token_store_init(void) {
     }
 }
 
+/* TOKEN_ADD_LOAD: a token already present has its scope and perm replaced
+   together (last-loaded wins: a token duplicated across hand-edited scope
+   files can never mix the first scope with a later perm); also used for fresh
+   inserts. Only startup loading and fresh inserts use it, so no reader sees the
+   scope strings change. TOKEN_ADD_PERM_ONLY: an existing token keeps its scope
+   strings and only the perm byte changes, through one atomic store, so lock-free
+   readers see the old or the new perm and never a torn scope; used by the
+   same-scope add-token overwrite after the new perm has been persisted. */
+typedef enum { TOKEN_ADD_LOAD = 0, TOKEN_ADD_PERM_ONLY = 1 } TokenAddMode;
+
 /* Returns 0 on success (added or an existing token's scope/perm replaced),
    -1 when the table has no free slot (the caller reports it). */
 static int token_set_add_full(const char *token,
                               const char *dir_scope,
                               const char *obj_scope,
-                              uint8_t perm) {
+                              uint8_t perm,
+                              TokenAddMode mode) {
     uint32_t idx = str_hash(token) % g_token_cap;
     const char *ds = dir_scope ? dir_scope : "";
     const char *os = obj_scope ? obj_scope : "";
@@ -240,13 +251,12 @@ static int token_set_add_full(const char *token,
         if (u == 0) { if (first_free < 0) first_free = slot; break; }
         if (u == 2) { if (first_free < 0) first_free = slot; continue; }
         if (strcmp(g_token_set[slot], token) == 0) {
-            /* Token already present. Duplicate tokens must be unique across
-               scopes; later writes silently overwrite scope+perm. In practice
-               tokens are 32 random bytes so duplicates don't happen except on
-               explicit add-token of an existing value, which is caller error. */
-            strncpy(g_token_scope[slot], ds, 255);        g_token_scope[slot][255] = '\0';
-            strncpy(g_token_scope_obj[slot], os, 255);    g_token_scope_obj[slot][255] = '\0';
-            g_token_perm[slot] = perm;
+            /* Token already present (see TokenAddMode). */
+            if (mode == TOKEN_ADD_LOAD) {
+                strncpy(g_token_scope[slot], ds, 255);        g_token_scope[slot][255] = '\0';
+                strncpy(g_token_scope_obj[slot], os, 255);    g_token_scope_obj[slot][255] = '\0';
+            }
+            __atomic_store_n(&g_token_perm[slot], perm, __ATOMIC_RELEASE);
             return 0;
         }
     }
@@ -255,7 +265,7 @@ static int token_set_add_full(const char *token,
     strncpy(g_token_set[slot], token, 255);       g_token_set[slot][255] = '\0';
     strncpy(g_token_scope[slot], ds, 255);        g_token_scope[slot][255] = '\0';
     strncpy(g_token_scope_obj[slot], os, 255);    g_token_scope_obj[slot][255] = '\0';
-    g_token_perm[slot] = perm;
+    __atomic_store_n(&g_token_perm[slot], perm, __ATOMIC_RELEASE);
     __atomic_store_n(&g_token_set_used[slot], 1, __ATOMIC_RELEASE);
     g_token_count++;
     return 0;
@@ -273,7 +283,7 @@ static int token_set_remove(const char *token) {
             g_token_set[slot][0] = '\0';
             g_token_scope[slot][0] = '\0';
             g_token_scope_obj[slot][0] = '\0';
-            g_token_perm[slot] = 0;
+            __atomic_store_n(&g_token_perm[slot], 0, __ATOMIC_RELEASE);
             g_token_count--;
             return 1;
         }
@@ -332,7 +342,7 @@ int is_token_valid(const char *token) {
     if (slot < 0) return 0;
     return g_token_scope[slot][0] == '\0' &&
            g_token_scope_obj[slot][0] == '\0' &&
-           g_token_perm[slot] == PERM_RWX;
+           __atomic_load_n(&g_token_perm[slot], __ATOMIC_ACQUIRE) == PERM_RWX;
 }
 
 /* Admin level a mode requires.
@@ -398,7 +408,7 @@ int is_authorized(const char *token, const char *req_dir, const char *req_obj,
 
     const char *tok_dir = g_token_scope[slot];
     const char *tok_obj = g_token_scope_obj[slot];
-    uint8_t perm = g_token_perm[slot];
+    uint8_t perm = __atomic_load_n(&g_token_perm[slot], __ATOMIC_ACQUIRE);
 
     int scope_is_global = (tok_dir[0] == '\0');
     int scope_is_tenant = (!scope_is_global && tok_obj[0] == '\0');
@@ -445,7 +455,7 @@ static void load_one_tokens_file(const char *path, const char *dir_scope,
         if (!*p || *p == '#') continue;
         char tokbuf[256]; uint8_t perm;
         if (parse_token_line(p, tokbuf, sizeof(tokbuf), &perm)) {
-            if (token_set_add_full(tokbuf, dir_scope, obj_scope, perm) != 0)
+            if (token_set_add_full(tokbuf, dir_scope, obj_scope, perm, TOKEN_ADD_LOAD) != 0)
                 fprintf(stderr, "load_tokens_conf: token store full (TOKEN_CAP); skipping a token in %s\n", path);
         } else {
             fprintf(stderr, "load_tokens_conf: skipping malformed line '%s' in %s\n", p, path);
@@ -508,20 +518,26 @@ void load_tokens_conf(const char *db_root) {
 
 /* Emit one token line to `f`: plain token for rwx (backward-compat), or
    `token:r` / `token:rw` for narrower perms. */
-static void save_token_line(FILE *f, int slot) {
-    if (g_token_perm[slot] == PERM_RWX) {
+static void save_token_line(FILE *f, int slot, uint8_t perm) {
+    if (perm == PERM_RWX) {
         fprintf(f, "%s\n", g_token_set[slot]);
     } else {
-        const char *p = (g_token_perm[slot] == PERM_R) ? "r" : "rw";
+        const char *p = (perm == PERM_R) ? "r" : "rw";
         fprintf(f, "%s:%s\n", g_token_set[slot], p);
     }
 }
 
+/* A hypothetical perm for one slot, applied while serialising, so a same-scope
+   overwrite is persisted before it is published in memory. */
+typedef struct { int slot; uint8_t perm; } TokenOverride;
+
 /* Rewrite the tokens.conf file for a specific scope (global, tenant, or
-   object). Writes only tokens whose (dir, obj) matches the requested scope. */
+   object). Writes only tokens whose (dir, obj) matches the requested scope.
+   `ov` (may be NULL) substitutes one slot's perm in the written file. */
 static int save_tokens_conf_full(const char *db_root,
                                   const char *dir_scope,
-                                  const char *obj_scope) {
+                                  const char *obj_scope,
+                                  const TokenOverride *ov) {
     char path[PATH_MAX];
     if (!dir_scope || !dir_scope[0])
         snprintf(path, sizeof(path), "%s/tokens.conf", db_root);
@@ -539,7 +555,9 @@ static int save_tokens_conf_full(const char *db_root,
         if (g_token_set_used[i] != 1) continue;
         if (strcmp(g_token_scope[i], wd) != 0) continue;
         if (strcmp(g_token_scope_obj[i], wo) != 0) continue;
-        save_token_line(f, i);
+        uint8_t perm = (ov && ov->slot == i)
+            ? ov->perm : __atomic_load_n(&g_token_perm[i], __ATOMIC_ACQUIRE);
+        save_token_line(f, i, perm);
     }
     if (fclose(f) != 0) { free(buf); return -1; }
     int rc = write_conf_atomic(path, buf ? buf : "", buf ? blen : 0);
@@ -580,12 +598,12 @@ static void restore_merge_object_tokens(const char *raw_db_root, const char *dir
         if (!parse_token_line(p, tokbuf, sizeof(tokbuf), &perm)) continue;
         if (token_find_slot(tokbuf) >= 0) { skipped_present++; continue; }
         if (g_token_count >= g_token_cap) { skipped_full++; continue; }
-        if (token_set_add_full(tokbuf, dir, object, perm) != 0) { skipped_full++; continue; }
+        if (token_set_add_full(tokbuf, dir, object, perm, TOKEN_ADD_LOAD) != 0) { skipped_full++; continue; }
         added++;
     }
     fclose(f);
     if (added > 0 &&
-        save_tokens_conf_full(raw_db_root, dir, object) != 0)   /* no rewrite when nothing was added */
+        save_tokens_conf_full(raw_db_root, dir, object, NULL) != 0)   /* no rewrite when nothing was added */
         LOG_ERROR(LOG_SUB_AUTH, "restore-tokens: could not persist %s/%s tokens.conf: %s",
                   dir, object, strerror(errno));
     pthread_mutex_unlock(&g_token_lock);
@@ -1070,11 +1088,34 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 const char *ds = (dir_scope && dir_scope[0]) ? dir_scope : NULL;
                 const char *os = (obj_scope && obj_scope[0]) ? obj_scope : NULL;
                 pthread_mutex_lock(&g_token_lock);
-                int existed = token_find_slot(token) >= 0;
-                int add_rc = token_set_add_full(token, ds, os, perm);
-                int save_rc = add_rc == 0 ? save_tokens_conf_full(raw_db_root, ds, os) : 0;
-                int save_errno = errno;
-                if (add_rc == 0 && save_rc != 0 && !existed) token_set_remove(token);  /* memory must match disk */
+                int slot0 = token_find_slot(token);
+                int existed = slot0 >= 0;
+                int cross_scope = existed &&
+                    (strcmp(g_token_scope[slot0], ds ? ds : "") != 0 ||
+                     strcmp(g_token_scope_obj[slot0], os ? os : "") != 0);
+                if (cross_scope) {
+                    /* Moving a token between scopes needs two file rewrites that
+                       cannot be atomic: refuse (remove-token, then add-token). */
+                    pthread_mutex_unlock(&g_token_lock);
+                    OUT("{\"error\":\"token exists in another scope; remove it first\"}\n");
+                    free(token); free(dir_scope); free(obj_scope); free(perm_str); free(mode);
+                    return;
+                }
+                int add_rc = 0, save_rc = 0, save_errno = 0;
+                if (existed) {
+                    /* Same scope: persist the new perm first, publish it only
+                       after the save succeeded (a failed save changes nothing). */
+                    TokenOverride ov = { slot0, perm };
+                    save_rc = save_tokens_conf_full(raw_db_root, ds, os, &ov);
+                    save_errno = errno;
+                    if (save_rc == 0)
+                        add_rc = token_set_add_full(token, ds, os, perm, TOKEN_ADD_PERM_ONLY);
+                } else {
+                    add_rc = token_set_add_full(token, ds, os, perm, TOKEN_ADD_LOAD);
+                    save_rc = add_rc == 0 ? save_tokens_conf_full(raw_db_root, ds, os, NULL) : 0;
+                    save_errno = errno;
+                    if (add_rc == 0 && save_rc != 0) token_set_remove(token);  /* memory must match disk */
+                }
                 pthread_mutex_unlock(&g_token_lock);
                 if (add_rc != 0) {
                     OUT("{\"error\":\"token store full (raise TOKEN_CAP)\"}\n");
@@ -1150,17 +1191,19 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 int removed = 0, rm_save_failed = 0, rm_errno = 0;
                 if (matches == 1) {
                     int slot_rm = token_find_slot(rm_token);
-                    uint8_t rm_perm = slot_rm >= 0 ? g_token_perm[slot_rm] : PERM_RW;
+                    uint8_t rm_perm = slot_rm >= 0
+                        ? __atomic_load_n(&g_token_perm[slot_rm], __ATOMIC_ACQUIRE) : PERM_RW;
                     removed = token_set_remove(rm_token);
                     if (removed &&
                         save_tokens_conf_full(raw_db_root,
                                               rm_dir[0] ? rm_dir : NULL,
-                                              rm_obj[0] ? rm_obj : NULL) != 0) {
+                                              rm_obj[0] ? rm_obj : NULL, NULL) != 0) {
                         rm_errno = errno;
                         rm_save_failed = 1;
                         /* memory must match disk: put the token back */
                         (void)token_set_add_full(rm_token, rm_dir[0] ? rm_dir : NULL,
-                                                 rm_obj[0] ? rm_obj : NULL, rm_perm);
+                                                 rm_obj[0] ? rm_obj : NULL, rm_perm,
+                                                 TOKEN_ADD_LOAD);
                         removed = 0;
                     }
                 }
@@ -1237,6 +1280,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             int printed = 0;
             for (int i = 0; i < g_token_cap; i++) {
                 if (g_token_set_used[i] != 1) continue;
+                uint8_t lt_perm = __atomic_load_n(&g_token_perm[i], __ATOMIC_ACQUIRE);
                 int tlen = strlen(g_token_set[i]);
                 char fp[32];
                 if (tlen > 16)
@@ -1252,8 +1296,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 else
                     snprintf(scope_buf, sizeof(scope_buf), "%s/%s",
                              g_token_scope[i], g_token_scope_obj[i]);
-                const char *pstr = (g_token_perm[i] == PERM_R) ? "r"
-                                 : (g_token_perm[i] == PERM_RW) ? "rw" : "rwx";
+                const char *pstr = (lt_perm == PERM_R) ? "r"
+                                 : (lt_perm == PERM_RW) ? "rw" : "rwx";
                 OUT("%s{\"token\":\"%s\",\"scope\":\"%s\",\"perm\":\"%s\"}",
                     printed ? "," : "", fp, scope_buf, pstr);
                 printed++;
@@ -1769,12 +1813,22 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             return;
         }
         char *auto_key_s = json_obj_strdup(&req, "auto_key");
-        cmd_create_object(g_db_root, dir, object,
-                          fields_j, indexes_j,
-                          splits_s ? atoi(splits_s) : 0,
-                          max_key_s ? atoi(max_key_s) : 0,
-                          if_not_exists,
-                          auto_key_s);
+        /* Serialise with drop-object of the same name (lock order: objlock
+           then schema.conf.lock). Keyed like drop via build_effective_root;
+           the tenant dir may not exist yet, the lock is a pure key. */
+        char create_eff_root[PATH_MAX];
+        build_effective_root(create_eff_root, sizeof(create_eff_root), dir);
+        if (objlock_wrlock(create_eff_root, object) != 0) {
+            OUT("{\"error\":\"objlock_wrlock failed for create-object\"}\n");
+        } else {
+            cmd_create_object(g_db_root, dir, object,
+                              fields_j, indexes_j,
+                              splits_s ? atoi(splits_s) : 0,
+                              max_key_s ? atoi(max_key_s) : 0,
+                              if_not_exists,
+                              auto_key_s);
+            objlock_wrunlock(create_eff_root, object);
+        }
         free(fields_j); free(indexes_j);
         free(splits_s); free(max_key_s); free(ine_s); free(sv_s);
         free(auto_key_s);
@@ -2702,11 +2756,15 @@ void wq_destroy(WorkQueue *wq) {
     }
     free(wq->queue);
     pthread_mutex_destroy(&wq->lock);
-    pthread_cond_destroy(&wq->not_empty);
-    pthread_cond_destroy(&wq->not_full);
+    /* The condition variables are deliberately not destroyed: handle_shutdown
+       may still broadcast on them from a signal handler after g_wq_ready is
+       cleared (check-then-use), and g_work_queue is static storage. */
 }
 
 WorkQueue g_work_queue;
+/* Set once g_work_queue and g_worker_cfds are initialised, cleared before they
+   are torn down: a SIGTERM during startup/teardown must not touch them. */
+static atomic_int g_wq_ready;
 
 void handle_shutdown(int sig) {
     (void)sig;
@@ -2717,6 +2775,7 @@ void handle_shutdown(int sig) {
     if (g_shard_db_instance)
         atomic_store_explicit(&g_shard_db_instance->scan_stop, 1,
                               memory_order_relaxed);
+    if (!atomic_load_explicit(&g_wq_ready, memory_order_acquire)) return;
     /* Wake all waiting workers */
     pthread_cond_broadcast(&g_work_queue.not_empty);
     pthread_cond_broadcast(&g_work_queue.not_full);
@@ -4166,6 +4225,15 @@ int cmd_server(const char *db_root, int daemonize) {
         }
     }
 
+    /* Finish any interrupted drop-object before recovery reads objects. */
+    if (drop_recover_all(db_root) != 0) {
+        fprintf(stderr,
+                "shard-db: refusing to start: drop-object journal replay failed; "
+                "manual investigation required\n");
+        db_root_lock_release(&lock_fd);
+        return 1;
+    }
+
     int markers_replayed = 0;
     if (shard_db_recover_before_stamp(db_root, &markers_replayed) != 0) {
         fprintf(stderr,
@@ -4383,6 +4451,7 @@ int cmd_server(const char *db_root, int daemonize) {
     }
     for (int i = 0; i < nthreads; i++) g_worker_cfds[i] = -1;
     g_worker_cfds_n = nthreads;
+    atomic_store_explicit(&g_wq_ready, 1, memory_order_release);
     for (int i = 0; i < nthreads; i++) {
         WorkerArg *wa = malloc(sizeof(WorkerArg));
         if (!wa) {
@@ -4399,6 +4468,7 @@ int cmd_server(const char *db_root, int daemonize) {
     if (nthreads == 0) {
         LOG_ERROR(LOG_SUB_SERVER, "SERVER START aborted: no workers could start");
         free(pool);
+        atomic_store_explicit(&g_wq_ready, 0, memory_order_release);
         wq_destroy(&g_work_queue);
         return server_startup_abort(db_root, sfd);
     }
@@ -4457,6 +4527,7 @@ int cmd_server(const char *db_root, int daemonize) {
     for (int i = 0; i < nthreads; i++)
         pthread_join(pool[i], NULL);
     free(pool);
+    atomic_store_explicit(&g_wq_ready, 0, memory_order_release);
     wq_destroy(&g_work_queue);
 
     /* Wait for any remaining in-flight writes (up to 30s) */

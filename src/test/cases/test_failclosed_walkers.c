@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "bappend.h"
 
 #define NROWS 300
@@ -40,6 +41,14 @@
    closing bracket/brace/number: a truncated body cannot pass for success).
    A response that merely CONTAINS "error" somewhere inside a body, or an
    error line glued to an open envelope, is not accepted. */
+/* The fixture's scratch base is the parent of db_root (<base>/db): removing
+   only db_root would leave db.env, daemon.log and logs/ behind in tmpfs. */
+static void rm_scratch_base(char *db_root) {
+    char *sl = strrchr(db_root, '/');
+    if (sl && sl != db_root) { *sl = '\0'; test_rm_rf(db_root); }
+    else test_rm_rf(db_root);
+}
+
 static int failed_closed(const char *resp) {
     if (!resp || !*resp) return 1;      /* connection dropped / nothing */
     size_t n = strlen(resp);
@@ -58,6 +67,24 @@ static int failed_closed(const char *resp) {
     }
     char last = resp[n - 1];
     return !(last == ']' || last == '}' || (last >= '0' && last <= '9'));
+}
+
+/* A find body that opened its array but never closed it (rows streamed,
+   then the walk failed): unterminated, though its last byte is the '}' of
+   the final row. */
+static int truncated_array(const char *resp) {
+    if (!resp || resp[0] != '[') return 0;
+    size_t n = strlen(resp);
+    while (n && (resp[n - 1] == '\n' || resp[n - 1] == ' ')) n--;
+    return n == 0 || resp[n - 1] != ']';
+}
+
+/* Equal ignoring trailing whitespace (framing newline). */
+static int same_trimmed(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    while (la && (a[la - 1] == '\n' || a[la - 1] == ' ')) la--;
+    while (lb && (b[lb - 1] == '\n' || b[lb - 1] == ' ')) lb--;
+    return la == lb && memcmp(a, b, la) == 0;
 }
 
 static char *req(TestClient *tc, const char *json) {
@@ -189,33 +216,31 @@ static int test_failclosed_walkers_run(void) {
         "\"criteria\":[{\"field\":\"n\",\"op\":\"gte\",\"value\":0}],"
         "\"order_by\":\"n\",\"limit\":50}");
 
-    /* ===== A shard a writer is still creating reads as EMPTY, not as an
-     * error: index shards are created lazily, and between the creator's
-     * open(O_CREAT) and its bt_init_file a concurrent reader sees either a
-     * zero-size file or a sized file with an all-zero (magic 0) header.
-     * Both must answer exactly like an absent shard (no rows, no error)
-     * on the btree walks and the O_DIRECT full-leaf scan. */
+    /* ===== Damaged shards fail closed. Shards are created atomically
+     * (initialised temp, published by link), so a zero-size file or a sized
+     * file with an all-zero (magic 0) header can only be damage: every walk
+     * (btree walks, the O_DIRECT full-leaf scan) answers an error, never an
+     * empty result. Damage happens at rest (daemon stopped, files rewritten),
+     * then the daemon restarts; `reindex` repairs the object. */
     resp = req(tc,
         "{\"mode\":\"create-object\",\"dir\":\"default\",\"object\":\"fcw2\","
         "\"splits\":8,\"max_key\":16,\"fields\":[\"n:int\",\"z:varchar:16\"],"
         "\"indexes\":[\"n\",\"z\"]}");
     ASSERT_CONTAINS(resp, "\"created\"", "fcw2 created");
     free(resp);
-    for (int field = 0; field < 2; field++) {
-        char dir[512], p0[560], p1[560];
-        snprintf(dir, sizeof(dir), "%s/default/fcw2/indexes/%s",
-                 env.db_root, field ? "z" : "n");
-        snprintf(p0, sizeof(p0), "%s/000.idx", dir);
-        snprintf(p1, sizeof(p1), "%s/001.idx", dir);
-        ASSERT_EQ_INT(test_mkdir_p(dir), 0, "index dir created");
-        FILE *f0 = fopen(p0, "wb");           /* zero-size: mid-create */
-        if (f0) fclose(f0);
-        FILE *f1 = fopen(p1, "wb");           /* sized, magic still 0 */
-        if (f1) {
-            static const char zeros[16384] = {0};
-            fwrite(zeros, 1, sizeof(zeros), f1);
-            fclose(f1);
-        }
+    {
+        char b2[4096];
+        size_t o2 = tappendf(b2, sizeof(b2), 0,
+            "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"fcw2\","
+            "\"records\":[");
+        for (int i = 0; i < 40; i++)
+            o2 = tappendf(b2, sizeof(b2), o2,
+                "%s{\"key\":\"r%02d\",\"value\":{\"n\":%d,\"z\":\"zed%02d\"}}",
+                i ? "," : "", i, i, i);
+        tappendf(b2, sizeof(b2), o2, "]}");
+        resp = req(tc, b2);
+        ASSERT_TRUE(resp && strstr(resp, "\"inserted\":40") != NULL, "fcw2 rows inserted");
+        free(resp);
     }
     static const char *const uninit_q[] = {
         "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"fcw2\","
@@ -225,18 +250,99 @@ static int test_failclosed_walkers_run(void) {
         "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"fcw2\","
         "\"criteria\":[{\"field\":\"z\",\"op\":\"contains\",\"value\":\"ed\"}]}",
     };
-    for (size_t q = 0; q < sizeof(uninit_q) / sizeof(uninit_q[0]); q++) {
-        resp = req(tc, uninit_q[q]);
-        char msg[160];
-        snprintf(msg, sizeof(msg),
-                 "uninitialized shard #%zu reads as empty, not an error "
-                 "(resp=%.60s)", q, resp ? resp : "(null)");
-        ASSERT_TRUE(resp && !strstr(resp, "\"error\""), msg);
-        free(resp);
+    char *healthy_ans[3] = {0};
+    for (size_t q = 0; q < 3; q++) {
+        healthy_ans[q] = req(tc, uninit_q[q]);
+        ASSERT_TRUE(healthy_ans[q] && !strstr(healthy_ans[q], "\"error\""),
+                    "healthy answer before damage");
+    }
+    tc_close(tc);
+    tc = NULL;
+    int port = env.port;
+    char root[256];
+    snprintf(root, sizeof(root), "%s", env.db_root);
+    test_env_stop_keep(&env);
+
+    for (int variant = 0; variant < 2; variant++) {
+        /* variant 0: zero-size shards, variant 1: sized, magic zeroed */
+        for (int field = 0; field < 2; field++) {
+            /* shard 0 only: with every shard empty/zero the index would
+               read as not-present and queries would fall back to a scan */
+            for (int sh = 0; sh < 1; sh++) {
+                char p[560];
+                snprintf(p, sizeof(p), "%s/default/fcw2/indexes/%s/%03x.idx",
+                         root, field ? "z" : "n", sh);
+                struct stat st;
+                ASSERT_EQ_INT(stat(p, &st), 0, "index shard exists before damage");
+                FILE *f = fopen(p, "wb");
+                ASSERT_NOT_NULL(f, "damage shard");
+                if (f) {
+                    if (variant) {
+                        static const char zeros[16384] = {0};
+                        fwrite(zeros, 1, sizeof(zeros), f);
+                    }
+                    fclose(f);
+                }
+            }
+        }
+        ASSERT_EQ_INT(test_env_start_at(&env, root, port), 0, "restart on damaged shards");
+        TestClientCfg cfg2 = { .port = env.port, .io_timeout_ms = 60000 };
+        tc = tc_connect(&cfg2);
+        ASSERT_NOT_NULL(tc, "reconnect");
+        if (!tc) { test_env_stop_keep(&env); rm_scratch_base(root); return 1; }
+        /* Each answer must fail closed or equal the healthy answer (the
+           planner may legitimately fall back to a scan around a damaged
+           index); a closed, different answer is the silent-empty bug. At
+           least one route must actually hit the damaged shard and fail. */
+        int hit = 0;
+        for (size_t q = 0; q < sizeof(uninit_q) / sizeof(uninit_q[0]); q++) {
+            resp = req(tc, uninit_q[q]);
+            char msg[240];
+            int closed = resp && *resp && (failed_closed(resp) || truncated_array(resp));
+            int same = resp && healthy_ans[q] && same_trimmed(resp, healthy_ans[q]);
+            snprintf(msg, sizeof(msg),
+                     "%s route #%zu fails closed or equals the healthy answer (resp=%.100s)",
+                     variant ? "magic-0" : "zero-size", q, resp ? resp : "(null)");
+            ASSERT_TRUE(closed || same, msg);
+            if (closed) hit = 1;
+            free(resp);
+        }
+        ASSERT_TRUE(hit, variant ? "magic-0 damage detected by some route"
+                                 : "zero-size damage detected by some route");
+        if (variant == 0) {
+            tc_close(tc);
+            tc = NULL;
+            test_env_stop_keep(&env);
+        }
     }
 
+    /* reindex repairs the damaged shards (it builds each shard into a fresh
+       temp and renames over the target without reading the damaged file);
+       afterwards reads answer and a writer can insert again. */
+    resp = req(tc, "{\"mode\":\"reindex\",\"dir\":\"default\",\"object\":\"fcw2\"}");
+    ASSERT_TRUE(resp && !strstr(resp, "\"error\""), "reindex of damaged shards succeeds");
+    free(resp);
+    resp = req(tc, uninit_q[0]);
+    ASSERT_TRUE(resp && !strstr(resp, "\"error\"") && strstr(resp, "\"n\":5"),
+                "after reindex the row is found again");
+    free(resp);
+    resp = req(tc,
+        "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"fcw2\","
+        "\"records\":[{\"key\":\"new\",\"value\":{\"n\":77,\"z\":\"zzz\"}}]}");
+    ASSERT_TRUE(resp && strstr(resp, "\"inserted\":1") != NULL,
+                "after reindex a writer inserts into the repaired shards");
+    free(resp);
+    resp = req(tc,
+        "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"fcw2\","
+        "\"criteria\":[{\"field\":\"n\",\"op\":\"eq\",\"value\":77}],\"limit\":10}");
+    ASSERT_TRUE(resp && !strstr(resp, "\"error\"") && strstr(resp, "\"z\":\"zzz\""),
+                "the inserted row is found through the repaired index");
+    free(resp);
+
+    for (size_t q = 0; q < 3; q++) free(healthy_ans[q]);
     tc_close(tc);
-    test_env_stop(&env);
+    test_env_stop_keep(&env);
+    rm_scratch_base(root);
     return 0;
 }
 

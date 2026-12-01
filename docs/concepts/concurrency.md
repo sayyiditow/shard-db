@@ -165,7 +165,7 @@ This means a typical concurrent-insert workload sees **two locks per write**, bo
 
 ## Per-bt_cache-entry rwlock (per-shard btree, 2026.05.1+)
 
-Each indexed field is sharded into `index_splits_for(splits)` btree files (`<obj>/indexes/<field>/NNN.idx`). Every btree file has its own rwlock — same model as kfcache, separate cache (`BT_CACHE_MAX = FCACHE_MAX/4`, derived). Writes route by record hash to a single idx-shard; reads fan out across all shards in parallel via the `parallel_for` worker pool.
+Each indexed field is sharded into `index_splits_for(splits)` btree files (`<obj>/indexes/<field>/NNN.idx`). Every btree file has its own rwlock — same model as kfcache, separate cache (`BT_CACHE_MAX = FCACHE_MAX/4`, derived). Writes route by record hash to a single idx-shard; reads fan out across all shards in parallel via the `parallel_for` worker pool. A writer that misses the cache on an absent shard creates it **outside** `bt_cache_lock` (`bt_create_shard_file`: unique temp, fsync, `link` publish, parent fsync), then re-probes the cache under the lock and retries the acquire if another thread cached the path meanwhile; an existing shard costs one `stat` and no fsync work. The private `.rebuild-XXXXXX` temps of rebuild/reindex use their own init mode and never go through the creation helper.
 
 This was the central reason for the per-shard layout. Pre-2026.05.1, a single `<field>.idx` file meant `bulk_build` (which truncates and rewrites the whole file) raced against in-flight readers holding an mmap of intermediate state. Per-file rwlocks give writers and readers proper isolation, and the parallel fan-out turns indexed lookups into N-way concurrent btree probes for free.
 
@@ -181,7 +181,11 @@ patterns:
    need the record call `read_record_ref_try` through their
    `BtOrderedWalkHandle`; on `EBUSY` they release every iterator, perform
    the normal blocking fetch, and the walk reopens past the delivered
-   `(value,hash)`.
+   `(value,hash)`. A reopen that fails
+   fails the whole walk (`-1`, errno kept), the same as a failed first open: the
+   cursor is never retired, because dropping it would return a short page that
+   looks complete. When rows are already on the wire the response ends
+   unterminated; otherwise the caller replies with a normal error.
 2. **Owner-thread chunking (streaming find, composite key, min/max walk,
    varlen group-by):** fan-out workers own private `BtRangeIter`s and drain
    a bounded hash batch, **close their own iterator**, do the blocking bulk

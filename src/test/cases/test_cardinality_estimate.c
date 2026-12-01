@@ -8,7 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 
-typedef struct { size_t k; int saturated; int estimable; } CardEst;
+typedef struct { size_t k; int saturated; int estimable; int walk_err; } CardEst;
 extern CardEst card_est_by_field(const char *db_root, const char *object,
                                  const char *field, const char *value, size_t cap);
 extern CardEst card_est_by_field_contains(const char *db_root, const char *object,

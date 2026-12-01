@@ -50,7 +50,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            build-essential libssl-dev libncursesw5-dev lcov
+            build-essential libssl-dev libncursesw5-dev lcov gdb
 
       - name: Build (BUILD_MODE=coverage)
         # Coverage flags add ~3× to compile time but the test suite still

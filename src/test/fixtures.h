@@ -67,6 +67,13 @@ int64_t test_fixture_set_start_deadline_ms(int64_t absolute_monotonic_ms);
 int test_fixture_wait_ready_until(int port, pid_t pid,
                                   int64_t absolute_monotonic_ms);
 
+/* Evidence only (no behaviour change): print to stderr who listens on
+   env->port, whether the daemon this env started is alive and whether it is
+   one of the listeners, and the tail of <base>/daemon.log. Called by the
+   fixture on every wait_daemon_ready timeout and by the rebuild cases when a
+   pause point is missed (docs/plans/2026-12-01-audit-leftovers-fix.md, T14). */
+void test_env_diag_port(const TestEnv *env, const char *label);
+
 /* Stop the daemon (SIGTERM, then SIGKILL if it doesn't exit in 5s) and
    rm -rf the db_root. */
 void test_env_stop(TestEnv *env);

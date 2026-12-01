@@ -458,6 +458,15 @@ int load_db_root(char *out, size_t outlen) {
         } else if (strncmp(p, "SCHEMA_CONF_TEST_FSYNC_FAIL_CALL=", 33) == 0) {
             /* Test-only knob; not a documented production setting. */
             schema_conf_test_fsync_fail_call(atoi(p + 33));
+        } else if (strncmp(p, "DROP_TEST_EXIT_AFTER_STEP=", 26) == 0) {
+            /* Test-only knob; not a documented production setting. */
+            drop_test_exit_after_step(atoi(p + 26));
+        } else if (strncmp(p, "DROP_TEST_FAIL_STEP=", 20) == 0) {
+            /* Test-only knob; comma list of drop-object steps to fail. */
+            drop_test_fail_steps(p + 20);
+        } else if (strncmp(p, "FINALIZE_TEST_FAIL_AFTER_KF=", 28) == 0) {
+            /* Test-only knob; not a documented production setting. */
+            slotcask_test_finalize_fail_after_kf(atoi(p + 28));
 #endif
         } else if (strncmp(p, "LOG_DIR=", 8) == 0) {
             p += 8;
@@ -1139,6 +1148,206 @@ int schema_conf_layout(const char *effective_root, const char *object, int *out)
     if (ferror(f)) rc = -1;
     if (fclose(f) != 0) rc = -1;
     if (rc != 0) *out = 0;
+    return rc;
+}
+
+/* Split an effective (tenant) root <real root>/<dir> into the real DB root
+   (copied into `root`) and the tenant dir (a pointer into `tenant_root`).
+   Returns 0, or -1 with errno set when the path has no usable parent. */
+int schema_conf_split_root(const char *tenant_root, char *root, size_t rsz,
+                           const char **dir) {
+    const char *slash = tenant_root ? strrchr(tenant_root, '/') : NULL;
+    if (!slash || slash == tenant_root || !slash[1]) { errno = EINVAL; return -1; }
+    size_t n = (size_t)(slash - tenant_root);
+    if (n >= rsz) { errno = ENAMETOOLONG; return -1; }
+    memcpy(root, tenant_root, n);
+    root[n] = '\0';
+    *dir = slash + 1;
+    return 0;
+}
+
+#ifdef TEST_BUILD
+static _Atomic int g_schema_conf_fsync_fail_call;
+void schema_conf_test_fsync_fail_call(int n) {
+    atomic_store_explicit(&g_schema_conf_fsync_fail_call, n > 0 ? n : 0,
+                          memory_order_release);
+}
+#endif
+
+/* Re-emit one existing line for SCO_UPDATE_SPLITS_STREAMS. Format:
+   dir:object:splits:max_key[:storage_version[:streams[:auto_key=...]]].
+   Every trailing field is preserved so v2 objects never silently downgrade
+   to v1 on a splits change, and auto_key=/layout= survive vacuum-reshards;
+   unknown :tok= extensions are re-emitted verbatim. `line` is mutable and
+   has its line terminator already stripped. */
+static void schema_conf_emit_updated(FILE *fout, char *line, const char *prefix,
+                                     int pfxlen, int new_splits, int new_streams) {
+    int cur_splits = 0, max_key = 0;
+    int sv = 0, streams = 0;
+    int n = sscanf(line + pfxlen, "%d:%d:%d:%d",
+                   &cur_splits, &max_key, &sv, &streams);
+    int out_splits  = (new_splits  > 0) ? new_splits  : cur_splits;
+    int out_streams = (new_streams > 0) ? new_streams : streams;
+
+    /* Walk past splits[:max_key[:sv[:streams]]] to find any trailing
+       tokens (auto_key=... and future extensions) and re-emit them. */
+    char *scan = line + pfxlen;
+    int skips = n > 4 ? 4 : n;
+    for (int i = 0; i < skips; i++) {
+        char *next = strchr(scan, ':');
+        if (!next) { scan = NULL; break; }
+        scan = next + 1;
+    }
+    /* sscanf+strchr leaves scan PAST the colon, pointing at the next
+       field's first byte (or NUL if none): `*scan` is the next token, no
+       leading colon. */
+    const char *tail = (scan && *scan) ? scan : NULL;
+
+    if (n >= 4) {
+        if (tail) fprintf(fout, "%s%d:%d:%d:%d:%s\n", prefix, out_splits, max_key, sv, out_streams, tail);
+        else      fprintf(fout, "%s%d:%d:%d:%d\n",    prefix, out_splits, max_key, sv, out_streams);
+    } else if (n >= 3) {
+        if (tail) fprintf(fout, "%s%d:%d:%d:%s\n", prefix, out_splits, max_key, sv, tail);
+        else      fprintf(fout, "%s%d:%d:%d\n",    prefix, out_splits, max_key, sv);
+    } else {
+        if (tail) fprintf(fout, "%s%d:%d:%s\n", prefix, out_splits, max_key, tail);
+        else      fprintf(fout, "%s%d:%d\n",    prefix, out_splits, max_key);
+    }
+}
+
+int schema_conf_edit(const char *db_root, SchemaConfOp op, const char *dir,
+                     const char *object, const SchemaConfSpec *spec) {
+    if (!db_root || !dir || !object || !dir[0] || !object[0] ||
+        (op != SCO_REMOVE && !spec)) { errno = EINVAL; return -1; }
+
+    char conf[PATH_MAX], lockp[PATH_MAX], tmp[PATH_MAX], prefix[512];
+    int pfxlen = snprintf(prefix, sizeof(prefix), "%s:%s:", dir, object);
+    if (pfxlen <= 0 || pfxlen >= (int)sizeof(prefix) ||
+        snprintf(conf, sizeof(conf), "%s/schema.conf", db_root) >= (int)sizeof(conf) ||
+        snprintf(lockp, sizeof(lockp), "%s/schema.conf.lock", db_root) >= (int)sizeof(lockp) ||
+        snprintf(tmp, sizeof(tmp), "%s/schema.conf.tmp.%d", db_root, (int)getpid()) >= (int)sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    /* Dedicated lock file, never renamed: locking schema.conf itself would
+       leave a waiter holding a lock on the inode the rename just replaced. */
+    int lockfd = open(lockp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lockfd < 0) {
+        LOG_ERROR(LOG_SUB_CONFIG, "schema_conf_edit: open(%s) failed: %s", lockp, strerror(errno));
+        return -1;
+    }
+    if (flock(lockfd, LOCK_EX) != 0) {
+        int e = errno;
+        LOG_ERROR(LOG_SUB_CONFIG, "schema_conf_edit: flock(%s) failed: %s", lockp, strerror(e));
+        close(lockfd);
+        errno = e;
+        return -1;
+    }
+
+    int rc = -1, saved = 0;
+    char *line = NULL;
+    size_t cap = 0;
+    FILE *fin = fopen(conf, "r");
+    FILE *fout = NULL;
+    if (!fin && errno != ENOENT) {
+        saved = errno;
+        LOG_ERROR(LOG_SUB_CONFIG, "schema_conf_edit: fopen %s failed: %s", conf, strerror(saved));
+        goto out;
+    }
+    if (!fin && op == SCO_REMOVE) { rc = 0; goto out; }
+    if (!fin && op == SCO_UPDATE_SPLITS_STREAMS) {
+        saved = ENOENT;
+        LOG_ERROR(LOG_SUB_CONFIG, "schema_conf_edit: fopen %s failed: %s", conf, strerror(saved));
+        goto out;
+    }
+
+    fout = fopen(tmp, "w");
+    if (!fout) {
+        saved = errno;
+        LOG_ERROR(LOG_SUB_CONFIG, "schema_conf_edit: fopen %s failed: %s", tmp, strerror(saved));
+        goto out;
+    }
+
+    int changed = 0, found = 0;
+    ssize_t len;
+    while (fin && (len = getline(&line, &cap, fin)) >= 0) {
+        int match = strncmp(line, prefix, (size_t)pfxlen) == 0;
+        if (match) found = 1;
+        if (match && op == SCO_REMOVE) { changed = 1; continue; }
+        if (match && op == SCO_UPDATE_SPLITS_STREAMS && !changed) {
+            line[strcspn(line, "\r\n")] = '\0';
+            schema_conf_emit_updated(fout, line, prefix, pfxlen,
+                                     spec->splits, spec->streams);
+            changed = 1;
+            continue;
+        }
+        fwrite(line, 1, (size_t)len, fout);
+        if (len > 0 && line[len - 1] != '\n') fputc('\n', fout);
+    }
+    int read_err = fin && ferror(fin);
+    if (op == SCO_ADD_IF_ABSENT && !found && !read_err) {
+        fprintf(fout, "%s%d:%d:2:%d%s\n", prefix, spec->splits, spec->max_key,
+                spec->streams, spec->tail ? spec->tail : "");
+        changed = 1;
+    }
+    if (op == SCO_UPDATE_SPLITS_STREAMS && !found && !read_err)
+        LOG_WARN(LOG_SUB_CONFIG, "schema_conf_edit: no schema.conf line for %s/%s; nothing updated",
+                 dir, object);
+
+    /* Checked publication: flush + close must succeed, then
+       fsync(tmp) -> rename -> fsync(parent). Any pre-rename failure leaves
+       the original schema.conf in place (old-or-new). */
+    int ok = fflush(fout) == 0 && ferror(fout) == 0 && !read_err;
+    int werr = ok ? 0 : (read_err ? EIO : errno);
+    if (fclose(fout) != 0 && ok) { ok = 0; werr = errno; }
+    fout = NULL;
+
+    if (!ok) {
+        saved = werr ? werr : EIO;
+        unlink(tmp);
+        goto out;
+    }
+    if (!changed) {
+        unlink(tmp);
+        rc = 0;
+        /* An idempotent REMOVE or ADD re-syncs the parent so a retry after an
+           earlier rc 1 (visible, not durable) can confirm durability. */
+        if ((op == SCO_REMOVE || op == SCO_ADD_IF_ABSENT) && fsync_dir(db_root) != 0) rc = 1;
+        goto out;
+    }
+#ifdef TEST_BUILD
+    {
+        int fail_call = atomic_exchange_explicit(&g_schema_conf_fsync_fail_call, 0,
+                                                 memory_order_acq_rel);
+        if (fail_call > 0) {
+            durability_test_fsync_reset();
+            durability_test_fsync_fail_on_call(fail_call, EIO);
+        }
+    }
+#endif
+    {
+        int prc = durability_publish_replace(conf, tmp, NULL, NULL);
+        if (prc < 0) {
+            saved = errno;
+            unlink(tmp);
+            LOG_ERROR(LOG_SUB_CONFIG, "schema_conf_edit: publish of %s failed: %s", conf, strerror(saved));
+        } else if (prc > 0) {
+            LOG_ERROR(LOG_SUB_CONFIG,
+                      "schema_conf_edit: schema.conf renamed but parent-dir sync failed: %s",
+                      strerror(errno));
+            rc = 1;   /* new content is visible but not confirmed durable */
+        } else {
+            rc = 0;
+        }
+    }
+out:
+    if (fout) { fclose(fout); unlink(tmp); }
+    if (fin) fclose(fin);
+    free(line);
+    flock(lockfd, LOCK_UN);
+    close(lockfd);
+    if (rc < 0) errno = saved ? saved : EIO;
     return rc;
 }
 
@@ -1864,7 +2073,7 @@ TypedSchema *load_typed_schema(const char *db_root, const char *object) {
        missing line, an unreadable schema.conf, a root outside DB_ROOT and a
        line without the token all refuse here. None of them may be cached:
        cmd_create_object writes fields.conf before the schema.conf line and
-       cmd_drop_object removes the tree before stripping the line, so a
+       cmd_drop_object strips the line before removing the tree, so a
        cached negative would outlive the window (and leave a new object
        untyped for the process lifetime). */
     int layout_packed = 0;

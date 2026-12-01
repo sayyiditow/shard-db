@@ -73,7 +73,7 @@ Use the `restore` mode (shipped 2026.05.1):
 - **`fields.conf` travels with the data** in the same swap, so a backup taken before an `add-field` restores the older field set — reads stop showing the dropped field.
 - A live-absent `fields.conf`, or a missing `schema.conf` line, is installed only after the commit. If that write fails the reply is `restore committed but <file> could not be installed: …; the backup data is live; re-run restore with force=true` — the restored data is already live and a re-run is idempotent.
 - If the `schema.conf` line must be recreated and the backup's `object.json` lacks a valid `storage_version`/`streams`, restore refuses before changing anything (`… lacks a valid storage_version/streams; cannot recreate the schema.conf line; restore refused`).
-- **`force` with different splits:** a forced restore from a backup with different `splits`/`max_key` keeps the live `schema.conf` line, so the object keeps its current sizing. The data is restored but the sizing mismatch is not fixed — re-run `vacuum --splits N` or `reindex` afterwards (AUD-RESTORE-SPLITS; do not rely on restore to resize).
+- **Geometry must match, even with `force`:** a backup whose `splits` or `max_key` differs from the live `schema.conf` line (or that has more streams than the live line) is refused with `schema mismatch: …; restore refused`, and nothing is changed. Shards are routed by `hash % splits`, so restored files under another geometry would be unreachable or mis-routed. To restore such a backup: copy `<dir>/<object>/backup/<ts>` out of the object tree first (`drop-object` deletes the whole tree, backups included), `drop-object`, `create-object` with the backup's `splits`/`max_key`, copy the backup back under `<dir>/<object>/backup/`, then restore with `force:true` (the recreated object's `data/` is not empty). A backup taken before an auto-reshard widened the live splits can only be restored that way. `create-object` always uses this host's stream count, so a backup with more streams than the host cannot be restored on it; restore it on a host with at least as many streams. (Breaking since 2026.11.3: `force` used to restore the data and keep the live line.)
 - Caches are invalidated post-restore so subsequent reads see the restored state — no daemon restart required.
 
 ### Interrupted restores
@@ -98,6 +98,7 @@ Errors you might see:
 
 - `{"error":"backup not found ..."}` — bad `from` value.
 - `{"error":"invalid from ..."}` — `from` contained `/`, `..`, or other unsafe characters.
+- `{"error":"schema mismatch: live splits=… max_key=… streams=…, backup splits=… max_key=… streams=…; restore refused — …"}` — geometry differs; `force` does not override it (see above).
 - `{"error":"files/ is not empty (use force=true to overwrite)"}` — the backup governs `files/` and live `files/` is non-empty; pass `force:true` to overwrite.
 - `{"error":"refusing to overwrite non-empty live object; pass force=true to proceed"}` — no longer emitted; the refusal names the subdirectory: `{"error":"<sub>/ is not empty (use force=true to overwrite)"}`.
 

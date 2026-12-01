@@ -740,96 +740,61 @@ static int parse_object_meta(const char *path, int *out_splits, int *out_max_key
    read error. */
 static int schema_conf_scan(FILE *f, const char *prefix, int pfxlen) {
     rewind(f);
-    char line[512];
-    while (fgets(line, sizeof(line), f))
-        if (strncmp(line, prefix, (size_t)pfxlen) == 0) return 1;
-    return ferror(f) ? -1 : 0;
+    char *line = NULL;
+    size_t cap = 0;
+    int rc = 0;
+    while (getline(&line, &cap, f) >= 0)
+        if (strncmp(line, prefix, (size_t)pfxlen) == 0) { rc = 1; break; }
+    free(line);
+    return rc == 1 ? 1 : (ferror(f) ? -1 : 0);
 }
 
 /* 1 when the object's schema.conf line exists, 0 when the file or the line
-   is absent, -1 on a read error (errno set). */
+   is absent, -1 on a read error (errno set). Reads under the shared editor
+   lock (schema.conf.lock); when that lock file cannot be created (read-only
+   root) it reads unlocked. */
 static int schema_conf_line_present(const char *db_root, const char *object) {
-    const char *dir = db_root + strlen(g_db_root);
-    if (*dir == '/') dir++;
+    char root[PATH_MAX];
+    const char *dir;
+    if (schema_conf_split_root(db_root, root, sizeof(root), &dir) != 0) return -1;
 
-    char conf[PATH_MAX], prefix[512];
-    snprintf(conf, sizeof(conf), "%s/schema.conf", g_db_root);
+    char conf[PATH_MAX], lockp[PATH_MAX], prefix[512];
+    snprintf(conf, sizeof(conf), "%s/schema.conf", root);
+    snprintf(lockp, sizeof(lockp), "%s/schema.conf.lock", root);
     int pfxlen = snprintf(prefix, sizeof(prefix), "%s:%s:", dir, object);
     if (pfxlen <= 0 || pfxlen >= (int)sizeof(prefix)) { errno = ENAMETOOLONG; return -1; }
 
+    int lockfd = open(lockp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lockfd >= 0 && flock(lockfd, LOCK_SH) != 0) { close(lockfd); lockfd = -1; }
     FILE *f = fopen(conf, "r");
-    if (!f) return errno == ENOENT ? 0 : -1;
-    int lockfd = fileno(f);
-    if (flock(lockfd, LOCK_SH) != 0) {
-        int e = errno; fclose(f); errno = e; return -1;
+    int rc;
+    if (!f) {
+        rc = errno == ENOENT ? 0 : -1;
+    } else {
+        rc = schema_conf_scan(f, prefix, pfxlen);
+        if (fclose(f) != 0 && rc >= 0) rc = -1;
     }
-    int rc = schema_conf_scan(f, prefix, pfxlen);
-    flock(lockfd, LOCK_UN);
-    if (fclose(f) != 0 && rc >= 0) rc = -1;
+    if (lockfd >= 0) { int e = errno; flock(lockfd, LOCK_UN); close(lockfd); errno = e; }
     return rc;
 }
 
 /* Append a `dir:object:splits:max_key:2:streams:layout=packed` line to
-   schema.conf if it isn't already there. Caller holds objlock_wrlock.
-   Returns 0 on success, -1 on IO failure (errno preserved). */
+   schema.conf if it isn't already there (shared editor). Caller holds
+   objlock_wrlock. Returns 0 on success, -1 on failure (errno preserved);
+   a visible-but-unsynced publish (editor rc 1) counts as failure. */
 static int ensure_schema_conf_line(const char *db_root, const char *object,
                                    int splits, int max_key, int streams) {
-    const char *dir = db_root + strlen(g_db_root);
-    if (*dir == '/') dir++;
-
-    char conf[PATH_MAX];
-    snprintf(conf, sizeof(conf), "%s/schema.conf", g_db_root);
-
-    char prefix[512];
-    int pfxlen = snprintf(prefix, sizeof(prefix), "%s:%s:", dir, object);
-    if (pfxlen <= 0 || pfxlen >= (int)sizeof(prefix)) { errno = ENAMETOOLONG; return -1; }
-
-    FILE *f = fopen(conf, "a+");
-    if (!f) {
-        LOG_ERROR(LOG_SUB_CONFIG, "ensure_schema_conf_line: fopen(%s) failed: %s", conf, strerror(errno));
-        return -1;
-    }
-    int lockfd = fileno(f);
-    if (flock(lockfd, LOCK_EX) != 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "ensure_schema_conf_line: flock(%s) failed: %s", conf, strerror(errno));
-        int e = errno;
-        fclose(f);
+    char root[PATH_MAX];
+    const char *dir;
+    if (schema_conf_split_root(db_root, root, sizeof(root), &dir) != 0) return -1;
+    SchemaConfSpec spec = { .splits = splits, .max_key = max_key,
+                            .streams = streams, .tail = ":layout=packed" };
+    int rc = schema_conf_edit(root, SCO_ADD_IF_ABSENT, dir, object, &spec);
+    if (rc != 0) {
+        int e = errno ? errno : EIO;
+        LOG_ERROR(LOG_SUB_CONFIG, "ensure_schema_conf_line: %s/%s failed (rc %d): %s",
+                  root, object, rc, strerror(e));
         errno = e;
-        return -1;
-    }
-    int found = schema_conf_scan(f, prefix, pfxlen);
-    if (found < 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "ensure_schema_conf_line: read(%s) failed: %s", conf, strerror(errno));
-        int e = errno;
-        flock(lockfd, LOCK_UN);
-        fclose(f);
-        errno = e;
-        return -1;
-    }
-    int append_failed = 0;
-    if (!found) {
-        if (fseek(f, 0, SEEK_END) != 0) append_failed = 1;
-        else if (fprintf(f, "%s%d:%d:2:%d:layout=packed\n", prefix, splits,
-                         max_key, streams) < 0) append_failed = 1;
-        else if (fflush(f) != 0) append_failed = 1;
-        else if (fsync(fileno(f)) != 0) append_failed = 1;
-        if (append_failed) {
-            LOG_ERROR(LOG_SUB_CONFIG, "ensure_schema_conf_line: append(%s) failed: %s", conf, strerror(errno));
-            int e = errno;
-            flock(lockfd, LOCK_UN);
-            fclose(f);
-            errno = e;
-            return -1;
-        }
-    }
-    flock(lockfd, LOCK_UN);
-    if (fclose(f) != 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "ensure_schema_conf_line: fclose(%s) failed: %s", conf, strerror(errno));
-        return -1;
-    }
-    if (!found && fsync_dir(g_db_root) != 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "ensure_schema_conf_line: fsync_dir(%s) failed: %s",
-                  g_db_root, strerror(errno));
         return -1;
     }
     return 0;
@@ -1277,12 +1242,21 @@ int cmd_restore(const char *db_root, const char *object,
         return 1;
     }
     {
+        /* Shards are routed by hash % splits and records carry their stream
+           id, so data restored under a live line with another geometry is
+           unreachable or mis-routed. Refused even with force: a line rewrite
+           after the commit is not covered by the restore rollback journal.
+           Streams: fewer in the backup than live is safe, more is not. */
         Schema live = load_schema(db_root, object);
-        if (live.splits > 0 && (live.splits != bak_splits || live.max_key != bak_max_key) && !force) {
+        if (live.splits > 0 &&
+            (live.splits != bak_splits || live.max_key != bak_max_key ||
+             (live.streams > 0 && bak_streams > live.streams))) {
             objlock_wrunlock(db_root, object);
-            OUT("{\"error\":\"schema mismatch: live splits=%d max_key=%d, "
-                "backup splits=%d max_key=%d (use force=true to overwrite)\"}\n",
-                live.splits, live.max_key, bak_splits, bak_max_key);
+            OUT("{\"error\":\"schema mismatch: live splits=%d max_key=%d streams=%d, "
+                "backup splits=%d max_key=%d streams=%d; restore refused — "
+                "copy the backup directory out of the object tree first (drop-object deletes it), drop the object, recreate it with the backup's geometry, put the backup back, then restore with force=true\"}\n",
+                live.splits, live.max_key, live.streams,
+                bak_splits, bak_max_key, bak_streams);
             return 1;
         }
     }

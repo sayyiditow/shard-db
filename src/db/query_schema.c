@@ -1060,6 +1060,9 @@ static void *create_bm_worker(void *raw) {
 
 static void typed_schema_release_p(TypedSchema *ts) { typed_schema_release(ts); }
 
+static int drop_intents_remove_for(const char *db_root, const char *dir,
+                                   const char *object);
+
 int cmd_create_object(const char *db_root, const char *dir, const char *object,
                       const char *fields_json, const char *indexes_json,
                       int splits, int max_key, int if_not_exists,
@@ -1074,6 +1077,12 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
     }
     if (!is_valid_object(object)) {
         OUT("{\"error\":\"invalid object name (no /,\\\\, :, leading dot, control chars; max 255 bytes)\"}\n");
+        return 1;
+    }
+    /* A tenant dir is a single plain path component: no leading dot (the
+       reserved .trash drop journal lives in $DB_ROOT), no separators. */
+    if (!dir_name_ok(dir)) {
+        OUT("{\"error\":\"invalid dir name (no /,\\\\, :, leading dot, control chars; max 64 bytes)\"}\n");
         return 1;
     }
     if (!fields_json || !fields_json[0]) {
@@ -1098,6 +1107,15 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
                 dir, object);
             return 1;
         }
+    }
+
+    /* A drop intent left for this name must never act on the object about
+       to be created (replay would otherwise compare identities, but removing
+       it here makes the guarantee unconditional). */
+    if (drop_intents_remove_for(db_root, dir, object) != 0) {
+        OUT("{\"error\":\"cannot clear a stale drop intent for this object%s\"}\n",
+            errno == EBUSY ? "; a previous drop did not finish removing its tree, re-run drop-object or restart the daemon to finish it" : "");
+        return 1;
     }
 
     char *field_specs[MAX_FIELDS] __attribute__((cleanup(free_field_specs)))={0};
@@ -1402,7 +1420,14 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
     #undef FIELD_TYPE_TOKEN
 
     /* All validation passed — invalidate caches (in case object is being recreated) */
-    invalidate_idx_cache(db_root, object);
+    {
+        /* Cache keys use the effective root <root>/<dir>; a recreated name
+           must not inherit a dropped object's cached schema. */
+        char inv_root[PATH_MAX];
+        snprintf(inv_root, sizeof(inv_root), "%s/%s", db_root, dir);
+        invalidate_idx_cache(inv_root, object);
+        invalidate_schema_caches(inv_root, object);
+    }
     char inv_path[PATH_MAX];
     snprintf(inv_path, sizeof(inv_path), "%s/%s/%s", db_root, dir, object);
 
@@ -1438,20 +1463,6 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
         return 1;
     }
 
-    /* Add to schema.conf if not already there */
-    char schema_path[PATH_MAX];
-    snprintf(schema_path, sizeof(schema_path), "%s/schema.conf", db_root);
-    char prefix[512];
-    snprintf(prefix, sizeof(prefix), "%s:%s:", dir, object);
-    int exists = 0;
-    f = fopen(schema_path, "r");
-    if (f) {
-        char line[512];
-        while (fgets(line, sizeof(line), f)) {
-            if (strncmp(line, prefix, strlen(prefix)) == 0) { exists = 1; break; }
-        }
-        fclose(f);
-    }
     /* Streams count for slotcask: hardcoded by nproc at create time so subsequent
        opens use the same count (stream_id is on-disk in the keyfile entry). */
     int streams = slotcask_streams_for_nproc();
@@ -1493,11 +1504,15 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
         }
     }
 
-    if (!exists) {
+    {
         /* Schema line: dir:object:splits:max_key:2:streams[:auto_key=...][:layout=packed].
            The literal `2` is the storage-version slot (kept for forward
-           compatibility). The write is checked and synced: a failure here
-           removes the fields.conf written above so a retry starts clean. */
+           compatibility). Written by the shared schema.conf editor (locked,
+           tmp + durable publish; a line that already exists is left alone).
+           A hard failure removes the fields.conf written above so a retry
+           starts clean. rc 1 (line visible, parent sync unconfirmed)
+           proceeds as created: unlinking fields.conf there would leave a
+           stale line. */
         char extra[192];
         extra[0] = '\0';
         if (auto_key_kind == 1)
@@ -1508,20 +1523,19 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
             size_t el = strlen(extra);
             snprintf(extra + el, sizeof(extra) - el, ":layout=packed");
         }
-        f = fopen(schema_path, "a");
-        int line_ok = f != NULL;
-        if (f) {
-            if (fprintf(f, "%s:%s:%d:%d:2:%d%s\n",
-                        dir, object, splits, max_key, streams, extra) < 0) line_ok = 0;
-            if (fflush(f) != 0 || fsync(fileno(f)) != 0) line_ok = 0;
-            if (fclose(f) != 0) line_ok = 0;
-        }
-        if (!line_ok) {
+        SchemaConfSpec cspec = { .splits = splits, .max_key = max_key,
+                                 .streams = streams, .tail = extra };
+        int crc = schema_conf_edit(db_root, SCO_ADD_IF_ABSENT, dir, object, &cspec);
+        if (crc < 0) {
             snprintf(path, sizeof(path), "%s/%s/fields.conf", eff_root, object);
             unlink(path);
             OUT("{\"error\":\"cannot write schema.conf\"}\n");
             return 1;
         }
+        if (crc > 0)
+            LOG_ERROR(LOG_SUB_CONFIG,
+                      "CREATE-OBJECT %s/%s: schema.conf line visible but parent-dir sync failed",
+                      dir, object);
     }
 
     /* Register the tenant dir in dirs.conf if missing, then reload the in-memory set */
@@ -1663,7 +1677,180 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
    Removes everything for an object: data/ metadata/ indexes/ files/ dirs,
    fields.conf, indexes/index.conf, the schema.conf entry, and invalidates
    every in-memory cache that might hold state for it. Idempotent with
-   if_exists=1 — returns {"status":"not_found"} instead of an error. */
+   if_exists=1 — returns {"status":"not_found"} instead of an error.
+
+   The drop is journalled so a crash at any point either leaves the object
+   whole or completes the drop (never a tree with no schema.conf line, which
+   would make create-object answer "already exists" forever, nor a dead
+   line that resurrects into the next create of the name):
+
+     1. write $DB_ROOT/.trash/<nonce>.drop (tmp + rename, fsynced): the
+        intent, recording the tree's st_dev/st_ino and fields.conf's st_ino
+     2. invalidate caches
+     3. strip the schema.conf line (shared editor; failure aborts the drop
+        with the tree untouched)
+     4. rename the tree into .trash/ (in-place rmrf if the rename fails)
+     5. rmrf the trash entry
+     6. unlink the intent (kept when step 3 reported rc 1, so a restart can
+        re-sync the parent directory)
+
+   drop_recover_all() replays a leftover intent forward at startup. */
+
+#ifdef TEST_BUILD
+static _Atomic unsigned g_drop_fail_mask;
+static _Atomic int g_drop_exit_after;
+void drop_test_exit_after_step(int n) {
+    atomic_store_explicit(&g_drop_exit_after, n > 0 ? n : 0, memory_order_release);
+}
+void drop_test_fail_steps(const char *csv) {
+    unsigned mask = 0;
+    for (const char *p = csv; p && *p; ) {
+        if (*p >= '1' && *p <= '9') mask |= 1u << (*p - '0');
+        while (*p && *p != ',') p++;
+        if (*p == ',') p++;
+    }
+    atomic_store_explicit(&g_drop_fail_mask, mask, memory_order_release);
+}
+static int drop_step_fails(int step) {
+    return (atomic_load_explicit(&g_drop_fail_mask, memory_order_acquire) >> step) & 1u;
+}
+static void drop_step_done(int step) {
+    if (atomic_load_explicit(&g_drop_exit_after, memory_order_acquire) == step) raise(SIGKILL); /* real crash: _exit() runs TSan finalization and reports a thread leak */
+}
+#else
+#define drop_step_fails(step) 0
+#define drop_step_done(step) ((void)0)
+#endif
+
+#define DROP_TRASH_DIR ".trash"
+
+typedef struct {
+    unsigned long long dev, ino, fields_ino;
+    char dir[256];
+    char object[256];
+    char trashname[640];
+} DropIntent;
+
+/* `v1\t<dev>\t<ino>\t<fields_ino>\t<dir>\t<object>\t<trashname>\n`. Tab-
+   separated because object names may contain spaces (control chars are
+   refused in names). Returns 0, or -1 for anything that is not a valid
+   intent (including a trashname that could escape .trash). */
+static int drop_intent_parse(char *text, DropIntent *out) {
+    text[strcspn(text, "\r\n")] = '\0';
+    char *f[7];
+    char *p = text;
+    for (int i = 0; i < 7; i++) {
+        f[i] = p;
+        char *t = strchr(p, '\t');
+        if (i < 6) {
+            if (!t) return -1;
+            *t = '\0';
+            p = t + 1;
+        } else if (t) {
+            return -1;
+        }
+    }
+    if (strcmp(f[0], "v1") != 0) return -1;
+    char *end;
+    errno = 0;
+    out->dev = strtoull(f[1], &end, 10); if (errno || *end || !f[1][0]) return -1;
+    out->ino = strtoull(f[2], &end, 10); if (errno || *end || !f[2][0]) return -1;
+    out->fields_ino = strtoull(f[3], &end, 10); if (errno || *end || !f[3][0]) return -1;
+    if (!dir_name_ok(f[4]) || !is_valid_object(f[5])) return -1;
+    if (strlen(f[4]) >= sizeof(out->dir) || strlen(f[5]) >= sizeof(out->object) ||
+        strlen(f[6]) >= sizeof(out->trashname)) return -1;
+    snprintf(out->dir, sizeof(out->dir), "%s", f[4]);
+    snprintf(out->object, sizeof(out->object), "%s", f[5]);
+    snprintf(out->trashname, sizeof(out->trashname), "%s", f[6]);
+    /* Single path component, prefixed with this object's name. */
+    char want[600];
+    int wl = snprintf(want, sizeof(want), "%s-%s-", out->dir, out->object);
+    if (strchr(out->trashname, '/') || wl <= 0 || wl >= (int)sizeof(want) ||
+        strncmp(out->trashname, want, (size_t)wl) != 0 ||
+        out->trashname[wl] == '\0') return -1;
+    return 0;
+}
+
+/* Read a small text file (an intent) whole; NULL on any failure. */
+static char *drop_read_small(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return NULL;
+    buf[n] = '\0';
+    return strdup(buf);
+}
+
+/* Write the intent durably. 0 on success, -1 on failure (nothing changed
+   that a later drop or a startup sweep would not clean up). */
+static int drop_intent_write(const char *db_root, const DropIntent *in,
+                             const char *nonce, char *intent_path, size_t ipsz) {
+    char trash[PATH_MAX], tmp[PATH_MAX];
+    snprintf(trash, sizeof(trash), "%s/%s", db_root, DROP_TRASH_DIR);
+    if (snprintf(intent_path, ipsz, "%s/%s.drop", trash, nonce) >= (int)ipsz ||
+        snprintf(tmp, sizeof(tmp), "%s/%s.drop.tmp", trash, nonce) >= (int)sizeof(tmp))
+        return -1;
+    int created = 0;
+    if (mkdir(trash, 0700) == 0) created = 1;
+    else if (errno != EEXIST) return -1;
+
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    char body[1400];
+    int n = snprintf(body, sizeof(body), "v1\t%llu\t%llu\t%llu\t%s\t%s\t%s\n",
+                     in->dev, in->ino, in->fields_ino, in->dir, in->object, in->trashname);
+    int ok = n > 0 && n < (int)sizeof(body) && write(fd, body, (size_t)n) == n &&
+             fsync(fd) == 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok || rename(tmp, intent_path) != 0 || fsync_dir(trash) != 0 ||
+        (created && fsync_dir(db_root) != 0)) {
+        unlink(tmp);
+        unlink(intent_path);
+        return -1;
+    }
+    return 0;
+}
+
+/* Remove every intent naming dir/object (cmd_create_object calls this so a
+   stale intent can never act on the object it is about to create). Returns
+   0, or -1 when a matching intent could not be removed or .trash could not
+   be synced. */
+static int drop_intents_remove_for(const char *db_root, const char *dir,
+                                   const char *object) {
+    char trash[PATH_MAX];
+    snprintf(trash, sizeof(trash), "%s/%s", db_root, DROP_TRASH_DIR);
+    DIR *d = opendir(trash);
+    if (!d) return errno == ENOENT ? 0 : -1;
+    int removed = 0, rc = 0;
+    for (struct dirent *e = readdir(d); e; e = readdir(d)) {
+        size_t l = strlen(e->d_name);
+        if (l < 6 || strcmp(e->d_name + l - 5, ".drop") != 0) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", trash, e->d_name);
+        char *text = drop_read_small(path);
+        if (!text) continue;
+        DropIntent in;
+        int ok = drop_intent_parse(text, &in) == 0 &&
+                 !strcmp(in.dir, dir) && !strcmp(in.object, object);
+        free(text);
+        if (!ok) continue;
+        /* A tree still on disk means an earlier drop did not finish removing
+           it: creating over it would resurrect its shards. Keep the intent
+           (startup replay completes the drop) and refuse. */
+        char tree[PATH_MAX];
+        struct stat ts;
+        snprintf(tree, sizeof(tree), "%s/%s/%s", db_root, dir, object);
+        if (lstat(tree, &ts) == 0) { closedir(d); errno = EBUSY; return -1; }
+        if (errno != ENOENT) { int le = errno; closedir(d); errno = le; return -1; }
+        if (unlink(path) != 0 && errno != ENOENT) rc = -1;
+        else removed = 1;
+    }
+    closedir(d);
+    if (removed && fsync_dir(trash) != 0) rc = -1;
+    return rc;
+}
 
 int cmd_drop_object(const char *db_root, const char *dir, const char *object,
                     int if_exists) {
@@ -1673,6 +1860,11 @@ int cmd_drop_object(const char *db_root, const char *dir, const char *object,
     }
     if (!object || !object[0]) {
         OUT("{\"error\":\"object is required\"}\n");
+        return 1;
+    }
+
+    if (!dir_name_ok(dir)) {
+        OUT("{\"error\":\"invalid dir name (no /,\\\\, :, leading dot, control chars; max 64 bytes)\"}\n");
         return 1;
     }
 
@@ -1695,44 +1887,270 @@ int cmd_drop_object(const char *db_root, const char *dir, const char *object,
     char eff_root[PATH_MAX];
     snprintf(eff_root, sizeof(eff_root), "%s/%s", db_root, dir);
 
-    slotcask_registry_invalidate(eff_root, object);
-    invalidate_idx_cache(db_root, object);
-    invalidate_schema_caches(db_root, object);
-    counts_invalidate(eff_root, object);
-
-    /* Nuke the on-disk object tree. */
-    rmrf(obj_dir);
-
-    /* Strip the "dir:object:..." line from schema.conf (atomic rewrite). */
-    char schema_path[PATH_MAX], tmp_path[PATH_MAX];
-    snprintf(schema_path, sizeof(schema_path), "%s/schema.conf", db_root);
-    snprintf(tmp_path, sizeof(tmp_path), "%s.new", schema_path);
-    FILE *in = fopen(schema_path, "r");
-    if (in) {
-        FILE *out = fopen(tmp_path, "w");
-        if (out) {
-            char line[1024];
-            char prefix[512];
-            int plen = snprintf(prefix, sizeof(prefix), "%s:%s:", dir, object);
-            while (fgets(line, sizeof(line), in)) {
-                if (strncmp(line, prefix, (size_t)plen) == 0) continue;
-                fputs(line, out);
-            }
-            fclose(out);
-            fclose(in);
-            if (rename(tmp_path, schema_path) != 0) {
-                LOG_ERROR(LOG_SUB_CONFIG, "drop_object: rename(%s → %s): %s",
-                        tmp_path, schema_path, strerror(errno));
-                unlink(tmp_path);
-            }
-        } else {
-            fclose(in);
-        }
+    /* Step 1: durable intent. */
+    static _Atomic unsigned drop_counter;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    char nonce[96];
+    snprintf(nonce, sizeof(nonce), "%x-%llx-%x", (unsigned)getpid(),
+             (unsigned long long)now.tv_sec * 1000000000ULL + (unsigned long long)now.tv_nsec,
+             atomic_fetch_add(&drop_counter, 1));
+    DropIntent in;
+    memset(&in, 0, sizeof(in));
+    in.dev = (unsigned long long)st.st_dev;
+    in.ino = (unsigned long long)st.st_ino;
+    {
+        char fpath[PATH_MAX];
+        struct stat fst;
+        snprintf(fpath, sizeof(fpath), "%s/fields.conf", obj_dir);
+        in.fields_ino = stat(fpath, &fst) == 0 ? (unsigned long long)fst.st_ino : 0;
     }
+    snprintf(in.dir, sizeof(in.dir), "%s", dir);
+    snprintf(in.object, sizeof(in.object), "%s", object);
+    snprintf(in.trashname, sizeof(in.trashname), "%s-%s-%s", dir, object, nonce);
+    char intent_path[PATH_MAX], trash_entry[PATH_MAX];
+    if (drop_step_fails(1) ||
+        drop_intent_write(db_root, &in, nonce, intent_path, sizeof(intent_path)) != 0) {
+        LOG_ERROR(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s: cannot record intent: %s",
+                  dir, object, strerror(errno));
+        OUT("{\"error\":\"drop failed: cannot record intent\"}\n");
+        return 1;
+    }
+    snprintf(trash_entry, sizeof(trash_entry), "%s/%s/%s", db_root, DROP_TRASH_DIR, in.trashname);
+    drop_step_done(1);
+
+    /* Step 2: caches. */
+    /* The schema/idx caches are keyed by the effective root <root>/<dir>. */
+    slotcask_registry_invalidate(eff_root, object);
+    invalidate_idx_cache(eff_root, object);
+    invalidate_schema_caches(eff_root, object);
+    counts_invalidate(eff_root, object);
+    drop_step_done(2);
+
+    /* Step 3: record the drop before touching the tree. A failure here
+       leaves the tree untouched and the object usable. */
+    int src = drop_step_fails(3) ? -1 : schema_conf_edit(db_root, SCO_REMOVE, dir, object, NULL);
+    if (src < 0) {
+        int e = errno;
+        LOG_ERROR(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s: schema.conf strip failed: %s",
+                  dir, object, strerror(e));
+        if (unlink(intent_path) != 0)
+            LOG_ERROR(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s: cannot remove intent %s: %s",
+                      dir, object, intent_path, strerror(errno));
+        else {
+            /* Make the removal durable: a resurrected intent would make the
+               next start's replay drop an object the client was told was kept. */
+            char trash_dir[PATH_MAX];
+            snprintf(trash_dir, sizeof(trash_dir), "%s/%s", db_root, DROP_TRASH_DIR);
+            if (fsync_dir(trash_dir) != 0)
+                LOG_ERROR(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s: cannot sync %s: %s",
+                          dir, object, trash_dir, strerror(errno));
+        }
+        OUT("{\"error\":\"drop failed: cannot update schema.conf\"}\n");
+        return 1;
+    }
+    drop_step_done(3);
+
+    /* From here the line is gone, so the drop completes (or startup replay
+       finishes it); the reply is "dropped" regardless. */
+    /* Step 4: move the tree out of the namespace; in-place rmrf if that fails. */
+    int moved = !drop_step_fails(4) && rename(obj_dir, trash_entry) == 0;
+    if (moved) {
+        char trash[PATH_MAX];
+        snprintf(trash, sizeof(trash), "%s/%s", db_root, DROP_TRASH_DIR);
+        if (fsync_dir(trash) != 0 || fsync_dir(eff_root) != 0)
+            LOG_WARN(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s: directory sync after rename failed: %s",
+                     dir, object, strerror(errno));
+    } else {
+        LOG_WARN(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s: rename to .trash failed (%s); removing in place",
+                 dir, object, strerror(errno));
+        rmrf(obj_dir);
+        (void)fsync_dir(eff_root);
+    }
+    drop_step_done(4);
+
+    /* Step 5. The tree is gone: drop whatever a background reader cached in
+       the meantime so a re-created name starts from disk. */
+    if (moved) rmrf(trash_entry);
+    invalidate_idx_cache(eff_root, object);
+    invalidate_schema_caches(eff_root, object);
+    drop_step_done(5);
+
+    /* Step 6: retire the intent. Kept after an rc-1 strip (the line change
+       is visible but its parent sync is unconfirmed): the next start's
+       replay re-syncs, then removes it. */
+    struct stat left;
+    int tree_gone = lstat(obj_dir, &left) != 0 && errno == ENOENT;
+    if (!tree_gone)
+        LOG_ERROR(LOG_SUB_CONFIG,
+                  "DROP-OBJECT %s/%s: tree not fully removed; keeping intent %s for startup replay",
+                  dir, object, intent_path);
+    if (src == 0 && tree_gone) {
+        if (drop_step_fails(6) || unlink(intent_path) != 0)
+            LOG_ERROR(LOG_SUB_CONFIG,
+                      "DROP-OBJECT %s/%s: cannot remove intent %s; startup replay will",
+                      dir, object, intent_path);
+    }
+    drop_step_done(6);
 
     LOG_AUDIT(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s", dir, object);
     OUT("{\"status\":\"dropped\",\"dir\":\"%s\",\"object\":\"%s\"}\n", dir, object);
     return 0;
+}
+
+/* Startup replay of the drop journal; see the comment above cmd_drop_object.
+   Runs under the single-instance lock, before any other recovery touches an
+   object. The identity decision gates every step: only a tree that still is
+   the one the intent recorded is stripped/moved/removed; a same-named newer
+   object is left alone. Returns 0, or -1 when the journal cannot be trusted
+   or finished (start is refused, see docs/reference/error-codes.md). */
+static int drop_replay_one(const char *db_root, const char *trash, const char *name) {
+    char ipath[PATH_MAX];
+    snprintf(ipath, sizeof(ipath), "%s/%s", trash, name);
+    char *text = drop_read_small(ipath);
+    DropIntent in;
+    if (!text || drop_intent_parse(text, &in) != 0) {
+        free(text);
+        LOG_ERROR(LOG_SUB_CONFIG, "DROP-RECOVER: unreadable or malformed drop intent %s", ipath);
+        fprintf(stderr, "shard-db: DROP-RECOVER: malformed drop intent %s; "
+                        "inspect it and remove it by hand\n", ipath);
+        return -1;
+    }
+    free(text);
+
+    char tree[PATH_MAX], fpath[PATH_MAX], entry[PATH_MAX];
+    snprintf(tree, sizeof(tree), "%s/%s/%s", db_root, in.dir, in.object);
+    snprintf(fpath, sizeof(fpath), "%s/fields.conf", tree);
+    snprintf(entry, sizeof(entry), "%s/%s", trash, in.trashname);
+
+    struct stat ts;
+    int present = lstat(tree, &ts) == 0;
+    if (!present && errno != ENOENT) {
+        LOG_ERROR(LOG_SUB_CONFIG, "DROP-RECOVER %s/%s: cannot stat tree: %s",
+                  in.dir, in.object, strerror(errno));
+        fprintf(stderr, "shard-db: DROP-RECOVER %s/%s: cannot stat tree: %s\n",
+                in.dir, in.object, strerror(errno));
+        return -1;
+    }
+    int match = 0;
+    if (present && S_ISDIR(ts.st_mode) && (unsigned long long)ts.st_dev == in.dev &&
+        (unsigned long long)ts.st_ino == in.ino) {
+        struct stat fst;
+        if (stat(fpath, &fst) != 0) {
+            if (errno != ENOENT) {
+                LOG_ERROR(LOG_SUB_CONFIG, "DROP-RECOVER %s/%s: cannot stat fields.conf: %s",
+                          in.dir, in.object, strerror(errno));
+                fprintf(stderr, "shard-db: DROP-RECOVER %s/%s: cannot stat fields.conf: %s\n",
+                        in.dir, in.object, strerror(errno));
+                return -1;
+            }
+            match = 1;
+        } else match = (unsigned long long)fst.st_ino == in.fields_ino;
+    }
+
+    if (!present || match) {
+        if (schema_conf_edit(db_root, SCO_REMOVE, in.dir, in.object, NULL) < 0) {
+            LOG_ERROR(LOG_SUB_CONFIG, "DROP-RECOVER %s/%s: cannot strip schema.conf line: %s",
+                      in.dir, in.object, strerror(errno));
+            fprintf(stderr, "shard-db: DROP-RECOVER %s/%s: cannot update schema.conf: %s\n",
+                    in.dir, in.object, strerror(errno));
+            return -1;
+        }
+        if (match) {
+            if (rename(tree, entry) != 0) rmrf(tree);
+            struct stat gone;
+            if (lstat(tree, &gone) == 0) {
+                LOG_ERROR(LOG_SUB_CONFIG, "DROP-RECOVER %s/%s: cannot remove the object tree", in.dir, in.object);
+                fprintf(stderr, "shard-db: DROP-RECOVER %s/%s: cannot remove the object tree\n",
+                        in.dir, in.object);
+                return -1;
+            }
+            char eff[PATH_MAX];
+            snprintf(eff, sizeof(eff), "%s/%s", db_root, in.dir);
+            (void)fsync_dir(eff);
+        }
+        LOG_WARN(LOG_SUB_CONFIG, "DROP-RECOVER %s/%s: completed an interrupted drop",
+                 in.dir, in.object);
+    } else {
+        LOG_WARN(LOG_SUB_CONFIG,
+                 "DROP-RECOVER %s/%s: stale drop intent for an older object; newer object left untouched",
+                 in.dir, in.object);
+    }
+    rmrf(entry);
+    if (unlink(ipath) != 0 && errno != ENOENT)
+        LOG_WARN(LOG_SUB_CONFIG, "DROP-RECOVER: cannot remove intent %s: %s", ipath, strerror(errno));
+    return 0;
+}
+
+int drop_recover_all(const char *db_root) {
+    char path[PATH_MAX];
+
+    /* schema.conf.tmp.<pid> from an interrupted editor publish never
+       committed: delete it. */
+    DIR *rd = opendir(db_root);
+    if (rd) {
+        for (struct dirent *e = readdir(rd); e; e = readdir(rd)) {
+            if (strncmp(e->d_name, "schema.conf.tmp.", 16) != 0) continue;
+            snprintf(path, sizeof(path), "%s/%s", db_root, e->d_name);
+            unlink(path);
+        }
+        closedir(rd);
+    }
+
+    char trash[PATH_MAX];
+    snprintf(trash, sizeof(trash), "%s/%s", db_root, DROP_TRASH_DIR);
+    DIR *d = opendir(trash);
+    if (!d) return errno == ENOENT ? 0 : -1;
+
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    for (struct dirent *e = readdir(d); e; e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 16;
+            char **nn = realloc(names, nc * sizeof(*names));
+            if (!nn) { closedir(d); goto fail_oom; }
+            names = nn; cap = nc;
+        }
+        names[n] = strdup(e->d_name);
+        if (!names[n]) { closedir(d); goto fail_oom; }
+        n++;
+    }
+    closedir(d);
+
+    int rc = 0;
+    /* Torn intent writes never committed. */
+    for (size_t i = 0; i < n; i++) {
+        size_t l = strlen(names[i]);
+        if (l > 9 && !strcmp(names[i] + l - 9, ".drop.tmp")) {
+            snprintf(path, sizeof(path), "%s/%s", trash, names[i]);
+            unlink(path);
+        }
+    }
+    /* Intents first, then everything left over is an orphan. */
+    for (size_t i = 0; i < n && rc == 0; i++) {
+        size_t l = strlen(names[i]);
+        if (l > 5 && !strcmp(names[i] + l - 5, ".drop"))
+            rc = drop_replay_one(db_root, trash, names[i]);
+    }
+    if (rc == 0) {
+        for (size_t i = 0; i < n; i++) {
+            size_t l = strlen(names[i]);
+            if (l > 5 && !strcmp(names[i] + l - 5, ".drop")) continue;
+            if (l > 9 && !strcmp(names[i] + l - 9, ".drop.tmp")) continue;
+            snprintf(path, sizeof(path), "%s/%s", trash, names[i]);
+            rmrf(path);
+        }
+        (void)fsync_dir(trash);
+    }
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return rc;
+
+fail_oom:
+    for (size_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    return -1;
 }
 
 /* List the objects under a tenant. Reads schema.conf for entries that begin

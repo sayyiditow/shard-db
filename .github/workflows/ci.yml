@@ -44,6 +44,10 @@ jobs:
       # stalls msync/fsync-heavy rebuild cases past the watchdog. Empty on
       # macOS (no /dev/shm) falls back to /tmp.
       SHARD_TEST_TMPDIR: ${{ matrix.os == 'linux' && '/dev/shm' || '' }}
+      # Reports (Linux only) when a test daemon restarted on its saved port passes the readiness probe but
+      # does not own its saved port (a parallel case took it). Costs one /proc
+      # read per start; silent when everything is fine.
+      SHARD_TEST_PORT_AUDIT: "1"
     strategy:
       # Don't cancel the other arch when one fails — we want full signal.
       fail-fast: false

@@ -478,6 +478,11 @@ static int bt_test_take_walk_open_failure(const char *path) {
 int btree_test_walk_open_fails(const char *path) {
     return bt_test_take_walk_open_failure(path);
 }
+
+static _Atomic int g_bt_shard_creates;
+int btree_test_shard_create_count(void) {
+    return atomic_load_explicit(&g_bt_shard_creates, memory_order_acquire);
+}
 #endif
 
 bt_publish_result btree_bulk_merge_publish_result(void) {
@@ -667,20 +672,134 @@ static void bt_init_file(uint8_t *map) {
     lh->data_end = bt_page_size;
 }
 
-/* Open the file (creating with a fresh header on writer=1 if absent) and
-   mmap MAP_SHARED. Returns 0 on success and fills *out_fd, *out_map,
-   *out_size; -1 on failure. */
-static int bt_open_file(const char *path, int writer,
-                        int *out_fd, uint8_t **out_map, size_t *out_size) {
-    int fd;
-    if (writer) {
-        char parent[PATH_MAX];
-        if (parent_dir_copy(path, parent, sizeof(parent)) != 0) return -1;
-        mkdirp(parent);
-        fd = open(path, O_RDWR | O_CREAT, 0644);
-    } else {
-        fd = open(path, O_RDWR);
+/* Create the shard at `path` atomically if it does not exist, so that an
+   existing shard file is always fully initialised: write a unique temp
+   (`<path>.new.<pid>.<n>`: ftruncate-equivalent full-size write, header
+   stamped, fsync), publish it with link()+unlink() (portable; never replaces
+   an existing file), fsync the parent directory. A lost race (EEXIST) adopts
+   the winner's file. Returns 0 when the shard exists afterwards (created
+   here or elsewhere), -1 with errno set otherwise. An existing file of ANY
+   size returns at once (a size-0 or magic-0 file is damage and is rejected
+   by bt_open_file with EINVAL, never repaired here). Must NOT be called with
+   bt_cache_lock held: it does fsync work. */
+static _Atomic uint32_t g_bt_create_seq;
+
+/* rename(2) that fails with EEXIST instead of replacing `to`. ENOTSUP when the
+   platform/filesystem has no such primitive (the caller then fails closed). */
+static int bt_rename_noreplace(const char *from, const char *to) {
+#if defined(__linux__) && defined(RENAME_NOREPLACE)
+    if (renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
+    if (errno == EINVAL) errno = ENOTSUP;     /* filesystem lacks the flag */
+    return -1;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    return renamex_np(from, to, RENAME_EXCL);
+#else
+    (void)from; (void)to;
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+
+static int bt_create_shard_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0) return 0;
+    if (errno != ENOENT) return -1;
+
+    char parent[PATH_MAX];
+    if (parent_dir_copy(path, parent, sizeof(parent)) != 0) return -1;
+    mkdirp(parent);
+
+    size_t init_size = (size_t)bt_page_size * 2;
+    uint8_t *img = calloc(1, init_size);
+    if (!img) { errno = ENOMEM; return -1; }
+    bt_init_file(img);
+
+    char tmp[PATH_MAX];
+    int fd = -1;
+    for (int attempt = 0; attempt < 8 && fd < 0; attempt++) {
+        uint32_t n = atomic_fetch_add_explicit(&g_bt_create_seq, 1,
+                                               memory_order_relaxed);
+        int len = snprintf(tmp, sizeof(tmp), "%s.new.%d.%u", path,
+                           (int)getpid(), (unsigned)n);
+        if (len < 0 || (size_t)len >= sizeof(tmp)) {
+            free(img); errno = ENAMETOOLONG; return -1;
+        }
+        fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0 && errno != EEXIST) {
+            int e = errno;
+            LOG_ERROR(LOG_SUB_BTREE, "bt_create_shard_file %s: open temp failed: %s", path, strerror(e));
+            free(img); errno = e; return -1;
+        }
     }
+    if (fd < 0) { free(img); errno = EEXIST; return -1; }
+
+    int e = 0;
+    size_t done = 0;
+    while (done < init_size) {
+        ssize_t w = pwrite(fd, img + done, init_size - done, (off_t)done);
+        if (w < 0) { if (errno == EINTR) continue; e = errno; break; }
+        done += (size_t)w;
+    }
+    free(img);
+    if (!e && fsync(fd) != 0) e = errno;
+    if (close(fd) != 0 && !e) e = errno;
+    if (e) {
+        LOG_ERROR(LOG_SUB_BTREE, "bt_create_shard_file %s: write/fsync temp failed: %s", path, strerror(e));
+        unlink(tmp);
+        errno = e;
+        return -1;
+    }
+#ifdef TEST_BUILD
+    atomic_fetch_add_explicit(&g_bt_shard_creates, 1, memory_order_acq_rel);
+#endif
+
+    int published = 0;
+    if (link(tmp, path) == 0) {
+        published = 1;
+        unlink(tmp);
+    } else if (errno == EEXIST) {
+        unlink(tmp);                       /* another creator won: adopt */
+    } else if (errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP ||
+               errno == EXDEV) {
+        /* No hard links here: publish with a rename that refuses to replace an
+           existing file, so a lost race adopts the winner's shard instead of
+           clobbering a shard another writer already cached and wrote to.
+           Without such a rename the create fails closed. */
+        int rr = bt_rename_noreplace(tmp, path);
+        if (rr == 0) {
+            published = 1;
+        } else if (errno == EEXIST) {
+            unlink(tmp);
+        } else {
+            e = errno;
+            unlink(tmp);
+            LOG_ERROR(LOG_SUB_BTREE, "bt_create_shard_file %s: rename publish failed: %s", path, strerror(e));
+            errno = e;
+            return -1;
+        }
+    } else {
+        e = errno;
+        unlink(tmp);
+        LOG_ERROR(LOG_SUB_BTREE, "bt_create_shard_file %s: link publish failed: %s", path, strerror(e));
+        errno = e;
+        return -1;
+    }
+    if (published && fsync_parent_dir(path) != 0)
+        LOG_WARN(LOG_SUB_BTREE, "bt_create_shard_file %s: parent directory fsync failed: %s", path, strerror(errno));
+    return 0;
+}
+
+/* Open an EXISTING shard file and mmap MAP_SHARED. Returns 0 on success and
+   fills *out_fd, *out_map, *out_size; -1 on failure (errno set). Never
+   creates and never initialises: a size-0 or magic-0 shard is damage and is
+   EINVAL for readers and writers alike. The one exception is `init_temp`,
+   used only for the private mkstemp temps of the bulk/stream builders
+   (bt_rebuild_temp_path), which arrive as a 0-size file and are sized and
+   stamped here. Absent files are ENOENT (a reader treats that as an empty
+   lazily-created shard). */
+static int bt_open_file_ex(const char *path, int writer, int init_temp,
+                           int *out_fd, uint8_t **out_map, size_t *out_size) {
+    int fd = open(path, O_RDWR);
     if (fd < 0) {
         /* Logging runs localtime_r/strftime and may clobber errno; the
            reader's ENOENT=absent rule needs it exact. */
@@ -703,15 +822,12 @@ static int bt_open_file(const char *path, int writer,
     int fresh = 0;
     size_t sz;
     if (st.st_size == 0) {
-        if (!writer) {
-            /* A writer creating this shard has open(O_CREAT)ed it but not yet
-               ftruncate()d it: nothing is committed, so for a reader the
-               shard does not exist yet. Classified as absent (ENOENT), not
-               as a failure — an index shard is lazily created and a
-               concurrent first write is an ordinary window. */
-            LOG_DEBUG(LOG_SUB_BTREE, "bt_open_file %s: reader found zero-size file (writer mid-create)", path);
+        if (!init_temp) {
+            /* Shards are created atomically (bt_create_shard_file), so a
+               zero-size shard is damage, not a creator mid-flight. */
+            LOG_ERROR(LOG_SUB_BTREE, "bt_open_file %s: zero-size shard (damaged) — run `./shard-db reindex`", path);
             close(fd);
-            errno = ENOENT;
+            errno = EINVAL;
             return -1;
         }
         size_t init_size = (size_t)bt_page_size * 2;
@@ -743,22 +859,14 @@ static int bt_open_file(const char *path, int writer,
            hash-bearing internal-page separators — same on-disk leaf byte
            layout but the comparator + descent semantics differ. Operators
            upgrade by running `./shard-db reindex`, which rebuilds every
-           object's btrees in the current format. */
+           object's btrees in the current format. A magic-0 header is
+           damage too (creation is atomic, so no writer can be mid-stamp). */
         BtFileHeader *fh = (BtFileHeader *)map;
-        if (!writer && fh->magic == 0) {
-            /* Sized but not yet stamped: the creating writer has
-               ftruncate()d the file and not yet run bt_init_file. Also
-               "absent" — nothing is committed. A NONZERO foreign magic is
-               real format damage and falls through to the rejection. */
-            munmap(map, sz);
-            close(fd);
-            errno = ENOENT;
-            return -1;
-        }
         if (fh->magic != BT_MAGIC) {
             const char *which = (fh->magic == BT_MAGIC_V1) ? "V1 (string-keyed)"
                               : (fh->magic == BT_MAGIC_V2) ? "V2 (no prev_leaf)"
                               : (fh->magic == BT_MAGIC_V3) ? "V3 (BTRG, value-only sort)"
+                              : (fh->magic == 0) ? "zeroed (damaged)"
                               : "unknown";
             fprintf(stderr,
                 "btree: rejecting %s format at %s — run `./shard-db reindex`\n",
@@ -775,6 +883,11 @@ static int bt_open_file(const char *path, int writer,
     *out_map = map;
     *out_size = sz;
     return 0;
+}
+
+static int bt_open_file(const char *path, int writer,
+                        int *out_fd, uint8_t **out_map, size_t *out_size) {
+    return bt_open_file_ex(path, writer, 0, out_fd, out_map, out_size);
 }
 
 #ifdef TEST_BUILD
@@ -860,17 +973,22 @@ static int btree_cache_invalidate_nowait(const char *path) {
     return rc;
 }
 
-/* Acquire a btree handle. writer=0 takes rdlock, writer=1 takes wrlock and
-   creates the file (with a fresh header) if missing. On cache pressure we
+/* Acquire a btree handle. writer=0 takes rdlock, writer=1 takes wrlock; a
+   writer on an ABSENT shard first creates it atomically
+   (bt_create_shard_file, outside the table lock). `init_temp` (private
+   mkstemp temps of the bulk/stream builders only, via bt_acquire_init_temp)
+   instead sizes and stamps the 0-size temp file in bt_open_file_ex. On cache pressure we
    evict the least-recently-used slot; if the cache isn't initialised or
    eviction can't free a slot, we fall back to an uncached mapping (slot=-1,
    no rwlock) — MAP_SHARED keeps duplicate mappings byte-coherent, but concurrent uncached writers do not get the cache's rwlock serialization; that accepted cache-pressure hazard is unchanged here. */
-static int bt_acquire_impl(BtFile *bt, const char *path, int writer) {
+static int bt_acquire_impl(BtFile *bt, const char *path, int writer,
+                           int init_temp) {
     bt->slot = -1;
     bt->writer = writer;
     bt->fd = -1;
     bt->map = NULL;
     bt->map_size = 0;
+    int recached_retries = 0;   /* survives the goto: bounds the re-probe loop */
 
 retry_bt_acquire:
     if (!bt_cache) {
@@ -879,7 +997,8 @@ retry_bt_acquire:
             return -1;
         }
         /* Read-only cache-disabled fallback: direct mmap, no locking. */
-        return bt_open_file(path, writer, &bt->fd, &bt->map, &bt->map_size);
+        return bt_open_file_ex(path, writer, 0, &bt->fd, &bt->map,
+                               &bt->map_size);
     }
 
     /* Verify-and-retry on cache hit: between dropping bt_cache_lock and
@@ -949,8 +1068,10 @@ retry_bt_acquire:
                     if (btree_cache_invalidate_nowait(path) > 0)
                         goto retry_bt_acquire;
                     bt->slot = -1;
-                    return bt_open_file(path, writer, &bt->fd, &bt->map,
-                                        &bt->map_size);
+                    /* No creation here: a writer on a path that vanished
+                       gets ENOENT (the miss path creates absent shards). */
+                    return bt_open_file_ex(path, writer, init_temp, &bt->fd,
+                                           &bt->map, &bt->map_size);
                 }
                 atomic_store_explicit(&e->validated_publish_generation,
                                       current_generation, memory_order_release);
@@ -988,10 +1109,9 @@ retry_bt_acquire:
     uint64_t opened_generation = 0;
     if (!writer) {
         /* Readers: open+mmap OUTSIDE the table lock so parallel cold-cache
-           index fan-out doesn't serialize on syscalls. Safe for readers
-           only — they never create/init the file. Writers stay under the
-           lock: fresh-file creation (O_CREAT + ftruncate + bt_init_file)
-           relies on the table lock for serialization. */
+           index fan-out doesn't serialize on syscalls. Readers never
+           create the file. Writers open+mmap under the lock (install
+           serialisation) but any creation happens before, outside it. */
         pthread_mutex_unlock(&bt_cache_lock);
         opened_generation = atomic_load_explicit(&g_bt_publish_generation,
                                                  memory_order_acquire);
@@ -1013,9 +1133,28 @@ retry_bt_acquire:
             return 0;
         }
     } else {
+        if (!init_temp) {
+            /* Cache-miss path only (a hit never reaches here): make sure
+               the shard exists and is fully initialised. The helper stats
+               first, so an existing shard costs one stat and no temp or
+               fsync work. It runs with the table lock RELEASED, so the
+               pre-unlock slot/found are stale: re-probe, and if another
+               thread cached the path meanwhile, unlock (the label
+               re-locks) and take the hit path. */
+            pthread_mutex_unlock(&bt_cache_lock);
+            if (bt_create_shard_file(path) != 0) return -1;
+            pthread_mutex_lock(&bt_cache_lock);
+            int refound_w = 0;
+            slot = bt_cache_probe(path, &refound_w);
+            if (refound_w) {
+                pthread_mutex_unlock(&bt_cache_lock);
+                if (++recached_retries > 64) { errno = EAGAIN; return -1; }
+                goto retry_bt_acquire;
+            }
+        }
         opened_generation = atomic_load_explicit(&g_bt_publish_generation,
                                                  memory_order_acquire);
-        if (bt_open_file(path, 1, &fd, &map, &sz) < 0) {
+        if (bt_open_file_ex(path, 1, init_temp, &fd, &map, &sz) < 0) {
             pthread_mutex_unlock(&bt_cache_lock);
             return -1;
         }
@@ -1154,7 +1293,14 @@ retry_bt_acquire:
    now enforced by the publication generation + inode validation described
    above bt_acquire_impl. */
 static int bt_acquire(BtFile *bt, const char *path, int writer) {
-    return bt_acquire_impl(bt, path, writer);
+    return bt_acquire_impl(bt, path, writer, 0);
+}
+
+/* Writer acquire of a private mkstemp temp (bt_rebuild_temp_path): sizes and
+   stamps the 0-size file. Only btree_bulk_build_locked and
+   bt_stream_build_open call this; ordinary shard paths never do. */
+static int bt_acquire_init_temp(BtFile *bt, const char *tmp_path) {
+    return bt_acquire_impl(bt, tmp_path, 1, 1);
 }
 
 static void bt_release(BtFile *bt) {
@@ -3158,7 +3304,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
     if (bt_rebuild_temp_path(path, tmp_path) != 0) return -1;
 
     BtFile bt;
-    if (bt_acquire(&bt, tmp_path, 1) != 0) {
+    if (bt_acquire_init_temp(&bt, tmp_path) != 0) {
         unlink(tmp_path);
         return -1;
     }
@@ -3439,7 +3585,7 @@ BtStreamBuilder *bt_stream_build_open(const char *path) {
         return NULL;
     }
     b->tmp_created = 1;
-    if (bt_acquire(&b->bt, b->tmp_path, 1) != 0) {
+    if (bt_acquire_init_temp(&b->bt, b->tmp_path) != 0) {
         bt_stream_build_dispose(b, BT_PUBLISH_PRE_RENAME_FAILED);
         return NULL;
     }
@@ -4072,7 +4218,6 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
         return -1;
     }
     int walk_rc = 0;
-    int reopening = 0;   /* 0 on the walk's first open pass, 1 after a release */
     for (int s = 0; s < n; s++) slots[s] = &cursors[s].iter;
     BtOrderedWalkHandle h = { .slots = slots, .n = n, .released = 0 };
 
@@ -4103,21 +4248,15 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
                                                     desc);
             if (!cursors[s].iter) {
                 /* NULL is a failed open (an absent shard yields an
-                   exhausted iterator). The walk's first open pass
-                   fails closed: dropping it would return a short walk
-                   with no error. A reopen after a release keeps the
-                   documented contract instead —
-                   the cursor is retired for the rest of the walk so it
-                   cannot reappear out of order, and the surviving ranges
-                   continue. */
-                if (!reopening) {
-                    walk_rc = -1;
-                    if (!errno) errno = EIO;
-                    resume[s].done = 1;
-                    break;
-                }
+                   exhausted iterator). Fail closed on the first pass and
+                   on a reopen after a release alike: retiring the cursor
+                   would return a short walk with no error, which is silent
+                   data loss for cursor pagination. errno is kept; the
+                   shared cleanup below closes every open iterator. */
+                walk_rc = -1;
+                if (!errno) errno = EIO;
                 resume[s].done = 1;
-                continue;
+                break;
             }
             or_pull(&cursors[s]);
             if (cursors[s].has_entry) heap[nh++] = s;
@@ -4174,7 +4313,6 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
             }
         }
         if (!h.released) break;
-        reopening = 1;
     }
 
     int saved_errno = errno;

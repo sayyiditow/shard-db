@@ -1133,6 +1133,7 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
     }
     compute_hash_raw(key, klen, ctx.hash);
     int durability_pending = 0;
+    int own_published = 0;
 
     SlotcaskUpsertOpts opts = {
         .if_not_exists  = if_not_exists,
@@ -1154,6 +1155,7 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
         .out_kf_slot    = &ctx.kf_slot,
         .has_indexed_fields = nfields > 0,
         .out_durability_degraded = &durability_pending,
+        .out_published   = &own_published,
         .record_hdr2   = typed_schema_hdr2(ts),
         .new_from_old_alloc=v2_insert_owned,.new_from_old_alloc_ctx=&ctx,
         .new_from_old_alloc_on_insert=1,
@@ -1176,6 +1178,15 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
     }
     commit_lock_hold_record(_commit_t0, db_root, object);
 
+    if (own_published && rc != 0) {
+        /* This write's own marker was published and replay could not
+           converge it: the outcome is pending, not a retryable failure. */
+        free(result.current_value);
+        free_criteria_tree(cas_tree);
+        free(ctx.incoming);free(ctx.ret_json);
+        OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");
+        return 1;
+    }
     if (rc == -2 && ctx.err_buf[0]) rc=-1;
     if (rc == -2) {
         char *cur = result.current_value
@@ -1888,6 +1899,7 @@ static int cmd_update_v2_impl(const char *db_root, const char *object,
     };
     compute_hash_raw(key, klen, ctx.hash);
     int durability_pending = 0;
+    int own_published = 0;
 
     SlotcaskUpsertOpts opts = {
         .require_existing = 1,
@@ -1903,6 +1915,7 @@ static int cmd_update_v2_impl(const char *db_root, const char *object,
         .out_kf_slot      = &ctx.kf_slot,
         .has_indexed_fields = nidx > 0,
         .out_durability_degraded = &durability_pending,
+        .out_published   = &own_published,
         .record_hdr2   = typed_schema_hdr2(ts),
     };
     SlotcaskUpsertResult result = {0};
@@ -1911,6 +1924,13 @@ static int cmd_update_v2_impl(const char *db_root, const char *object,
                                         NULL, 0, &opts, &result);
     commit_lock_hold_record(_commit_t0, db_root, object);
 
+    if (own_published && rc != 0) {
+        free(result.current_value);
+        free(ctx.ret_json); ctx.ret_json = NULL;
+        free_criteria_tree(cas_tree);
+        OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");
+        return 1;
+    }
     if(rc==-2&&ctx.err_buf[0])rc=-1;
     if (rc == -2) {
         /* Either require_existing fired (record vanished) or check_fn
@@ -2235,6 +2255,7 @@ static int cmd_delete_v2(const char *db_root, const char *object,
     };
     compute_hash_raw(key, klen, ctx.hash);
     int durability_degraded = 0;
+    int own_published = 0;
 
     /* Only set the check hook when there's actual CAS criteria — otherwise
        v2_delete_check_fn would just return 1 unconditionally but the
@@ -2252,6 +2273,7 @@ static int cmd_delete_v2(const char *db_root, const char *object,
         .out_kf_slot        = &ctx.kf_slot,
         .has_indexed_fields = (nidx > 0),
         .out_durability_degraded = &durability_degraded,
+        .out_published      = &own_published,
         /* apply_commit only dereferences old when there are index entries
            to drop; check only when there is CAS criteria. On non-indexed +
            non-CAS delete, opt out of read_record_value — saves a
@@ -2268,6 +2290,15 @@ static int cmd_delete_v2(const char *db_root, const char *object,
         free(ctx.ret_json); ctx.ret_json = NULL;
         free_criteria_tree(cas_tree);
         return 0;
+    }
+    if (own_published && rc != 0) {
+        /* Own marker published, replay failed: pending. Counts are left to
+           the kf headers (source of truth). */
+        free(result.current_value);
+        free(ctx.ret_json); ctx.ret_json = NULL;
+        free_criteria_tree(cas_tree);
+        OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");
+        return 1;
     }
     if(rc==-2&&ctx.err_buf[0])rc=-1;
     if (rc == -2 && result.condition_not_met) {
