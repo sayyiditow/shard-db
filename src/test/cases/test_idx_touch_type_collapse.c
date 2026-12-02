@@ -30,6 +30,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+/* Bounded append: never lets the offset pass the buffer (CodeQL
+   cpp/overflowing-snprintf: a size derived from snprintf's return value). */
+static size_t req_appendf(char *buf, size_t cap, size_t off, const char *fmt, ...) {
+    if (off >= cap) return cap ? cap - 1 : 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + off, cap - off, fmt, ap);
+    va_end(ap);
+    if (n < 0) return off;
+    size_t end = off + (size_t)n;
+    return end >= cap ? cap - 1 : end;
+}
 
 extern void compute_hash_raw(const char *key, size_t key_len,
                              uint8_t hash_out[16]);
@@ -71,7 +86,7 @@ static int trigram_case(void) {
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"tcx\","
         "\"records\":[");
     for (int i = 0; i < 8; i++)
-        off += (size_t)snprintf(req + off, sizeof(req) - off,
+        off = req_appendf(req, sizeof(req), off,
                  "%s{\"key\":\"T%d\",\"value\":{\"v\":\"word%d\"}}",
                  i ? "," : "", i, i);
     snprintf(req + off, sizeof(req) - off, "]}");
@@ -175,7 +190,7 @@ static int bitmap_case(void) {
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"tcb\","
         "\"records\":[");
     for (int i = 0; i < 4; i++)
-        off += (size_t)snprintf(req + off, sizeof(req) - off,
+        off = req_appendf(req, sizeof(req), off,
                  "%s{\"key\":\"%s\",\"value\":{\"flag\":%s}}",
                  i ? "," : "", keys[i], i % 2 ? "false" : "true");
     snprintf(req + off, sizeof(req) - off, "]}");

@@ -33,6 +33,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+/* Bounded append: never lets the offset pass the buffer (CodeQL
+   cpp/overflowing-snprintf: a size derived from snprintf's return value). */
+static size_t req_appendf(char *buf, size_t cap, size_t off, const char *fmt, ...) {
+    if (off >= cap) return cap ? cap - 1 : 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + off, cap - off, fmt, ap);
+    va_end(ap);
+    if (n < 0) return off;
+    size_t end = off + (size_t)n;
+    return end >= cap ? cap - 1 : end;
+}
 
 #define OBJ "longidx"
 #define NK 8
@@ -86,7 +101,7 @@ static int test_idx_touch_long_name(void) {
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"" OBJ "\","
         "\"records\":[");
     for (int i = 0; i < NK; i++)
-        off += (size_t)snprintf(req + off, sizeof(req) - off,
+        off = req_appendf(req, sizeof(req), off,
                  "%s{\"key\":\"K%d\",\"value\":{\"%s\":\"av%d\","
                  "\"%s\":\"bv%d\",\"s\":\"sv%d\"}}",
                  i ? "," : "", i, A64, i, B64, i, i);
@@ -101,7 +116,7 @@ static int test_idx_touch_long_name(void) {
         "{\"mode\":\"bulk-update\",\"dir\":\"default\",\"object\":\"" OBJ "\","
         "\"records\":[");
     for (int i = 0; i < NK; i++)
-        off += (size_t)snprintf(req + off, sizeof(req) - off,
+        off = req_appendf(req, sizeof(req), off,
                  "%s{\"key\":\"K%d\",\"value\":{\"%s\":\"au%d\",\"s\":\"su%d\"}}",
                  i ? "," : "", i, A64, i, i);
     snprintf(req + off, sizeof(req) - off, "]}");
