@@ -527,6 +527,10 @@ void test_env_diag_port(const TestEnv *env, const char *label) {
     }
     fprintf(stderr, "  our daemon pid=%d %s\n", (int)env->daemon_pid,
             env->daemon_pid > 0 && kill(env->daemon_pid, 0) == 0 ? "alive" : "gone");
+    /* No /proc here: capture the daemon's thread stacks (sample on Darwin) so
+       a pause/hang that only reproduces off-Linux is diagnosable from CI. */
+    if (env->daemon_pid > 0 && kill(env->daemon_pid, 0) == 0)
+        tu_dump_hung_process(env->daemon_pid, 0);
 #endif
     fprintf(stderr, "  our daemon is a listener on the port: %s\n", daemon_listens ? "yes" : "no/unknown");
     /* Tail of <base>/daemon.log (base = parent of db_root). */
