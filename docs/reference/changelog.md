@@ -6,6 +6,12 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**Startup warmup no longer deadlocks against a schema rebuild.** The per-shard kf warmup task ran on an IO-pool worker and
+blocked on the object's rdlock; a rebuild holding the wrlock (`add-field`, `reindex`, `vacuum --splits` right after start)
+waits on that same pool in `slotcask_open`, so with every IO worker parked on the rdlock the rebuild never finished
+(observed on macOS CI's small pool; reachable on any host whose shard count reaches the pool size). Warmup now uses the new
+non-blocking `objlock_try_rdlock` and skips the shard when a writer holds or is queued for the lock (best-effort warmup).
+
 **Audit leftovers: `drop-object` journal, shared `schema.conf` writer, restore geometry (docs/plans/2026-12-01-audit-leftovers-fix.md).**
 - **Breaking: `restore` refuses a backup whose `splits` / `max_key` differ from the live `schema.conf` line, or that has more
   streams than the live line, even with `force:true`.** `force` used to restore the data and keep the live line, leaving

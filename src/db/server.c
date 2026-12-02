@@ -3380,7 +3380,8 @@ static int warmup_touch_file(const char *path) {
    see query_find.c, the wrlock-held invalidate calls around commit — so
    the first registry_get to run after a rebuild is always the one whose
    info determines the reopened shape). So warmup_kf_task_fn reloads the
-   schema itself, fresh, under its own objlock_rdlock: that lock is
+   schema itself, fresh, under its own objlock_try_rdlock (skips the shard if a
+   writer is active; see warmup_kf_task_fn): that lock is
    mutually exclusive with the rebuild's wrlock (held across both the
    schema.conf rewrite and the registry invalidate), so the reload always
    sees either the pre-rebuild or fully-post-rebuild schema, never a
@@ -3422,9 +3423,20 @@ static void *warmup_kf_task_fn(void *arg) {
        wrongly-shaped one. */
     char kf_path[PATH_MAX];
     int slots_per_shard;
-    if (objlock_rdlock(t->eff, t->obj) != 0) {
-        LOG_ERROR(LOG_SUB_SERVER, "warmup: objlock_rdlock failed for '%s'", t->obj);
-        return NULL; /* best-effort warmup: skip this object */
+    /* Never block here: this runs on an IO-pool worker, and a writer holding
+       the object's wrlock (rebuild_object -> slotcask_open -> parallel_for_io,
+       e.g. add-field right after startup) may be waiting on this same pool.
+       With every IO worker parked on the rdlock the queued writer tasks never
+       run — a deadlock (seen on macOS CI's small pool). Warmup is best-effort:
+       skip the shard when a writer holds or is queued for the lock. */
+    int lrc = objlock_try_rdlock(t->eff, t->obj);
+    if (lrc != 0) {
+        if (lrc < 0)
+            LOG_ERROR(LOG_SUB_SERVER, "warmup: objlock_try_rdlock failed for '%s'", t->obj);
+        else
+            LOG_DEBUG(LOG_SUB_WARMUP, "warmup: skipped shard %d of '%s' (writer active); mapped lazily on first use",
+                      t->shard_idx, t->obj);
+        return NULL; /* best-effort warmup: skip this shard (not counted in "kf files") */
     }
     if (g_db && g_warmup_test_delay_ms > 0) {
         LOG_INFO(LOG_SUB_WARMUP, "WARMUP-TEST-DELAY: shard_idx=%d starting", t->shard_idx);
