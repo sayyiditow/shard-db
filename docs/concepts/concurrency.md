@@ -129,7 +129,12 @@ or the retirement fails, the rebuild of that shard is abandoned instead
 (vacuum compacts shards independently, so other shards may already have been
 compacted). A growth resplit that cannot run keeps the shard ungrown, and a
 bulk upsert stage needing that growth fails closed (`BULK_STAGE_UNGROWN`) for
-the client to retry.
+the client to retry. This is the below-the-cap path only: at the ENG-13
+2^31-slot growth ceiling the refusal is a capacity state, not a transient
+failure — the stage reports `cap_reached`, the daemon logs the rate-limited
+`KF_SHARD_CAP` line instead of `BULK_STAGE_UNGROWN`, and every failed record
+carries the "kf shard full ... increase splits" operator text (see
+[bulk.md](../query-protocol/bulk.md)).
 
 **Bitmap read failures are errors, not missing rows.** Read consumers treat a
 never-written shard file (`ENOENT`) as logically empty, but any other open

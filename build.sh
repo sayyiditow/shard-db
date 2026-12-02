@@ -212,6 +212,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_agg_exact_routes.c \
     src/test/cases/test_agg_empty_avg_order.c \
     src/test/cases/test_agg_ht_resize.c \
+    src/test/cases/test_agg_ht_budget.c \
     src/test/cases/test_agg_packed_routes.c \
     src/test/cases/test_bulk_update_delimited.c \
     src/test/cases/test_kf_deleted_underflow.c \
@@ -295,6 +296,8 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_durability_ordering.c \
     src/test/cases/test_marker_v2.c \
     src/test/cases/test_window_release_routes.c \
+    src/test/cases/test_pregrow_marker_gate.c \
+    src/test/cases/test_legacy_window_delete_terminal_hooks.c \
     src/test/cases/test_durability_sync_failures.c \
     src/test/cases/test_durability_epoch_sync.c \
     src/test/cases/test_durability_epoch_marker_dir.c \
@@ -400,6 +403,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_ipv6.c \
     src/test/cases/test_kf_auto_defaults.c \
     src/test/cases/test_kf_uncapped_growth.c \
+    src/test/cases/test_kf_resplit_cap.c \
     src/test/cases/test_trigram_index.c \
     src/test/cases/test_config_encode.c \
     src/test/cases/test_scalar_conversion_safety.c \
@@ -445,6 +449,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_bulk_insert_dry_run.c \
     src/test/cases/test_bulk_insert_response_shape.c \
     src/test/cases/test_bulk_insert_budget_reject.c \
+    src/test/cases/test_bulk_criteria_cap_overflow.c \
     src/test/cases/test_single_write_unknown_field.c \
     src/test/cases/test_single_write_dry_run.c \
     src/test/cases/test_single_write_delete_guard.c \

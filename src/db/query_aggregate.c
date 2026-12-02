@@ -2673,12 +2673,31 @@ static int typed_field_to_raw(const TypedField *f, const uint8_t *p,
 
 /* Lazy-allocate the AggCtx hash table on first insert. Starting size
    AGG_HT_INIT (256 slots, 2 KB) — typical low-cardinality group_by
-   queries fit comfortably without ever resizing. Returns 0 on success,
-   -1 on alloc failure. */
+   queries fit comfortably without ever resizing. The head array itself is
+   charged to the shared query buffer (ENG-10: it used to be invisible to
+   QUERY_BUFFER_MB accounting, which charged only bucket contents).
+   Returns 0 on success, -1 on budget refusal or alloc failure. */
 static int agg_ht_lazy_init(AggCtx *ctx) {
     if (ctx->ht) return 0;
+    size_t head_bytes = (size_t)AGG_HT_INIT * sizeof(AggBucket *);
+    if (ctx->shared_buffer_bytes) {
+        size_t prev = atomic_fetch_add_explicit(ctx->shared_buffer_bytes,
+                                                head_bytes,
+                                                memory_order_relaxed);
+        if (prev + head_bytes > g_query_buffer_max_bytes) {
+            atomic_fetch_sub_explicit(ctx->shared_buffer_bytes, head_bytes,
+                                      memory_order_relaxed);
+            ctx->budget_exceeded = 1;
+            return -1;
+        }
+    }
     ctx->ht = calloc(AGG_HT_INIT, sizeof(AggBucket *));
-    if (!ctx->ht) return -1;
+    if (!ctx->ht) {
+        if (ctx->shared_buffer_bytes)
+            atomic_fetch_sub_explicit(ctx->shared_buffer_bytes, head_bytes,
+                                      memory_order_relaxed);
+        return -1;
+    }
     ctx->ht_cap = AGG_HT_INIT;
     ctx->ht_mask = AGG_HT_INIT - 1;
     return 0;
@@ -2687,13 +2706,32 @@ static int agg_ht_lazy_init(AggCtx *ctx) {
 /* Double the ht in place. Walks each existing chain once, re-routing
    buckets by (hash & new_mask). All AggBucket structs stay where they
    are (in the arena); only the table of head pointers is reallocated.
-   Returns 0 on success, -1 on alloc failure (caller falls through to
-   the existing chain — slow but correct). */
+   The new head bytes (the doubling delta) are charged to the shared
+   query buffer first (ENG-10); over budget the resize is refused with
+   the table unchanged (D2), matching the bucket charge's contract.
+   Returns 0 on success, -1 on budget refusal or alloc failure (caller
+   falls through to the existing chain — slow but correct). */
 static int agg_ht_resize(AggCtx *ctx) {
     if (ctx->ht_cap >= AGG_HT_MAX) return 0;  /* hard cap reached */
     size_t new_cap = ctx->ht_cap * 2;
+    size_t delta = (new_cap - ctx->ht_cap) * sizeof(AggBucket *);
+    if (ctx->shared_buffer_bytes) {
+        size_t prev = atomic_fetch_add_explicit(ctx->shared_buffer_bytes,
+                                                delta, memory_order_relaxed);
+        if (prev + delta > g_query_buffer_max_bytes) {
+            atomic_fetch_sub_explicit(ctx->shared_buffer_bytes, delta,
+                                      memory_order_relaxed);
+            ctx->budget_exceeded = 1;
+            return -1;
+        }
+    }
     AggBucket **new_ht = calloc(new_cap, sizeof(AggBucket *));
-    if (!new_ht) return -1;
+    if (!new_ht) {
+        if (ctx->shared_buffer_bytes)
+            atomic_fetch_sub_explicit(ctx->shared_buffer_bytes, delta,
+                                      memory_order_relaxed);
+        return -1;
+    }
     size_t new_mask = new_cap - 1;
     for (size_t i = 0; i < ctx->ht_cap; i++) {
         AggBucket *b = ctx->ht[i];
@@ -2711,6 +2749,33 @@ static int agg_ht_resize(AggCtx *ctx) {
     ctx->ht_mask = new_mask;
     return 0;
 }
+
+#ifdef TEST_BUILD
+/* ENG-10 observation seam: drive the private lazy-init + resize path against
+   a caller-owned shared-buffer counter and cap. Builds a minimal AggCtx (no
+   arena, no specs), lazy-inits the head table, then doubles until ht_cap
+   reaches nslots (nslots <= AGG_HT_INIT means init only). Saves/restores
+   g_query_buffer_max_bytes around `limit`. Returns 0 on success, -1 when a
+   charge was refused; *out_budget_exceeded mirrors the ctx-local flag and
+   *counter keeps the cumulative (refund-adjusted) charge. The table itself
+   is freed before returning. */
+int agg_test_ht_charge(size_t nslots, _Atomic size_t *counter,
+                       size_t limit, int *out_budget_exceeded) {
+    AggCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.shared_buffer_bytes = counter;
+    size_t saved_cap = g_query_buffer_max_bytes;
+    g_query_buffer_max_bytes = limit;
+    int rc = agg_ht_lazy_init(&ctx);
+    while (rc == 0 && ctx.ht_cap < nslots) {
+        if (agg_ht_resize(&ctx) != 0) { rc = -1; break; }
+    }
+    g_query_buffer_max_bytes = saved_cap;
+    free(ctx.ht);
+    if (out_budget_exceeded) *out_budget_exceeded = ctx.budget_exceeded;
+    return rc;
+}
+#endif
 
 /* Find or create aggregate bucket. For integer group keys (use_int_keys),
    raw_key/len provides the raw bytes for fast hash/compare, while vals
@@ -2745,7 +2810,7 @@ static AggBucket *agg_find_or_create(AggCtx *ctx, char **vals, int nvals,
 
     /* Lazy-init on first insert so an empty AggCtx pays no allocation. */
     if (!ctx->ht && agg_ht_lazy_init(ctx) != 0) {
-        LOG_ERROR(LOG_SUB_QUERY, "agg_find_or_create: agg_ht_lazy_init failed (OOM), reported to client as buffer-exceeded");
+        LOG_ERROR(LOG_SUB_QUERY, "agg_find_or_create: agg_ht_lazy_init failed (OOM or query buffer cap), reported to client as buffer-exceeded");
         ctx->budget_exceeded = 1;
         return NULL;
     }
@@ -2829,7 +2894,7 @@ static AggBucket *agg_find_or_create(AggCtx *ctx, char **vals, int nvals,
        per-query QUERY_BUFFER_MB cap stops us before damage. */
     if ((size_t)ctx->total_buckets > ctx->ht_cap &&
         ctx->ht_cap < AGG_HT_MAX) {
-        (void)agg_ht_resize(ctx);  /* failure → keep going on old table */
+        (void)agg_ht_resize(ctx);  /* refused: budget_exceeded set (aborts the query); alloc failure keeps the old table */
     }
     return b;
 }
@@ -4136,6 +4201,13 @@ static void agg_ctx_free_local(AggCtx *ctx) {
     agg_ctx_release_nums(ctx);
     agg_env_free(&ctx->env);
     agg_arena_free(&ctx->arena);
+    /* ENG-10: refund this worker's head-array charge (init + resizes) so
+       merged-and-freed per-worker tables do not stay counted until the
+       query ends. A NULL ht (partition splice already refunded) is a no-op. */
+    if (ctx->ht && ctx->shared_buffer_bytes)
+        atomic_fetch_sub_explicit(ctx->shared_buffer_bytes,
+                                  ctx->ht_cap * sizeof(AggBucket *),
+                                  memory_order_relaxed);
     free(ctx->ht);
     ctx->ht = NULL;
     ctx->ht_cap = ctx->ht_mask = 0;
@@ -6910,18 +6982,45 @@ sec_aborted_label:
                         if (!ctx.ht && total_buckets > 0) {
                             /* Load factor 1.0 to match the existing dynamic
                                resize threshold (total > cap). Sizing once
-                               upfront avoids the O(N log N) doubling tax. */
+                               upfront avoids the O(N log N) doubling tax.
+                               ENG-10: the head array is charged to the
+                               shared buffer BEFORE the calloc, while the
+                               partition head arrays freed below are still
+                               charged — this is the query's true peak. */
                             size_t new_cap = AGG_HT_INIT;
                             while (new_cap < (size_t)total_buckets &&
                                    new_cap < AGG_HT_MAX) {
                                 new_cap <<= 1;
                             }
-                            ctx.ht = calloc(new_cap, sizeof(AggBucket *));
-                            if (!ctx.ht) {
+                            size_t head_bytes = new_cap * sizeof(AggBucket *);
+                            int charged = 1;
+                            if (ctx.shared_buffer_bytes) {
+                                size_t prev = atomic_fetch_add_explicit(
+                                    ctx.shared_buffer_bytes, head_bytes,
+                                    memory_order_relaxed);
+                                if (prev + head_bytes >
+                                    g_query_buffer_max_bytes) {
+                                    atomic_fetch_sub_explicit(
+                                        ctx.shared_buffer_bytes, head_bytes,
+                                        memory_order_relaxed);
+                                    charged = 0;
+                                }
+                            }
+                            if (!charged) {
                                 aborted = 1; budget_exceeded = 1;
                             } else {
-                                ctx.ht_cap = new_cap;
-                                ctx.ht_mask = new_cap - 1;
+                                ctx.ht = calloc(new_cap, sizeof(AggBucket *));
+                                if (!ctx.ht) {
+                                    if (ctx.shared_buffer_bytes)
+                                        atomic_fetch_sub_explicit(
+                                            ctx.shared_buffer_bytes,
+                                            head_bytes,
+                                            memory_order_relaxed);
+                                    aborted = 1; budget_exceeded = 1;
+                                } else {
+                                    ctx.ht_cap = new_cap;
+                                    ctx.ht_mask = new_cap - 1;
+                                }
                             }
                         }
                         for (int p = 0; p < npart && !aborted; p++) {
@@ -6947,7 +7046,14 @@ sec_aborted_label:
                                partition's own table so the later
                                agg_ctx_free_local release walk cannot traverse
                                the spliced (now shared) chains — walking them
-                               here would zero main-ctx AggNum state. */
+                               here would zero main-ctx AggNum state.
+                               ENG-10: refund the partition head charge so the
+                               merged main table is not counted twice. */
+                            if (pc->shared_buffer_bytes && pc->ht)
+                                atomic_fetch_sub_explicit(
+                                    pc->shared_buffer_bytes,
+                                    pc->ht_cap * sizeof(AggBucket *),
+                                    memory_order_relaxed);
                             free(pc->ht);
                             pc->ht = NULL;
                             pc->ht_cap = pc->ht_mask = 0;

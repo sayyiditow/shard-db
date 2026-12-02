@@ -2856,7 +2856,7 @@ static void *bm_shard_walk_worker(void *arg) {
     /* Keyfile shards auto-grow independently of the default tier: size the
        bitmap at THIS shard's actual capacity (as the seg-scan rebuild does),
        or a live record above the default tier makes bm_set() fail. */
-    BitmapShard *bm = bm_open(a->tmp_path, (int)kh.capacity, 1,
+    BitmapShard *bm = bm_open(a->tmp_path, (uint32_t)kh.capacity, 1,
                               a->bool_fastpath, a->max_values,
                               1 /* writer: reindex bm_set's */);
     if (!bm) {
@@ -3998,7 +3998,7 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
                bitmap at its actual keyfile capacity, not the original
                default tier, otherwise a live record whose kf slot is above
                that tier makes bm_set() fail during the join. */
-            bm[s] = bm_open(temps[s], (int)kf[s].cap, 1 /* create */,
+            bm[s] = bm_open(temps[s], (uint32_t)kf[s].cap, 1 /* create */,
                             descs[fi].bm_bool_fastpath, descs[fi].bm_max_values,
                             1 /* writer */);
             if (!bm[s]) {

@@ -739,7 +739,7 @@ static void bm_admission_backoff(void) {
     nanosleep(&ts, NULL);
 }
 
-static BitmapShard *bm_open_impl(const char *path, int slots, int create,
+static BitmapShard *bm_open_impl(const char *path, uint32_t slots, int create,
                                  int bool_fastpath, uint32_t max_values,
                                  int writer) {
     if (writer && !g_bm_cache) {
@@ -757,7 +757,7 @@ static BitmapShard *bm_open_impl(const char *path, int slots, int create,
         if (stat(path, &st) != 0) {
             if (!create) return NULL;
             bm_cache_invalidate(path); /* evict stale entry if file was unlinked+recreated */
-            if (bm_write_initial(path, (uint32_t)slots, bool_fastpath, max_values) != 0)
+            if (bm_write_initial(path, slots, bool_fastpath, max_values) != 0)
                 return NULL;
         }
     }
@@ -1044,7 +1044,7 @@ retry_bm_acquire:;
     return bm;
 }
 
-BitmapShard *bm_open(const char *path, int slots, int create,
+BitmapShard *bm_open(const char *path, uint32_t slots, int create,
                      int bool_fastpath, uint32_t max_values, int writer) {
     /* Public/private acquire name — direct call into the implementation.
        The removed global publication gate used to wrap this; cache
@@ -1249,14 +1249,14 @@ int bm_test(const BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t s
 
 /* ─────────────────────── walk + count ─────────────────────── */
 
-int bm_walk(const BitmapShard *bm, const uint8_t *value, size_t vlen,
-            int (*cb)(uint32_t slot, void *ctx), void *ctx) {
+uint32_t bm_walk(const BitmapShard *bm, const uint8_t *value, size_t vlen,
+                 int (*cb)(uint32_t slot, void *ctx), void *ctx) {
     if (!bm || !cb) return 0;
     int vidx = bm_dict_lookup(bm, value, vlen);
     if (vidx < 0) return 0;
     const uint8_t *bmap = (const uint8_t *)bm->mmap_ptr + bm->hdr.bitmaps_off +
                           (size_t)vidx * (size_t)bm->hdr.stride;
-    int n = 0;
+    uint32_t n = 0;   /* a 2^31-slot shard at 100% overflows a signed int */
     for (uint32_t byte_idx = 0; byte_idx < bm->hdr.stride; byte_idx++) {
         uint8_t b = bmap[byte_idx];
         while (b) {

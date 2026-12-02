@@ -24,10 +24,14 @@ void typed_bulk_index_memory_release(void *memory,size_t n){if(memory)bulk_relea
 
 /* Row rejection causes (insert error groups). W_CTOR carries verbatim text. */
 enum {W_NONE=0,W_INVALID_KEY,W_MISSING_KEY,W_KEY_LONG,W_NOT_OBJECT,W_FEW,W_MANY,
-      W_CTOR,W_BOUND,W_NOMEM,W_OLD,W_COMMIT};
+      W_CTOR,W_BOUND,W_NOMEM,W_OLD,W_COMMIT,W_SHARD_FULL};
 static const char *const bulk_why_text[]={"","invalid key","missing key","key too long",
     "value is not an object","row has too few cells","row has too many cells","",
-    "record exceeds storage bound","out of memory","invalid OLD record","commit failed"};
+    "record exceeds storage bound","out of memory","invalid OLD record","commit failed",
+    /* ENG-13: the shard's stage refused at the 2^31-slot growth ceiling
+       (a capacity state, not a retryable commit failure); text shared
+       with the single-write mapping (SHARD_FULL_MSG in slotcask.h). */
+    SHARD_FULL_MSG};
 #define BULK_GROUPS 32
 #define BULK_GROUP_KEYS 8
 #define BULK_KEY_SHOW 64
@@ -1020,7 +1024,16 @@ static int typed_bulk_command(const char *root,const char *object,
             if(c->row->error){errors++;}
             else if(r->status==-2)skipped++;
             else if(r->status||(!update&&inputs[g].rc)){
-                errors++;if(update){c->row->error=EIO;}else c->row->why=W_COMMIT;
+                errors++;
+                /* ENG-13: a failed row of a cap_reached shard reports the
+                   growth-ceiling text, not a generic commit failure; for
+                   updates the row also keeps an errno (bulk_upd_text
+                   prefers the why, so W_SHARD_FULL wins). */
+                if(inputs[g].cap_reached){
+                    if(update){c->row->error=EIO;c->row->why=W_SHARD_FULL;}
+                    else c->row->why=W_SHARD_FULL;
+                }
+                else if(update){c->row->error=EIO;}else c->row->why=W_COMMIT;
             }else if(update)updated++;
             else if(!r->was_update)inserted++;
             else overwritten++;

@@ -111,7 +111,10 @@ record without a key shows `null`). With `auto_key`, `keys` has one entry per in
 input order, `null` where the record was rejected before it reached the engine, so the failed
 records can be found and resent.
 
-A bulk-insert shard stage whose keyfile table cannot be grown (a transient condition — a failed bitmap remap puts that shard's growth on a 5 s back-off, or a resplit hit an I/O error) fails closed: nothing from that stage is committed, other shards' stages are unaffected, and the daemon logs `BULK_STAGE_UNGROWN`. The response carries `errors` and `"error":"some_records_dropped"` for every record of that shard's stage (with `auto_key`, the `keys` array is still appended, in input order, so the failed records can be resent under their keys); bulk-insert is an upsert, so re-sending the request or just the failed records is harmless.
+A bulk-insert shard stage whose keyfile table cannot be grown fails closed: nothing from that stage is committed, other shards' stages are unaffected, and every record of that shard's stage errors (with `auto_key`, the `keys` array is still appended, in input order, so the failed records can be resent under their keys); bulk-insert is an upsert, so re-sending the request or just the failed records is harmless. Two distinct causes:
+
+- **At the per-shard growth ceiling (2^31 slots, ENG-13)**: a capacity state, not a transient fault. The daemon logs the rate-limited `KF_SHARD_CAP` line (once per shard), and every failed record of that shard carries the operator text `kf shard full: 2^31 slot limit reached; vacuum or increase splits (vacuum --splits=N)` — including pure updates of existing keys on that shard (bulk writes count every upsert row as needing a new slot). The fix is operator-side: `vacuum --splits=N` to widen the object (or a new object); re-sending the same request refuses again. Single `update` of an existing key still works (no new slot needed); single new-key inserts are refused at ≥75% load of the capped shard with the same text.
+- **Transient growth failure (below the cap)** — a failed bitmap remap puts that shard's growth on a 5 s back-off, or a resplit hit an I/O error: the daemon logs `BULK_STAGE_UNGROWN` and the client retries (bulk-insert is an upsert, so the retry is idempotent).
 
 ### Performance
 

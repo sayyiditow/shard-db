@@ -157,8 +157,8 @@ _Atomic long g_shard_test_res_checks_nonempty;
 _Atomic long g_shard_test_res_mismatch;
 /* W1: TEST_BUILD seams for the per-shard kf slot tier. initial
  * replaces slotcask_default_slots_for_splits() at slotcask_open; max
- * imposes a test-only growth cap on the pre-grow/stage loops (0 =
- * uncapped, the production behavior — there is no production cap).
+ * imposes a test-only growth cap on the pre-grow/stage loops (0 = the
+ * production cap, ENG-13's 2^31 slots).
  * _Atomic: written on the control thread, read on request threads;
  * the channel ACK is not C synchronization. */
 _Atomic size_t g_shard_test_kf_initial_slots;
@@ -938,6 +938,7 @@ retry_kfcache_acquire:
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->unbooked_reuse_warned, 0, memory_order_relaxed);
+    atomic_store_explicit(&e->cap_reached_warned, 0, memory_order_relaxed);
     atomic_store_explicit(&e->used, 1, memory_order_release);
     e->last_access = __atomic_add_fetch(&g_kfcache_clock, 1, __ATOMIC_RELAXED);
     e->file_dev = dev;
@@ -2629,6 +2630,21 @@ static int kf_bmfix_path_cmp(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+/* ENG-13: the remap target must fit the 32-bit slot values the remapped
+   bitmaps and every downstream consumer carry; 2^31 is the largest power
+   of two that keeps the marker INSERT sentinel (UINT32_MAX) unreachable —
+   the same bound as the kf growth ceiling (kf_max_slots). */
+static int kf_bmfix_cap_allows(size_t new_cap) {
+    return new_cap <= (size_t)1 << 31;
+}
+
+#ifdef TEST_BUILD
+/* ENG-13: test predicate over kf_bmfix_prepare's bound. */
+int slotcask_test_bmfix_cap_allows(size_t new_cap) {
+    return kf_bmfix_cap_allows(new_cap);
+}
+#endif
+
 /* 0 = ready (fix may be empty: no bitmaps), -1 = failed with everything
    released/removed (errno set) -- the caller must abandon the rebuild. */
 static int kf_bmfix_prepare(KfBmFix *fix, const char *kf_path, const KfRemapCtx *ctx) {
@@ -2662,7 +2678,7 @@ static int kf_bmfix_prepare(KfBmFix *fix, const char *kf_path, const KfRemapCtx 
             break;
         }
         if (!S_ISREG(st.st_mode)) continue;
-        if (npaths >= KF_BMFIX_MAX_BM_PER_SHARD || ctx->new_cap > (size_t)(UINT32_MAX / 2)) {
+        if (npaths >= KF_BMFIX_MAX_BM_PER_SHARD || !kf_bmfix_cap_allows(ctx->new_cap)) {
             errno = EOVERFLOW;
             rc = -1;
             break;
@@ -2819,6 +2835,8 @@ static int kf_bmfix_finish(KfBmFix *fix, int commit_rc) {
     return rc;
 }
 
+static size_t kf_max_slots(void);   /* ENG-13 growth ceiling; defined below */
+
 static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
     if (kh->slot < 0 || !kh->writer) return -1;
     /* Allow same-cap rebuild: used by vacuum's kf-compaction path to
@@ -2826,6 +2844,18 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
        rebuild loop below copies only flag=1 (live) entries, so the
        resulting kf has total = live, deleted = 0. */
     if (new_cap < kh->capacity) return -1;
+    /* ENG-13 (D5): central growth-ceiling enforcement at the one choke
+       point all five resplit callers share, BEFORE any allocation —
+       never inside kf_put_new, where a refusal would strand a durable
+       marker mid-replay (replay may fill the table toward 100%).
+       Same-cap rebuilds stay allowed even for a shard already above the
+       cap (possible under the lowered TEST_BUILD seam). No ERROR log
+       here: kf_plan_insert_slot calls this once per replayed insert at
+       the cap and ignores the failure, so a log would fire per replay. */
+    if (new_cap > kh->capacity && new_cap > kf_max_slots()) {
+        errno = ENOSPC;
+        return -1;
+    }
 
     KfCacheEntry *e = &g_kfcache[kh->slot];
     size_t old_cap = kh->capacity;
@@ -3063,23 +3093,38 @@ static int pool_push_free_cap(SlotcaskStream *p, uint16_t file_id,
    per-shard cap). Called via parallel_for_io from slotcask_pregrow_kf
    so all shards' resplits overlap with each other but not with any
    concurrent inserter. */
+static int kf_shard_marker_gate(int kf_shard, SlotcaskKfHandle *kh,
+                                const char *data_dir);   /* ENG-12; defined below */
 typedef struct {
     SlotcaskDb *db;
     int         kf_shard_id;
     size_t      add_records;
 } SlotcaskPregrowArg;
 
-/* W1: effective per-shard growth cap. Production is UNCAPPED (the
- * human's 2026-10-07 growth-model decision): SIZE_MAX lets the 75%
- * projected-load condition be the only terminator. TEST_BUILD tests
- * lower it via the seam to make loop wiring observable. */
+/* W1/ENG-13: effective per-shard growth cap. Production is 2^31 slots
+ * (D1, docs/plans/2026-12-02-engine-hardening.md, human-accepted
+ * 2026-12-02): the largest power of two that fits every 32-bit slot
+ * value (BmHeader.slots on disk, KfMarkerSlot.kf_slot, scan callbacks,
+ * bm_set/clear/test) without a format change, keeping the marker INSERT
+ * sentinel UINT32_MAX unreachable (max slot 2^31-1). This reverses the
+ * 2026-10-07 uncapped-growth decision: past the cap, request-path writes
+ * that need a new slot are refused until a reshard (unreachable at
+ * normal sizing — the nightly auto-reshard sweep widens splits first).
+ * TEST_BUILD tests lower it via the seam to make loop wiring observable. */
 static size_t kf_max_slots(void) {
 #ifdef TEST_BUILD
     size_t test_max = atomic_load(&g_shard_test_kf_max_slots);
     if (test_max) return test_max;
 #endif
-    return SIZE_MAX;
+    return (size_t)1 << 31;
 }
+
+#ifdef TEST_BUILD
+/* ENG-13 seam-independent production cap for tests. */
+size_t slotcask_test_default_max_slots(void) {
+    return (size_t)1 << 31;
+}
+#endif
 
 /* W1: after a growth event, check whether the OBJECT has outgrown its
  * splits per the sizing table, and log an actionable hint at most
@@ -3129,6 +3174,18 @@ static void *slotcask_pregrow_worker(void *raw) {
         writer_gate_unlock(a->db, a->kf_shard_id);
         return NULL;
     }
+    /* ENG-12: the pregrow resplit is a kf-shard writer, so it owns the same
+       retained-marker gate as every other writer. A retained KFM2 marker
+       names kf slots of the current table layout; resplitting underneath it
+       would make the later replay repoint the wrong slot. On failure, skip
+       the resplit (the gate logs only when it starts a replay; replay stays available to the next
+       writer). Handle is writer-acquired and this thread holds the shard's
+       writer gate, matching the bulk stage/publish call sites. */
+    if (kf_shard_marker_gate(a->kf_shard_id, &kh, a->db->data_dir) != 0) {
+        kfcache_release(&kh);
+        writer_gate_unlock(a->db, a->kf_shard_id);
+        return NULL;
+    }
     if (kh.hdr) {
         uint64_t cur_total = kh.hdr->total;
         uint64_t projected = cur_total + (uint64_t)a->add_records;
@@ -3167,6 +3224,34 @@ int slotcask_pregrow_kf(SlotcaskDb *db, size_t total_new) {
     free(args);
     return 0;
 }
+
+#ifdef TEST_BUILD
+/* ENG-13: drive kfcache_resplit_locked directly so tests can prove the
+   growth-ceiling refusal fires before Phase A (no .new staging file).
+   Same locking shape as the pregrow worker: writer gate for the shard,
+   writer handle, rc + errno preserved. */
+int slotcask_test_resplit(SlotcaskDb *db, int kf_shard_id, size_t new_cap) {
+    if (!db || kf_shard_id < 0 || kf_shard_id >= db->num_shards) {
+        errno = EINVAL;
+        return -1;
+    }
+    writer_gate_lock(db, kf_shard_id);
+    char kf_path[PATH_MAX];
+    kf_path_for(kf_path, db->data_dir, kf_shard_id);
+    SlotcaskKfHandle kh;
+    int rc;
+    if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 1) != 0) {
+        writer_gate_unlock(db, kf_shard_id);
+        return -1;
+    }
+    rc = kfcache_resplit_locked(&kh, new_cap);
+    int saved = errno;
+    kfcache_release(&kh);
+    writer_gate_unlock(db, kf_shard_id);
+    errno = saved;
+    return rc;
+}
+#endif
 
 /* Per-shard kf-materialise worker for slotcask_open's parallel init.
    Cleans any leftover .new staging file from a prior crashed resplit,
@@ -3263,6 +3348,14 @@ typedef struct {
     const void *key;           /* borrowed; valid for the caller's window/call lifetime */
     size_t      klen;
 } KfInsertPlan;
+
+/* kf_plan_window_insert_slot result: the plan is a NEW-key insert and the
+   shard sits at the 2^31-slot growth ceiling (ENG-13 D6) — refused instead
+   of silently filling toward 100%, where probing degrades to thousands of
+   probes per miss under the kf lock. Distinct from the duplicate-key
+   return 1 and the generic -1 (probe/I/O error). Updates of existing keys
+   and replay never return this. */
+#define KF_PLAN_CAP_REACHED 2
 
 /* Cross-window planned-slot reservation (deferred requests). Window N+1
    plans its inserts while window N's K hasn't committed yet; this map
@@ -3409,7 +3502,10 @@ static int kf_plan_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh, const uint8
    post-commit table state those earlier plans will produce), and a
    duplicate key within the window is detected in-memory (no I/O — the
    duplicate's probe necessarily reaches the earlier plan's target_slot
-   first, since identical keys share the same hash and probe start). */
+   first, since identical keys share the same hash and probe start).
+   Returns 0 (planned), 1 (duplicate), 2 = KF_PLAN_CAP_REACHED (ENG-13 D6:
+   a NEW-key plan at the growth ceiling — see the fresh-slot exits below),
+   or -1 (probe/I/O error). */
 static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
                                        const uint8_t hash[16],
                                        const void *key, size_t klen,
@@ -3437,8 +3533,8 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
            BULK_STAGE_UNGROWN), so this resplit only ever runs for the first,
            reservation-free plan. The kf_max_slots check keeps the TEST_BUILD
            tier seam coherent: the stage loop and this planner path respect
-           the same cap (production kf_max_slots() is SIZE_MAX, so this is a
-           no-op there). */
+           the same cap (production kf_max_slots() is 2^31, ENG-13 D1, so
+           this only stops a refused final doubling there). */
         if (cap > 0 && total * 4 >= cap * 3 &&
             cap < kf_max_slots() &&
             nreserved == 0 && res_clear) {
@@ -3494,6 +3590,20 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
 
         SlotcaskKfEntry *e = &kf[slot];
         if (e->flag == 0) {
+            /* ENG-13 (D6): this probe outcome is a NEW key and the shard
+               sits at the growth ceiling — refuse the plan (same predicate
+               as the stage's cap_reached) instead of ignoring the refused
+               resplit and filling toward 100%, where probing degrades
+               (~5,000 probes per miss at 99%). Deliberately NOT gated on
+               nreserved/res_clear: every new-key plan at the cap is
+               refused, including the test-only window>1 path. Updates of
+               existing keys (this call site only runs for !old_found, and
+               the same-key tombstone exit below is an update) and replay
+               (kf_plan_insert_slot) are exempt. */
+            if (kh->hdr &&
+                kh->hdr->total * 4 >= (uint64_t)kh->capacity * 3 &&
+                (uint64_t)kh->capacity * 2 > kf_max_slots())
+                return KF_PLAN_CAP_REACHED;
             out_plan->target_slot = (first_tomb != (size_t)-1) ? first_tomb : slot;
             out_plan->reused_tomb = (first_tomb != (size_t)-1);
             memcpy(out_plan->hash, hash, 16);
@@ -3520,6 +3630,12 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
         }
     }
     if (first_tomb != (size_t)-1) {
+        /* Tombstone reuse with no same-key hit is still a NEW key: same
+           D6 refusal as the empty-slot exit above. */
+        if (kh->hdr &&
+            kh->hdr->total * 4 >= (uint64_t)kh->capacity * 3 &&
+            (uint64_t)kh->capacity * 2 > kf_max_slots())
+            return KF_PLAN_CAP_REACHED;
         out_plan->target_slot = first_tomb;
         out_plan->reused_tomb = 1;
         memcpy(out_plan->hash, hash, 16);
@@ -3539,6 +3655,25 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
    finding). The entry is reachable via the handle's cache slot; the
    uncached fallback (-1) stays silent. Cleared at install, so an
    evicted-and-reopened entry re-warns (accepted). */
+/* ENG-13: one rate-limited ERROR per shard (per kfcache entry) when a
+   stage refuses at the 2^31-slot growth ceiling — the operator signal for
+   "vacuum or increase splits", distinct from the transient
+   BULK_STAGE_UNGROWN failure (which is suppressed for this case so the
+   rate limit means something). Thread-safe claim: a per-KfCacheEntry
+   atomic bit, zeroed at install (entry (re)fill), so an
+   evicted-and-reopened shard re-warns (accepted). The "KF_SHARD_CAP
+   path=%s cap=%zu" prefix is fixed so tests can grep it. */
+static void kf_log_cap_reached_once(KfCacheEntry *e, const char *kf_path) {
+    if (atomic_exchange_explicit(&e->cap_reached_warned, 1,
+                                 memory_order_relaxed))
+        return;
+    LOG_ERROR(LOG_SUB_SLOTCASK,
+              "KF_SHARD_CAP path=%s cap=%zu "
+              "(kf shard at the 2^31-slot growth limit; request-path writes "
+              "refused until vacuum or increase splits -- vacuum --splits=N)",
+              kf_path, e->capacity);
+}
+
 static void kf_warn_unbooked_reuse(SlotcaskKfHandle *kh) {
     if (kh->slot < 0) return;
     KfCacheEntry *e = &g_kfcache[kh->slot];
@@ -6232,6 +6367,11 @@ typedef struct {
     ReqSlotRes *res_map; size_t res_cap;     /* cross-window planned slots */
     size_t res_count;                        /* F9: running number of used buckets in res_map (I1) */
     int        failed;                 /* EINPROGRESS / unreplayed         */
+    /* ENG-13: the stage refused this shard at the 2^31-slot growth
+       ceiling (capacity state, not a transient growth failure); folded
+       into the caller's SlotcaskBulkShardInput.cap_reached next to
+       error_no. */
+    int        cap_reached;
     /* B1 per-shard pipeline outcome (folded before this shard's gate
        release; supersedes the request-wide payload_rc / publish_rc /
        marker_dir_rc / finalize_rc / commit_rc fold). */
@@ -6933,13 +7073,19 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
                         continue;
                     }
                 }
-                if (kf_plan_window_insert_slot(txn->db, kh, s->hash,
-                                               r->key, r->klen,
-                                               txn->db->data_dir,
-                                               reserved_plans, nreserved,
-                                               res_map, res_cap,
-                                               res_count,
-                                               &s->kf_plan) != 0) {
+                int prc = kf_plan_window_insert_slot(txn->db, kh, s->hash,
+                                                     r->key, r->klen,
+                                                     txn->db->data_dir,
+                                                     reserved_plans, nreserved,
+                                                     res_map, res_cap,
+                                                     res_count,
+                                                     &s->kf_plan);
+                if (prc != 0) {
+                    /* ENG-13 D6: a growth-ceiling refusal rides the record
+                       so single-write callers can map it to KF_ECAP and
+                       request callers to the shard-full why; every other
+                       plan failure stays a faceless per-record -1. */
+                    if (prc == KF_PLAN_CAP_REACHED) r->cap_reached = 1;
                     r->status = -1;
                     continue;
                 }
@@ -7595,14 +7741,14 @@ static int size_cmp(const void *a, const void *b) {
     return x < y ? -1 : x > y ? 1 : 0;
 }
 
-/* LSD radix sort for kf slot indices. Per-shard growth is uncapped
-   (2026-10-07 growth-model decision), so slot indices have no constant
-   bound — the pass count adapts to the largest value (the old fixed
-   three-pass/2^24 assumption silently mis-sorted past 16M slots in one
-   shard). No comparator calls; the final memcpy handles odd pass
-   parity. qsort's function-pointer comparator over hash-scattered slot
-   vectors was ~2% of bench cycles. Scratch must hold n elements;
-   caller falls back to qsort on OOM. */
+/* LSD radix sort for kf slot indices. Per-shard growth reaches at most
+   the ENG-13 ceiling of 2^31 slots per shard, but that bound is far past
+   any fixed pass count's sweet spot — the pass count still adapts to the
+   largest value (the old fixed three-pass/2^24 assumption silently
+   mis-sorted past 16M slots in one shard). No comparator calls; the
+   final memcpy handles odd pass parity. qsort's function-pointer
+   comparator over hash-scattered slot vectors was ~2% of bench cycles.
+   Scratch must hold n elements; caller falls back to qsort on OOM. */
 static void radix_sort_sizes(size_t *a, size_t *scratch, size_t n) {
     if (n < 2) return;
     size_t maxv = 0;
@@ -7987,6 +8133,23 @@ static void bulk_mark_own_published(BulkMutationShard *shard) {
     if (out) *out = 1;
 }
 
+/* The production single-write engine (window_cap == 1: every
+ * slotcask_upsert_with_hooks / slotcask_insert_with_hooks /
+ * slotcask_delete_with_hooks window) and the monolithic legacy bulk
+ * commit shape. ENG-11 and the ENG-15 abandoned-reservation gap
+ * (the resplit guard here ignores earlier update records of the same
+ * window, and abandoned window reservations are not durably
+ * tombstoned) are reachable only through the window>1 entry points
+ * slotcask_bulk_upsert_in_kfshard / slotcask_bulk_delete_in_kfshard,
+ * which are test-only callers (D3, docs/plans/2026-12-02-engine-
+ * hardening.md): production deletes and upserts always arrive one
+ * record per window.
+ *
+ * Terminal routes (out: block below) consume the window hooks' staged
+ * state exactly once, sourced from the shard: upsert options from
+ * shard->upsert_opts, delete options from shard->delete_opts — equal
+ * to txn->delete_opts for every current caller (the prepare/apply
+ * hooks are read from txn->delete_opts during planning). */
 static int bulk_commit_one_kf_window(BulkMutationTxn *txn,
                                      BulkMutationShard *shard,
                                      size_t begin, size_t end) {
@@ -8066,11 +8229,20 @@ out:
             else if (dopt && dopt->abort_window)
                 dopt->abort_window(dopt->bulk_hook_ctx, window_state);
         } else if (rc == 0) {
+            /* ENG-15 (D3): delete windows get the same terminal routes as
+               upserts. Production effect is nil — slotcask_delete_with_hooks
+               sets only abort_window (its adapter never sets commit_done /
+               release_window) — but the window>1 test caller stages through
+               prepare_window and needs the terminal consumption. */
             if (uo && uo->commit_done)
                 uo->commit_done(uo->bulk_hook_ctx, window_state);
+            else if (dopt && dopt->commit_done)
+                dopt->commit_done(dopt->bulk_hook_ctx, window_state);
         } else {
             if (uo && uo->release_window)
                 uo->release_window(uo->bulk_hook_ctx, window_state);
+            else if (dopt && dopt->release_window)
+                dopt->release_window(dopt->bulk_hook_ctx, window_state);
         }
         /* Exactly one terminal callback consumed the state. */
         plan.hook_state = NULL;
@@ -8736,21 +8908,36 @@ static int slotcask_bulk_stage_shard(SlotcaskBulkRequest *req,
            failed records (bulk-insert is an upsert). Reachable when a
            bitmap-remap prepare failure put this shard's growth on its 5 s
            back-off, on a resplit I/O error, or under the TEST_BUILD
-           kf_max_slots seam. Deletes need no insertion slots, so only
-           upsert stages take this new failure path. */
+           kf_max_slots seam — but NOT at the ENG-13 growth ceiling, which is
+           its own fail-closed case below. Deletes need no insertion slots,
+           so only upsert stages take this failure path. */
         if (ups && projected * 4 >= (uint64_t)kh.capacity * 3) {
             char kf_path[PATH_MAX];
             kf_path_for(kf_path, req->db->data_dir, kf_shard_id);
-            LOG_ERROR(LOG_SUB_SLOTCASK,
-                      "BULK_STAGE_UNGROWN path=%s projected=%llu cap=%llu chain_pending=%llu errno=%s "
-                      "(pre-grow could not size the table; failing this shard's stage, retry the request)",
-                      kf_path, (unsigned long long)projected,
-                      (unsigned long long)kh.capacity,
-                      (unsigned long long)chain_pending,
-                      strerror(grow_errno ? grow_errno : EAGAIN));
+            /* ENG-13 (D1): at the growth ceiling the refusal is a capacity
+               state the operator resolves (vacuum or reshard), not a
+               transient growth failure — a different, rate-limited signal,
+               with BULK_STAGE_UNGROWN suppressed so the rate limit means
+               something. Robust under a lowered seam whose capacity is not
+               initial x 2^k: in production capacity is a power of two, so
+               this fires exactly at the cap. */
+            int cap_reached =
+                (uint64_t)kh.capacity * 2 > kf_max_slots();
+            if (cap_reached) {
+                kf_log_cap_reached_once(&g_kfcache[kh.slot], kf_path);
+            } else {
+                LOG_ERROR(LOG_SUB_SLOTCASK,
+                          "BULK_STAGE_UNGROWN path=%s projected=%llu cap=%llu chain_pending=%llu errno=%s "
+                          "(pre-grow could not size the table; failing this shard's stage, retry the request)",
+                          kf_path, (unsigned long long)projected,
+                          (unsigned long long)kh.capacity,
+                          (unsigned long long)chain_pending,
+                          strerror(grow_errno ? grow_errno : EAGAIN));
+            }
             kfcache_release(&kh);
             reshard_hint_check(req->db);
             rs->stage_failed = 1;
+            rs->cap_reached = cap_reached;
             for (size_t i = 0; i < n; i++) recs[i].status = -1;
             errno = grow_errno ? grow_errno : EAGAIN;
             return -1;
@@ -9479,6 +9666,10 @@ static void bulk_commit_chain_fold_member(BulkChainMember *mem) {
         mem->in->rc = -1;
         if (!mem->in->error_no) mem->in->error_no = rs->step_errno;
     }
+    /* ENG-13: surface the growth-ceiling refusal (leader and joiners) so
+       the caller maps failed rows to the shard-full why, not a retryable
+       commit error. */
+    if (rs->cap_reached) mem->in->cap_reached = 1;
     slotcask_bulk_shard_release(mem->req, rs->kf_shard_id);
 }
 
@@ -10004,6 +10195,7 @@ int slotcask_bulk_request_execute(SlotcaskDb *db,
         }
         inputs[i].rc = 0;
         inputs[i].error_no = 0;
+        inputs[i].cap_reached = 0;
         int *degraded = inputs[i].kind == SLOTCASK_BULK_INPUT_UPSERT
                       ? inputs[i].opts.upsert.out_durability_degraded
                       : inputs[i].opts.delete_.out_durability_degraded;
@@ -10421,7 +10613,13 @@ int slotcask_upsert_with_hooks(SlotcaskDb *db, int stream_id_hint,
         return -2;
     }
     if (rec.status != 0) {
-        if (actx.owned_errno) errno = actx.owned_errno;
+        /* ENG-13 D6: the growth-ceiling refusal rides the record, not
+           errno, so no hook or cleanup between the engine call and here
+           can clobber the carrier — set it immediately before returning. */
+        if (rec.cap_reached)
+            errno = KF_ECAP;
+        else if (actx.owned_errno)
+            errno = actx.owned_errno;
         return -1;
     }
 
@@ -10554,7 +10752,13 @@ int slotcask_insert_with_hooks(SlotcaskDb *db, int stream_id_hint,
         return -2;
     }
     if (rec.status != 0) {
-        if (actx.owned_errno) errno = actx.owned_errno;
+        /* ENG-13 D6: see slotcask_upsert_with_hooks's identical comment —
+           the refusal rides rec.cap_reached, set as errno immediately
+           before returning. */
+        if (rec.cap_reached)
+            errno = KF_ECAP;
+        else if (actx.owned_errno)
+            errno = actx.owned_errno;
         return -1;
     }
 

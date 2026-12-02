@@ -137,6 +137,7 @@ The `remove-index` response `{"status":"not_indexed","field":"x"}` is **not an e
 |---|---|---|
 | `some_records_dropped` | `bulk-insert` rejected some records (type mismatch, missing required). Response includes `errors` count. | Check logs for detail; re-submit rejected rows. |
 | `Missing criteria or value` | `bulk-update` without both. | Provide both. |
+| `kf shard full: 2^31 slot limit reached; vacuum or increase splits (vacuum --splits=N)` | Per-record `error_groups` / update `errors` text (ENG-13): the shard's stage refused at the per-shard growth ceiling of 2^31 slots — a capacity state, not a transient fault (the daemon logs the rate-limited `KF_SHARD_CAP` line, not `BULK_STAGE_UNGROWN`). Single new-key inserts get the same text at ≥75% load of the capped shard. | `vacuum --splits=N` to widen the object (or a new object). Re-sending the same request refuses again; single `update` of an existing key still works. |
 
 ### Drop and create object
 

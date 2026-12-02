@@ -9247,6 +9247,22 @@ static KeySet *build_keyset_from_plan(const FilterPlan *fp,
     return ks;
 }
 
+/* ENG-9: next doubling of a BulkCriteriaCtx's int capacity. Returns 0 with
+   *out = the new cap (0 -> 1024 on first use), or -1 when the doubling
+   would overflow int (cap > INT_MAX/2) — the caller must then refuse the
+   append as budget-exceeded instead of letting cap*2 wrap negative and
+   hand realloc a negative size. Kept static in production (defined before
+   its only caller below); non-static under TEST_BUILD so
+   test-bulk-criteria-cap-overflow can drive the boundaries directly. */
+#ifndef TEST_BUILD
+static
+#endif
+int bulk_criteria_next_cap(int cap, int *out) {
+    if (cap > INT_MAX / 2) return -1;
+    *out = cap ? cap * 2 : 1024;
+    return 0;
+}
+
 /* Append one matched key (+ its stored value length) to a BulkCriteriaCtx under
    the ctx mutex. Keys are length-delimited (a stored key may contain 0x00); a
    trailing NUL is kept only for legacy readers. Returns 1 to stop the walk
@@ -9273,7 +9289,13 @@ int bulk_criteria_append(BulkCriteriaCtx *bc, const void *key, size_t klen, size
         return 1;
     }
     if (bc->count >= bc->cap) {
-        int new_cap = bc->cap ? bc->cap * 2 : 1024;
+        int new_cap;
+        if (bulk_criteria_next_cap(bc->cap, &new_cap) != 0) {
+            bc->budget_exceeded = 1;
+            pthread_mutex_unlock(&bc->lock);
+            free(k);
+            return 1;
+        }
         char **nk = realloc(bc->keys, (size_t)new_cap * sizeof(char *));
         if (nk) bc->keys = nk;
         size_t *nl = nk ? realloc(bc->klens, (size_t)new_cap * sizeof(size_t)) : NULL;
