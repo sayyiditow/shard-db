@@ -292,6 +292,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_auto_reshard_shutdown_race.c \
     src/test/cases/test_warmup_vacuum_race.c \
     src/test/cases/test_warmup_vacuum_norace.c \
+    src/test/cases/test_warmup_add_field_deadlock.c \
     src/test/cases/test_bench_stats.c \
     src/test/cases/test_durability_ordering.c \
     src/test/cases/test_marker_v2.c \

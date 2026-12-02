@@ -527,6 +527,10 @@ void test_env_diag_port(const TestEnv *env, const char *label) {
     }
     fprintf(stderr, "  our daemon pid=%d %s\n", (int)env->daemon_pid,
             env->daemon_pid > 0 && kill(env->daemon_pid, 0) == 0 ? "alive" : "gone");
+    /* No /proc here: capture the daemon's thread stacks (sample on Darwin) so
+       a pause/hang that only reproduces off-Linux is diagnosable from CI. */
+    if (env->daemon_pid > 0 && kill(env->daemon_pid, 0) == 0)
+        tu_dump_hung_process(env->daemon_pid, 0);
 #endif
     fprintf(stderr, "  our daemon is a listener on the port: %s\n", daemon_listens ? "yes" : "no/unknown");
     /* Tail of <base>/daemon.log (base = parent of db_root). */
@@ -1147,6 +1151,12 @@ void tu_dump_hung_process(pid_t pid, int whole_group) {
              "case \"$(cat /proc/$p/comm 2>/dev/null)\" in shard-db*) true;; *) false;; esac; then "
              "S=; sudo -n true 2>/dev/null && S='sudo -n'; "
              "timeout 60 $S gdb -p $p -batch -ex 'thread apply all bt' 2>&1 | tail -n 400; fi; "
+             /* macOS has no /proc or gdb: sample(1) (3 s) gives every thread's
+                stack, which is what a Darwin-only hang needs. */
+             "if [ \"$(uname -s)\" = Darwin ]; then "
+             "case \"$(ps -o comm= -p $p 2>/dev/null)\" in *shard-db*) "
+             "echo \"# HANG-DUMP(darwin) pid $p: $(ps -o command= -p $p 2>/dev/null)\"; "
+             "sample $p 3 2>&1 | head -n 600;; esac; fi; "
              "done",
              whole_group ? "pgrep -g" : "echo", (long)pid);
     (void)system(cmd);

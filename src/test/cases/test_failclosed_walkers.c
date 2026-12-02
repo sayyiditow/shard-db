@@ -321,6 +321,8 @@ static int test_failclosed_walkers_run(void) {
        afterwards reads answer and a writer can insert again. */
     resp = req(tc, "{\"mode\":\"reindex\",\"dir\":\"default\",\"object\":\"fcw2\"}");
     ASSERT_TRUE(resp && !strstr(resp, "\"error\""), "reindex of damaged shards succeeds");
+    if (!resp || strstr(resp, "\"error\""))
+        fprintf(stderr, "# reindex response: %s\n", resp ? resp : "(none: timeout/closed)");
     free(resp);
     resp = req(tc, uninit_q[0]);
     ASSERT_TRUE(resp && !strstr(resp, "\"error\"") && strstr(resp, "\"n\":5"),

@@ -68,6 +68,18 @@ static int test_objlock_unit_run(void) {
     objlock_wrlock("root", "obj2");
     objlock_wrunlock("root", "obj2");
 
+    /* objlock_try_rdlock never blocks: free -> acquired (0); held for write
+       -> 1 with nothing acquired. Regression for the IO-pool warmup/rebuild
+       deadlock (a warmup task parked on the rdlock behind a writer that
+       needed the same pool). */
+    ASSERT_EQ_INT(objlock_try_rdlock("root", "obj3"), 0, "try_rdlock on a free lock acquires");
+    objlock_rdunlock("root", "obj3");
+    objlock_wrlock("root", "obj3");
+    ASSERT_EQ_INT(objlock_try_rdlock("root", "obj3"), 1, "try_rdlock behind a writer returns 1, no block");
+    objlock_wrunlock("root", "obj3");
+    ASSERT_EQ_INT(objlock_try_rdlock("root", "obj3"), 0, "try_rdlock acquires again after the writer leaves");
+    objlock_rdunlock("root", "obj3");
+
     objlock_rdlock("root", "obj1");
     objlock_wrlock("root", "obj2");
     objlock_rdunlock("root", "obj1");

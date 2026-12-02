@@ -40,6 +40,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <stdarg.h>
+#include <stdio.h>
+
+/* Bounded append: never lets the offset pass the buffer (CodeQL
+   cpp/overflowing-snprintf: a size derived from snprintf's return value). */
+static size_t req_appendf(char *buf, size_t cap, size_t off, const char *fmt, ...) {
+    if (off >= cap) return cap ? cap - 1 : 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + off, cap - off, fmt, ap);
+    va_end(ap);
+    if (n < 0) return off;
+    size_t end = off + (size_t)n;
+    return end >= cap ? cap - 1 : end;
+}
 
 extern void compute_hash_raw(const char *key, size_t key_len,
                              uint8_t hash_out[16]);
@@ -161,7 +176,7 @@ static int test_finalize_index_apply_fail_once(void) {
         "\"splits\":8,\"max_key\":24,\"fields\":[\"v:varchar:16\",\"flag:bool\"],"
         "\"indexes\":[\"v\",\"flag\"]}", &resp);
     ASSERT_CONTAINS(resp, "\"created\"", "object with btree+bitmap created");
-    if (resp && strstr(resp, "\"error\"")) { free(resp); goto out_fail; }
+    if (resp && strstr(resp, "\"error\"")) goto out_fail;
     free(resp); resp = NULL;
 
     char keys[NK + 1][24];
@@ -172,7 +187,7 @@ static int test_finalize_index_apply_fail_once(void) {
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"" OBJ "\","
         "\"records\":[");
     for (int i = 0; i < NK; i++)
-        off += (size_t)snprintf(req + off, sizeof(req) - off,
+        off = req_appendf(req, sizeof(req), off,
                  "%s{\"key\":\"%s\",\"value\":{\"v\":\"v%d\","
                  "\"flag\":\"%s\"}}",
                  i ? "," : "", keys[i], i, (i % 2) ? "true" : "false");
@@ -295,7 +310,7 @@ static int test_finalize_insert_apply_fail_once(void) {
         "\"splits\":8,\"max_key\":24,\"fields\":[\"v:varchar:16\",\"flag:bool\"],"
         "\"indexes\":[\"v\",\"flag\"]}", &resp);
     ASSERT_CONTAINS(resp, "\"created\"", "object with btree+bitmap created");
-    if (resp && strstr(resp, "\"error\"")) { free(resp); goto out_fail; }
+    if (resp && strstr(resp, "\"error\"")) goto out_fail;
     free(resp); resp = NULL;
 
     char keys[2][24];

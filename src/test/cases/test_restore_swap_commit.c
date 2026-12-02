@@ -903,8 +903,9 @@ static int test_restore_missing_schema_line(void) {
         tc_close(tc); test_env_stop(&env); return 1;
     }
     snprintf(prefix, sizeof(prefix), "default:%s:", obj);
-    char sed[PATH_MAX + 64];
-    snprintf(sed, sizeof(sed), "sed -i '/^%s/d' %s/schema.conf", prefix, env.db_root);
+    char sed[2 * PATH_MAX + 128];
+    snprintf(sed, sizeof(sed), "sed -i.bak '/^%s/d' %s/schema.conf && rm -f %s/schema.conf.bak",
+             prefix, env.db_root, env.db_root);
     ASSERT_EQ_INT(tu_run_cmd("%s", sed), 0, "delete the schema.conf line");
     ASSERT_EQ_INT(rs_count_schema_lines(env.db_root, prefix), 0, "the line is gone");
 
@@ -951,8 +952,9 @@ static int test_restore_schema_install_failure_reported(void) {
         tc_close(tc); test_env_stop(&env); return 1;
     }
     snprintf(prefix, sizeof(prefix), "default:%s:", obj);
-    char sed[PATH_MAX + 64];
-    snprintf(sed, sizeof(sed), "sed -i '/^%s/d' %s/schema.conf", prefix, env.db_root);
+    char sed[2 * PATH_MAX + 128];
+    snprintf(sed, sizeof(sed), "sed -i.bak '/^%s/d' %s/schema.conf && rm -f %s/schema.conf.bak",
+             prefix, env.db_root, env.db_root);
     ASSERT_EQ_INT(tu_run_cmd("%s", sed), 0, "delete the schema.conf line");
 
     ASSERT_EQ_INT(test_env_ctl_set_restore_fault(&env, SHARD_TEST_RF_SCHEMA_INSTALL, 0), 0,
@@ -993,11 +995,13 @@ static int test_restore_refuses_manifest_without_streams(void) {
         tc_close(tc); test_env_stop(&env); return 1;
     }
     snprintf(prefix, sizeof(prefix), "default:%s:", obj);
-    char sed[PATH_MAX + 128];
-    snprintf(sed, sizeof(sed), "sed -i '/^%s/d' %s/schema.conf", prefix, env.db_root);
+    char sed[3 * PATH_MAX + 128];
+    snprintf(sed, sizeof(sed), "sed -i.bak '/^%s/d' %s/schema.conf && rm -f %s/schema.conf.bak",
+             prefix, env.db_root, env.db_root);
     ASSERT_EQ_INT(tu_run_cmd("%s", sed), 0, "delete the schema.conf line");
-    snprintf(sed, sizeof(sed), "sed -i 's/\"streams\":[0-9]*,//' %s/default/%s/backup/%s/object.json",
-             env.db_root, obj, from);
+    snprintf(sed, sizeof(sed), "sed -i.bak 's/\"streams\":[0-9]*,//' %s/default/%s/backup/%s/object.json"
+             " && rm -f %s/default/%s/backup/%s/object.json.bak",
+             env.db_root, obj, from, env.db_root, obj, from);
     ASSERT_EQ_INT(tu_run_cmd("%s", sed), 0, "strip streams from the manifest");
 
     rs_restore_req(req, sizeof(req), obj, from);

@@ -227,6 +227,20 @@ int objlock_rdlock(const char *db_root, const char *object) {
     return 0;
 }
 
+/* Non-blocking read lock: 0 = acquired (pair with objlock_rdunlock),
+   1 = not acquired without blocking, typically because a writer is active
+   (held; also queued on macOS, which prefers writers) — nothing acquired,
+   nothing to unlock; -1 = allocation failure. For IO-pool tasks, which must never park
+   behind a writer: that writer (e.g. rebuild_object -> slotcask_open ->
+   parallel_for_io) can be waiting on this very pool. */
+int objlock_try_rdlock(const char *db_root, const char *object) {
+    ObjLockEntry *e = objlock_entry_acquire(db_root, object);
+    if (!e) return -1;
+    /* Entries are immortal (no per-acquire reference), so a failed try has
+       nothing to release. */
+    return pthread_rwlock_tryrdlock(&e->rwlock) == 0 ? 0 : 1;
+}
+
 void objlock_rdunlock(const char *db_root, const char *object) {
     objlock_entry_release(db_root, object);
 }
