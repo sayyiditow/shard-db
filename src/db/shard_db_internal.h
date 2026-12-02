@@ -55,6 +55,12 @@ typedef struct {
                                     unbooked-tombstone reuse warning; reset at
                                     install so an evicted-and-reopened entry
                                     re-warns (accepted) */
+    _Atomic int cap_reached_warned;   /* ENG-13: one rate-limited
+                                    KF_SHARD_CAP ERROR per shard when a stage
+                                    refuses at the 2^31-slot growth ceiling;
+                                    zeroed at install (entry (re)fill) like
+                                    the bit above, so an evicted-and-reopened
+                                    shard re-warns (accepted) */
 } KfCacheEntry;
 
 /* slotcask.c — kf_open_file() single-flight guard */

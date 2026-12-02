@@ -198,7 +198,7 @@ What `splits` does **not** control:
 
 - Total data size. Seg files (`<obj>/seg/<stream>/NNNN.seg`) roll over at `SLOTCASK_SEG_MAX_BYTES` and accumulate without bound. A 100 GB object on `splits=8` is fine on disk; the only question is whether the kf shards stay snappy.
 
-The right value is driven by **per-shard kf load** (live + tombstoned slots), not records-per-shard in the v1 sense. Each kf shard auto-resplits in-place when its slot fill crosses 75 %, doubling capacity — **with no ceiling**: growth continues for the life of the object and inserts never refuse for capacity. Resplit cost scales with the shard's entry count (~4–5 s at ~25M entries), which is why the sizing guidance below keeps shards small even though growth itself is automatic.
+The right value is driven by **per-shard kf load** (live + tombstoned slots), not records-per-shard in the v1 sense. Each kf shard auto-resplits in-place when its slot fill crosses 75 %, doubling capacity — up to the per-shard growth ceiling of 2^31 slots (ENG-13, 2026-12-02: about 1.6 billion records per shard at the 75% trigger; the ceiling scales as splits × 1.6 billion, so an object at `splits = 8` tops out around 12.9 billion records). Below the cap inserts never refuse for capacity; at the cap, writes needing a new slot on that shard are refused until the operator reshards (`vacuum --splits=N`). Resplit cost scales with the shard's entry count (~4–5 s at ~25M entries), which is why the sizing guidance below keeps shards small even though growth itself is automatic.
 
 ### Keyfile sizing — initial slots per shard
 
@@ -226,7 +226,7 @@ Slot count per shard is tiered on `splits` (see `slotcask_default_slots_for_spli
 | 5B–10B                | 4096 (MAX_SPLITS)    | 1.2M – 2.4M             |
 | 10B+                  | 4096, partition by object | n/a — partition the object |
 
-Numbers are aimed at keeping each kf shard near the sweet spot so resplit doublings stay rare and cheap. The exact records/shard band is forgiving — kf lookup stays O(1) at any load below the resplit threshold, and growth itself never refuses.
+Numbers are aimed at keeping each kf shard near the sweet spot so resplit doublings stay rare and cheap. The exact records/shard band is forgiving — kf lookup stays O(1) at any load below the resplit threshold, and growth itself never refuses below the 2^31-slot per-shard ceiling.
 
 The 10–50M and 50–200M rows were revised (2026-09-14) after ingest measurement showed the previous 64-at-10M advice was slower than 16 on every axis — see the measured table below. The trade is deliberate: fewer shards leave ~4× resplit headroom at the top of each band instead of ~16×, and the widening ladder (shard-stats hint, `AUTO_RESHARD`, online `vacuum --splits=N`) moves you up as the live count grows.
 
@@ -252,7 +252,7 @@ Defaults: `create-object` with no `splits` gives **8** (fine for sub-10M objects
 
 kf lookups are O(1) average (linear probing under ≤ 80 % load = ~1.25 probes), so a "big" kf isn't inherently slow. What does cost time:
 
-- **Resplit duration.** Resplit cost scales with the shard's entry count: ~80–160 ms at the 1M-slot tier (single-threaded, holds the shard's wrlock), ~4–5 s at ~25M entries and scaling up from there. The resplit blocks inserts to that one shard only; reads and inserts on every other shard continue. Uncapped growth means big shards pay bigger resplits — the sizing table + nightly sweep keep shards near the sweet spot so this stays rare.
+- **Resplit duration.** Resplit cost scales with the shard's entry count: ~80–160 ms at the 1M-slot tier (single-threaded, holds the shard's wrlock), ~4–5 s at ~25M entries and scaling up from there. The resplit blocks inserts to that one shard only; reads and inserts on every other shard continue. Growth up to the 2^31-slot ceiling means big shards pay bigger resplits — the sizing table + nightly sweep keep shards near the sweet spot so this stays rare.
 - **Cold mmap.** Each kf shard is a separate mmap region in `kfcache` (sized from `FCACHE_MAX`). If your active object × shards count exceeds the cache, lookups fault in 4 KB pages from disk — ~170 slots per page, so still ~1 fault per cold lookup. Watch `kfcache.hits / (hits + misses)` in `stats`; raise `FCACHE_MAX` if < 90 %.
 - **Concurrent inserts during resplit.** Resplit holds the kf shard's wrlock. If a hot shard resplits during a bulk-insert burst, writes to that shard pause. Mitigation: pick `splits` so the initial slot capacity comfortably covers your ingest rate before the first auto-resplit fires.
 

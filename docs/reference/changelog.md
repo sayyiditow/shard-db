@@ -31,6 +31,35 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
   a published-but-unconfirmed write answered `upsert failed` / `update failed` / `delete failed` and a client retried a
   write that could still be applied by recovery. A write that failed at the marker gate (another write's retained
   marker on the same keyfile shard; this write was never applied) keeps the retryable `... failed` reply.
+- **Engine hardening slice: ENG-9/10/12/13/15 (docs/plans/2026-12-02-engine-hardening.md).** All minor/latent edges; none
+  is reachable on a default production path today.
+  - **Production-visible refusal (ENG-13/D1): per-shard kf growth is capped at 2^31 slots**, reversing the 2026-10-07
+    "uncapped" growth decision to a correctness ceiling (every 32-bit slot value — bitmap header slots, marker
+    `kf_slot`, scan callbacks, `bm_set/clear/test` — holds 2^31 without a format change, and the marker INSERT sentinel
+    `UINT32_MAX` stays unreachable). About 1.6 billion records per shard at the 75% trigger; at the minimum `splits = 8`
+    an object holds at most about 12.9 billion records (the ceiling scales as splits × 1.6 billion). At the cap,
+    request-path writes needing a new slot on the shard are refused until `vacuum --splits=N`: bulk stages fail closed
+    with a new rate-limited `KF_SHARD_CAP` ERROR line (once per shard) and the new per-record text
+    `kf shard full: 2^31 slot limit reached; vacuum or increase splits (vacuum --splits=N)` — **this is a new observable
+    per-record error, not a no-change** — and single new-key inserts are refused at ≥75% load with the same text.
+    Single-write updates of existing keys and marker replay continue (bulk stages refuse every write to the shard, updates included; replay may fill toward 100%); same-cap compaction stays
+    allowed; bitmap-indexed objects can now grow to 2^31 slots (the `kf_bmfix_prepare` guard was relaxed from
+    `UINT32_MAX/2` and `bm_open` widened to `uint32_t`; no on-disk change) and are refused cleanly beyond it instead of
+    a doomed multi-GiB rebuild retried forever. Unreachable at normal sizing (auto-reshard widens splits first).
+  - **ENG-10: aggregate hash-table head arrays are now charged to `QUERY_BUFFER_MB`** (lazy init, every resize, and the
+    partition-merge main-table allocation; head-array charges are refunded when a partition or per-worker table is freed). A
+    borderline aggregate query can now abort with the existing buffer-exceeded error where it previously overran the
+    budget by the head-array size (up to 128 MB at `AGG_HT_MAX`); intended.
+  - **ENG-12 (latent): `slotcask_pregrow_worker` now runs `kf_shard_marker_gate`** before its resplit, like every other
+    kf writer. `slotcask_pregrow_kf` has no production callers today (request-path pregrow is the already-gated bulk
+    stage loop), so this closes a latent gap for standalone callers only.
+  - **ENG-9: `bulk_criteria_append`'s capacity doubling is overflow-checked** (`bulk_criteria_next_cap`, bounded by
+    `INT_MAX/2`); only reachable with an absurdly large `QUERY_BUFFER_MB`, where it now aborts as budget-exceeded
+    instead of wrapping the `int` cap negative.
+  - **ENG-15/D3: delete-hook terminal routes added to the single-window commit** (`commit_done`/`release_window` now
+    fire alongside the upsert routes in `bulk_commit_one_kf_window`) — a no-op in production, where
+    `slotcask_delete_with_hooks` sets only `abort_window`; the ENG-11 and window>1 gaps remain documented as
+    test-only.
 - **A failed reopen inside an ordered index walk (cursor find, order-index find, composite prefix) now fails the request**
   instead of retiring that index shard and returning a short, apparently complete page. When rows were already streamed
   the response ends unterminated (the existing mid-stream failure convention); otherwise the usual `{"error":...}`.

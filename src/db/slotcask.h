@@ -51,9 +51,15 @@ typedef struct SlotRef SlotRef;   /* full definition in types.h; only the
 /* Keyfile shard count cap mirrors splits ceiling for the engine. */
 #define SLOTCASK_MAX_SHARDS      4096
 
-/* No per-shard slot ceiling. kf shards double via auto-resplit indefinitely;
-   shard-stats surfaces per-shard load to the operator, who reshards via
-   vacuum --splits=N if a single shard becomes operationally unwieldy. */
+/* Per-shard slot ceiling: 2^31 (ENG-13, docs/plans/2026-12-02-engine-
+   hardening.md D1). kf shards double via auto-resplit up to this cap —
+   the largest power of two every 32-bit slot value (bitmap header slots,
+   marker kf_slot, scan callbacks, bm_set/clear/test) holds without a
+   format change, keeping the marker INSERT sentinel (UINT32_MAX)
+   unreachable. At the cap, request-path writes that need a new slot on
+   the shard are refused until the operator reshards (`vacuum
+   --splits=N`; unreachable at normal sizing — the nightly auto-reshard
+   sweep widens splits first, see kf_max_slots in slotcask.c). */
 
 /* On-disk kf header (24 bytes, prefixes every kf file). `total` counts
    non-empty slots (live + tombstoned) — the resplit trigger metric, since
@@ -79,9 +85,11 @@ typedef struct __attribute__((packed)) {
      splits ≤ 4096   → 64K  slots/shard  (3 GB - 6 GB total — very large)
    Each tier targets ~50 % load at the documented 78K-200K rec/shard
    sweet spot. Per-shard auto-resplit at 80 % load doubles slots in place
-   (no global rehash) with NO ceiling: growth is uncapped for the life
-   of the object (2026-10-07 growth-model decision); the nightly
-   auto-reshard sweep rebalances big objects into more splits. Resplit
+   (no global rehash) up to the 2^31-slot per-shard growth ceiling
+   (ENG-13 D1 — the 2026-10-07 "no ceiling" decision is reversed; see
+   the per-shard ceiling comment above and kf_max_slots in slotcask.c);
+   the nightly auto-reshard sweep rebalances big objects into more
+   splits. Resplit
    cost scales with the shard's entry count (~4-5 s at ~25M entries).
    The floor for all tiers is 64K so even max-splits objects have headroom.
    Tuning history: started at 2M flat, dropped to 512K, then 128K flat,
@@ -347,6 +355,15 @@ int slotcask_test_set_kf_total(SlotcaskDb *db, int shard_id,
 void slotcask_test_radix_sort_sizes(size_t *a, size_t *scratch, size_t n);
 
 #ifdef TEST_BUILD
+/* ENG-13: the seam-independent production growth cap (the TEST_BUILD
+   seam never affects this value). */
+size_t slotcask_test_default_max_slots(void);
+/* ENG-13: the kf_bmfix_prepare remap bound (2^31 allowed, larger refused). */
+int slotcask_test_bmfix_cap_allows(size_t new_cap);
+/* ENG-13: drive kfcache_resplit_locked directly (writer gate held for the
+   duration, handle released before returning). Returns its rc with errno
+   preserved. */
+int slotcask_test_resplit(SlotcaskDb *db, int kf_shard_id, size_t new_cap);
 /* 1 when `path` has a resident kfcache entry (read-only probe). */
 int slotcask_test_kfcache_resident(const char *path);
 /* Clear the process-wide pending-directory-sync table (AUD-KF-DIRSYNC). */
@@ -783,6 +800,12 @@ typedef struct {
     /* output: callee fills */
     int         status;                /* 0=ok, -2=cond_not_met, -1=error */
     int         was_update;
+    /* ENG-13/D6: set with status=-1 when the record is a NEW key and its
+       shard sits at the 2^31-slot growth ceiling (KF_PLAN_CAP_REACHED).
+       Single-write callers map it to the KF_ECAP errno carrier. The bulk
+       path reads the shard-level SlotcaskBulkShardInput.cap_reached
+       instead (its stage refuses before per-record planning). */
+    int         cap_reached;
     uint32_t    slot_capacity;         /* on-disk capacity for this slot (varlen) */
     /* Physical location of the kf entry (insert: slot kf_put_new chose;
        update: slot kf_lookup found). Written BEFORE pre_commit fires so
@@ -1062,6 +1085,11 @@ typedef struct {
     } opts;                         /* copied by value by query_bulk */
     int rc;                         /* 0 ok, -1 failed, -2 pending */
     int error_no;                   /* first hard error for this shard */
+    /* ENG-13: the stage refused this shard at the 2^31-slot growth ceiling
+       (a capacity state, not a transient growth failure). Callers surface
+       it as the per-record shard-full why rather than a retryable stage
+       error. */
+    int cap_reached;
 } SlotcaskBulkShardInput;
 
 /* The only new public operation. Synchronous. */
@@ -1095,6 +1123,20 @@ typedef struct {
     size_t   current_vlen;
     uint8_t  current_hdr2;   /* generation of current_value (segment byte 19) */
 } SlotcaskUpsertResult;
+
+/* ENG-13/D6 single-write errno carrier: the write was refused because its
+ * shard sits at the 2^31-slot growth ceiling (a NEW-key insert at >= 75%
+ * load). Deliberately OUTSIDE the system errno range and NOT ENOSPC
+ * (real disk-full also reports ENOSPC); set immediately before the
+ * single-write entry points return -1, mapped by storage.c to the
+ * operator text below. */
+#define KF_ECAP 100000
+
+/* Operator text for the growth-ceiling refusal — shared verbatim by the
+ * single-write mapping (storage.c, via KF_ECAP) and the per-record bulk
+ * why (typed_bulk_insert.c, W_SHARD_FULL). */
+#define SHARD_FULL_MSG \
+    "kf shard full: 2^31 slot limit reached; vacuum or increase splits (vacuum --splits=N)"
 
 /* Returns 0 on success (record written), -1 on hard error, -2 on
    condition_not_met. result->was_update / current_value are populated

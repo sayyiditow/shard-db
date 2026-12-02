@@ -115,6 +115,15 @@ void maint_test_copy_file(const char *src, const char *dst);
 /* While on, copy_file_sparse scribbles past EOF then fails, forcing the
    dense fallback (test-backup-copy-sparse). */
 void maint_test_copy_partial_fail(int on);
+/* ENG-9 overflow-checked capacity helper (static in query.c in production;
+   external under TEST_BUILD so test-bulk-criteria-cap-overflow can unit-test
+   the INT_MAX/2 boundary directly). */
+int bulk_criteria_next_cap(int cap, int *out);
+/* ENG-10 head-array accounting seam (query_aggregate.c): run the aggregate
+   hash table's private lazy-init + resize charges against a caller-owned
+   counter and cap. See the wrapper comment for the contract. */
+int agg_test_ht_charge(size_t nslots, _Atomic size_t *counter,
+                       size_t limit, int *out_budget_exceeded);
 #endif
 
 /* Prototypes for helpers shared across the query_*.c translation units.

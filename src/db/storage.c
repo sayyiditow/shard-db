@@ -1193,12 +1193,23 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
        is found. v2_insert_check_fn / v2_insert_pre_commit handle old=NULL
        correctly (they only diff against old when is_update=1). */
     uint64_t _commit_t0 = now_us();
-    if (if_not_exists && !if_json) {
-        rc = slotcask_insert_with_hooks(sdb, -1, key, klen,
-                                        NULL, 0, &opts, &result);
-    } else {
-        rc = slotcask_upsert_with_hooks(sdb, -1, key, klen,
-                                        NULL, 0, &opts, &result);
+    int kf_ecap = 0;
+    {
+        /* ENG-13/D6: capture the KF_ECAP carrier immediately after the
+           engine call — commit_lock_hold_record and the cleanup below run
+           before the mapping, and errno is not a durable carrier across
+           them. Clear errno first: KF_ECAP is outside the syscall range, so
+           a stale value from an earlier request on this thread would
+           otherwise mislabel a later unrelated failure. */
+        errno = 0;
+        if (if_not_exists && !if_json) {
+            rc = slotcask_insert_with_hooks(sdb, -1, key, klen,
+                                            NULL, 0, &opts, &result);
+        } else {
+            rc = slotcask_upsert_with_hooks(sdb, -1, key, klen,
+                                            NULL, 0, &opts, &result);
+        }
+        kf_ecap = (rc != 0 && errno == KF_ECAP);
     }
     commit_lock_hold_record(_commit_t0, db_root, object);
 
@@ -1228,7 +1239,11 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
         free(result.current_value);
         free_criteria_tree(cas_tree);
         free(ctx.incoming);free(ctx.ret_json);
-        if (ctx.err_buf[0]) {
+        if (kf_ecap) {
+            /* ENG-13/D6: the shard is at the 2^31-slot growth ceiling;
+               same operator text as the bulk per-record why. */
+            OUT("{\"error\":\"%s\"}\n", SHARD_FULL_MSG);
+        } else if (ctx.err_buf[0]) {
             single_write_error(ctx.err_buf,"upsert failed");
         } else {
             OUT("{\"error\":\"upsert failed\"}\n");

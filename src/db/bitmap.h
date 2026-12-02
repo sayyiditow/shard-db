@@ -142,7 +142,7 @@ bm_publish_result bm_publish_replace(const char *target, const char *tmp_path);
    stride/body bounds) fails with EUCLEAN; open/fstat/mmap failures keep
    their real syscall errno. Only an uninitialized cache (test fixtures)
    returns uncached reader handles; writers need the cache (ENODEV). */
-BitmapShard *bm_open(const char *path, int slots, int create,
+BitmapShard *bm_open(const char *path, uint32_t slots, int create,
                      int bool_fastpath, uint32_t max_values, int writer);
 
 /* Read the per-file cap baked into the header. Returns the resolved
@@ -252,9 +252,11 @@ int  bm_test(const BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t 
 
 /* Walk every set bit for `value`, calling `cb(slot, ctx)` per match.
    `cb` returns 0 to continue, non-zero to stop. Returns the number of
-   slots visited. */
-int  bm_walk(const BitmapShard *bm, const uint8_t *value, size_t vlen,
-             int (*cb)(uint32_t slot, void *ctx), void *ctx);
+   slots visited (uint32_t: a 2^31-slot shard filled to 100% for one
+   value reaches n = 2^31, past what a signed int holds; callers ignore
+   the return value). */
+uint32_t bm_walk(const BitmapShard *bm, const uint8_t *value, size_t vlen,
+                 int (*cb)(uint32_t slot, void *ctx), void *ctx);
 
 /* Iterate every (value, vlen) pair in the bitmap's dictionary.
    `cb` returns 0 to continue, non-zero to stop. Used by the planner's

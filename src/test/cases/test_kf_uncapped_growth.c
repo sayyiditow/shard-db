@@ -1,15 +1,18 @@
 /* src/test/cases/test_kf_uncapped_growth.c
  *
- * W1 — unbounded per-shard kf growth
- * (docs/plans/2026-09-14-auto-widen-kf-ceiling.md, reissued 2026-10-07).
+ * W1 — per-shard kf growth to the production ceiling
+ * (docs/plans/2026-09-14-auto-widen-kf-ceiling.md, reissued 2026-10-07;
+ * the ceiling itself is now 2^31 slots per shard — ENG-13 D1,
+ * docs/plans/2026-12-02-engine-hardening.md — unreachable at this
+ * fixture's scale).
  *
  * Standalone slotcask unit case (no daemon — mirrors
  * test-slotcask-resplit.c):
  *   1. the TEST_BUILD max seam holds the pre-grow loop down
  *      (red while the loops still read the old 16M constant),
- *   2. without the seam, growth is unbounded: thousands of inserts
- *      into 64-slot shards tier through many doublings with zero
- *      refusals (regression guard for the growth model),
+ *   2. without the seam, growth runs to the production cap: thousands
+ *      of inserts into 64-slot shards tier through many doublings with
+ *      zero refusals (regression guard for the growth model),
  *   3. every record survives the doublings and a close/reopen.
  *
  * Task 2 appends: Part 4 (the reshard hint records its
@@ -121,11 +124,11 @@ static int test_kf_uncapped_growth_run(void) {
     slotcask_close(&db);
     rm_rf(dir);
 
-    /* --- Part 2: uncapped growth, end to end ---
-     * No max seam (0 = uncapped, production behavior). 5,000 records
-     * into 64-slot shards forces ~4 doublings per shard; nothing may
-     * refuse. (Green-only on base too — the inline resplits were
-     * always uncapped; this locks the model in.) */
+    /* --- Part 2: production-cap growth, end to end ---
+     * No max seam (0 = the production cap, ENG-13's 2^31 slots — far
+     * above anything this fixture reaches). 5,000 records into 64-slot
+     * shards forces ~4 doublings per shard; nothing may refuse.
+     * (Green-only on base too — this locks the growth model in.) */
     atomic_store(&g_shard_test_kf_initial_slots, 64);
     atomic_store(&g_shard_test_kf_max_slots, 0);
 
