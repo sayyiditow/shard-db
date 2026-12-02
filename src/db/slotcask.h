@@ -359,6 +359,37 @@ void slotcask_test_compact_kf_syncs_reset(void);
 uint64_t slotcask_test_compact_kf_syncs(void);
 /* Fail the next n deferred finalize attempts after the kf apply succeeded. */
 void slotcask_test_finalize_fail_after_kf(int n);
+/* ENG-6: one-shot — the next deferred stage's rs->res_map calloc fails. */
+void slotcask_test_res_map_fail_next(int n);
+/* ENG-3: fail every finalize attempt of the Nth published window (1-based
+   ordinal within one shard's finalize loop) before K. 0 disarms. */
+void bulk_test_fail_window_finalize_ordinal(int n);
+/* ENG-3 chain variant: fail every finalize attempt of chain member N
+   (1-based; member 1 is the committer) before K. 0 disarms. */
+void bulk_test_fail_member_finalize_ordinal(int n);
+/* ENG-5 barrier-order tags (see bulk_barrier_seq_log in slotcask.c). */
+enum {
+    BULK_BARRIER_SEQ_INDEX_FLUSH = 1,
+    BULK_BARRIER_SEQ_K_FLUSH     = 2,
+    BULK_BARRIER_SEQ_T_STORE     = 3,
+    BULK_BARRIER_SEQ_OWN_SLOT_SYNC = 4,  /* ENG-4 accept branch synced */
+    /* a replay/legacy marker clear began (kfm2_clear_by_path_sync, logged
+       on entry, not on success); the request barrier's batched unlink
+       (kfm2_unlink_by_path) does not log it */
+    BULK_BARRIER_SEQ_MARKER_CLEAR_BEGIN = 5,
+    BULK_BARRIER_SEQ_A_SYNC = 6   /* activation sync pass finished */
+};
+void bulk_barrier_seq_log(uint64_t tag);
+long bulk_barrier_seq_log_count(void);
+uint64_t bulk_barrier_seq_log_at(int i);
+void bulk_barrier_seq_log_reset(void);
+/* ENG-1: dirty flag of the segcache entry for (sid, fid) — 0 clean,
+   1 dirty, 0 when not cached, -1 on acquire failure. */
+int slotcask_test_seg_dirty(SlotcaskDb *db, uint8_t sid, uint16_t fid);
+/* ENG-1 red-proof counter: segment file groups that actually synced
+   (were not skipped as clean) during the commit barrier's A pass. */
+long slotcask_test_seg_sync_groups_a_pass(void);
+void slotcask_test_seg_sync_a_pass_reset(void);
 #endif
 
 /* Sum the per-shard kf headers into total/deleted. live = total - deleted.

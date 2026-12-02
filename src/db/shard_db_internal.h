@@ -347,8 +347,9 @@ struct ShardDb {
     struct IdxCache idx_cache[IDX_BUCKETS];
     pthread_mutex_t idx_lock;
 
-    /* concurrency semaphore */
-    sem_t query_slots;
+    /* concurrency cap: free-slot counter (ENG-8: portable — an unnamed
+       sem_t is not; macOS sem_init fails and silently disabled the cap) */
+    _Atomic int query_slots_free;
     int   slots_inited;
 
     /* counts cache (storage.c) */
@@ -510,7 +511,7 @@ extern ShardDb *g_shard_db_instance;
 #define g_typed_lock                (g_db->typed_lock)
 #define g_idx_cache                 (g_db->idx_cache)
 #define g_idx_lock                  (g_db->idx_lock)
-#define g_query_slots               (g_db->query_slots)
+#define g_query_slots               (g_db->query_slots_free)
 #define g_slots_inited              (g_db->slots_inited)
 
 #define g_counts_cache              (g_db->counts_cache)

@@ -1084,6 +1084,13 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
  * already-converged entries is a no-op by construction of those
  * primitives. Release of the staged state happens once, later, in the
  * terminal hook — never here. */
+#ifdef TEST_BUILD
+/* ENG-2 fault knob (one-shot): the next v2_bulk_ins_apply_window call
+   consumes its staged state and then reports failure. Armed via the
+   APPLY_WINDOW_TEST_FAIL_NEXT db.env knob. */
+static _Atomic int g_bulk_ins_apply_window_fail_next;
+#endif
+
 static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
                                      size_t nactive, void *ctx,
                                      void *window_state) {
@@ -1092,7 +1099,17 @@ static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
     (void)recs; (void)active;
     if (sw->nidx == 0 || nactive == 0 || !ws) return 0;
 
+    /* ENG-2 fault knob (one-shot): the FIRST armed call runs its whole
+       body — trigram/btree/bitmap dispatch consumes the window's staged
+       state — and then reports failure, exactly like a bitmap/btree
+       fault would. The coordinator's retry re-enters a hook whose
+       staged state is gone. */
+#ifdef TEST_BUILD
+    int eng2_fail = atomic_exchange(&g_bulk_ins_apply_window_fail_next, 0) > 0;
+    int rc = eng2_fail ? -1 : 0;
+#else
     int rc = 0;
+#endif
 
     for (size_t i = 0; i < ws->tg_nops; i++) {
         update_idx_fn(&ws->tg_ops[i]);
@@ -1147,6 +1164,12 @@ static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
     if (bitmap_prepare_window_apply(&ws->bw_window) != 0) rc = -1;
     return rc;
 }
+
+#ifdef TEST_BUILD
+void bulk_ins_test_apply_window_fail_next(int n) {
+    atomic_store(&g_bulk_ins_apply_window_fail_next, n > 0 ? n : 0);
+}
+#endif
 
 /* Releases every resource prepare_window staged for a window that will
  * never reach apply — the window's marker failed to become durable, so

@@ -521,6 +521,97 @@ exactly those unservable shapes to the per-record scan executor (the differentia
 oracle), so results match the no-index twin. Found by the 2026-11-19 audit campaign
 (AUD-QRY-1); regression case `test-igb-bitmap-group-fallback`.
 
+**Segment sync hardening (review follow-ups to ENG-1/ENG-5).** The coalescing
+segment sync (`bulk_seg_sync_one_group`) now waits out an in-flight sync before
+trusting a clean dirty flag (a concurrent claimer clears the flag before its IO,
+so a clean flag alone did not prove the bytes durable, and a failed IO restores
+it); `bulk_seg_apply_flags` no longer requires a cached segment handle — an
+uncached handle msyncs and fdatasyncs the touched range itself — and bounds-checks
+the flag offset; on non-Linux kernels the sync msyncs the whole mapping (one
+extra full-file msync per group on macOS) because fdatasync alone is not
+guaranteed to cover mmap-dirtied pages another request already cleared.
+
+**Portable query-slot cap (docs/plans/2026-12-01-audit-engine.md ENG-8).**
+`MAX_CONCURRENT_QUERIES` is now enforced by an atomic free-slot counter with a
+non-blocking CAS try-acquire instead of an unnamed POSIX semaphore. `sem_init`
+of an unnamed semaphore is not portable — macOS returns `ENOSYS`, which made
+`slot_init` disable the cap silently, so an overloaded macOS server kept
+accepting queries instead of answering `server at capacity`. The counter is
+initialised unconditionally, so the cap is now enforced everywhere; Linux
+semantics (non-blocking acquire, cleanup-attribute release, same error reply)
+are unchanged. Regression case `test-query-slot-counter` (its
+`slot_init`-enables-the-cap assertions are red exactly on platforms where
+`sem_init` fails); `test-query-slot-all-grammars` stays the Linux behavioural
+pin.
+
+**Write-engine durability audit fixes (docs/plans/2026-12-01-audit-engine.md).**
+Findings from the 2026-12-01 write-engine audit; each fix carries a named
+regression case.
+- **Activated records are made durable before the commit marker is cleared
+  (ENG-1, blocker).** `bulk_seg_apply_flags` stored the flag=1 activation bytes
+  into the segment mmap without marking the file dirty, so the request commit
+  barrier's activation sync pass synced nothing (the earlier payload-wave sync
+  had already cleared the dirty flag), the marker was then cleared and the
+  client told success — a power loss left the acknowledged insert gone (kf
+  pointing at a flag=0 record). The store now marks the file dirty, so the
+  barrier's sync pass syncs it. Regression case `test-bulk-activation-synced`.
+- **A finalize retry no longer re-enters the per-window index apply hook
+  (ENG-2).** The first attempt consumes the window's staged index state (bitmap
+  entries zeroed, single-record update args freed), so the retry recorded no
+  index work, converged the window and cleared the marker with bitmap/btree
+  entries missing — observable only after a power loss. The hook now runs at
+  most once per window and its outcome is reused on retry. Behaviour change: a
+  single-record write with a transient index error now returns the pending
+  outcome (`durability outcome pending; do not retry blindly`) where before the
+  in-place replay could return success. Regression cases
+  `test-finalize-index-apply-fail-once`, `test-finalize-insert-apply-fail-once`.
+- **Finalizing stops behind a failed window or chain member (ENG-3).** A
+  finalize that failed before K left its window's kf slots at flag 0; siblings
+  that finalized anyway commit records behind those holes, and kf linear
+  probing stops at the first empty slot — their keys became unreachable while
+  acked. Later windows and chain members now stay un-finalized with their
+  markers retained; the request answers the pending outcome and the next gate
+  replay converges everything. Regression cases
+  `test-finalize-stops-after-failure`, `test-finalize-stops-after-failure-chain`.
+- **KFM2 replay accepts the marker's own record already in its planned slot
+  (ENG-4).** Replay refused whenever the planned kf slot held flag=1 with any
+  hash, even when it held exactly the record the marker was about to commit
+  (torn writeback ordering, or ENG-3 then a crash), failing startup. Identity
+  is the same guard the in-place commit uses: flag=1, hash match, and the slot
+  points at the marker's NEW location. Regression case
+  `test-kfm2-replay-own-slot`.
+- **The deferred update/delete tombstone is stored by the request commit
+  barrier (ENG-5).** Finalize used to store the OLD record's tombstone flag
+  before the barrier synced indexes and kf; another request syncing the shared
+  stream file could persist the tombstone alone, and the crash-recovery
+  shortcuts read "OLD already tombstoned" as "the whole update converged" —
+  skipping the index diff (stale index entries) or refusing startup. The
+  tombstone store now runs in the barrier after the index flush, the kf
+  flush and the activation sync, converged windows only. Blast-radius note: a barrier failure at the
+  index or kf step now leaves OLD flag 1 while the kf entry already points at
+  NEW until the next gate replay; `reindex` (which scans segments without a
+  pending-marker check) could index both values in that window — the same
+  state base already produced after an index-step failure, so no new failure
+  class. Regression case `test-deferred-tombstone-after-barrier`.
+- **A reservation-map allocation failure fails the request (ENG-6).** The bulk
+  stager used to carry on with a zero-capacity reservation map, making
+  reservation inserts silent no-ops: with more than `bulk_commit_window`
+  records per shard (or a chain joiner) a later window could plan the same
+  still-empty kf slot as window 1, overwriting window 1's key at finalize
+  (key unreachable, header count double-booked). Regression cases
+  `test-bulk-res-map-alloc-fail`, `test-bulk-res-map-alloc-fail-chain`.
+- **Long index names are no longer truncated in the bulk flush set (ENG-7).**
+  `idx_touch_record` copied the index name into a 128-byte buffer; a name over
+  127 bytes built sync paths for the truncated name (fsyncing an empty file
+  while the real shard's pages stayed dirty), and a truncation collision with
+  another real index deduped the two away entirely. `IdxTouch.field` is now
+  256 bytes and truncation fails the touch. Regression case
+  `test-idx-touch-long-name`.
+- **Index touches dedupe by type as well as field and shard (ENG-16).** A
+  field with both a btree and a trigram (or bitmap) index collapsed to one
+  touch in the window dedupe and the chain merge, so the second file was never
+  synced before the marker clear. Regression case `test-idx-touch-type-collapse`.
+
 ## 2026.11.2
 
 **Fix: recovery/stat/O_DIRECT scans break on abandoned staged records ("graves").**

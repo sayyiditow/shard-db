@@ -29,6 +29,10 @@ void build_keyset_leaf_test_set_fail_alloc(int fail_n);
 /* query_aggregate.c (TEST_BUILD): Pass-1 parallel-route observability. */
 void igb_pass1_parallel_reset_for_test(void);
 int igb_pass1_parallel_taken_for_test(void);
+/* slotcask.c (TEST_BUILD): ENG-7/ENG-16 index-sync path log. */
+long index_sync_test_log_count(void);
+uint64_t index_sync_test_log_hash(int i);
+void index_sync_test_log_reset(void);
 
 /* Message kinds — private duplicated constants; the runner (fixtures.c)
    defines the same layout independently. */
@@ -91,6 +95,15 @@ enum {
 #define TEST_HOOK_SET_GLOBALS_RESTORE_FAULT 14
 /* a = 1 arms the one-shot single-delete return_record render failure. */
 #define TEST_HOOK_SET_GLOBALS_DELETE_RENDER_FAIL 15
+/* ENG-7/ENG-16: reset the index-sync path log (a ignored; reset clears
+   the ring). slotcask.c's index_sync_test_log_reset. */
+#define TEST_HOOK_SET_GLOBALS_IDX_SYNC_LOG_RESET 16
+/* GET_GLOBALS selectors: 12 replies .a = retained path count; 13 takes
+   .a = entry index (0 = oldest retained) and replies .a = XXH64 of the
+   exact path bytes (0 when the index is out of range; an unknown
+   selector still replies UINT64_MAX). */
+#define TEST_HOOK_GET_IDX_SYNC_LOG_COUNT 12
+#define TEST_HOOK_GET_IDX_SYNC_LOG_PATH_HASH 13
 /* Restore park sites (INSTALL .phase): SWAPPED = after the renames, before
    the commit fsyncs; COMMITTED = after the commit, before the stage delete. */
 #define TEST_HOOK_KIND_RESTORE_PARK_SWAPPED 5
@@ -452,6 +465,9 @@ static void *test_control_thread_main(void *arg) {
                 atomic_store(&g_restore_test_fault_mask, (int)msg.a);
             } else if (msg.phase == TEST_HOOK_SET_GLOBALS_DELETE_RENDER_FAIL) {
                 atomic_store(&g_shard_test_delete_render_fail, (int)msg.a);
+            } else if (msg.phase ==
+                       TEST_HOOK_SET_GLOBALS_IDX_SYNC_LOG_RESET) {
+                index_sync_test_log_reset();
             }
             /* an unknown selector is ignored (still ACKed): it must never
                fall through into the kf seams */
@@ -478,6 +494,10 @@ static void *test_control_thread_main(void *arg) {
                 uint64_t val = UINT64_MAX;
                 if (msg.phase == TEST_HOOK_GET_PASS1_PARALLEL_TAKEN)
                     val = (uint64_t)igb_pass1_parallel_taken_for_test();
+                else if (msg.phase == TEST_HOOK_GET_IDX_SYNC_LOG_COUNT)
+                    val = (uint64_t)index_sync_test_log_count();
+                else if (msg.phase == TEST_HOOK_GET_IDX_SYNC_LOG_PATH_HASH)
+                    val = index_sync_test_log_hash((int)(int64_t)msg.a);
                 TestHookMessage rep2 = { .kind = TEST_HOOK_ACK,
                                          .phase = 0, .a = val };
                 if (test_control_write_full(c->fd, &rep2, sizeof(rep2)) != 0)

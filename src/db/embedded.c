@@ -2,7 +2,6 @@
 #include "slotcask.h"
 #include "bitmap.h"
 #include "query_internal.h"
-#include <semaphore.h>
 #include <dirent.h>
 
 /* Thread-local pointer to the active ShardDb instance.
@@ -177,8 +176,7 @@ void test_init_process_db(void) {
        (fixtures.c). TEST_BUILD-only: production/embedded users keep
        slot_init()'s resolved count untouched. */
     if (g_db->slots_inited) {
-        sem_destroy(&g_db->query_slots);
-        g_db->slots_inited = 0;
+        g_db->slots_inited = 0;   /* ENG-8: counter needs no destroy */
     }
     g_db->max_concurrent_queries = 32;
     slot_init();
@@ -225,7 +223,6 @@ static void db_cleanup_before_pools(ShardDb *db) {
     free(db->token_set_used);
     db_root_lock_release(&db->db_root_lock_fd);
     db_mutexes_destroy();
-    if (db->slots_inited) sem_destroy(&db->query_slots);
     free(db);
     g_db = NULL;
 }
@@ -1279,7 +1276,6 @@ void shard_db_destroy_after_storage(ShardDb *db) {
     objlock_shutdown();
 
     db_mutexes_destroy();
-    if (db->slots_inited) sem_destroy(&db->query_slots);
     db_root_lock_release(&db->db_root_lock_fd);
     g_shard_db_instance = NULL;
     free(db);

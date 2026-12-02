@@ -467,6 +467,20 @@ int load_db_root(char *out, size_t outlen) {
         } else if (strncmp(p, "FINALIZE_TEST_FAIL_AFTER_KF=", 28) == 0) {
             /* Test-only knob; not a documented production setting. */
             slotcask_test_finalize_fail_after_kf(atoi(p + 28));
+        } else if (strncmp(p, "RES_MAP_TEST_FAIL_NEXT=", 23) == 0) {
+            /* Test-only knob; not a documented production setting.
+               ENG-6: one-shot reservation-map calloc failure. */
+            slotcask_test_res_map_fail_next(atoi(p + 23));
+        } else if (strncmp(p, "APPLY_WINDOW_TEST_FAIL_NEXT=", 28) == 0) {
+            /* Test-only knob; not a documented production setting.
+               ENG-2: one-shot bulk apply-window failure after consuming
+               its staged state. */
+            bulk_ins_test_apply_window_fail_next(atoi(p + 28));
+        } else if (strncmp(p, "INS_APPLY_COMMIT_TEST_FAIL_NEXT=", 32) == 0) {
+            /* Test-only knob; not a documented production setting.
+               ENG-2: one-shot single-record apply-commit failure after
+               consuming its staged state. */
+            v2_insert_test_apply_commit_fail_next(atoi(p + 32));
 #endif
         } else if (strncmp(p, "LOG_DIR=", 8) == 0) {
             p += 8;
@@ -5185,10 +5199,15 @@ int cmd_rename_field(const char *db_root, const char *object,
 
 
 /* ========== Query concurrency cap ========================================
- * Semaphore-based slot allocator. Each query takes a slot at dispatch
- * entry; releases on dispatch exit (success or error). When the cap is
- * reached, slot_try_acquire returns -1 immediately and the dispatcher
- * emits {"error":"server at capacity"} so clients can retry.
+ * Atomic free-slot counter. Each query takes a slot at dispatch entry;
+ * releases on dispatch exit (success or error). When the cap is reached,
+ * slot_try_acquire returns -1 immediately and the dispatcher emits
+ * {"error":"server at capacity"} so clients can retry.
+ *
+ * ENG-8: this was an unnamed POSIX semaphore (sem_trywait/sem_post), but
+ * unnamed semaphores are not portable — sem_init returns ENOSYS on macOS,
+ * which silently disabled the cap there. A CAS loop over an _Atomic int
+ * has identical non-blocking semantics everywhere.
  *
  * Bounded concurrency makes peak RAM predictable:
  *   worst_case_query_buffers = MAX_CONCURRENT_QUERIES × QUERY_BUFFER_MB
@@ -5209,25 +5228,25 @@ void slot_init(void) {
         if (n > 32) n = 32;
     }
     g_max_concurrent_queries = n;
-    if (sem_init(&g_query_slots, 0, (unsigned)n) != 0) {
-        fprintf(stderr, "config: sem_init failed: %s - slot cap disabled\n",
-                strerror(errno));
-        g_max_concurrent_queries = 0;
-        return;
-    }
+    atomic_store(&g_query_slots, n);
     g_slots_inited = 1;
 }
 
 /* Returns 0 if a slot was acquired, -1 if at capacity. Non-blocking. */
 int slot_try_acquire(void) {
     if (!g_slots_inited) return 0;            /* cap disabled — pass-through */
-    if (sem_trywait(&g_query_slots) == 0) return 0;
-    return -1;
+    int v = atomic_load(&g_query_slots);
+    for (;;) {
+        if (v <= 0) return -1;
+        if (atomic_compare_exchange_weak(&g_query_slots, &v, v - 1)) return 0;
+        /* failed CAS refreshed v; loop re-checks the <= 0 refusal first,
+           so exhaustion is only ever decided by the loaded count */
+    }
 }
 
 void slot_release(void) {
     if (!g_slots_inited) return;
-    sem_post(&g_query_slots);
+    atomic_fetch_add(&g_query_slots, 1);
 }
 
 /* Used with __attribute__((cleanup)) to release the slot on any

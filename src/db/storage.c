@@ -814,11 +814,29 @@ static void v2_insert_abort_commit(void *ctx_ptr) {
    failure is genuine I/O/OOM and falls through to the existing
    replay/fail-closed handling, unchanged), then the bitmap writer
    handles staged by v2_insert_prepare_commit are applied and released. */
+#ifdef TEST_BUILD
+/* ENG-2 fault knob (one-shot): the next v2_insert_apply_commit call
+   consumes its staged state (upd_args zeroed / bm_prep freed by the
+   body) and then reports failure. Armed via the
+   INS_APPLY_COMMIT_TEST_FAIL_NEXT db.env knob. */
+static _Atomic int g_v2_ins_apply_commit_fail_next;
+#endif
+
 static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
                                   uint32_t planned_kf_slot, void *ctx_ptr) {
     (void)new_value; (void)new_vlen; (void)planned_kf_slot;
     V2InsertCtx *c = (V2InsertCtx *)ctx_ptr;
     if (c->nfields == 0) return 0;
+
+#ifdef TEST_BUILD
+    /* ENG-2 fault knob: the armed call runs its whole body — the staged
+       index args and bitmap prep are consumed exactly as on a real
+       bitmap/btree failure — and then reports failure, so the
+       coordinator's retry re-enters a hook whose staged state is gone. */
+    int eng2_fail = atomic_exchange(&g_v2_ins_apply_commit_fail_next, 0) > 0;
+#else
+    enum { eng2_fail = 0 };
+#endif
 
     if (c->is_update) {
         /* Update-resolved durable index apply — the post-marker
@@ -856,7 +874,7 @@ static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
                                      n_applied) != 0)
             idx_failed = 1;
         bm_flush_thread_bitmap_cache();
-        return idx_failed ? -1 : 0;
+        return (eng2_fail || idx_failed) ? -1 : 0;
     }
 
     UpdateIdxArg tg_args[MAX_FIELDS];
@@ -990,8 +1008,14 @@ static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
                                      n_tg) != 0)
             idx_failed = 1;
     }
-    return idx_failed ? -1 : 0;
+    return (eng2_fail || idx_failed) ? -1 : 0;
 }
+
+#ifdef TEST_BUILD
+void v2_insert_test_apply_commit_fail_next(int n) {
+    atomic_store(&g_v2_ins_apply_commit_fail_next, n > 0 ? n : 0);
+}
+#endif
 
 /* Produce the "now" string for an auto_create / auto_update timestamp field in
    the form its type expects. buf must be >= 24 bytes.

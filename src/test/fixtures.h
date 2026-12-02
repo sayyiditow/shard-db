@@ -172,6 +172,15 @@ int test_env_ctl_set_delete_render_fail(TestEnv *env, int fail);
    Requires a test-server daemon (test_control_fd >= 0). */
 int test_env_ctl_set_restore_fault(TestEnv *env, int mask, int swap_index);
 
+/* ENG-7/ENG-16 index-sync path log (daemon-side ring in slotcask.c):
+   reset it, read the retained count, and read entry i's XXH64 over the
+   exact path bytes (0 when i is out of range; -1 on a control-channel
+   error — the daemon replies UINT64_MAX only for unknown selectors).
+   Requires a test-server daemon (test_control_fd >= 0). */
+int test_env_ctl_reset_pathlog(TestEnv *env);
+int test_env_ctl_get_pathlog_count(TestEnv *env);
+int test_env_ctl_get_pathlog_hash(TestEnv *env, int i, unsigned long long *out);
+
 /* SIGKILL the daemon immediately and reap. Does NOT clean up db_root.
    Mirrors a crash — no graceful drain, no in-flight write completion.
    For regular teardown use test_env_stop instead. */
