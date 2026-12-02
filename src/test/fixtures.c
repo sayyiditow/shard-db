@@ -657,7 +657,7 @@ int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override) {
         /* MAX_CONCURRENT_QUERIES auto-derives from THREADS (slot_init()
            in config.c floors it at max(4, min(parallel_threads(),32))),
            so shrinking THREADS to 2 above also silently floors the
-           query-admission semaphore at 4 — well below the concurrency
+           query-admission slot counter at 4 — well below the concurrency
            several tests exercise (e.g. test-registry-single-flight's 16
            concurrent connections, test-parallel-index-integrity's 5).
            Pin it explicitly so the CPU-pool shrink doesn't reject
@@ -1434,6 +1434,46 @@ int test_env_ctl_set_restore_fault(TestEnv *env, int mask, int swap_index) {
     /* phase 14 = TEST_HOOK_SET_GLOBALS_RESTORE_FAULT (test_control.c).
        a = mask (SHARD_TEST_RF_*), b = 0-based swap-name index. */
     return ctl_set_globals(env, 14, (uint64_t)mask, (uint64_t)swap_index);
+}
+
+int test_env_ctl_reset_pathlog(TestEnv *env) {
+    /* phase 16 = TEST_HOOK_SET_GLOBALS_IDX_SYNC_LOG_RESET
+       (test_control.c). */
+    return ctl_set_globals(env, 16, 1, 0);
+}
+
+int test_env_ctl_get_pathlog_count(TestEnv *env) {
+    /* kind 7 = TEST_HOOK_GET_GLOBALS, phase 12: the daemon's ACK carries
+       the retained path-log entry count in .a. */
+    if (!env || env->test_control_fd < 0) return -1;
+    TestHookMessage msg = { .kind = 7 /* TEST_HOOK_GET_GLOBALS */,
+                            .phase = 12, .a = 0, .b = 0 };
+    if (test_hook_write_full(env->test_control_fd, &msg, sizeof(msg)) != 0)
+        return -1;
+    TestHookMessage rep = {0};
+    if (test_hook_read_full(env->test_control_fd, &rep, sizeof(rep)) != 0)
+        return -1;
+    return rep.kind == 4 /* TEST_HOOK_ACK */ ? (int)rep.a : -1;
+}
+
+int test_env_ctl_get_pathlog_hash(TestEnv *env, int i,
+                                  unsigned long long *out) {
+    /* kind 7 = TEST_HOOK_GET_GLOBALS, phase 13: .a = 0-based entry index
+       (0 = oldest retained); the ACK carries XXH64 of the exact path
+       bytes, 0 when out of range. */
+    if (!env || env->test_control_fd < 0 || !out) return -1;
+    TestHookMessage msg = { .kind = 7 /* TEST_HOOK_GET_GLOBALS */,
+                            .phase = 13,
+                            .a = (uint64_t)(int64_t)i, .b = 0 };
+    if (test_hook_write_full(env->test_control_fd, &msg, sizeof(msg)) != 0)
+        return -1;
+    TestHookMessage rep = {0};
+    if (test_hook_read_full(env->test_control_fd, &rep, sizeof(rep)) != 0)
+        return -1;
+    if (rep.kind != 4 /* TEST_HOOK_ACK */) return -1;
+    if (rep.a == UINT64_MAX) return -1;   /* unknown selector */
+    *out = (unsigned long long)rep.a;
+    return 0;
 }
 
 int test_env_test_hook_wait(TestEnv *env, int *out_phase) {

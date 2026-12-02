@@ -1139,6 +1139,7 @@ typedef struct {
 
 static void *path_sync_thread_fn(void *p) {
     PathSyncArg *a = (PathSyncArg *)p;
+    index_sync_test_log_path(a->path);   /* TEST_BUILD: inert otherwise */
     a->rc = btree_sync_path(a->path);
     a->err = a->rc != 0 ? errno : 0;
     return NULL;
@@ -1150,11 +1151,13 @@ int index_sync_path_set(const char *const *paths, size_t n) {
     PathSyncArg *args = malloc(n * sizeof(*args));
     if (!args) {
         int rc = 0, saved_err = 0;
-        for (size_t i = 0; i < n; i++)
+        for (size_t i = 0; i < n; i++) {
+            index_sync_test_log_path(paths[i]);   /* TEST_BUILD: no-op else */
             if (btree_sync_path(paths[i]) != 0) {
                 if (!saved_err) saved_err = errno;
                 rc = -1;
             }
+        }
         if (rc != 0) errno = saved_err ? saved_err : EIO;
         return rc;
     }
@@ -1190,6 +1193,7 @@ int bitmap_sync_shard_path(const char *db_root, const char *object,
     int slots = (int)slotcask_default_slots_for_splits(splits);
     BitmapShard *bm = bm_open(path, slots, 0, 0, 0, 1 /* writer */);
     if (!bm) return errno == ENOENT ? 0 : -1;
+    index_sync_test_log_path(path);   /* TEST_BUILD: no-op otherwise */
     int rc = bm_sync(bm);
     bm_close(bm);
     return rc;

@@ -14,8 +14,10 @@
  *      (golden) / fail-closed (corrupt),
  *   4. D5: M-phase fallback (OLD-derived) payloads sync before the
  *      marker and survive gate replay,
- *   5. post-M failure semantics (finalize retry converges; both attempts
- *      failing retains the marker and reports EINPROGRESS),
+ *   5. post-M failure semantics (an apply-hook failure stays pending —
+ *      the hook is entered once per window, ENG-2 — and the retained
+ *      marker converges at the next gate replay; both attempts failing
+ *      retains the marker and reports EINPROGRESS),
  *   6. concurrency: disjoint-shard overlap, shared-shard serialization,
  *      touched/untouched admission table, reader visibility,
  *   7. inline/limited-pool execution (nested + 2-worker pool, 8 shards).
@@ -693,8 +695,13 @@ static int test_request_flush_batching_run(void) {
 
     /* ── Scenario 5: post-M failure semantics (finalize retry) ── */
     {
-        /* 5a: first finalize attempt fails, idempotent retry converges —
-           request reports success, marker cleared. */
+        /* 5a: the apply hook fails its first (only) in-request entry —
+           the request reports pending and the retained marker converges
+           at the next gate replay. ENG-2 (docs/plans/2026-12-01-audit-
+           engine-fixes.md): the hook is never re-entered in-process —
+           base re-ran it on the finalize retry (benign for this trivially
+           re-runnable hook, corrupting for real staged-state hooks) and
+           reported success. */
         shard_test_ctl_reset();
         char mpaths0[8][PATH_MAX];
         ASSERT_EQ_INT(rf_marker_paths(w.base, mpaths0, 8), 0,
@@ -711,10 +718,34 @@ static int test_request_flush_batching_run(void) {
         ctl.fail_first = 1;
         SlotcaskBulkOpts opts;
         rf_fill_opts(&opts, &ctl);
-        ASSERT_EQ_INT(rf_run_request(&w, &b, &opts), 0,
-                      "finalize retry converges");
-        ASSERT_TRUE(ctl.calls >= 2, "apply retried");
-        ASSERT_EQ_INT(rt_marker_scan(w.base), 0, "marker cleared after retry");
+        errno = 0;
+        int rc5a = rf_run_request(&w, &b, &opts);
+        int err5a = errno;
+        ASSERT_EQ_INT(rc5a, -1, "in-hook failure reports pending");
+        ASSERT_EQ_INT(err5a, EINPROGRESS, "pending errno EINPROGRESS");
+        ASSERT_EQ_INT(ctl.calls, 1, "apply hook entered once (ENG-2)");
+        ASSERT_EQ_INT(rt_marker_scan(w.base), 1,
+                      "marker retained while the hook failure is unresolved");
+        ASSERT_TRUE(!rf_record_visible(&w, b.keys[0], "v5-0000"),
+                    "record not visible before the gate replay");
+        /* A follow-up write drives the gate replay: the retained marker
+           converges through the recovery index diff (recomputed from the
+           staged records), never by re-running the user hook. */
+        char fk5a[24], fv5a[24];
+        rf_key_shard0("rf-follow", 6, fk5a, sizeof(fk5a));
+        snprintf(fv5a, sizeof(fv5a), "follow5a");
+        SlotcaskUpsertOpts so5a;
+        memset(&so5a, 0, sizeof(so5a));
+        ASSERT_EQ_INT(slotcask_upsert_with_hooks(&w.db, 0, fk5a,
+                                                 strlen(fk5a), fv5a,
+                                                 strlen(fv5a), &so5a, NULL),
+                      0, "5a follow-up replay converges");
+        ASSERT_EQ_INT(ctl.calls, 1,
+                      "gate replay converges without re-running the hook");
+        ASSERT_EQ_INT(rt_marker_scan(w.base), 0, "marker cleared after replay");
+        for (size_t i = 0; i < b.n; i++)
+            ASSERT_TRUE(rf_record_visible(&w, b.keys[i], b.vals[i]),
+                        "record visible after the gate replay");
 
         /* 5b: both attempts fail → EINPROGRESS, marker retained,
            input rc -2. */
@@ -1661,7 +1692,11 @@ static int test_request_flush_batching_run(void) {
         ASSERT_EQ_INT(ctl_a.apply, 1, "18 A one apply");
         ASSERT_EQ_INT(ctl_a.commit_done, 1, "18 A commit_done once");
         ASSERT_EQ_INT(ctl_b.prepare, 1, "18 B one window prepared");
-        ASSERT_TRUE(ctl_b.apply >= 2, "18 B finalize retried");
+        /* ENG-2: the apply hook is entered at most once per window — base
+           re-entered it on the second finalize attempt (>= 2); the retry
+           now reuses the stored failure and the external outcomes (rc -2,
+           retained marker, one release, no commit_done) are unchanged. */
+        ASSERT_EQ_INT(ctl_b.apply, 1, "18 B apply entered once (ENG-2)");
         ASSERT_EQ_INT(ctl_b.release_window, 1, "18 B release once");
         ASSERT_EQ_INT(ctl_b.commit_done, 0, "18 B never commit_done");
         ASSERT_EQ_INT(rt_marker_scan(w.base), 1, "18 B marker retained");

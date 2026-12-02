@@ -30,7 +30,6 @@
 #include <arpa/inet.h>
 #include <regex.h>
 #include "btree.h"
-#include <semaphore.h>
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 #include "btree.h"
@@ -814,6 +813,24 @@ void index_test_bmfix_repair_fail_next(int en);
    mutation report EIO. The mutation is intentionally performed first so
    callers can exercise partial index apply and its abort/recovery path. */
 void index_test_abort_fail_after(int n);
+/* ENG-2 fault knobs (one-shot): the next apply-window / apply-commit hook
+   consumes its staged index state and then reports failure, so the
+   coordinator's retry re-enters a hook whose staged state is gone. */
+void bulk_ins_test_apply_window_fail_next(int n);
+void v2_insert_test_apply_commit_fail_next(int n);
+#endif
+/* ENG-7/ENG-16 path log (definitions in slotcask.c): exact paths handed
+   to the index durability flushes. TEST_BUILD keeps a real ring; other
+   builds get no-ops. Reset before a request; read count and per-entry
+   XXH64 through the test-control channel (selectors in test_control.c;
+   wrappers in fixtures.c). */
+#ifdef TEST_BUILD
+void index_sync_test_log_path(const char *path);
+long index_sync_test_log_count(void);
+uint64_t index_sync_test_log_hash(int i);
+void index_sync_test_log_reset(void);
+#else
+#define index_sync_test_log_path(p) ((void)(p))
 #endif
 
 /* ========== Function declarations ========== */

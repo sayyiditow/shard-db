@@ -419,9 +419,13 @@ replay+stage  : gate replay of retained markers → folded pre-grow → stage
 barrier P     : this shard's staged payload bytes, deduped, one sync   [I2]
 publish       : per window: plan → D5 fallback sync → no-replace link
 barrier M     : ONE fsync(data/kf dir) — this shard's markers durable  [I4]
-finalize      : per published window: A → I(apply) → K → T (syncs deferred)
-commit        : merged index flush [I1] + one kf sync + A/T segment sync
-                + batched marker unlink + ONE fsync(data/kf dir)
+finalize      : per published window: A → I(apply) → K → T-record
+                (ENG-3: stops behind a failed window; ENG-5: the deferred
+                OLD tombstone flag is STORED by the commit barrier, after
+                the index flush, the kf flush and the A sync — finalize only records it)
+commit        : merged index flush [I1] + one kf sync + A segment sync +
+                T store + T segment sync + batched marker unlink +
+                ONE fsync(data/kf dir)
 release       : terminal hooks (commit_done / release_window) and frees,
                 then the writer gate
 ```

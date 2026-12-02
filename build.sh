@@ -315,6 +315,14 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_cli_insert_request.c \
     src/test/cases/test_kfcache_sync_range.c \
     src/test/cases/test_deferred_window_faults.c \
+    src/test/cases/test_bulk_activation_synced.c \
+    src/test/cases/test_idx_touch_long_name.c \
+    src/test/cases/test_idx_touch_type_collapse.c \
+    src/test/cases/test_bulk_res_map_alloc_fail.c \
+    src/test/cases/test_finalize_index_apply_fail_once.c \
+    src/test/cases/test_finalize_stops_after_failure.c \
+    src/test/cases/test_kfm2_replay_own_slot.c \
+    src/test/cases/test_deferred_tombstone_after_barrier.c \
     src/test/cases/test_shard_stats_hint.c \
     src/test/cases/test_startup_validator.c \
     src/test/cases/test_legacy_root_refused.c \
@@ -554,6 +562,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_backup_restore_errors.c \
     src/test/cases/test_restore_swap_commit.c \
     src/test/cases/test_query_slot_all_grammars.c \
+    src/test/cases/test_query_slot_counter.c \
     src/test/cases/test_compact_donor_kf_sync.c \
     src/test/audit/audit_crash_restart.c \
     src/test/audit/audit_planner_diff.c \

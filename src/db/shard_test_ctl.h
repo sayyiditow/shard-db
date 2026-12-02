@@ -46,6 +46,11 @@ typedef enum {
                                        publishing window's marker; a fault
                                        here must leave the window
                                        unpublished. */
+    SHARD_TEST_PHASE_BEFORE_BARRIER,  /* ENG-5: parks the chain between
+                                       per-member finalize and the merged
+                                       request durability barrier, where
+                                       the OLD-record tombstone (T) must
+                                       not be stored yet. */
     SHARD_TEST_PHASE_COUNT
 } ShardTestPhase;
 

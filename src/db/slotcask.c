@@ -49,6 +49,107 @@
 #ifdef TEST_BUILD
 #include "shard_test_ctl.h"
 long g_shard_test_sync_counts[SHARD_TEST_PHASE_COUNT];
+
+/* ENG-7/ENG-16 test seam: exact paths handed to the index durability
+ * flushes — btree/trigram through index_sync_path_set (index.c), bitmap
+ * through the chain barrier's fdatasync loop (slotcask.c) and the legacy
+ * window flush's bitmap_sync_shard_path (index.c). Fixed ring, most
+ * recent IDX_SYNC_LOG_N entries; exposed to daemon tests through the
+ * test-control channel as a count plus per-entry XXH64 of the exact
+ * bytes (the control reply carries one uint64, so identity is asserted
+ * by full-string hash, not by shipping the bytes), reset by accessor or
+ * SET_GLOBALS selector. Definitions live here so both the slotcask and
+ * index call sites link without a new TU. */
+#define IDX_SYNC_LOG_N 64
+static char g_idx_sync_log[IDX_SYNC_LOG_N][PATH_MAX];
+static int g_idx_sync_log_head;    /* next write slot */
+static int g_idx_sync_log_count;   /* retained entries, saturates at N */
+static pthread_mutex_t g_idx_sync_log_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void index_sync_test_log_path(const char *path) {
+    pthread_mutex_lock(&g_idx_sync_log_mu);
+    snprintf(g_idx_sync_log[g_idx_sync_log_head], PATH_MAX, "%s", path);
+    g_idx_sync_log_head = (g_idx_sync_log_head + 1) % IDX_SYNC_LOG_N;
+    if (g_idx_sync_log_count < IDX_SYNC_LOG_N) g_idx_sync_log_count++;
+    pthread_mutex_unlock(&g_idx_sync_log_mu);
+}
+
+long index_sync_test_log_count(void) {
+    pthread_mutex_lock(&g_idx_sync_log_mu);
+    long n = g_idx_sync_log_count;
+    pthread_mutex_unlock(&g_idx_sync_log_mu);
+    return n;
+}
+
+/* Entry i (0 = oldest retained). XXH64 over the exact path bytes. */
+uint64_t index_sync_test_log_hash(int i) {
+    pthread_mutex_lock(&g_idx_sync_log_mu);
+    uint64_t h = 0;
+    if (i >= 0 && i < g_idx_sync_log_count) {
+        int base = (g_idx_sync_log_head + IDX_SYNC_LOG_N - g_idx_sync_log_count)
+                   % IDX_SYNC_LOG_N;
+        int slot = (base + i) % IDX_SYNC_LOG_N;
+        h = XXH64(g_idx_sync_log[slot], strlen(g_idx_sync_log[slot]), 0);
+    }
+    pthread_mutex_unlock(&g_idx_sync_log_mu);
+    return h;
+}
+
+void index_sync_test_log_reset(void) {
+    pthread_mutex_lock(&g_idx_sync_log_mu);
+    g_idx_sync_log_head = 0;
+    g_idx_sync_log_count = 0;
+    pthread_mutex_unlock(&g_idx_sync_log_mu);
+}
+
+/* ENG-5 test seam: ordered tags for the request durability barrier —
+ * 1 = merged index flush done, 2 = merged K flush done, 3 = OLD-record
+ * tombstone (T) stored, 4 = ENG-4 own-slot replay accept synced its kf
+ * slot, 5 = a replay/legacy marker clear began (not the barrier's
+ * batched unlink), 6 = activation (A) sync pass done. The
+ * ENG-5 invariant is index < K < A-sync < T in this log; ENG-4 is
+ * own-slot sync < marker clear. Fixed ring, same shape as the path log
+ * above. */
+#define BARRIER_SEQ_LOG_N 64
+static uint64_t g_barrier_seq_log[BARRIER_SEQ_LOG_N];
+static int g_barrier_seq_log_head;
+static int g_barrier_seq_log_count;
+static pthread_mutex_t g_barrier_seq_log_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void bulk_barrier_seq_log(uint64_t tag) {
+    pthread_mutex_lock(&g_barrier_seq_log_mu);
+    g_barrier_seq_log[g_barrier_seq_log_head] = tag;
+    g_barrier_seq_log_head = (g_barrier_seq_log_head + 1) % BARRIER_SEQ_LOG_N;
+    if (g_barrier_seq_log_count < BARRIER_SEQ_LOG_N) g_barrier_seq_log_count++;
+    pthread_mutex_unlock(&g_barrier_seq_log_mu);
+}
+
+long bulk_barrier_seq_log_count(void) {
+    pthread_mutex_lock(&g_barrier_seq_log_mu);
+    long n = g_barrier_seq_log_count;
+    pthread_mutex_unlock(&g_barrier_seq_log_mu);
+    return n;
+}
+
+/* Entry i (0 = oldest retained). */
+uint64_t bulk_barrier_seq_log_at(int i) {
+    pthread_mutex_lock(&g_barrier_seq_log_mu);
+    uint64_t tag = 0;
+    if (i >= 0 && i < g_barrier_seq_log_count) {
+        int base = (g_barrier_seq_log_head + BARRIER_SEQ_LOG_N -
+                    g_barrier_seq_log_count) % BARRIER_SEQ_LOG_N;
+        tag = g_barrier_seq_log[(base + i) % BARRIER_SEQ_LOG_N];
+    }
+    pthread_mutex_unlock(&g_barrier_seq_log_mu);
+    return tag;
+}
+
+void bulk_barrier_seq_log_reset(void) {
+    pthread_mutex_lock(&g_barrier_seq_log_mu);
+    g_barrier_seq_log_head = 0;
+    g_barrier_seq_log_count = 0;
+    pthread_mutex_unlock(&g_barrier_seq_log_mu);
+}
 _Atomic long g_shard_test_gate_held_max;
 _Atomic long g_shard_test_bulk_chains;
 _Atomic long g_shard_test_res_checks;
@@ -4141,7 +4242,6 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
         int found = (kf_lookup_with_slot(kh, new_rec.hash, key2, klen2, data_dir,
                                          &flag_out, &stream_out, &file_out,
                                          &off_out, &existing_slot) == 0);
-
         if (!found) {
             size_t used_delta = 0, out_slot = 0;
             if (marker->kf_slot != UINT32_MAX) {
@@ -4149,8 +4249,49 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
                    index apply.  Do not re-probe here: a recovery-time
                    resplit could otherwise move the kf record while its
                    already-durable bitmap bit still names the old slot. */
-                if (marker->kf_slot >= kh->capacity ||
-                    kh->map[marker->kf_slot].flag == 1) {
+                if (marker->kf_slot >= kh->capacity) {
+                    step3_rc = -1;
+                } else if (kh->map[marker->kf_slot].flag == 1 &&
+                           memcmp(kh->map[marker->kf_slot].hash,
+                                  new_rec.hash, 16) == 0 &&
+                           kh->map[marker->kf_slot].stream_id ==
+                               marker->new_stream_id &&
+                           kh->map[marker->kf_slot].file_id ==
+                               marker->new_file_id &&
+                           kh->map[marker->kf_slot].offset ==
+                               marker->new_offset) {
+                    /* ENG-4: the planned slot already holds THIS record —
+                       its K store landed (its probe from the hash start
+                       stopped at an earlier flag==0 slot on the chain,
+                       so the lookup above never reached it) but the
+                       marker was never cleared. Accept it as already
+                       committed with the same identity guard
+                       kf_commit_planned_slot's re-entry check uses;
+                       SlotcaskKfEntry carries no key bytes, so no key
+                       I/O is needed or done. Any OTHER live occupant
+                       still fails closed below.
+                       Header counts (known, accepted): this branch books
+                       nothing, so if the slot page was written back but
+                       the header page (page 0) was not, `total` stays one
+                       short. The mirror case (header persisted, slot not)
+                       already double-counts in the empty-slot branch
+                       below; both are the same torn-writeback window, are
+                       bounded to one record per event, and are repaired
+                       by `recount`.
+                       Durability: the slot may still be dirty in the mmap
+                       (the K flush that should have synced it failed and
+                       retained this marker), and the caller clears the
+                       marker right after replay — so sync slot + header
+                       here exactly like the branches around this one. */
+                    resolved_kf_slot = (size_t)marker->kf_slot;
+                    size_t own_slots[] = { resolved_kf_slot };
+                    if (kfcache_sync_slots_locked(kh, own_slots, 1, 1) != 0)
+                        step3_rc = -1;
+#ifdef TEST_BUILD
+                    else
+                        bulk_barrier_seq_log(BULK_BARRIER_SEQ_OWN_SLOT_SYNC);
+#endif
+                } else if (kh->map[marker->kf_slot].flag == 1) {
                     step3_rc = -1;
                 } else {
                     KfInsertPlan replay_plan = {
@@ -4447,6 +4588,9 @@ static int kfm2_unlink_by_path(const char *path) {
 }
 
 static int kfm2_clear_by_path_sync(const char *path) {
+#ifdef TEST_BUILD
+    bulk_barrier_seq_log(BULK_BARRIER_SEQ_MARKER_CLEAR_BEGIN);
+#endif
     char dir[PATH_MAX];
     int n = snprintf(dir, sizeof(dir), "%s", path);
     if (n < 0 || (size_t)n >= sizeof(dir)) {
@@ -5865,7 +6009,11 @@ static int size_vec_append(size_t **dst, size_t *n, size_t *cap,
 }
 
 /* Apply segment flags without a durability wait. `locs` is sorted.
-   The request commit barrier performs the merged sync pass. */
+   The request commit barrier performs the merged sync pass. Every flag
+   store marks the file dirty (ENG-1): the barrier's sync-only passes
+   skip clean files, so a store without the mark would never reach
+   disk — the marker could be cleared with the activation bytes still
+   volatile. */
 static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
                                 size_t n, uint8_t flag) {
     size_t i = 0;
@@ -5876,20 +6024,51 @@ static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
         char path[PATH_MAX];
         seg_path_for(path, db->data_dir, locs[i].sid, locs[i].fid);
         SlotcaskSegHandle h;
+        /* must_cache=0 on purpose: a full segcache must not make this
+           (finalize A and the barrier's T store, under the kf wrlock
+           and writer gate) block on
+           another thread's slot lock. An uncached handle (slot -1) has no
+           dirty flag for the barrier's sync pass to see, so that case
+           syncs the touched range itself before returning (a latency
+           cost under the kf wrlock and writer gate, only when the cache
+           has no room — accepted over blocking on a slot lock). */
         if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+        size_t lo = locs[i].off, hi = locs[j - 1].off + 1;
+        if (hi + 18 > h.map_size) {
+            segcache_release(&h);
+            errno = EINVAL;
+            return -1;
+        }
         for (size_t k = i; k < j; k++)
             __atomic_store_n(&h.map[locs[k].off + 18], flag,
                              __ATOMIC_RELEASE);
+        if (h.slot >= 0) {
+            SegCacheEntry *e = &g_segcache[h.slot];
+            durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
+        } else if (durability_msync_range(h.map, lo, hi + 18 - lo) != 0 ||
+                   fdatasync(h.fd) != 0) {
+            int err = errno ? errno : EIO;
+            segcache_release(&h);
+            errno = err;
+            return -1;
+        }
         segcache_release(&h);
         i = j;
     }
     return 0;
 }
 
-/* One (field, idx_shard) index flush owed by the current window; deduped
-   and flushed once per unique pair after apply_window returns. */
+/* One (field, idx_shard, type) index flush owed by the current window;
+   deduped and flushed once per unique triple after apply_window returns. */
 typedef struct {
-    char     field[128];        /* matches BitmapPrepareEntry.field width */
+    char     field[256];        /* full index name: legal index names reach
+                                   255 bytes (composite of two 127-byte
+                                   fields); a truncated name would fsync a
+                                   path that was never written. Bitmap
+                                   sources only carry single fields
+                                   (BitmapPrepareEntry.field is 128 wide and
+                                   composites are btree-only), so no bitmap
+                                   producer overflows this. */
     int      idx_shard;
     int      type;              /* enum IndexType */
     uint8_t  hash16[16];        /* representative hash for the flush call */
@@ -5911,11 +6090,35 @@ typedef struct {
    NULL outside of apply_window (single-record hooks still sync directly). */
 static _Thread_local IdxTouchSet *tls_idx_touch;
 
+static int idx_touch_cmp(const void *a, const void *b);
+
 void idx_touch_record(const char *field, int idx_shard, int type,
                       const uint8_t hash16[16]) {
     IdxTouchSet *s = tls_idx_touch;
     if (!s) return;
-    if (s->n == s->cap) {
+    /* ENG-7: never retain a truncated index name — every flush seam
+       rebuilds the file path from the retained name, so a truncated
+       entry would fsync a path that was never written (and quietly
+       create a stray directory). Names of 256+ bytes cannot reach here
+       from create-object (index specs are refused at 256), but a
+       defensive fail is cheaper than a silent durability hole. */
+    if (strlen(field) >= sizeof(s->v[0].field)) { s->failed = 1; return; }
+    int need_grow = (s->n == s->cap);
+    if (need_grow && s->cap >= 1024) {
+        /* Touches arrive once per (record, index op); distinct targets are
+           bounded by index fields x shards. Compact in place before
+           growing so the retained set tracks distinct targets, not the
+           window's record count. If compaction still leaves the buffer at
+           least half full, grow anyway (no re-sort on every append). */
+        qsort(s->v, s->n, sizeof(IdxTouch), idx_touch_cmp);
+        size_t w = 0;
+        for (size_t i = 0; i < s->n; i++)
+            if (!w || idx_touch_cmp(&s->v[w - 1], &s->v[i]) != 0)
+                s->v[w++] = s->v[i];
+        s->n = w;
+        need_grow = (s->n >= s->cap / 2);
+    }
+    if (need_grow) {
         IdxTouch *nv;
         /* Guard BEFORE doubling: s->cap * 2 itself must not overflow. */
         if (s->cap > SIZE_MAX / (2 * sizeof(IdxTouch))) { s->failed = 1; return; }
@@ -5961,6 +6164,16 @@ typedef struct {
        exactly one terminal callback consumes it. */
     void              *hook_state;
     int                hooks_staged;
+    /* ENG-2: the index-apply hook (bulk_apply_and_sync_indexes_locked)
+       consumes its staged state on first entry — a bitmap/btree failure
+       leaves nothing staged, so re-running the hook on the in-place
+       retry silently "succeeds" with index ops missing. Once entered,
+       the hook is never re-entered in-process: retries get the stored
+       outcome (a failure is the pending outcome owned by the retained
+       marker's replay; a success lets the retry proceed to K without
+       re-running I). */
+    int                i_entered;
+    int                i_rc;
 } BulkWindowPlan;
 
 static void bulk_window_plan_destroy(BulkWindowPlan *plan) {
@@ -6707,6 +6920,18 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
                     res_map = rs->res_map;
                     res_cap = rs->res_cap;
                     res_count = rs->res_count;
+                    /* ENG-6 defence in depth: a deferred upsert window
+                       never plans without the cross-window reservation
+                       map. Unreachable while the stage fails closed on
+                       the alloc (the map is allocated before staging);
+                       if some future caller reached here without one,
+                       the window would double-book another window's
+                       still-flag-0 slot. Same unwind as any other plan
+                       failure: no has_plan, no reserved_plans entry. */
+                    if (!res_map && shard->kind == BULK_MUTATION_UPSERT) {
+                        r->status = -1;
+                        continue;
+                    }
                 }
                 if (kf_plan_window_insert_slot(txn->db, kh, s->hash,
                                                r->key, r->klen,
@@ -6950,11 +7175,40 @@ static int bulk_publish_window_marker_locked(BulkMutationTxn *txn,
     return rc;
 }
 
+#ifdef TEST_BUILD
+/* ENG-1 red-proof counter: segment file groups that ACTUALLY performed
+   their msync+fdatasync (not skipped as clean) while syncing the commit
+   barrier's A pass (activation). 0 after every deferred fresh-insert
+   request on the unfixed tree; >= 1 once bulk_seg_apply_flags marks the
+   activation stores dirty. Reset via slotcask_test_seg_sync_a_pass_reset. */
+static _Atomic long g_slotcask_test_seg_sync_a_pass;
+long slotcask_test_seg_sync_groups_a_pass(void) {
+    return atomic_load(&g_slotcask_test_seg_sync_a_pass);
+}
+void slotcask_test_seg_sync_a_pass_reset(void) {
+    atomic_store(&g_slotcask_test_seg_sync_a_pass, 0);
+}
+int slotcask_test_seg_dirty(SlotcaskDb *db, uint8_t sid, uint16_t fid) {
+    char path[PATH_MAX];
+    seg_path_for(path, db->data_dir, sid, fid);
+    SlotcaskSegHandle h;
+    if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+    int dirty = 0;
+    if (h.slot >= 0)
+        dirty = atomic_load_explicit(&g_segcache[h.slot].dirty,
+                                     memory_order_acquire);
+    segcache_release(&h);
+    return dirty;
+}
+#endif
+
 /* store=0: sync-only pass (P barrier and T after tombstone_and_push_back).
    store=1: atomic-store `flag` at each offset first. One msync and one
-   fdatasync per file. */
+   fdatasync per file. a_pass: the caller is the commit barrier's A pass
+   (activation sync); TEST_BUILD counts actually-synced groups per call. */
 static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
-                                   size_t n, int store, uint8_t flag) {
+                                   size_t n, int store, uint8_t flag,
+                                   int a_pass) {
     size_t i = 0;
     while (i < n) {
         size_t j = i + 1;
@@ -6983,26 +7237,37 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
         int skip = 0;
         if (e) {
             pthread_mutex_lock(&e->sync_mu);
+            /* Wait out any in-flight sync BEFORE trusting a clean flag: a
+               concurrent claimer clears dirty first and only then does its
+               IO, so a clean flag with a sync in flight does not yet mean
+               our bytes are durable (and a failed IO restores dirty=1). */
+            while (e->sync_in_flight)
+                pthread_cond_wait(&e->sync_cv, &e->sync_mu);
             if (!atomic_load_explicit(&e->dirty, memory_order_acquire)) {
                 skip = 1;
             } else {
-                while (e->sync_in_flight)
-                    pthread_cond_wait(&e->sync_cv, &e->sync_mu);
-                if (!atomic_load_explicit(&e->dirty,
-                                          memory_order_acquire))
-                    skip = 1;
-                else {
-                    e->sync_in_flight = 1;
-                    atomic_store_explicit(&e->dirty, 0,
-                                          memory_order_release);
-                }
+                e->sync_in_flight = 1;
+                atomic_store_explicit(&e->dirty, 0, memory_order_release);
             }
             pthread_mutex_unlock(&e->sync_mu);
         }
         if (!skip) {
             size_t lo = locs[i].off, hi = locs[j - 1].off + 1;
+#ifndef __linux__
+            /* The coalescing above lets another request clear this file's
+               dirty flag after msyncing only ITS range. Linux fdatasync
+               writes back every dirty page-cache page of the file, mmap
+               stores included; other kernels do not promise that for
+               pages never msynced, so cover the whole mapping here. */
+            lo = 0;
+            hi = h.map_size;
+#endif
             int rc = durability_msync_range(h.map, lo, hi - lo) != 0
                    ? -1 : (fdatasync(h.fd) != 0 ? -1 : 0);
+#ifdef TEST_BUILD
+            if (rc == 0 && a_pass)
+                atomic_fetch_add(&g_slotcask_test_seg_sync_a_pass, 1);
+#endif
             if (e) {
                 if (rc != 0)
                     atomic_store_explicit(&e->dirty, 1,
@@ -7036,19 +7301,23 @@ typedef struct {
     size_t        n;
     int           store;
     uint8_t       flag;
+    int           a_pass;   /* carried, not thread-local: IO-pool workers
+                               never see the caller's thread-local state */
     int           rc;
     int           err;
 } SegSyncGroupWork;
 
 static void *bulk_seg_sync_group_worker(void *raw) {
     SegSyncGroupWork *w = raw;
-    w->rc = bulk_seg_sync_one_group(w->db, w->locs, w->n, w->store, w->flag);
+    w->rc = bulk_seg_sync_one_group(w->db, w->locs, w->n, w->store, w->flag,
+                                    w->a_pass);
     if (w->rc != 0) w->err = errno;
     return NULL;
 }
 
 static int bulk_seg_apply_and_sync(SlotcaskDb *db, const SegLoc *locs,
-                                   size_t n, int store, uint8_t flag) {
+                                   size_t n, int store, uint8_t flag,
+                                   int a_pass) {
     /* Group callers' sorted locs into per-file runs. Syncs dominate the
        cost and each file's msync+fdatasync is an independent wait, so
        fan the groups out across the IO pool (same machinery as the K
@@ -7063,13 +7332,13 @@ static int bulk_seg_apply_and_sync(SlotcaskDb *db, const SegLoc *locs,
         ngroups++;
     }
     if (ngroups <= 1)
-        return bulk_seg_sync_one_group(db, locs, n, store, flag);
+        return bulk_seg_sync_one_group(db, locs, n, store, flag, a_pass);
     if (ngroups > (size_t)INT_MAX)
-        return bulk_seg_sync_one_group(db, locs, n, store, flag);
+        return bulk_seg_sync_one_group(db, locs, n, store, flag, a_pass);
 
     SegSyncGroupWork *works = calloc(ngroups, sizeof(*works));
     if (!works)
-        return bulk_seg_sync_one_group(db, locs, n, store, flag);
+        return bulk_seg_sync_one_group(db, locs, n, store, flag, a_pass);
     i = 0;
     for (size_t g = 0; g < ngroups; g++) {
         size_t j = i + 1;
@@ -7077,7 +7346,8 @@ static int bulk_seg_apply_and_sync(SlotcaskDb *db, const SegLoc *locs,
             j++;
         works[g] = (SegSyncGroupWork){ .db = db, .locs = locs + i,
                                        .n = j - i, .store = store,
-                                       .flag = flag, .rc = 0, .err = 0 };
+                                       .flag = flag, .a_pass = a_pass,
+                                       .rc = 0, .err = 0 };
         i = j;
     }
     parallel_for_io(bulk_seg_sync_group_worker, works, (int)ngroups,
@@ -7124,7 +7394,7 @@ static int bulk_activate_new_payloads_locked(BulkMutationTxn *txn,
             rc = 0;
     } else {
         uint64_t t0a = now_us();
-        rc = bulk_seg_apply_and_sync(txn->db, locs, n, 1, 1);
+        rc = bulk_seg_apply_and_sync(txn->db, locs, n, 1, 1, 0);
         commit_phase_us_record(&g_commit_segment_sync_us_total, t0a);
         commit_phase_us_record(&g_commit_segment_post_us_total, t0a);
         if (rc == 0 && n > 0 && SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_A))
@@ -7138,7 +7408,15 @@ static int idx_touch_cmp(const void *a, const void *b) {
     const IdxTouch *x = a, *y = b;
     int c = strcmp(x->field, y->field);
     if (c) return c;
-    return x->idx_shard < y->idx_shard ? -1 : x->idx_shard > y->idx_shard;
+    if (x->idx_shard != y->idx_shard)
+        return x->idx_shard < y->idx_shard ? -1 : 1;
+    /* ENG-16: a field may carry several index types (btree + trigram, or
+       btree + bitmap) whose (field, idx_shard) pair is identical; each
+       type backs a different file, so collapsing them here would leave
+       one of the files unsynced before the marker clear. */
+    if (x->type != y->type)
+        return x->type < y->type ? -1 : 1;
+    return 0;
 }
 
 static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
@@ -7147,40 +7425,54 @@ static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
     char eff_root[PATH_MAX], object[256];
     int rc = 0;
 
-    SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_I);
-    durability_test_pause(txn->db->data_dir, "win-I");
+    /* ENG-2: the apply hook consumes its staged state on first entry, so
+       it runs at most once per window; later calls reuse its stored
+       outcome. Everything AFTER the hook (touch checks, dedupe, the
+       legacy path's bitmap/index fsyncs) is idempotent and re-runs on a
+       retry, so a transient flush failure still converges in-process. */
+    if (!plan->i_entered) {
+        plan->i_entered = 1;
+        plan->i_rc = 0;
 
-    /* Recording is bulk-only for the legacy path: single-record mutations
-       route through this same coordinator with window_cap == 1, and their
-       hooks already sync via their own apply_commit flush (storage.c's
-       index_sync_record_fields calls). Deferred requests record their
-       touches at ANY window size — the request commit barrier needs every
-       window's durability targets for the merged flush. */
-    int record_touches = txn->req != NULL || txn->window_cap > 1;
-    if (shard->kind == BULK_MUTATION_DELETE) {
-        if (!txn->delete_opts || !txn->delete_opts->apply_window) return 0;
-        if (record_touches) tls_idx_touch = &plan->touch;
-        void *window_state = plan->req_window
-                           ? plan->req_window->hook_state
-                           : plan->hook_state;
-        rc = txn->delete_opts->apply_window(shard->recs, plan->active,
-                                            plan->nactive,
-                                            txn->delete_opts->bulk_hook_ctx,
-                                            window_state);
-        tls_idx_touch = NULL;
-    } else {
-        if (!txn->upsert_opts || !txn->upsert_opts->apply_window) return 0;
-        if (record_touches) tls_idx_touch = &plan->touch;
-        void *window_state = plan->req_window
-                           ? plan->req_window->hook_state
-                           : plan->hook_state;
-        rc = txn->upsert_opts->apply_window(shard->recs, plan->active,
-                                            plan->nactive,
-                                            txn->upsert_opts->bulk_hook_ctx,
-                                            window_state);
-        tls_idx_touch = NULL;
+        SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_I);
+        durability_test_pause(txn->db->data_dir, "win-I");
+
+        /* Recording is bulk-only for the legacy path: single-record
+           mutations route through this same coordinator with window_cap
+           == 1, and their hooks already sync via their own apply_commit
+           flush (storage.c's index_sync_record_fields calls). Deferred
+           requests record their touches at ANY window size — the request
+           commit barrier needs every window's durability targets for the
+           merged flush. */
+        int record_touches = txn->req != NULL || txn->window_cap > 1;
+        if (shard->kind == BULK_MUTATION_DELETE) {
+            if (txn->delete_opts && txn->delete_opts->apply_window) {
+                if (record_touches) tls_idx_touch = &plan->touch;
+                void *window_state = plan->req_window
+                                   ? plan->req_window->hook_state
+                                   : plan->hook_state;
+                rc = txn->delete_opts->apply_window(shard->recs, plan->active,
+                                                    plan->nactive,
+                                                    txn->delete_opts->bulk_hook_ctx,
+                                                    window_state);
+                tls_idx_touch = NULL;
+            }
+        } else {
+            if (txn->upsert_opts && txn->upsert_opts->apply_window) {
+                if (record_touches) tls_idx_touch = &plan->touch;
+                void *window_state = plan->req_window
+                                   ? plan->req_window->hook_state
+                                   : plan->hook_state;
+                rc = txn->upsert_opts->apply_window(shard->recs, plan->active,
+                                                    plan->nactive,
+                                                    txn->upsert_opts->bulk_hook_ctx,
+                                                    window_state);
+                tls_idx_touch = NULL;
+            }
+        }
+        if (rc != 0) plan->i_rc = -1;
     }
-    if (rc != 0) return -1;
+    if (plan->i_rc != 0) return -1;
 
     /* A lost touch (overflow/OOM inside a hook's idx_touch_record) is a
        durability error on BOTH paths: fail the window before declaring it
@@ -7194,8 +7486,36 @@ static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
     }
 
     if (txn->req != NULL) {
-        /* Deferred request: the touch set stays in plan->touch for this
-           shard pipeline's merged commit flush; no per-window sync here. */
+        /* Deferred request: sort, dedupe, and shrink this window's touch
+           set (ENG-7/D4) — touches arrive per record, so the retained set
+           would otherwise hold one entry per (record, index op) and the
+           chain barrier's merged copy would grow with the window. After
+           this, at most nidx × idx_n entries per window survive; the
+           barrier dedupes across windows once more. Growing again later
+           is safe: idx_touch_record doubles from cap. The shrink is an
+           optimisation only — a failed realloc keeps the old buffer. */
+        if (plan->touch.n > 0)
+            qsort(plan->touch.v, plan->touch.n, sizeof(IdxTouch),
+                  idx_touch_cmp);
+        size_t w = 0;
+        for (size_t i = 0; i < plan->touch.n; i++)
+            if (!w || idx_touch_cmp(&plan->touch.v[w - 1],
+                                    &plan->touch.v[i]) != 0)
+                plan->touch.v[w++] = plan->touch.v[i];
+        plan->touch.n = w;
+        if (plan->touch.v && plan->touch.n == 0) {
+            free(plan->touch.v);
+            plan->touch.v = NULL;
+            plan->touch.cap = 0;
+        } else if (plan->touch.v && plan->touch.n > 0 &&
+                   plan->touch.n < plan->touch.cap) {
+            IdxTouch *nv = realloc(plan->touch.v,
+                                   plan->touch.n * sizeof(IdxTouch));
+            if (nv) {
+                plan->touch.v = nv;
+                plan->touch.cap = plan->touch.n;
+            }
+        }
         return 0;
     }
 
@@ -7220,8 +7540,9 @@ static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
             if (t->type != IT_BITMAP) continue;
             if (bitmap_sync_shard_path(eff_root, object, t->field,
                                        t->idx_shard,
-                                       txn->db->num_shards) != 0)
+                                       txn->db->num_shards) != 0) {
                 return -1;
+            }
             __atomic_add_fetch(&g_commit_index_sync_ops_total, 1,
                                __ATOMIC_RELAXED);
         }
@@ -7255,13 +7576,17 @@ static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
             int frc = index_sync_path_set(paths, w);
             free(path_buf);
             free(paths);
-            if (frc != 0) return -1;
+            if (frc != 0) {
+                return -1;
+            }
             __atomic_add_fetch(&g_commit_index_sync_ops_total,
                                (uint64_t)w, __ATOMIC_RELAXED);
         }
         commit_phase_us_record(&g_commit_index_sync_us_total, t0i);
     }
-    if (plan->touch.n > 0 && SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_I)) return -1;
+    if (plan->touch.n > 0 && SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_I)) {
+        return -1;
+    }
     return 0;
 }
 
@@ -7541,9 +7866,17 @@ static int bulk_tombstone_old_payloads_locked(BulkMutationTxn *txn,
         dead = __atomic_load_n(&h.map[locs[i].off + 18], __ATOMIC_ACQUIRE) == 2;
         segcache_release(&h);
         if (dead) continue;                  /* idempotent re-run */
-        if (slotcask_tombstone_mark(txn->db, locs[i].sid,
-                                    locs[i].fid,
-                                    locs[i].off) != 0) {
+        if (txn->req) {
+            /* ENG-5: the deferred path only RECORDS the OLD location
+               below; the request commit barrier stores flag=2 after the
+               index flush (step 1), the K flush (step 2) and the
+               activation sync. Storing during finalize would let T
+               become durable ahead of K/I — another request syncing the shared stream file could then
+               persist T alone, breaking the replay shortcuts that read
+               "OLD already tombstoned" as "the whole update converged". */
+        } else if (slotcask_tombstone_mark(txn->db, locs[i].sid,
+                                           locs[i].fid,
+                                           locs[i].off) != 0) {
             free(locs);
             return -1;
         }
@@ -7555,7 +7888,7 @@ static int bulk_tombstone_old_payloads_locked(BulkMutationTxn *txn,
         rc = rw ? segloc_vec_append(&rw->t_locs, &rw->nt, &rw->cap_t,
                                     locs, n) : -1;
     } else {
-        rc = bulk_seg_apply_and_sync(txn->db, locs, n, 0, 0);
+        rc = bulk_seg_apply_and_sync(txn->db, locs, n, 0, 0, 0);
         if (rc == 0 && n > 0 && SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_T))
             rc = -1;
     }
@@ -7570,7 +7903,8 @@ static int bulk_tombstone_old_payloads_locked(BulkMutationTxn *txn,
    overwrite that slot while this window's marker is still retained, so a
    later Gap-C replay reading the slot for "was OLD already tombstoned?"
    would see garbage/a foreign record instead of flag==2. Deferring the
-   push (not the flag=2 write itself, which T still performs synchronously)
+   push (not the flag=2 write itself, which the legacy path performs in T and
+   the deferred path stores in the commit barrier)
    costs nothing on the fault-free path -- T and C already run back-to-back
    with no other work between them -- and only delays reclaiming a
    transaction's OLD capacity while its marker is genuinely unresolved,
@@ -7770,7 +8104,8 @@ static int bulk_publish_one_kf_window(BulkMutationTxn *txn,
 static int bulk_finalize_one_kf_window(BulkMutationTxn *txn,
                                        BulkMutationShard *shard,
                                        SlotcaskKfHandle *kh,
-                                       ReqWindow *rw);
+                                       ReqWindow *rw,
+                                       int window_ordinal);
 
 /* D5: OLD-derived records never went through the P wave — their fallback
  * staged bytes owe an immediate pre-marker sync (invariant I2). Marks
@@ -7794,7 +8129,7 @@ static int bulk_sync_fallback_payloads(BulkMutationTxn *txn,
     if (n > 1 && !segloc_is_sorted(locs, n))
         qsort(locs, n, sizeof(*locs), segloc_cmp);
     uint64_t t0d5 = now_us();
-    int rc = n ? bulk_seg_apply_and_sync(txn->db, locs, n, 0, 0) : 0;
+    int rc = n ? bulk_seg_apply_and_sync(txn->db, locs, n, 0, 0, 0) : 0;
     commit_phase_us_record(&g_commit_segment_p_us_total, t0d5);
     if (rc == 0)
         for (size_t i = begin; i < end; i++) {
@@ -7950,13 +8285,42 @@ out:
    forward retry re-enters an already-applied commit (AUD-QRY-11). */
 static _Atomic int g_finalize_fail_after_kf;
 void slotcask_test_finalize_fail_after_kf(int n) { atomic_store(&g_finalize_fail_after_kf, n); }
+/* ENG-6: one-shot — the next deferred stage's rs->res_map calloc fails
+   (allocation-failure fault for the cross-window reservation map). */
+static _Atomic int g_slotcask_test_res_map_fail_next;
+void slotcask_test_res_map_fail_next(int n) {
+    atomic_store(&g_slotcask_test_res_map_fail_next, n > 0 ? n : 0);
+}
+/* ENG-3: fail EVERY finalize attempt of the Nth published window (1-based
+   ordinal within one shard's finalize loop) before K. The window's marker
+   stays retained and its records stay staged (flag==0). Armed per request
+   from the test. */
+static _Atomic int g_bulk_test_fail_window_ordinal;
+void bulk_test_fail_window_finalize_ordinal(int n) {
+    atomic_store(&g_bulk_test_fail_window_ordinal, n > 0 ? n : 0);
+}
+/* ENG-3 chain variant: fail every finalize attempt of chain member N
+   (1-based; member 1 is the committer) before K. */
+static _Atomic int g_bulk_test_fail_member_ordinal;
+void bulk_test_fail_member_finalize_ordinal(int n) {
+    atomic_store(&g_bulk_test_fail_member_ordinal, n > 0 ? n : 0);
+}
 #endif
 
 static int bulk_finalize_one_kf_window(BulkMutationTxn *txn,
                                        BulkMutationShard *shard,
                                        SlotcaskKfHandle *kh,
-                                       ReqWindow *rw) {
+                                       ReqWindow *rw,
+                                       int window_ordinal) {
     (void)shard;
+#ifdef TEST_BUILD
+    /* ENG-3 fault: every finalize attempt of the targeted window fails
+       before A/K — nothing is applied, the marker stays retained. */
+    if (atomic_load(&g_bulk_test_fail_window_ordinal) == window_ordinal) {
+        errno = EIO;
+        return -1;
+    }
+#endif
     rw->plan.req_window = rw;
     if (bulk_activate_new_payloads_locked(txn, &rw->plan) != 0) return -1;
     if (bulk_apply_and_sync_indexes_locked(txn, &rw->plan) != 0) return -1;
@@ -8056,7 +8420,7 @@ static void *bulk_stage_one_shard(void *raw) {
                 if (recs[i].status == 0 && st[i].needs_write)
                     st[i].staged_in_wave = 1;
         } else {
-            if (n > 0 && bulk_seg_apply_and_sync(txn->db, locs, n, 0, 0) != 0) {
+            if (n > 0 && bulk_seg_apply_and_sync(txn->db, locs, n, 0, 0, 0) != 0) {
                 free(locs);
                 goto fail;
             }
@@ -8427,10 +8791,38 @@ static int slotcask_bulk_stage_shard(SlotcaskBulkRequest *req,
     }
     rs->res_cap = req_res_pow2(n * 2);
     rs->res_count = 0;
-    if (rs->res_cap != SIZE_MAX) {
-        rs->res_map = calloc(rs->res_cap, sizeof(*rs->res_map));
-        if (!rs->res_map) rs->res_cap = 0;
+#ifdef TEST_BUILD
+    /* ENG-6 fault knob (one-shot): emulate the allocation failure. */
+    int res_map_fail = atomic_exchange(&g_slotcask_test_res_map_fail_next, 0);
+#else
+    enum { res_map_fail = 0 };
+#endif
+    int res_errno = 0;
+    if (rs->res_cap == SIZE_MAX) {
+        res_errno = EOVERFLOW;
+    } else if (res_map_fail) {
+        res_errno = ENOMEM;
     } else {
+        rs->res_map = calloc(rs->res_cap, sizeof(*rs->res_map));
+        if (!rs->res_map) res_errno = ENOMEM;
+    }
+    if (res_errno && rs->kind == BULK_MUTATION_UPSERT) {
+        /* ENG-6: a missing reservation map silently disables cross-window
+           and cross-member slot reservations — two keys can then plan the
+           same still-flag-0 slot and kf_commit_planned_slot overwrites
+           one of them (unreachable key, header double-booked). Fail the
+           stage closed exactly like the shard.st calloc failure above:
+           every record of this shard errors, the request reports it, and
+           the client retries (bulk-insert is an upsert). Deletes never
+           consult the map, so their stage keeps the degraded-but-unused
+           shape instead of failing. */
+        rs->stage_failed = 1;
+        for (size_t i = 0; i < n; i++) recs[i].status = -1;
+        errno = res_errno;
+        return -1;
+    }
+    if (res_errno) {
+        /* Delete kind: keep the old degraded shape (unused map). */
         rs->res_map = NULL;
         rs->res_cap = 0;
     }
@@ -8507,18 +8899,29 @@ static int slotcask_bulk_finalize_shard(SlotcaskBulkRequest *req,
     SlotcaskKfHandle kh;
     if (kf_shard_acquire(&kh, req->db, kf_shard_id, 1) != 0) return -1;
     int rc = 0, saved_errno = 0;
+    size_t pub_ordinal = 0;
     for (size_t i = 0; i < rs->nwindows; i++) {
         ReqWindow *rw = &rs->windows[i];
         if (!rw->published) continue;
+        pub_ordinal++;
         if (bulk_finalize_one_kf_window(&rs->txn, &rs->shard,
-                                        &kh, rw) != 0) {
+                                        &kh, rw, (int)pub_ordinal) != 0) {
             /* Forward retry remains deferred. It may make mutations
                idempotently, but it never clears before the common barrier. */
             if (bulk_finalize_one_kf_window(&rs->txn, &rs->shard,
-                                            &kh, rw) != 0) {
+                                            &kh, rw,
+                                            (int)pub_ordinal) != 0) {
                 rs->failed = 1;
                 rc = -1;
                 if (!saved_errno) saved_errno = errno ? errno : EIO;
+                /* ENG-3: stop here. This window's planned slots are still
+                   staged flag==0 holes; finalizing later windows behind
+                   them would commit their records unreachable on probe
+                   while acking them. The skipped windows keep their
+                   markers (published, never cleared), so the request fold
+                   reports them pending and gate/startup replay converges
+                   everything in marker order. */
+                break;
             }
         }
     }
@@ -8620,7 +9023,7 @@ static int bulk_commit_chain_flush_payloads(BulkCommitChain *chain) {
     for (size_t i = 0; i < n; i++)
         if (w == 0 || segloc_cmp(&all[w - 1], &all[i]) != 0) all[w++] = all[i];
     uint64_t t0 = now_us();
-    int rc = bulk_seg_apply_and_sync(chain->db, all, w, 0, 0);
+    int rc = bulk_seg_apply_and_sync(chain->db, all, w, 0, 0, 0);
     int saved_errno = rc != 0 ? (errno ? errno : EIO) : 0;
     commit_phase_us_record(&g_commit_segment_sync_us_total, t0);
     commit_phase_us_record(&g_commit_segment_p_us_total, t0);
@@ -8735,6 +9138,51 @@ static int bulk_commit_chain_flush_kf(BulkCommitChain *chain) {
    predicates (published/converged/cleared) make ineligible windows
    no-ops, so the helper is safe to run after any earlier member's phase
    failure. */
+/* Gathers the chain's segment locations, sorted and deduped, into a fresh
+   buffer. which=0: every window's activation locs (a_locs); which=1: the
+   tombstone locs (t_locs) of CONVERGED windows only. *out is NULL and
+   *nout 0 when there is nothing; -1 with errno on overflow/OOM. Caller
+   frees *out. */
+static int bulk_chain_collect_locs(BulkCommitChain *chain, int which,
+                                   SegLoc **out, size_t *nout) {
+    *out = NULL;
+    *nout = 0;
+    size_t total = 0;
+    for (size_t m = 0; m < chain->nmembers; m++)
+        for (size_t i = 0; i < chain->members[m].rs->nwindows; i++) {
+            ReqWindow *rw = &chain->members[m].rs->windows[i];
+            if (which == 1 && !rw->converged) continue;
+            if (size_add_checked(&total, which == 0 ? rw->na : rw->nt) != 0)
+                return -1;
+        }
+    if (total == 0) return 0;
+    if (total > SIZE_MAX / sizeof(SegLoc)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    SegLoc *all = malloc(total * sizeof(*all));
+    if (!all) return -1;
+    size_t n = 0;
+    for (size_t m = 0; m < chain->nmembers; m++)
+        for (size_t i = 0; i < chain->members[m].rs->nwindows; i++) {
+            ReqWindow *rw = &chain->members[m].rs->windows[i];
+            if (which == 1 && !rw->converged) continue;
+            size_t cnt = which == 0 ? rw->na : rw->nt;
+            const SegLoc *src = which == 0 ? rw->a_locs : rw->t_locs;
+            if (cnt) memcpy(all + n, src, cnt * sizeof(*all));
+            n += cnt;
+        }
+    if (n > 1 && !segloc_is_sorted(all, n))
+        qsort(all, n, sizeof(*all), segloc_cmp);
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++)
+        if (w == 0 || segloc_cmp(&all[w - 1], &all[i]) != 0)
+            all[w++] = all[i];
+    *out = all;
+    *nout = w;
+    return 0;
+}
+
 static int bulk_commit_chain_flush_commit(BulkCommitChain *chain) {
     /* 1. Index flush: merge every member's converged windows' touch
           sets, dedupe, issue through the parallel issuer; bitmaps
@@ -8819,6 +9267,7 @@ static int bulk_commit_chain_flush_commit(BulkCommitChain *chain) {
             char bpath[1024];
             req_bitmap_file_path(bpath, sizeof(bpath), eff_root, object,
                                  all[i].field, all[i].idx_shard);
+            index_sync_test_log_path(bpath);   /* TEST_BUILD: no-op else */
             if (fdatasync_path(bpath) != 0) {
                 if (errno != ENOENT) { free(all); return -1; }
                 continue;
@@ -8829,49 +9278,54 @@ static int bulk_commit_chain_flush_commit(BulkCommitChain *chain) {
         free(all);
         commit_phase_us_record(&g_commit_index_sync_us_total, t0i);
     }
+#ifdef TEST_BUILD
+    /* Step-boundary tag: logged once step 1 completes, whether or not
+       this chain had index touches to flush (an index-less object skips
+       the body above). The ordering assertion compares step boundaries. */
+    bulk_barrier_seq_log(BULK_BARRIER_SEQ_INDEX_FLUSH);
+#endif
 
     /* 2. K barrier: one mmap durability wait for this dirty kf shard. */
     if (bulk_commit_chain_flush_kf(chain) != 0) return -1;
+#ifdef TEST_BUILD
+    bulk_barrier_seq_log(BULK_BARRIER_SEQ_K_FLUSH);
+#endif
 
     /* 3. Segment barriers: activation + tombstone bytes across every
           member's windows, one pass each. */
     for (int pass = 0; pass < 2; pass++) {
-        size_t total = 0;
-        for (size_t m = 0; m < chain->nmembers; m++)
-            for (size_t i = 0; i < chain->members[m].rs->nwindows; i++)
-                if (size_add_checked(&total,
-                        pass == 0 ? chain->members[m].rs->windows[i].na
-                                  : chain->members[m].rs->windows[i].nt) != 0)
-                    return -1;
-        if (total == 0) continue;
-        if (total > SIZE_MAX / sizeof(SegLoc)) {
-            errno = EOVERFLOW;
+        SegLoc *all = NULL;
+        size_t w = 0;
+        if (pass == 1) {
+#ifdef TEST_BUILD
+            bulk_barrier_seq_log(BULK_BARRIER_SEQ_A_SYNC);   /* pass 0 done */
+#endif
+            /* ENG-5: store the OLD-record tombstones (T) HERE — after the
+               index flush (1), the K flush (2) AND the activation sync
+               (pass 0), so the durable order is I, K, A, T — never during
+               finalize. Storing T earlier would let another request's
+               sync of the shared stream file make T durable ahead of
+               K/I/A, and the replay shortcuts read "OLD already
+               tombstoned" as "the whole update converged". CONVERGED
+               windows only: a window skipped by the ENG-3 finalize rule
+               keeps OLD live, which is exactly the state its retained
+               marker's replay expects. Storing 2 over an already-2 flag
+               is a no-op, so re-runs stay idempotent. The same location
+               set is then synced below (the T pass). */
+            if (bulk_chain_collect_locs(chain, 1, &all, &w) != 0) return -1;
+            if (w > 0) {
+                int trc = bulk_seg_apply_flags(chain->db, all, w, 2);
+                if (trc != 0) { free(all); return -1; }
+#ifdef TEST_BUILD
+                bulk_barrier_seq_log(BULK_BARRIER_SEQ_T_STORE);
+#endif
+            }
+        } else if (bulk_chain_collect_locs(chain, 0, &all, &w) != 0) {
             return -1;
         }
-        SegLoc *all = malloc(total * sizeof(*all));
-        if (!all) return -1;
-        size_t n = 0;
-        for (size_t m = 0; m < chain->nmembers; m++)
-            for (size_t i = 0; i < chain->members[m].rs->nwindows; i++) {
-                ReqWindow *rw = &chain->members[m].rs->windows[i];
-                if (pass == 0) {
-                    if (rw->na) memcpy(all + n, rw->a_locs,
-                                       rw->na * sizeof(*all));
-                    n += rw->na;
-                } else {
-                    if (rw->nt) memcpy(all + n, rw->t_locs,
-                                       rw->nt * sizeof(*all));
-                    n += rw->nt;
-                }
-            }
-        if (n > 1 && !segloc_is_sorted(all, n))
-            qsort(all, n, sizeof(*all), segloc_cmp);
-        size_t w = 0;
-        for (size_t i = 0; i < n; i++)
-            if (w == 0 || segloc_cmp(&all[w - 1], &all[i]) != 0)
-                all[w++] = all[i];
+        if (w == 0) continue;
         uint64_t t0s = now_us();
-        int rc = bulk_seg_apply_and_sync(chain->db, all, w, 0, 0);
+        int rc = bulk_seg_apply_and_sync(chain->db, all, w, 0, 0, pass == 0);
         int saved_errno = rc != 0 ? (errno ? errno : EIO) : 0;
         commit_phase_us_record(&g_commit_segment_sync_us_total, t0s);
         commit_phase_us_record(&g_commit_segment_post_us_total, t0s);
@@ -9121,16 +9575,53 @@ static int bulk_commit_chain_run(BulkCommitChain *chain) {
 
     /* 3. Finalize each member's published windows with that member's
           transaction and shard (its idempotent forward retry runs
-          inside). */
+          inside). Once one member's finalize fails, later members are
+          skipped: their records would otherwise be planned behind the
+          failed member's staged flag==0 holes and committed unreachable
+          on probe while acked. Skipped members that hold at least one
+          published window fold to the pending outcome (the retained
+          windows own recovery); members with nothing published keep the
+          existing handling — finalize is a no-op for them. */
+    int member_finalize_failed = 0;
     for (size_t m = 0; m < chain->nmembers; m++) {
         BulkChainMember *mem = &chain->members[m];
+#ifdef TEST_BUILD
+        if (atomic_load(&g_bulk_test_fail_member_ordinal) == (int)(m + 1)) {
+            /* ENG-3 fault: this member's finalize fails before K; its
+               windows stay published and uncleared. */
+            errno = EIO;
+            mem->rs->failed = 1;
+            mem->rs->step_failed = 1;
+            if (!mem->rs->step_errno) mem->rs->step_errno = errno;
+            member_finalize_failed = 1;
+            continue;
+        }
+#endif
+        if (member_finalize_failed) {
+            int any_pub = 0;
+            for (size_t i = 0; i < mem->rs->nwindows; i++)
+                any_pub |= mem->rs->windows[i].published;
+            if (any_pub) {
+                errno = EINPROGRESS;
+                mem->rs->failed = 1;
+                mem->rs->step_failed = 1;
+                if (!mem->rs->step_errno) mem->rs->step_errno = errno;
+                continue;
+            }
+        }
         if (slotcask_bulk_finalize_shard(mem->req,
                                          chain->kf_shard_id) != 0) {
             mem->rs->step_failed = 1;
             if (!mem->rs->step_errno)
                 mem->rs->step_errno = errno ? errno : EIO;
+            member_finalize_failed = 1;
         }
     }
+
+    /* ENG-5 seam: every member's finalize has run (T recorded, never
+       stored on the deferred path) and the merged durability barrier has
+       not. Tests park here to observe the pre-barrier state. */
+    SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_BEFORE_BARRIER);
 
     /* 4. One chain K/index/A/T/clear flush over aggregate temporary
           touch/location sets; each window keeps its own marker path and
