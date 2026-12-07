@@ -1621,17 +1621,15 @@ static void menu_maintenance(void) {
     for (;;) {
         MenuItem items[] = {
             { "vacuum",   "compact tombstones + (optional) reshard" },
-            { "recount",  "rebuild record count from on-disk slots" },
             { "truncate", "delete all records (confirm)" },
             { "backup",   "snapshot copy of the object's data" },
         };
-        int choice = tui_menu_at("Maintenance", items, 4, &sel);
+        int choice = tui_menu_at("Maintenance", items, 3, &sel);
         if (choice < 0) return;
         switch (choice) {
             case 0: maintenance_vacuum(c); break;
-            case 1: simple_op(c, "recount",  "recount",  0); break;
-            case 2: simple_op(c, "truncate", "truncate", 1); break;
-            case 3: simple_op(c, "backup",   "backup",   0); break;
+            case 1: simple_op(c, "truncate", "truncate", 1); break;
+            case 2: simple_op(c, "backup",   "backup",   0); break;
         }
     }
 }
@@ -2870,7 +2868,7 @@ int main(int argc, char **argv) {
             { "Query",       "insert / get / update / delete / find / count / aggregate / keys / fetch / exists" },
             { "Bulk",        "bulk-insert / bulk-update / bulk-delete (file or criteria)" },
             { "Schema",      "create/drop object, fields, indexes, reindex" },
-            { "Maintenance", "vacuum / recount / truncate / backup" },
+            { "Maintenance", "vacuum / truncate / backup" },
             { "Tenants",     "list / add / remove tenant directories" },
             { "Auth",        "tokens and trusted-IP allowlist" },
             { "Files",       "put-file / get-file / delete-file (per object)" },

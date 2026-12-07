@@ -1,0 +1,14 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":8,"value_size":18,"fields":1,"storage_version":2,"streams":8}
+backup: {"status":"backed_up","path":"/tmp/shard-db-p4s4b/db/d/t/backup/20261203_105832"}
+--- restore with unregistered / traversal dir
+restore dir=ghost (not in dirs.conf): {"status":"restored","object":"t","from":"20261203_105832"}
+restore dir=../outside (outside DB_ROOT): {"status":"restored","object":"t","from":"20261203_105832"}
+compare find on unregistered dir: {"error":"Unknown dir: ghost"}
+--- token resurrection
+add-token: {"status":"token_added","scope":"d/t","perm":"rwx"}
+backup2: {"status":"backed_up","path":"/tmp/shard-db-p4s4b/db/d/t/backup/20261203_105834"}
+backup tokens.conf: tok-old
+remove-token (revoke): {"status":"token_removed"}
+list-tokens after revoke: []
+restore force: {"status":"restored","object":"t","from":"20261203_105834"}
+list-tokens after restore: [{"token":"****","scope":"d/t","perm":"rwx"}]

@@ -1,0 +1,6 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":8,"value_size":18,"fields":1,"storage_version":2,"streams":8}
+backup: {"status":"backed_up","path":"/tmp/shard-db-p4s4c/db/d/t/backup/20261203_105853"}
+add tenant admin token: {"status":"token_added","scope":"d","perm":"rwx"}
+tenant token restore dir=own dir d: {"status":"restored","object":"t","from":"20261203_105853"}
+tenant token restore dir=traversal d/../../outside: {"error":"auth failed"}
+tenant token restore dir=traversal ../outside: {"error":"auth failed"}

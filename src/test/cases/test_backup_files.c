@@ -286,9 +286,15 @@ static int test_restore_files_refusal(void) {
     snprintf(ts, sizeof(ts), "%s", path_tail(path));
 
     /* Empty data/ so only files/ stands between restore and a clean sweep. */
-    tc_request(tc,
-        "{\"mode\":\"truncate\",\"dir\":\"default\",\"object\":\"bkf3\"}",
-        &resp); free(resp); resp = NULL;
+    /* truncate now leaves a valid empty kf/stream tree in data/ (so the
+       daemon can restart), which restore's emptiness rule counts as
+       non-empty; clear data/ directly to keep this case about files/. */
+    {
+        char cmd[640];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s/default/bkf3/data'/* '%s/default/bkf3/indexes'/* '%s/default/bkf3/metadata'/*",
+                 env.db_root, env.db_root, env.db_root);
+        ASSERT_TRUE(system(cmd) == 0, "clear live data/indexes/metadata");
+    }
 
     /* Restore without force. */
     {

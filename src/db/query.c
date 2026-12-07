@@ -4087,9 +4087,8 @@ int field_has_index_type(const char *db_root, const char *object,
                                 const char *field, enum IndexType want) {
     char fields[MAX_FIELDS][256];
     enum IndexType types[MAX_FIELDS];
-    int n = load_index_fields(db_root, object, fields, MAX_FIELDS);
-    int n2 = load_index_types(db_root, object, types, MAX_FIELDS);
-    int count = n < n2 ? n : n2;
+    /* -1 (index.conf unreadable, D16) = no index: scan fallback. */
+    int count = load_index_specs(db_root, object, fields, types, MAX_FIELDS);
     /* A bitmap-disabled object plans no bitmap: while the escape flag is
        set the .bm files may still name old kf slots (bmfix repair failed
        at startup), so bitmap entries don't count until reindex heals. */
@@ -4144,9 +4143,8 @@ enum IndexType field_index_type(const char *db_root, const char *object,
                                        const char *field) {
     char fields[MAX_FIELDS][256];
     enum IndexType types[MAX_FIELDS];
-    int n = load_index_fields(db_root, object, fields, MAX_FIELDS);
-    int n2 = load_index_types(db_root, object, types, MAX_FIELDS);
-    int count = n < n2 ? n : n2;
+    /* -1 (index.conf unreadable, D16) = no index: scan fallback. */
+    int count = load_index_specs(db_root, object, fields, types, MAX_FIELDS);
     int bitmap_gated = slotcask_bmfix_object_disabled(db_root, object);
     for (int i = 0; i < count; i++) {
         if (bitmap_gated && types[i] == IT_BITMAP) continue;
@@ -6826,9 +6824,9 @@ void cmd_explain_tree(const char *db_root, const char *object, CriteriaNode *tre
     }
     if(compile_criteria_tree_checked(tree,fs.ts,NULL,0)){OUT("{\"error\":\"invalid criteria value\"}\n");return;}
 
-    int table_rows = get_live_count(db_root, object);
+    long long table_rows = get_live_count_ll(db_root, object);
     FilterPlan fp = plan_filter(tree, db_root, object, &fs, sch.splits,
-                                 table_rows, order_by, fetching, 0);
+                                 (size_t)table_rows, order_by, fetching, 0);
 
     const char *plan_str = "unknown";
     switch (fp.kind) {
@@ -6847,7 +6845,7 @@ void cmd_explain_tree(const char *db_root, const char *object, CriteriaNode *tre
         case FP_ORDER_INDEX_WALK:        order_str = "index_walk"; break;
     }
 
-    OUT("{\"plan\":\"%s\",\"order\":\"%s\",\"total_cheap\":%s,\"table_rows\":%d,"
+    OUT("{\"plan\":\"%s\",\"order\":\"%s\",\"total_cheap\":%s,\"table_rows\":%lld,"
         "\"source\":[", plan_str, order_str, fp.total_cheap ? "true" : "false", table_rows);
 
     for (int i = 0; i < fp.n_source; i++) {
@@ -7494,8 +7492,8 @@ static int cmd_count_with_tree(const char *db_root, const char *object,
 int cmd_count(const char *db_root, const char *object, const char *criteria_json) {
     /* No criteria = O(1) from metadata */
     if (!criteria_json || criteria_json[0] == '\0') {
-        int n = get_live_count(db_root, object);
-        OUT("%d\n", n);
+        long long n = get_live_count_ll(db_root, object);
+        OUT("%lld\n", n);
         return 0;
     }
 
@@ -7507,8 +7505,8 @@ int cmd_count(const char *db_root, const char *object, const char *criteria_json
         return 1;
     }
     if (!tree) {
-        int n = get_live_count(db_root, object);
-        OUT("%d\n", n);
+        long long n = get_live_count_ll(db_root, object);
+        OUT("%lld\n", n);
         return 0;
     }
 
@@ -7519,8 +7517,8 @@ int cmd_count(const char *db_root, const char *object, const char *criteria_json
 
 int cmd_count_tree(const char *db_root, const char *object, CriteriaNode *tree) {
     if (!tree) {
-        int n = get_live_count(db_root, object);
-        OUT("%d\n", n);
+        long long n = get_live_count_ll(db_root, object);
+        OUT("%lld\n", n);
         return 0;
     }
     return cmd_count_with_tree(db_root, object, tree);

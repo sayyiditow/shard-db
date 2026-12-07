@@ -2600,12 +2600,12 @@ void cmd_explain(const char *db_root, const char *object, const char *criteria_j
     if(compile_criteria_tree_checked(tree,fs.ts,NULL,0)){OUT("{\"error\":\"invalid criteria value\"}\n");free_criteria_tree(tree);return;}
 
     /* Get table row count (O(1) metadata lookup) */
-    int table_rows = get_live_count(db_root, object);
+    long long table_rows = get_live_count_ll(db_root, object);
 
     /* Compute the FilterPlan; limit=0 means unbounded (we're not executing).
        fetching=1 for find, 0 for count/aggregate. */
     FilterPlan fp = plan_filter(tree, db_root, object, &fs, sch.splits,
-                                 table_rows, order_by, fetching, 0);
+                                 (size_t)table_rows, order_by, fetching, 0);
 
     /* Map FilterPlan kind to string */
     const char *plan_str = "unknown";
@@ -2628,7 +2628,7 @@ void cmd_explain(const char *db_root, const char *object, const char *criteria_j
     }
 
     /* Emit plan header */
-    OUT("{\"plan\":\"%s\",\"order\":\"%s\",\"total_cheap\":%s,\"table_rows\":%d,"
+    OUT("{\"plan\":\"%s\",\"order\":\"%s\",\"total_cheap\":%s,\"table_rows\":%lld,"
         "\"source\":[", plan_str, order_str, fp.total_cheap ? "true" : "false", table_rows);
 
     /* Emit source leaves (indexed seed criteria) */
@@ -3350,6 +3350,7 @@ static int find_exact_covering_composite(const char *db_root, const char *object
                                          SearchCriterion **leaves, int nL,
                                          char *out_name) {
     char names[MAX_FIELDS][256];
+    /* -1 (index.conf unreadable, D16) = no index: the loop does not run. */
     int n = load_index_fields(db_root, object, names, MAX_FIELDS);
     for (int i = 0; i < n; i++) {
         if (!strchr(names[i], '+')) continue;            /* composites only */

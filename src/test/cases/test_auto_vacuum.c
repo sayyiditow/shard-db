@@ -29,20 +29,22 @@
 
 
 
-static pid_t spawn_concurrent_insert(int port) {
-    pid_t pid = fork();
-    if (pid != 0) return pid;
-    TestClientCfg cfg = { .port = port, .io_timeout_ms = 15000 };
-    TestClient *tc = tc_connect(&cfg);
-    if (!tc) _exit(2);
-    char *resp = NULL;
-    int rc = tc_request(tc,
-        "{\"mode\":\"insert\",\"dir\":\"default\",\"object\":\"big\","
-        "\"key\":\"concurrent\",\"value\":{\"v\":999}}", &resp);
-    int ok = rc == 0 && resp && SAFE_STRSTR(resp, "\"status\":\"inserted\"");
-    free(resp);
-    tc_close(tc);
-    _exit(ok ? 0 : 3);
+/* Stored streams field of the default:big schema.conf line, or -1. */
+static int big_stored_streams(const char *schema_path) {
+    FILE *in = fopen(schema_path, "r");
+    if (!in) return -1;
+    char line[1024];
+    int out = -1;
+    while (fgets(line, sizeof(line), in)) {
+        int splits = 0, max_key = 0, version = 0, streams = 0;
+        if (sscanf(line, "default:big:%d:%d:%d:%d", &splits, &max_key,
+                   &version, &streams) == 4) {
+            out = streams;
+            break;
+        }
+    }
+    fclose(in);
+    return out;
 }
 
 static int force_big_stream_mismatch(const char *schema_path) {
@@ -234,15 +236,19 @@ static int test_auto_vacuum_run(void) {
     ASSERT_EQ_INT(tu_parse_count(resp), 30, "big orphaned=30 pre-vacuum");
     free(resp); resp = NULL;
 
-    /* Restart with a deliberately mismatched stored stream count so the
-       background vacuum upgrades from its light path to rebuild_object_v2. */
+    /* Restart with a deliberately mismatched stored stream count: the
+       background vacuum must stay on its light path (the stream count is
+       fixed at create-object; audit slice 4 D-2/AV-1) — the rebuild pause
+       marker (REBUILD_TEST_PAUSE_PHASE=after-stage) must never appear. */
     tc_close(tc);
     tc = NULL;
     test_env_kill(&env);
     char schema_path[PATH_MAX];
     snprintf(schema_path, sizeof(schema_path), "%s/schema.conf", db_root);
     ASSERT_EQ_INT(force_big_stream_mismatch(schema_path), 0,
-                  "force stream-count mismatch for auto-vacuum rebuild");
+                  "force stream-count mismatch for auto-vacuum");
+    int mismatched_streams = big_stored_streams(schema_path);
+    ASSERT_TRUE(mismatched_streams > 0, "read mismatched stored streams");
     ASSERT_EQ_INT(test_env_start_at(&env, db_root, port), 0,
                   "restart auto-vacuum fixture with stream mismatch");
     cfg.port = env.port;
@@ -271,41 +277,25 @@ static int test_auto_vacuum_run(void) {
         char marker[PATH_MAX];
         snprintf(marker, sizeof(marker),
                  "%s/default/big/.rebuild-test-after-stage.active", db_root);
-        int reached = 0;
-        for (int i = 0; i < 900; i++) {
-            if (access(marker, F_OK) == 0) { reached = 1; break; }
+        int marker_seen = 0, vacuumed = 0;
+        for (int i = 0; i < 900 && !vacuumed; i++) {
+            if (access(marker, F_OK) == 0) marker_seen = 1;
+            if (i % 10 == 9) {
+                tc_request(tc, "{\"mode\":\"orphaned\",\"dir\":\"default\","
+                               "\"object\":\"big\"}", &resp);
+                if (tu_parse_count(resp) == 0) vacuumed = 1;
+                free(resp); resp = NULL;
+            }
             struct timespec poll = { 0, 100 * 1000000L };
             nanosleep(&poll, NULL);
         }
-        ASSERT_TRUE(reached,
-                    "auto-vacuum reaches streams-mismatch rebuild pause");
-
-        pid_t insert_pid = reached ? spawn_concurrent_insert(port) : -1;
-        ASSERT_TRUE(insert_pid > 0, "spawn concurrent insert");
-        if (insert_pid > 0) {
-            struct timespec blocked_wait = { 0, 300 * 1000000L };
-            nanosleep(&blocked_wait, NULL);
-            int early_status = 0;
-            ASSERT_EQ_INT(waitpid(insert_pid, &early_status, WNOHANG), 0,
-                          "insert remains blocked while auto-vacuum holds write lock");
-            int status = 0, reaped = 0;
-            for (int i = 0; i < 100; i++) {
-                if (waitpid(insert_pid, &status, WNOHANG) == insert_pid) {
-                    reaped = 1;
-                    break;
-                }
-                struct timespec poll = { 0, 100 * 1000000L };
-                nanosleep(&poll, NULL);
-            }
-            ASSERT_TRUE(reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-                        "insert completes after auto-vacuum releases write lock");
-            if (!reaped) { kill(insert_pid, SIGKILL); waitpid(insert_pid, NULL, 0); }
-        }
-
-        tc_request(tc, "{\"mode\":\"orphaned\",\"dir\":\"default\",\"object\":\"big\"}", &resp);
-        int orphaned_after = tu_parse_count(resp);
-        ASSERT_EQ_INT(orphaned_after, 0, "big orphaned=0 after auto-vacuum tick");
-        free(resp); resp = NULL;
+        if (access(marker, F_OK) == 0) marker_seen = 1;
+        ASSERT_TRUE(vacuumed, "big orphaned=0 after auto-vacuum tick");
+        ASSERT_TRUE(!marker_seen,
+                    "auto-vacuum on a stream-count mismatch takes the light "
+                    "path (no rebuild pause marker)");
+        ASSERT_EQ_INT(big_stored_streams(schema_path), mismatched_streams,
+                      "auto-vacuum leaves the stored stream count unchanged");
 
         /* sml should be untouched. */
         tc_request(tc, "{\"mode\":\"orphaned\",\"dir\":\"default\",\"object\":\"sml\"}", &resp);
@@ -314,15 +304,8 @@ static int test_auto_vacuum_run(void) {
 
         /* Live count for big unchanged (vacuum reclaims tombstones, not live). */
         tc_request(tc, "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"big\"}", &resp);
-        ASSERT_EQ_INT(tu_parse_count(resp), 21,
-                      "big count includes concurrent insert after rebuild");
-        free(resp); resp = NULL;
-
-        tc_request(tc,
-            "{\"mode\":\"get\",\"dir\":\"default\",\"object\":\"big\","
-            "\"key\":\"concurrent\"}", &resp);
-        ASSERT_CONTAINS(resp, "\"v\":999",
-                        "concurrent insert remains readable after auto-vacuum");
+        ASSERT_EQ_INT(tu_parse_count(resp), 20,
+                      "big live count unchanged by auto-vacuum");
         free(resp); resp = NULL;
     }
 

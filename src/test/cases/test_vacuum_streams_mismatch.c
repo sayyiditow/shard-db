@@ -1,8 +1,10 @@
 /* src/test/cases/test_vacuum_streams_mismatch.c
  *
- * Default v2 vacuum auto-rebuilds when schema.conf's stream count diverges
- * from slotcask_streams_for_nproc() — simulates a CPU upgrade or a
- * hand-edited schema.conf.
+ * The stream count is fixed at create-object (audit slice 4, D-2/AV-1):
+ * a plain `vacuum` (and so the auto-vacuum thread) must NOT turn into a full
+ * rebuild when schema.conf's stream count differs from
+ * slotcask_streams_for_nproc() (CPU upgrade, container resize, hand-edited
+ * schema.conf). It used to convert the object with a long exclusive rebuild.
  *
  * Flow:
  *   1. Start daemon, create v2 object → schema.streams = nproc-derived (X).
@@ -10,8 +12,8 @@
  *   3. SIGKILL daemon (preserves on-disk state).
  *   4. Hand-edit schema.conf: streams = X+1 (deliberate mismatch).
  *   5. Restart daemon at same db_root, same port.
- *   6. Run vacuum (no flags).
- *   7. Re-read schema.conf: streams should be back to X (rebuilt).
+ *   6. Run vacuum (no flags): light path, "vacuumed" (not "rebuilt").
+ *   7. Re-read schema.conf: streams still the stored (mismatched) value.
  *   8. Every original record still readable.
  */
 #ifndef _GNU_SOURCE
@@ -200,20 +202,22 @@ static int test_vacuum_streams_mismatch_run(void) {
     free(schema_mid);
     ASSERT_EQ_INT(streams_mid, wrong_streams, "schema.conf reflects the lie pre-vacuum");
 
-    /* Vacuum (no flags) should detect the mismatch and rebuild. */
+    /* Vacuum (no flags) takes the light path despite the mismatch. The
+       heavy path returns "rebuilt"; the light path returns "vacuumed". */
     tc_request(tc, "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"vmstreams\"}",
                 &resp);
-    /* The heavy path returns "rebuilt"; the light path returns "vacuumed".
-       We expect rebuilt because streams diverged. */
-    ASSERT_CONTAINS(resp, "\"status\":\"rebuilt\"", "vacuum dispatches to rebuild");
+    ASSERT_CONTAINS(resp, "\"status\":\"vacuumed\"",
+                    "plain vacuum stays on the light path");
+    ASSERT_TRUE(!SAFE_STRSTR(resp, "\"rebuilt\""),
+                "plain vacuum does not rebuild on a stream-count mismatch");
     free(resp); resp = NULL;
 
-    /* schema.conf should be back to streams_pre (nproc-derived). */
+    /* schema.conf keeps the stored stream count. */
     char *schema_post = read_text_file(schema_path);
     int streams_post = parse_streams_field(schema_post);
     free(schema_post);
-    ASSERT_EQ_INT(streams_post, streams_pre,
-                  "schema.conf streams reverted to nproc-derived");
+    ASSERT_EQ_INT(streams_post, wrong_streams,
+                  "schema.conf streams unchanged by plain vacuum");
 
     /* Every record still readable after rebuild. */
     int readable_post = 0;
@@ -226,10 +230,9 @@ static int test_vacuum_streams_mismatch_run(void) {
         if (resp && SAFE_STRSTR(resp, "\"name\"") != NULL) readable_post++;
         free(resp); resp = NULL;
     }
-    ASSERT_EQ_INT(readable_post, 50, "all 50 records still readable after rebuild");
+    ASSERT_EQ_INT(readable_post, 50, "all 50 records still readable after vacuum");
 
-    /* No-op idempotence: a second vacuum should be a fast cleaned=0 path,
-       not another rebuild — schema and nproc match now. */
+    /* A second vacuum is the same light path. */
     tc_request(tc, "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"vmstreams\"}",
                 &resp);
     ASSERT_CONTAINS(resp, "\"status\":\"vacuumed\"", "second vacuum stays in light path");

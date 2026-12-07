@@ -1,0 +1,14 @@
+create: {"status":"created","object":"t","dir":"d","splits":8,"max_key":16,"value_size":214,"fields":2,"storage_version":2,"streams":8}
+estimate-index body:trigram: {"records":400,"sample_size":400,"avg_distinct_trigrams":4.0,"estimated_entries":1600,"estimated_disk_bytes":32000}
+estimate-index body:trigram (shorter text): {"records":400,"sample_size":400,"avg_distinct_trigrams":4.0,"estimated_entries":1600,"estimated_disk_bytes":32000}
+--- size includes backup?
+size before: 218140672
+backup: {"status":"backed_up","path":"/tmp/shard-db-p4s4e/db/d/t/backup/20261203_110115"}
+size after backup: 436285440
+--- orphaned / vacuum-check shapes
+orphaned: 200
+count: 200
+vacuum-check: [{"dir":"d","object":"t","count":200,"orphaned":200,"vacuum":false}]
+vacuum: {"status":"vacuumed","cleaned":0}
+orphaned after vacuum: 0
+recount: {"count":200}

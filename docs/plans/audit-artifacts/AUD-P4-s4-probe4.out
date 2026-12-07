@@ -1,0 +1,62 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":16,"value_size":23,"fields":3,"storage_version":2,"streams":8}
+insert 1: {"status":"inserted","key":"1"}
+insert 2: {"status":"inserted","key":"2"}
+index files before truncate:
+indexes/age/000.idx
+indexes/age/001.idx
+indexes/flag/000.bm
+indexes/flag/001.bm
+indexes/flag/002.bm
+indexes/flag/003.bm
+indexes/flag/004.bm
+indexes/flag/005.bm
+indexes/flag/006.bm
+indexes/flag/007.bm
+indexes/index.conf
+indexes/name/000.bm
+indexes/name/001.bm
+indexes/name/002.bm
+indexes/name/003.bm
+indexes/name/004.bm
+indexes/name/005.bm
+indexes/name/006.bm
+indexes/name/007.bm
+metadata/sequences/sq
+metadata/sequences/sq.lock
+
+truncate: {"status":"truncated","object":"t"}
+index files after truncate:
+indexes/age/000.idx
+indexes/age/001.idx
+indexes/flag/000.bm
+indexes/flag/001.bm
+indexes/flag/002.bm
+indexes/flag/003.bm
+indexes/flag/004.bm
+indexes/flag/005.bm
+indexes/flag/006.bm
+indexes/flag/007.bm
+indexes/index.conf
+indexes/name/000.bm
+indexes/name/001.bm
+indexes/name/002.bm
+indexes/name/003.bm
+indexes/name/004.bm
+indexes/name/005.bm
+indexes/name/006.bm
+indexes/name/007.bm
+
+count: 0
+find age=1 (btree): []
+find name=a (bitmap): []
+count age=1: 0
+count flag=true: 0
+insert after truncate: {"status":"inserted","key":"1"}
+count age=1 after insert: 0
+find age>=1 after insert: [{"key":"1","value":{"name":"c","age":3,"flag":true}}]
+count name=a (stale bitmap bit, same key '1' reused): 0
+find name=a: []
+count name=c: 1
+count age=1 (stale btree): 0
+count flag=true AND name=a: 0
+aggregate count group by name: [{"name":"a","":1},{"name":"b","":1},{"name":"c","":1}]

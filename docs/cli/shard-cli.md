@@ -68,7 +68,7 @@ The status bar shows the live connection details (`connected to host:port  tls=o
 | **Query** | insert / get / update / delete / find / count / aggregate / keys / fetch / exists. Includes the criteria builder (see below). |
 | **Bulk** | bulk-insert (JSON or CSV file path) / bulk-update (per-key JSON or criteria) / bulk-delete (key list or criteria). |
 | **Schema** | create-object (form) / drop-object / add-field / remove-field / rename-field / add-index / remove-index / reindex. |
-| **Maintenance** | vacuum (with `compact` toggle + new-`splits` field) / recount / truncate (confirmation gate) / backup. |
+| **Maintenance** | vacuum (with `compact` toggle + new-`splits` field) / truncate (confirmation gate) / backup. |
 | **Tenants** | list / add / remove tenant directories (`add-dir` / `remove-dir`). |
 | **Auth** | list-tokens (fingerprint + scope + perm) / add-token (with `dir` / `object` / `perm`) / remove-token (by token or fingerprint) / list-ips / add-ip / remove-ip. |
 | **Files** | put-file / get-file / delete-file / list-files. Base64 round-trip; up to `MAX_REQUEST_SIZE / 1.33` ≈ 24 MB per file at default settings. |

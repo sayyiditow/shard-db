@@ -124,11 +124,11 @@ static int test_crash_safety_run(void) {
     ASSERT_NOT_NULL(tc, "reconnect after restart");
     if (!tc) { test_env_kill(&env2); tu_run_cmd("rm -rf %s", base); return 1; }
 
-    /* 5. Recount: must be in [BASELINE, BASELINE+CRASH_AT] and
+    /* 5. Count: must be in [BASELINE, BASELINE+CRASH_AT] and
           ≥ BASELINE+crash_phase_committed (every record acked before
           the kill must survive). */
     tc_request(tc,
-        "{\"mode\":\"recount\",\"dir\":\"default\",\"object\":\"crash\"}",
+        "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"crash\"}",
         &resp);
     int count_after = tu_parse_count(resp);
     free(resp); resp = NULL;

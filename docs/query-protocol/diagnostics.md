@@ -127,6 +127,8 @@ Per-keyfile load factor and slot count.
 
 Each row describes one keyfile shard (`data/kf/NNN.kf`) — the key→location index. Data segments under `data/streams/NNN/*.dat` are not surfaced here. `slots` is kf entry capacity; `records` is live entries (= live record count); `load` is `records/slots`; the kf auto-resplits when `load` crosses 0.75. `max_grows` is doublings observed past the splits-tier initial capacity.
 
+A `hint` member (a `hint:` line in table format) carries advice such as a recommended `vacuum --splits=N`. Since 2026.11.3, a shard whose header has `deleted > total` (wrapped counters) reports `records` 0 for that shard instead of a ~4e9 underflow, and the hint becomes `kf counters wrapped on N shard(s) (deleted > total); run vacuum` (it overrides other hints).
+
 ### What to watch
 
 - **Load over 0.75** — kf shard about to resplit; doubling cost is paid inline by the next writer.
@@ -143,7 +145,7 @@ CLI:
 
 ## vacuum-check
 
-Scan every object and flag ones that need `vacuum` — where tombstoned ≥10% AND total ≥1000.
+Scan every object and flag ones that need `vacuum` — where tombstoned ≥10% AND total ≥1000. Counts and the recommendation are computed in 64-bit (2026.11.3; objects past ~21 million tombstones or ~214 million records used to overflow and were never recommended). The auto-vacuum thread uses the same rule.
 
 ```json
 {"mode":"vacuum-check"}
@@ -251,25 +253,15 @@ Response:
 
 ## size
 
-Active record count for a single object.
+Disk bytes used by one object's data and index files (same block accounting as `du -sb`).
 
 ```json
 {"mode":"size","dir":"<dir>","object":"<obj>"}
 ```
 
-Response:
+Response: a bare integer (bytes). Since 2026.11.3 the object's `backup/` directory is **not** counted (a backup is not object data; `size` used to double after a backup). A leftover `<obj>/.rebuild_txn.done` from a failed post-commit cleanup is counted until the next rebuild of the object or the next start removes it.
 
-```json
-{"count": 10000}
-```
-
-When there are tombstoned slots yet to be vacuumed:
-
-```json
-{"count": 10000, "orphaned": 342}
-```
-
-`count` uses the cached `metadata/counts` file (O(1)). `recount` does a full scan and rewrites it.
+Record counts: `count` (live records) and `orphaned` (tombstoned slots awaiting `vacuum`) answer bare integers from the keyfile headers (O(1), always current) and print 64-bit values. `recount` was removed in 2026.11.3; use `count`.
 
 ## Auth administration
 

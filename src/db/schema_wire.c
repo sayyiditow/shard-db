@@ -35,7 +35,7 @@ char *typed_schema_fields_json(const char *root,const char *object,
     if(fputc('[',out)==EOF){error=EIO;goto done;}
     for(;;){
         int failure=0;char *line=conf_read_line(source,MAX_FIELD_DEF,&failure);
-        if(!line){if(failure||ferror(source))error=EIO;break;}
+        if(!line){if(failure==EBADMSG)error=EBADMSG;else if(failure||ferror(source))error=EIO;break;}
         if(!*line||*line=='#'){free(line);continue;}
         const char *colon=strchr(line,':');
         if(!ts||index>=ts->nfields||!colon){free(line);error=EILSEQ;break;}
@@ -275,13 +275,23 @@ char *typed_schema_indexes_json(const char *root,const char *object,size_t budge
     FILE *source=fopen(path,"r");
     if(!source){if(errno!=ENOENT)return NULL;char *empty=malloc(3);if(empty)memcpy(empty,"[]",3);return empty;}
     FILE *out=tmpfile();if(!out){int e=errno;fclose(source);errno=e;return NULL;}
-    int error=fputc('[',out)==EOF?EIO:0,printed=0;char *text=NULL;
+    int error=fputc('[',out)==EOF?EIO:0,printed=0,lineno=0;char *text=NULL;
     while(!error){
-        int failure=0;char *line=conf_read_line(source,MAX_FIELD_DEF,&failure);
-        if(!line){if(failure||ferror(source))error=EIO;break;}
-        if(!*line||*line=='#'){free(line);continue;}
+        /* D15: the same 255-byte reader every index build uses. An over-long
+           line is hidden (it is neither maintained nor used for queries)
+           and logged; a read error fails the whole list (EIO), never a
+           partial list reported as success. */
+        char line[INDEX_CONF_LINE_MAX+1];int overlong=0;
+        int rrc=index_conf_read_line(source,line,sizeof(line),&overlong);
+        if(rrc==0)break;
+        if(rrc<0){LOG_ERROR(LOG_SUB_CONFIG,"describe: cannot read %s: %s",
+                            path,strerror(errno?errno:EIO));error=EIO;break;}
+        lineno++;
+        if(overlong){LOG_ERROR(LOG_SUB_CONFIG,"describe: %s line %d: index spec %s skipped",
+                               path,lineno,index_conf_invalid_reason(overlong));continue;}
+        if(!*line||*line=='#')continue;
         if((printed&&fputc(',',out)==EOF)||schema_wire_quote(out,line,strlen(line)))error=EIO;
-        free(line);printed++;
+        printed++;
         off_t used=ftello(out);if(used<0)error=EIO;else if((uintmax_t)used>=budget)error=ENOBUFS;
     }
     if(!error&&(fputc(']',out)==EOF||fflush(out)))error=EIO;

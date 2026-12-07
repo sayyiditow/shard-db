@@ -77,9 +77,10 @@ static void counts_write_locked(const char *cpath, int live, int del) {
  * Now: per-object atomic int64s in a process-wide hash table. update at
  * insert/delete is a single atomic_fetch_add. Reads (cmd_size, etc.) hit
  * the atomic load. Disk file is the persistence layer — flushed on
- * demand via counts_flush() (called from shutdown / vacuum / recount /
+ * demand via counts_flush() (called from shutdown / vacuum /
  * server stop, plus opportunistically every FLUSH_INTERVAL atomic
- * updates). Counts may be slightly stale on crash; recount rebuilds.
+ * updates). Counts may be slightly stale on crash (v1 only; v2 counts
+ * come from the durable kf headers).
  */
 /* CountsCacheEntry, COUNTS_CACHE_BUCKETS moved to shard_db_internal.h;
    g_counts_cache, g_counts_lock moved to ShardDb struct */
@@ -275,14 +276,6 @@ void update_deleted_count(const char *db_root, const char *object, int delta) {
     (void)db_root; (void)object; (void)delta;
 }
 
-void set_count(const char *db_root, const char *object, int count) {
-    (void)db_root; (void)object; (void)count;
-}
-
-void reset_deleted_count(const char *db_root, const char *object) {
-    (void)db_root; (void)object;
-}
-
 /* Resolve (live, deleted) for an object given an already-loaded Schema --
    skips the load_schema() lookup for callers that already have one (e.g.
    auto_reshard_thread, which needs sch.splits for its own comparison
@@ -352,28 +345,38 @@ static int resolve_counts(const char *db_root, const char *object,
     return resolve_counts_with_schema(db_root, object, &sc, out_live, out_deleted);
 }
 
+/* The int getters SATURATE at INT_MAX instead of wrapping (C-1): a wrapped
+   value went negative (or, cast to size_t, huge). A saturated value is
+   still wrong above INT_MAX, so every caller that prints, answers or
+   compares large values must use the _ll forms below; the int forms are
+   for heuristics and buffer-size hints only, and arithmetic on them
+   (live + x, live * k) must widen to long long first. */
 int get_deleted_count(const char *db_root, const char *object) {
     uint64_t live = 0, del = 0;
     resolve_counts(db_root, object, &live, &del);
-    return (int)del;
+    return del > (uint64_t)INT_MAX ? INT_MAX : (int)del;
 }
 
 int get_live_count(const char *db_root, const char *object) {
     uint64_t live = 0, del = 0;
     resolve_counts(db_root, object, &live, &del);
-    return (int)live;
+    return live > (uint64_t)INT_MAX ? INT_MAX : (int)live;
 }
 
-/* Full-width counterpart to get_live_count() (above) — no (int)
-   narrowing. get_live_count() itself is left untouched, since its
-   existing call sites operate on in-memory result sets already bounded
-   by QUERY_BUFFER_MB / int-sized offsets, where the narrowing is
-   harmless. Callers that compare against multi-billion-record
-   thresholds (auto-reshard) must use this one instead. */
+/* Full-width counterparts of get_live_count() / get_deleted_count() (above)
+   — no narrowing. Use these wherever the value is printed or answered, or
+   compared against multi-billion-record thresholds (auto-reshard,
+   vacuum recommendation). */
 long long get_live_count_ll(const char *db_root, const char *object) {
     uint64_t live = 0, del = 0;
     resolve_counts(db_root, object, &live, &del);
-    return (long long)live;
+    return live > (uint64_t)LLONG_MAX ? LLONG_MAX : (long long)live;
+}
+
+long long get_deleted_count_ll(const char *db_root, const char *object) {
+    uint64_t live = 0, del = 0;
+    resolve_counts(db_root, object, &live, &del);
+    return del > (uint64_t)LLONG_MAX ? LLONG_MAX : (long long)del;
 }
 
 /* Schema-aware sibling of get_live_count_ll() — for callers that already
@@ -1077,11 +1080,18 @@ static int cmd_insert_v2_impl(const char *db_root, const char *object,
 
     /* Index fields + criteria (only parsed if if_json is present). */
     char fields[MAX_FIELDS][256];
-    int nfields = load_index_fields(db_root, object, fields, MAX_FIELDS);
-    for (int _i = 0; _i < nfields; _i++) fields[_i][255] = '\0';
-
     enum IndexType idx_types[MAX_FIELDS];
-    load_index_types(db_root, object, idx_types, MAX_FIELDS);
+    int nfields = load_index_specs(db_root, object, fields, idx_types,
+                                   MAX_FIELDS);
+    if (nfields < 0) {
+        /* D16: never write without the index list — the record would be
+           missing from every index. Nothing has been mutated yet. */
+        int e = errno ? errno : EIO;
+        free(typed_buf);
+        OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
+        return 1;
+    }
+    for (int _i = 0; _i < nfields; _i++) fields[_i][255] = '\0';
 
     FieldSchema cas_fs;
     memset(&cas_fs,0,sizeof(cas_fs));cas_fs.ts=ts;
@@ -1739,10 +1749,19 @@ static int storage_recovery_index_diff(const char *db_root, const char *object,
                                        const uint8_t *new_value, size_t new_vlen, uint8_t new_hdr2,
                                        char *err_buf, size_t err_buf_len) {
     char idx_fields[MAX_FIELDS][256];
-    int nidx = load_index_fields(db_root, object, idx_fields, MAX_FIELDS);
-    if (nidx <= 0) return 0;
     enum IndexType idx_types[MAX_FIELDS];
-    load_index_types(db_root, object, idx_types, MAX_FIELDS);
+    int nidx = load_index_specs(db_root, object, idx_fields, idx_types,
+                                MAX_FIELDS);
+    if (nidx < 0) {
+        /* D16: an unreadable index.conf fails the replay closed, like any
+           other unreadable replay input. */
+        int e = errno ? errno : EIO;
+        snprintf(err_buf, err_buf_len,
+                 "recovery: cannot read index.conf for %s/%s: %s",
+                 db_root, object, strerror(e));
+        return -1;
+    }
+    if (nidx == 0) return 0;
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {
         snprintf(err_buf, err_buf_len, "recovery: no typed schema for %s/%s", db_root, object);
@@ -1822,11 +1841,16 @@ static int cmd_update_v2_impl(const char *db_root, const char *object,
     if (single_write_key_check(sc, klen, SW_KEY_UPDATE)) return 1;
 
     char idx_fields[MAX_FIELDS][256];
-    int nidx = load_index_fields(db_root, object, idx_fields, MAX_FIELDS);
-    for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';
-
     enum IndexType idx_types[MAX_FIELDS];
-    load_index_types(db_root, object, idx_types, MAX_FIELDS);
+    int nidx = load_index_specs(db_root, object, idx_fields, idx_types,
+                                MAX_FIELDS);
+    if (nidx < 0) {
+        /* D16: fail before any mutation rather than skip index upkeep. */
+        int e = errno ? errno : EIO;
+        OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
+        return 1;
+    }
+    for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';
 
     /* dry_run validates criteria but doesn't write — race-tolerant. It is
        the only remaining user of the up-front slotcask_get snapshot: a
@@ -2263,11 +2287,16 @@ static int cmd_delete_v2(const char *db_root, const char *object,
     }
 
     char idx_fields[MAX_FIELDS][256];
-    int nidx = load_index_fields(db_root, object, idx_fields, MAX_FIELDS);
-    for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';
-
     enum IndexType idx_types[MAX_FIELDS];
-    load_index_types(db_root, object, idx_types, MAX_FIELDS);
+    int nidx = load_index_specs(db_root, object, idx_fields, idx_types,
+                                MAX_FIELDS);
+    if (nidx < 0) {
+        /* D16: fail before any mutation rather than skip index upkeep. */
+        int e = errno ? errno : EIO;
+        OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
+        return 1;
+    }
+    for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';
 
     FieldSchema cas_fs;
     init_field_schema(&cas_fs, db_root, object);

@@ -441,6 +441,24 @@ int load_db_root(char *out, size_t outlen) {
                this errno before touching any index file (one-shot per
                process). Not a documented production setting. */
             index_test_fail_next_build(atoi(p + 27));
+        } else if (strncmp(p, "REBUILD_TEST_SKIP_FIELDS_PREFLIGHT=", 35) == 0) {
+            /* Test-only knob: disables the per-command fields.conf preflights
+               so tests reach the rebuild_txn_begin backstop. */
+            rebuild_test_skip_fields_preflight(atoi(p + 35));
+        } else if (strncmp(p, "REBUILD_TEST_FREE_BYTES=", 24) == 0) {
+            /* Test-only knob; not a documented production setting. > 0
+               overrides the free bytes the rebuild space preflight sees. */
+            rebuild_test_set_free_bytes(atoll(p + 24));
+        } else if (strncmp(p, "REBUILD_TXN_TEST_COMMIT_SYNC_FAIL=", 34) == 0) {
+            /* Test-only knob; not a documented production setting. One-shot:
+               the next rebuild-transaction commit reports its directory sync
+               as failed with this errno. */
+            rebuild_txn_test_commit_sync_fail(atoi(p + 34));
+        } else if (strncmp(p, "REBUILD_TXN_TEST_ABORT_FAIL_AFTER_DATA=", 39) == 0) {
+            /* Test-only knob; not a documented production setting. Every
+               rebuild-transaction rollback fails with this errno once the
+               live data/ is back in place (0 disarms). */
+            rebuild_txn_test_abort_fail_after_data(atoi(p + 39));
         } else if (strncmp(p, "BMFIX_REPAIR_TEST_FAIL_NEXT=", 28) == 0) {
             /* Test-only knob: the next bmfix startup bitmap repair fails
                with this errno before touching any index file (one-shot
@@ -1500,7 +1518,7 @@ int idx_should_auto_bitmap(int had_explicit_type, enum FieldType field_type) {
 
 /* Legacy shim used by the idx cache loader. Returns only (name, type) —
    discards explicit-type tracking + cap. parse_index_spec is the canonical
-   entry; this wrapper is the cheapest way to keep idx_cache_ensure's
+   entry; this wrapper is the cheapest way to keep the loader's
    call site untouched. */
 static void split_index_spec(const char *line, char *name_out, size_t name_cap,
                              enum IndexType *type_out) {
@@ -1518,58 +1536,218 @@ static void split_index_spec(const char *line, char *name_out, size_t name_cap,
     *type_out = ps.type;
 }
 
-/* Populate g_idx_cache for `object` if not already cached. Returns the
-   slot index, or -1 if the cache is full (which would be a config bug
-   given IDX_BUCKETS=256). Caller holds no lock; we take + drop g_idx_lock
-   internally. Reading index.conf happens outside the lock; insertion is
-   guarded so two concurrent misses don't double-populate. */
-static int idx_cache_ensure(const char *db_root, const char *object) {
+/* Shared byte-wise line scanner for every conf reader (index.conf and
+   fields.conf; D15). Reads one line with getc_unlocked (callers never share
+   fp across threads), so an embedded NUL is seen instead of being lost to
+   fgets + strlen (which truncated or merged lines). Stores up to `limit`
+   content bytes into *bufp; with `grow` the buffer (*capp bytes, malloc'd)
+   doubles as needed, otherwise *capp must be >= limit + 1. Content beyond
+   `limit` sets *over and is drained to the newline / EOF. *nul is set when
+   the line holds a NUL byte. buf is always NUL-terminated at *len.
+   Returns 1 line consumed, 0 clean EOF before any byte, -1 read error or
+   ENOMEM (errno set; EIO when the stream left 0). */
+static int conf_line_scan(FILE *fp, char **bufp, size_t *capp, int grow,
+                          size_t limit, size_t *len, int *over, int *nul) {
+    char *buf = *bufp;
+    size_t cap = *capp, n = 0;
+    int got = 0;
+    *over = 0;
+    *nul = 0;
+    errno = 0;
+    for (;;) {
+        int c = getc_unlocked(fp);
+        if (c == EOF) {
+            if (ferror(fp)) { if (!errno) errno = EIO; buf[0] = '\0'; *len = 0; return -1; }
+            if (!got) { buf[0] = '\0'; *len = 0; return 0; }
+            break;                                /* final line without '\n' */
+        }
+        got = 1;
+        if (c == '\n') break;
+        if (c == '\0') *nul = 1;
+        if (n >= limit) { *over = 1; continue; }  /* drain */
+        if (n + 1 >= cap) {
+            if (!grow) { *over = 1; continue; }
+            size_t ncap = cap * 2;
+            if (ncap > limit + 1) ncap = limit + 1;
+            char *nb = realloc(buf, ncap);
+            if (!nb) { errno = ENOMEM; buf[n] = '\0'; *len = n; return -1; }
+            buf = nb;
+            cap = ncap;
+            *bufp = buf;
+            *capp = cap;
+        }
+        buf[n++] = (char)c;
+    }
+    buf[n] = '\0';
+    *len = n;
+    return 1;
+}
+
+/* Reads one index.conf line (see types.h). Stack-buffer reader shared by
+   every index.conf consumer that feeds an index build or the runtime list
+   (D15): a line over INDEX_CONF_LINE_MAX content bytes, or holding a NUL
+   byte, is drained and reported as over-long (invalid), never split into
+   or merged with another line. */
+int index_conf_read_line(FILE *fp, char *buf, size_t cap, int *overlong) {
+    *overlong = 0;
+    if (!buf || cap == 0) { errno = EINVAL; return -1; }
+    buf[0] = '\0';
+    size_t len = 0, c = cap;
+    int over = 0, nul = 0;
+    char *b = buf;
+    int rc = conf_line_scan(fp, &b, &c, 0, cap - 1, &len, &over, &nul);
+    if (rc <= 0) { buf[0] = '\0'; return rc; }
+    if (over) { *overlong = INDEX_CONF_OVERLONG; buf[0] = '\0'; }
+    else if (nul) { *overlong = INDEX_CONF_EMBEDDED_NUL; buf[0] = '\0'; }
+    return 1;
+}
+
+const char *index_conf_invalid_reason(int overlong) {
+    return overlong == INDEX_CONF_EMBEDDED_NUL
+        ? "with an embedded NUL byte"
+        : "longer than 255 bytes";
+}
+
+/* Slot states of struct IdxCache.used (D17). A TOMB keeps a probe chain
+   intact after an invalidation so entries stored behind it stay
+   reachable for lookup and invalidation. */
+enum { IDX_SLOT_EMPTY = 0, IDX_SLOT_LIVE = 1, IDX_SLOT_TOMB = 2 };
+
+/* 0 = ok (*count set; ENOENT is ok with *count = 0), -1 = failure with
+   errno (non-ENOENT fopen error, index_conf_read_line -1). Over-long lines
+   are skipped and logged (D15). Never touches the cache. */
+static int idx_conf_read_all(const char *db_root, const char *object,
+                             char fields[][256], enum IndexType *types,
+                             int *count) {
+    *count = 0;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s/indexes/index.conf", db_root, object);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        if (errno == ENOENT) return 0;
+        int e = errno ? errno : EIO;
+        LOG_ERROR(LOG_SUB_CONFIG, "cannot open %s: %s", path, strerror(e));
+        errno = e;
+        return -1;
+    }
+    char line[INDEX_CONF_LINE_MAX + 1];
+    int n = 0;
+    int lineno = 0;
+    for (;;) {
+        int overlong = 0;
+        int rc = index_conf_read_line(f, line, sizeof(line), &overlong);
+        if (rc == 0) break;
+        if (rc < 0) {
+            int e = errno ? errno : EIO;
+            LOG_ERROR(LOG_SUB_CONFIG, "cannot read %s: %s", path, strerror(e));
+            fclose(f);
+            errno = e;
+            return -1;
+        }
+        lineno++;
+        if (overlong) {
+            LOG_ERROR(LOG_SUB_CONFIG,
+                      "%s line %d: index spec %s skipped",
+                      path, lineno, index_conf_invalid_reason(overlong));
+            continue;
+        }
+        if (n >= MAX_FIELDS) continue;
+        if (line[0] == '\0' || line[0] == '#') continue;
+        split_index_spec(line, fields[n], 256, &types[n]);
+        n++;
+    }
+    fclose(f);
+    *count = n;
+    return 0;
+}
+
+static int idx_copy_out(int n, char src_f[][256], const enum IndexType *src_t,
+                        char fields[][256], enum IndexType *types,
+                        int max_fields) {
+    int copy = n < max_fields ? n : max_fields;
+    for (int j = 0; j < copy; j++) {
+        if (fields) {
+            memcpy(fields[j], src_f[j], 256);
+            fields[j][255] = '\0';
+        }
+        if (types) types[j] = src_t[j];
+    }
+    return copy;
+}
+
+/* See types.h. Lookup and install run under g_idx_lock; the file is read
+   outside it. Lookup: EMPTY ends the chain, TOMB is skipped, LIVE with an
+   equal name is the hit. Install: the whole chain up to the first EMPTY
+   is scanned (a LIVE copy installed meanwhile by another thread wins), then
+   the first TOMB seen, else that EMPTY, receives the entry; with neither
+   (table full of LIVE entries) the fresh list is returned uncached. A
+   read failure is never cached. */
+int load_index_specs(const char *db_root, const char *object,
+                     char fields[][256], enum IndexType *types,
+                     int max_fields) {
     char key[512];
     snprintf(key, sizeof(key), "%s:%s", db_root, object);
     uint32_t hash = str_hash(key);
 
     pthread_mutex_lock(&g_idx_lock);
     for (int i = 0; i < IDX_BUCKETS; i++) {
-        int slot = (hash + i) % IDX_BUCKETS;
-        if (!g_idx_cache[slot].used) break;
+        int slot = (int)((hash + (uint32_t)i) % IDX_BUCKETS);
+        int st = g_idx_cache[slot].used;
+        if (st == IDX_SLOT_EMPTY) break;
+        if (st == IDX_SLOT_TOMB) continue;
         if (strcmp(g_idx_cache[slot].name, key) == 0) {
+            int copy = idx_copy_out(g_idx_cache[slot].nfields,
+                                    g_idx_cache[slot].fields,
+                                    g_idx_cache[slot].types,
+                                    fields, types, max_fields);
             pthread_mutex_unlock(&g_idx_lock);
-            return slot;
+            return copy;
         }
     }
     pthread_mutex_unlock(&g_idx_lock);
 
     /* Cache miss — read from file outside the lock. */
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s/indexes/index.conf", db_root, object);
-    FILE *f = fopen(path, "r");
-
-    char tmp_fields[MAX_FIELDS][256];
-    enum IndexType tmp_types[MAX_FIELDS];
+    char (*tmp_fields)[256] = malloc((size_t)MAX_FIELDS * 256);
+    enum IndexType *tmp_types = malloc((size_t)MAX_FIELDS * sizeof(*tmp_types));
+    if (!tmp_fields || !tmp_types) {
+        free(tmp_fields);
+        free(tmp_types);
+        errno = ENOMEM;
+        return -1;
+    }
     int count = 0;
-    if (f) {
-        char line[256];
-        while (fgets(line, sizeof(line), f) && count < MAX_FIELDS) {
-            line[strcspn(line, "\n")] = '\0';
-            if (line[0] == '\0' || line[0] == '#') continue;
-            split_index_spec(line, tmp_fields[count], sizeof(tmp_fields[count]),
-                             &tmp_types[count]);
-            count++;
-        }
-        fclose(f);
+    if (idx_conf_read_all(db_root, object, tmp_fields, tmp_types, &count) != 0) {
+        int e = errno ? errno : EIO;
+        free(tmp_fields);
+        free(tmp_types);
+        errno = e;
+        return -1;
     }
 
-    /* Install in cache. Race-safe: another thread may have populated the
-       same slot meanwhile; we re-scan under lock and reuse if so. */
     pthread_mutex_lock(&g_idx_lock);
-    int return_slot = -1;
+    int first_tomb = -1;
+    int empty_slot = -1;
+    int copy = -1;
     for (int i = 0; i < IDX_BUCKETS; i++) {
-        int slot = (hash + i) % IDX_BUCKETS;
-        if (g_idx_cache[slot].used && strcmp(g_idx_cache[slot].name, key) == 0) {
-            return_slot = slot;
+        int slot = (int)((hash + (uint32_t)i) % IDX_BUCKETS);
+        int st = g_idx_cache[slot].used;
+        if (st == IDX_SLOT_EMPTY) { empty_slot = slot; break; }
+        if (st == IDX_SLOT_TOMB) {
+            if (first_tomb < 0) first_tomb = slot;
+            continue;
+        }
+        if (strcmp(g_idx_cache[slot].name, key) == 0) {
+            /* Another thread installed it meanwhile: use that copy. */
+            copy = idx_copy_out(g_idx_cache[slot].nfields,
+                                g_idx_cache[slot].fields,
+                                g_idx_cache[slot].types,
+                                fields, types, max_fields);
             break;
         }
-        if (!g_idx_cache[slot].used) {
+    }
+    if (copy < 0) {
+        int slot = first_tomb >= 0 ? first_tomb : empty_slot;
+        if (slot >= 0) {
             strncpy(g_idx_cache[slot].name, key, 511);
             g_idx_cache[slot].name[511] = '\0';
             g_idx_cache[slot].nfields = count;
@@ -1577,43 +1755,34 @@ static int idx_cache_ensure(const char *db_root, const char *object) {
                 memcpy(g_idx_cache[slot].fields[j], tmp_fields[j], 256);
                 g_idx_cache[slot].types[j] = tmp_types[j];
             }
-            g_idx_cache[slot].used = 1;
-            return_slot = slot;
-            break;
+            g_idx_cache[slot].used = IDX_SLOT_LIVE;
         }
+        copy = idx_copy_out(count, tmp_fields, tmp_types, fields, types,
+                            max_fields);
     }
     pthread_mutex_unlock(&g_idx_lock);
-    return return_slot;
+    free(tmp_fields);
+    free(tmp_types);
+    return copy;
 }
 
 int load_index_fields(const char *db_root, const char *object,
                              char fields[][256], int max_fields) {
-    int slot = idx_cache_ensure(db_root, object);
-    if (slot < 0) return 0;
-
-    pthread_mutex_lock(&g_idx_lock);
-    int n = g_idx_cache[slot].nfields;
-    int copy = n < max_fields ? n : max_fields;
-    for (int j = 0; j < copy; j++) {
-        memcpy(fields[j], g_idx_cache[slot].fields[j], 256);
-        fields[j][255] = '\0';
-    }
-    pthread_mutex_unlock(&g_idx_lock);
-    return copy;
+    return load_index_specs(db_root, object, fields, NULL, max_fields);
 }
 
 int load_index_types(const char *db_root, const char *object,
                      enum IndexType *types, int max_fields) {
-    int slot = idx_cache_ensure(db_root, object);
-    if (slot < 0) return 0;
-
-    pthread_mutex_lock(&g_idx_lock);
-    int n = g_idx_cache[slot].nfields;
-    int copy = n < max_fields ? n : max_fields;
-    for (int j = 0; j < copy; j++) types[j] = g_idx_cache[slot].types[j];
-    pthread_mutex_unlock(&g_idx_lock);
-    return copy;
+    return load_index_specs(db_root, object, NULL, types, max_fields);
 }
+
+#ifdef TEST_BUILD
+int idx_cache_test_home_slot(const char *db_root, const char *object) {
+    char key[512];
+    snprintf(key, sizeof(key), "%s:%s", db_root, object);
+    return (int)(str_hash(key) % IDX_BUCKETS);
+}
+#endif
 
 /* Invalidate index cache for an object (after add-index) */
 void invalidate_idx_cache(const char *db_root, const char *object) {
@@ -1622,10 +1791,15 @@ void invalidate_idx_cache(const char *db_root, const char *object) {
     uint32_t idx = str_hash(key) % IDX_BUCKETS;
     pthread_mutex_lock(&g_idx_lock);
     for (int i = 0; i < IDX_BUCKETS; i++) {
-        int slot = (idx + i) % IDX_BUCKETS;
-        if (!g_idx_cache[slot].used) break;
+        int slot = (int)((idx + (uint32_t)i) % IDX_BUCKETS);
+        int st = g_idx_cache[slot].used;
+        if (st == IDX_SLOT_EMPTY) break;
+        if (st == IDX_SLOT_TOMB) continue;
         if (strcmp(g_idx_cache[slot].name, key) == 0) {
-            g_idx_cache[slot].used = 0;
+            /* TOMB, not EMPTY: entries stored behind this slot must stay
+               reachable (D17). */
+            g_idx_cache[slot].used = IDX_SLOT_TOMB;
+            g_idx_cache[slot].name[0] = '\0';
             break;
         }
     }
@@ -1997,53 +2171,43 @@ void parse_field_type(const char *spec, TypedField *f) {
 /* Cache for typed schemas — moved to ShardDb struct */
 
 /* Read one '\n'-terminated line into a malloc'd buffer (see types.h).
-   Growing buffer, doubling from 512 B. A line whose content reaches
-   max_len before its newline fails with EOVERFLOW and consumes the rest
-   of the line, so fields.conf readers can fail closed instead of
-   mis-parsing a truncated line (a truncated enum( loses its ')' and the
-   field silently vanishes from the loaded schema). */
-char *conf_read_line(FILE *fp, size_t max_len, int *err) {
+   Both readers run on conf_line_scan: a growing buffer from 512 B, content
+   must stay under max_len (a line reaching max_len fails with EOVERFLOW
+   and is consumed whole) so fields.conf readers fail closed instead of
+   mis-parsing a truncated line. conf_read_line_n returns a NUL-holding line
+   byte-exact with its length (the index.conf rewriters copy it through);
+   conf_read_line refuses it with EBADMSG (whole line consumed, the next
+   line intact) — it used to truncate it at the NUL and merge the rest with
+   the next line. */
+char *conf_read_line_n(FILE *fp, size_t max_len, int *err, size_t *out_len) {
     if (err) *err = 0;
-    size_t cap = 512, len = 0;
+    if (out_len) *out_len = 0;
+    if (max_len == 0) { if (err) *err = EINVAL; return NULL; }
+    size_t cap = max_len < 512 ? max_len : 512, len = 0;
     char *buf = malloc(cap);
     if (!buf) { if (err) *err = ENOMEM; return NULL; }
-    for (;;) {
-        if (cap - len < 2 || len >= max_len) {
-            if (len >= max_len) {
-                int c;
-                while ((c = fgetc(fp)) != EOF && c != '\n') {}
-                free(buf);
-                if (err) *err = EOVERFLOW;
-                return NULL;
-            }
-            char *nb = realloc(buf, cap * 2);
-            if (!nb) { free(buf); if (err) *err = ENOMEM; return NULL; }
-            buf = nb;
-            cap *= 2;
-        }
-        if (!fgets(buf + len, (int)(cap - len), fp)) {
-            if (ferror(fp)) { int e = errno; free(buf); if (err) *err = e; return NULL; }
-            if (len == 0) { free(buf); return NULL; }   /* clean EOF */
-            if (len >= max_len) {                       /* unterminated over-cap final line */
-                free(buf);
-                if (err) *err = EOVERFLOW;
-                return NULL;
-            }
-            return buf;                                 /* final line, no '\n' */
-        }
-        size_t chunk = strlen(buf + len);
-        char *nl = memchr(buf + len, '\n', chunk);
-        if (nl) {
-            if ((size_t)(nl - buf) >= max_len) {
-                free(buf);
-                if (err) *err = EOVERFLOW;
-                return NULL;
-            }
-            *nl = '\0';
-            return buf;
-        }
-        len += chunk;
+    int over = 0, nul = 0;
+    int rc = conf_line_scan(fp, &buf, &cap, 1, max_len - 1, &len, &over, &nul);
+    if (rc <= 0) {
+        int e = rc < 0 ? (errno ? errno : EIO) : 0;
+        free(buf);
+        if (err) *err = e;
+        return NULL;
     }
+    if (over) { free(buf); if (err) *err = EOVERFLOW; return NULL; }
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+char *conf_read_line(FILE *fp, size_t max_len, int *err) {
+    size_t len = 0;
+    char *line = conf_read_line_n(fp, max_len, err, &len);
+    if (line && memchr(line, '\0', len)) {
+        free(line);
+        if (err) *err = EBADMSG;
+        return NULL;
+    }
+    return line;
 }
 
 /* Packed layouts declare varchar/numeric/currency with the bare grammar that
@@ -2062,6 +2226,151 @@ static void packed_declared_type(const char *spec, TypedField *tf) {
 
 static void ptypes_free(char **ptypes, int n) {
     for (int i = 0; i < n; i++) free(ptypes[i]);
+}
+
+/* Uncached fields.conf parser shared by load_typed_schema and
+   fields_conf_check_on_disk (see types.h). Exactly the loader's logic and
+   limits: lines via conf_read_line (MAX_FIELD_DEF), blank and '#' lines
+   skipped, a line without ':' skipped (legacy), reading stops once
+   MAX_FIELDS fields are accepted, ":removed" tombstones, default /
+   nullability modifiers, packed declared types, then
+   typed_schema_bind_packed. Returns 0 and fills *out (the caller owns its
+   enum value lists: typed_schema_release), else a cause code, logged with
+   `label`: EBADMSG (NUL byte), EOVERFLOW (line of MAX_FIELD_DEF bytes or
+   more; wins over a NUL in the same line), the read errno, ENOMEM,
+   EILSEQ (a field line that does not parse: invalid nullability/default
+   structure, unknown type or zero size), EPROTO (the packed bind fails,
+   including a file with no field line). */
+static int typed_schema_parse_stream(FILE *f, const char *label, TypedSchema *out) {
+    TypedSchema ts;
+    memset(&ts, 0, sizeof(ts));
+    memset(out, 0, sizeof(*out));
+    int offset = 0;
+    int rc = 0;
+    char *ptypes[MAX_FIELDS] = {0};   /* packed: one type token per accepted field */
+
+    for (;;) {
+        int rderr = 0;
+        char *line = conf_read_line(f, MAX_FIELD_DEF, &rderr);
+        if (!line) {
+            if (rderr) {
+                /* Fail closed: a line we cannot read whole would parse as a
+                   truncated spec and silently drop/shift fields. */
+                if (rderr == EBADMSG)
+                    LOG_ERROR(LOG_SUB_CONFIG,
+                              "%s: fields.conf contains a NUL byte — refusing "
+                              "to load a schema we cannot parse faithfully", label);
+                else if (rderr == EOVERFLOW)
+                    LOG_ERROR(LOG_SUB_CONFIG,
+                              "%s: fields.conf line exceeds %d bytes — refusing "
+                              "to load a schema we cannot parse faithfully",
+                              label, MAX_FIELD_DEF - 1);
+                else
+                    LOG_ERROR(LOG_SUB_CONFIG,
+                              "%s: cannot read fields.conf: %s — schema load refused",
+                              label, strerror(rderr));
+                rc = rderr;
+                goto fail;
+            }
+            break;   /* EOF */
+        }
+        if (ts.nfields >= MAX_FIELDS) { free(line); break; }
+        if (line[0] == '\0' || line[0] == '#') { free(line); continue; }
+
+        TypedField *tf = &ts.fields[ts.nfields];
+        /* Parse "name:type[:param][:removed]" */
+        char *colon = strchr(line, ':');
+        if (!colon) { free(line); continue; } /* no type = skip (legacy format) */
+
+        size_t name_len = (size_t)(colon - line);
+        if (name_len >= 256) name_len = 255;
+        memcpy(tf->name, line, name_len);
+        tf->name[name_len] = '\0';
+        tf->name_len = (int)name_len;
+
+        /* Tombstone marker: line ends with ":removed". Strip it before
+           type parsing so the type spec parses cleanly. The field's
+           offset/size are still reserved to preserve on-disk layout. */
+        tf->removed = 0;
+        tf->default_kind = DK_NONE;
+        tf->default_val[0] = '\0';
+        /* Type portion — parsed in place (it can be up to MAX_FIELD_DEF
+           bytes for enum value lists; never copy it into a smaller buffer). */
+        char *type_spec = colon + 1;
+        size_t ts_len = strlen(type_spec);
+        if (ts_len >= 8 && strcmp(type_spec + ts_len - 8, ":removed") == 0) {
+            type_spec[ts_len - 8] = '\0';
+            tf->removed = 1;
+        }
+
+        /* Default modifiers — strip from type_spec before parse_field_type.
+           Format: :auto_create, :auto_update, :default=<val>
+           These are always the last colon-segment (before :removed). */
+        char *default_check = strdup(type_spec);
+        if (!default_check) { free(line); rc = ENOMEM; goto fail; }
+        TypedField checked_default = {0};
+        tf->default_invalid = parse_default_modifier_checked(default_check, &checked_default) < 0;
+        free(default_check);
+        if (parse_default_modifier(type_spec, tf) < 0) {
+            /* Never drop a field: later offsets/bitmap positions would
+               shift. Refuse the entire schema, without caching it. */
+            LOG_ERROR(LOG_SUB_CONFIG,
+                      "invalid nullability structure in %s — schema refused", label);
+            free_enum_values(tf);
+            free(line);
+            rc = EILSEQ;
+            goto fail;
+        }
+
+        packed_declared_type(type_spec, tf);
+        char *ptype_copy = strdup(type_spec);
+        free(line);
+        if (!ptype_copy || tf->type == FT_NONE || tf->size <= 0) {
+            /* A field line we cannot parse is a load failure, never a
+               silently dropped field (it would shift every later position). */
+            if (ptype_copy)
+                LOG_ERROR(LOG_SUB_CONFIG,
+                          "%s: field [%s] has an unknown or invalid type — schema refused",
+                          label, tf->name);
+            rc = ptype_copy ? EILSEQ : ENOMEM;
+            free(ptype_copy);
+            free_enum_values(tf);
+            goto fail;
+        }
+
+        tf->offset = offset;
+        offset += tf->size;
+        ptypes[ts.nfields] = ptype_copy;
+        ts.nfields++;
+        ts.typed = 1;
+    }
+    ts.total_size = offset;
+    /* Null bitmap prefix: encoders write [u8 bm_nbytes][bits] at the head
+       of the value region, field bytes after (2026.10.2 null plan).
+       total_size includes the prefix so buffer sizing, max_value, and
+       slot_size derivation grow with it; TypedField.offset values stay
+       field-region-relative. */
+    ts.nullmap_prefix = 1 + typed_nullmap_bytes(ts.nfields);
+    ts.total_size += ts.nullmap_prefix;
+    {
+        char berr[160] = {0};
+        if (typed_schema_bind_packed(&ts, (const char *const *)ptypes,
+                                     (size_t)ts.nfields, berr, sizeof(berr)) != 0) {
+            LOG_ERROR(LOG_SUB_CONFIG,
+                      "%s: packed layout does not match fields.conf (%s) — load refused",
+                      label, berr[0] ? berr : "bind failed");
+            rc = EPROTO;
+            goto fail;
+        }
+    }
+    ptypes_free(ptypes, ts.nfields);
+    *out = ts;
+    return 0;
+fail:
+    for (int i = 0; i < ts.nfields; i++)
+        free_enum_values(&ts.fields[i]);
+    ptypes_free(ptypes, ts.nfields);
+    return rc;
 }
 
 TypedSchema *load_typed_schema(const char *db_root, const char *object) {
@@ -2095,155 +2404,51 @@ TypedSchema *load_typed_schema(const char *db_root, const char *object) {
         LOG_ERROR(LOG_SUB_CONFIG,
                   "%s/%s: schema layout unreadable or malformed — load refused",
                   db_root, object);
+        errno = ENODATA;   /* deterministic: generic "cannot be read or parsed" reply */
         return NULL;
     }
     if (!layout_packed) {
         LOG_ERROR(LOG_SUB_CONFIG,
                   "%s/%s: schema.conf has no layout=packed token — typed schema load refused",
                   db_root, object);
+        errno = ENODATA;
         return NULL;
     }
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/%s/fields.conf", db_root, object);
     FILE *f = fopen(path, "r");
-    if (!f) return NULL;   /* packed object without fields.conf: refuse, do not negative-cache */
-
+    if (!f) {
+        /* packed object without fields.conf: refuse, do not negative-cache */
+        int e = errno ? errno : EIO;
+        if (e != ENOENT)
+            LOG_ERROR(LOG_SUB_CONFIG, "%s: cannot open fields.conf: %s", path, strerror(e));
+        errno = e;
+        return NULL;
+    }
     TypedSchema ts;
-    memset(&ts, 0, sizeof(ts));
-    ts.typed = 0;
-    ts.nfields = 0;
-    int offset = 0;
-    char *ptypes[MAX_FIELDS] = {0};   /* packed: one type token per accepted field */
-
-    for (;;) {
-        int rderr = 0;
-        char *line = conf_read_line(f, MAX_FIELD_DEF, &rderr);
-        if (!line) {
-            if (rderr) {
-                /* Fail closed: a line we cannot read whole would parse as a
-                   truncated spec and silently drop/shift fields. Free the
-                   enum value lists parsed from earlier lines first — `ts`
-                   is stack-local and about to be abandoned. */
-                LOG_ERROR(LOG_SUB_CONFIG,
-                          "fields.conf line exceeds %d bytes — refusing to "
-                          "load a schema we cannot parse faithfully",
-                          MAX_FIELD_DEF - 1);
-                for (int i = 0; i < ts.nfields; i++)
-                    free_enum_values(&ts.fields[i]);
-                ptypes_free(ptypes, ts.nfields);
-                fclose(f);
-                return NULL;   /* not cached; next load retries the file */
-            }
-            break;   /* EOF */
-        }
-        if (ts.nfields >= MAX_FIELDS) { free(line); break; }
-        if (line[0] == '\0' || line[0] == '#') { free(line); continue; }
-
-        TypedField *tf = &ts.fields[ts.nfields];
-        /* Parse "name:type[:param][:removed]" */
-        char *colon = strchr(line, ':');
-        if (!colon) { free(line); continue; } /* no type = skip (legacy format) */
-
-        size_t name_len = (size_t)(colon - line);
-        if (name_len >= 256) name_len = 255;
-        memcpy(tf->name, line, name_len);
-        tf->name[name_len] = '\0';
-        tf->name_len = (int)name_len;
-
-        /* Tombstone marker: line ends with ":removed". Strip it before
-           type parsing so the type spec parses cleanly. The field's
-           offset/size are still reserved to preserve on-disk layout. */
-        tf->removed = 0;
-        tf->default_kind = DK_NONE;
-        tf->default_val[0] = '\0';
-        /* Type portion — parsed in place. parse_default_modifier /
-           parse_field_type only mutate the buffer to strip modifiers,
-           and nothing reuses `line` after this block. The type portion
-           of a spec can be up to MAX_FIELD_DEF bytes (enum value lists)
-           — it must never be copied into a smaller buffer. */
-        char *type_spec = colon + 1;
-        size_t ts_len = strlen(type_spec);
-        if (ts_len >= 8 && strcmp(type_spec + ts_len - 8, ":removed") == 0) {
-            type_spec[ts_len - 8] = '\0';
-            tf->removed = 1;
-        }
-
-        /* Default modifiers — strip from type_spec before parse_field_type.
-           Format: :auto_create, :auto_update, :default=<val>
-           These are always the last colon-segment (before :removed). */
-        char *default_check=strdup(type_spec);
-        if(!default_check){free(line);fclose(f);for(int i=0;i<ts.nfields;i++)free_enum_values(&ts.fields[i]);ptypes_free(ptypes,ts.nfields);return NULL;}
-        TypedField checked_default={0};
-        tf->default_invalid=parse_default_modifier_checked(default_check,&checked_default)<0;
-        free(default_check);
-        if (parse_default_modifier(type_spec, tf) < 0) {
-            /* Never drop a field: later offsets/bitmap positions would
-               shift. Refuse the entire schema, without caching it. */
-            LOG_ERROR(LOG_SUB_CONFIG,
-                      "invalid nullability structure in %s — schema refused",
-                      path);
-            for (int i = 0; i < ts.nfields; i++)
-                free_enum_values(&ts.fields[i]);
-            free_enum_values(tf);
-            ptypes_free(ptypes, ts.nfields);
-            free(line);
-            fclose(f);
-            return NULL;
-        }
-
-        packed_declared_type(type_spec, tf);
-        char *ptype_copy = strdup(type_spec);
-        free(line);
-        if (!ptype_copy || tf->type == FT_NONE || tf->size <= 0) {
-            /* A field line we cannot parse is a load failure, never a
-               silently dropped field (it would shift every later position). */
-            free(ptype_copy);
-            free_enum_values(tf);
-            for (int i = 0; i < ts.nfields; i++)
-                free_enum_values(&ts.fields[i]);
-            ptypes_free(ptypes, ts.nfields);
-            fclose(f);
-            return NULL;
-        }
-
-        tf->offset = offset;
-        offset += tf->size;
-        ptypes[ts.nfields] = ptype_copy;
-        ts.nfields++;
-        ts.typed = 1;
-    }
+    int prc = typed_schema_parse_stream(f, path, &ts);
     fclose(f);
-    ts.total_size = offset;
-    /* Null bitmap prefix: encoders write [u8 bm_nbytes][bits] at the head
-       of the value region, field bytes after (2026.10.2 null plan).
-       total_size includes the prefix so buffer sizing, max_value, and
-       slot_size derivation grow with it; TypedField.offset values stay
-       field-region-relative. */
-    ts.nullmap_prefix = 1 + typed_nullmap_bytes(ts.nfields);
-    ts.total_size += ts.nullmap_prefix;
-
-    {
-        char berr[160] = {0};
-        if (typed_schema_bind_packed(&ts, (const char *const *)ptypes,
-                                     (size_t)ts.nfields, berr, sizeof(berr)) != 0) {
-            LOG_ERROR(LOG_SUB_CONFIG,
-                      "%s/%s: packed layout does not match fields.conf (%s) — load refused",
-                      db_root, object, berr[0] ? berr : "bind failed");
-            for (int i = 0; i < ts.nfields; i++)
-                free_enum_values(&ts.fields[i]);
-            ptypes_free(ptypes, ts.nfields);
-            return NULL;   /* not cached */
-        }
+    if (prc != 0) {
+        errno = prc;   /* names the cause for typed_schema_load_failed_reply */
+        return NULL;   /* not cached; next load retries the file */
     }
-    ptypes_free(ptypes, ts.nfields);
 
     /* Store in cache, capture the slot we wrote to so we can return the
        pointer without doing a second (lock-free) linear-probe lookup. */
     pthread_mutex_lock(&g_typed_lock);
     uint32_t sidx = str_hash(cache_key) % TYPED_BUCKETS;
     int written_slot = -1;
+    int raced_slot = -1;
     for (int i = 0; i < TYPED_BUCKETS; i++) {
         int slot = (sidx + i) % TYPED_BUCKETS;
+        /* Another thread may have parsed and stored this object while we
+           parsed: keep its entry (callers may already hold its pointer)
+           and drop our copy instead of caching a duplicate. */
+        if (g_typed_cache[slot].used &&
+            strncmp(g_typed_cache[slot].name, cache_key, 511) == 0) {
+            raced_slot = slot;
+            break;
+        }
         if (!g_typed_cache[slot].used) {
             strncpy(g_typed_cache[slot].name, cache_key, 511);
             g_typed_cache[slot].schema = ts;
@@ -2256,12 +2461,88 @@ TypedSchema *load_typed_schema(const char *db_root, const char *object) {
        slots are persistent (TYPED_BUCKETS fixed at compile time, never
        freed individually) so the pointer stays valid after unlock — same
        contract as the cache-hit return at line 833. */
+    if (raced_slot >= 0) written_slot = raced_slot;
     TypedSchema *result = (written_slot >= 0 &&
                            g_typed_cache[written_slot].schema.typed)
         ? &g_typed_cache[written_slot].schema
         : NULL;
     pthread_mutex_unlock(&g_typed_lock);
+    if (raced_slot >= 0) {
+        typed_schema_release(&ts);   /* lost the race: our copy is redundant */
+    } else if (written_slot < 0) {
+        /* Cache full (a pre-existing limit): the parsed copy is not stored;
+           free it and name the cause. */
+        LOG_ERROR(LOG_SUB_CONFIG, "%s/%s: typed schema cache full — load refused",
+                  db_root, object);
+        typed_schema_release(&ts);
+        errno = ENOSPC;
+    }
     return result;
+}
+
+/* Named reply for a fields.conf that does not load, by cause code: the
+   errno load_typed_schema leaves on NULL, or a fields_conf_check_* result
+   (see types.h). */
+_Static_assert(MAX_FIELD_DEF == 65536, "reply text below names MAX_FIELD_DEF - 1");
+void typed_schema_load_failed_reply(const char *object, int load_errno) {
+    if (load_errno == EBADMSG)
+        OUT_ERR_ESC("{\"error\":\"fields.conf contains a NUL byte; object [%s] is refused until the file is repaired\"}\n",
+                    object);
+    else if (load_errno == EOVERFLOW)
+        OUT_ERR_ESC("{\"error\":\"fields.conf line exceeds 65535 bytes; object [%s] is refused until the file is repaired\"}\n",
+                    object);
+    else if (load_errno == EILSEQ)
+        OUT_ERR_ESC("{\"error\":\"fields.conf has a field line that does not parse (unknown type or invalid modifier); object [%s] is refused until the file is repaired\"}\n",
+                    object);
+    else if (load_errno == EPROTO)
+        OUT_ERR_ESC("{\"error\":\"fields.conf does not bind to a valid packed layout; object [%s] is refused until the file is repaired\"}\n",
+                    object);
+    else if (load_errno == ENOENT)
+        OUT_ERR_ESC("{\"error\":\"fields.conf missing for [%s]\"}\n", object);
+    else
+        OUT_ERR_ESC("{\"error\":\"fields.conf of object [%s] cannot be read or parsed (see the error log); refusing\"}\n",
+                    object);
+}
+
+/* UNCACHED full check of a fields.conf file (see types.h): the same parse
+   and packed bind load_typed_schema runs, on the file as it is on disk now.
+   Never touches the caches. */
+int fields_conf_check_path(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        int e = errno ? errno : EIO;
+        LOG_ERROR(LOG_SUB_CONFIG, "%s: cannot open fields.conf: %s", path, strerror(e));
+        return e;
+    }
+    TypedSchema ts;
+    int rc = typed_schema_parse_stream(f, path, &ts);
+    fclose(f);
+    if (rc == 0) typed_schema_release(&ts);
+    return rc;
+}
+
+int fields_conf_check_on_disk(const char *db_root, const char *object) {
+    char path[PATH_MAX];
+    int pn = snprintf(path, sizeof(path), "%s/%s/fields.conf", db_root, object);
+    if (pn < 0 || (size_t)pn >= sizeof(path)) return ENAMETOOLONG;
+    return fields_conf_check_path(path);
+}
+
+#ifdef TEST_BUILD
+static _Atomic int g_rebuild_test_skip_fields_preflight;
+void rebuild_test_skip_fields_preflight(int on) {
+    atomic_store(&g_rebuild_test_skip_fields_preflight, on ? 1 : 0);
+}
+#endif
+
+int fields_conf_preflight_reply(const char *db_root, const char *object) {
+#ifdef TEST_BUILD
+    if (atomic_load(&g_rebuild_test_skip_fields_preflight)) return 0;
+#endif
+    int rc = fields_conf_check_on_disk(db_root, object);
+    if (rc == 0) return 0;
+    typed_schema_load_failed_reply(object, rc);
+    return 1;
 }
 
 void typed_schema_release(TypedSchema *ts) {
@@ -4760,15 +5041,40 @@ static int rename_indexes_for_field(const char *db_root, const char *object,
         fclose(f); return -1;
     }
 
-    char line[512], newline[512];
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\n")] = '\0';
-        if (line[0] == '\0' || line[0] == '#') { fprintf(nf, "%s\n", line); continue; }
-        int chg = replace_tokens(line, old_name, new_name, newline, sizeof(newline));
-        fprintf(nf, "%s\n", chg == 1 ? newline : line);
+    /* Rewriter (D15): every line is read whole and byte-exact
+       (conf_read_line_n, up to 64 KiB); an over-long (> INDEX_CONF_LINE_MAX)
+       line or one holding an embedded NUL is copied through unchanged —
+       never split, merged or dropped. A read/write error aborts the rewrite
+       and leaves the original index.conf untouched. */
+    char newline[512];
+    int werr = 0;
+    for (;;) {
+        int rerr = 0;
+        size_t llen = 0;
+        char *line = conf_read_line_n(f, 65536, &rerr, &llen);
+        if (!line) {
+            if (rerr != 0 || ferror(f)) werr = rerr ? rerr : EIO;
+            break;
+        }
+        int chg = 0;
+        if (line[0] != '\0' && line[0] != '#' && strlen(line) == llen &&
+            llen <= INDEX_CONF_LINE_MAX)
+            chg = replace_tokens(line, old_name, new_name, newline, sizeof(newline));
+        if (chg == 1 ? fprintf(nf, "%s\n", newline) < 0
+                     : (fwrite(line, 1, llen, nf) != llen || fputc('\n', nf) == EOF))
+            werr = errno ? errno : EIO;
+        free(line);
+        if (werr) break;
     }
     fclose(f);
-    fclose(nf);
+    if (fflush(nf) != 0 && !werr) werr = errno ? errno : EIO;
+    if (fclose(nf) != 0 && !werr) werr = errno ? errno : EIO;
+    if (werr) {
+        LOG_ERROR(LOG_SUB_CONFIG, "rename_field: rewrite of %s aborted: %s; "
+                  "index.conf left unchanged", conf_path, strerror(werr));
+        unlink(newconf_path);
+        return -1;
+    }
     if (rename(newconf_path, conf_path) != 0) {  /* atomic swap */
         LOG_ERROR(LOG_SUB_CONFIG, "rename_field: rename(%s → %s): %s", newconf_path, conf_path, strerror(errno));
         unlink(newconf_path);
@@ -4812,9 +5118,10 @@ int cmd_add_fields(const char *db_root, const char *object,
     /* Pre-validate each spec: name must be legal, type must parse, no colon-removed
        marker (you can't add an already-removed field). Also reject adding a name
        that already exists (active or tombstoned). */
+    errno = 0;
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {
-        OUT("{\"error\":\"fields.conf missing for [%s]\"}\n", object);
+        typed_schema_load_failed_reply(object, errno);
         return 1;
     }
 
@@ -4957,29 +5264,49 @@ static int drop_indexes_for_fields(const char *db_root, const char *object,
     FILE *nf = fopen(tmp_path, "w");
     if (!nf) { fclose(f); return dropped; }
 
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
-        char stripped[512];
-        strncpy(stripped, line, sizeof(stripped) - 1);
-        stripped[sizeof(stripped) - 1] = '\0';
-        stripped[strcspn(stripped, "\n")] = '\0';
-        if (stripped[0] == '\0' || stripped[0] == '#') { fprintf(nf, "%s", line); continue; }
-
-        int affected = 0;
-        const char *p = stripped;
-        while (*p) {
-            const char *sep = strchr(p, '+');
-            size_t toklen = sep ? (size_t)(sep - p) : strlen(p);
-            for (int r = 0; r < n_removed; r++) {
-                if (token_matches(p, toklen, removed_names[r])) { affected = 1; break; }
-            }
-            if (affected || !sep) break;
-            p = sep + 1;
+    /* Rewriter (D15): every line is read whole and byte-exact
+       (conf_read_line_n, up to 64 KiB); an over-long (> INDEX_CONF_LINE_MAX)
+       line or one holding an embedded NUL is copied through unchanged —
+       never split, merged or dropped. A read/write error aborts the rewrite
+       and leaves the original index.conf untouched. */
+    int werr = 0;
+    for (;;) {
+        int rerr = 0;
+        size_t slen = 0;
+        char *stripped = conf_read_line_n(f, 65536, &rerr, &slen);
+        if (!stripped) {
+            if (rerr != 0 || ferror(f)) werr = rerr ? rerr : EIO;
+            break;
         }
-        if (!affected) fprintf(nf, "%s", line);
+        int affected = 0;
+        if (stripped[0] != '\0' && stripped[0] != '#' &&
+            strlen(stripped) == slen && slen <= INDEX_CONF_LINE_MAX) {
+            const char *p = stripped;
+            while (*p) {
+                const char *sep = strchr(p, '+');
+                size_t toklen = sep ? (size_t)(sep - p) : strlen(p);
+                for (int r = 0; r < n_removed; r++) {
+                    if (token_matches(p, toklen, removed_names[r])) { affected = 1; break; }
+                }
+                if (affected || !sep) break;
+                p = sep + 1;
+            }
+        }
+        if (!affected && (fwrite(stripped, 1, slen, nf) != slen ||
+                          fputc('\n', nf) == EOF))
+            werr = errno ? errno : EIO;
+        free(stripped);
+        if (werr) break;
     }
     fclose(f);
-    fclose(nf);
+    if (fflush(nf) != 0 && !werr) werr = errno ? errno : EIO;
+    if (fclose(nf) != 0 && !werr) werr = errno ? errno : EIO;
+    if (werr) {
+        LOG_ERROR(LOG_SUB_CONFIG, "remove_field: rewrite of %s aborted: %s; "
+                  "index.conf left unchanged", conf_path, strerror(werr));
+        unlink(tmp_path);
+        return dropped;
+    }
     if (rename(tmp_path, conf_path) != 0) {
         LOG_ERROR(LOG_SUB_CONFIG, "remove_field: rename(%s → %s): %s", tmp_path, conf_path, strerror(errno));
         unlink(tmp_path);
@@ -5026,6 +5353,11 @@ int cmd_remove_fields(const char *db_root, const char *object,
         nlines++;
     }
     fclose(f);
+    if (rderr == EBADMSG) {
+        OUT_ERR_ESC("{\"error\":\"fields.conf contains a NUL byte; object [%s] is refused until the file is repaired\"}\n",
+                    object);
+        return 1;
+    }
     if (rderr) {
         OUT("{\"error\":\"fields.conf line exceeds %d bytes — refusing to rewrite\"}\n",
             MAX_FIELD_DEF - 1);
@@ -5145,6 +5477,11 @@ int cmd_rename_field(const char *db_root, const char *object,
         nlines++;
     }
     fclose(f);
+    if (rderr == EBADMSG) {
+        OUT_ERR_ESC("{\"error\":\"fields.conf contains a NUL byte; object [%s] is refused until the file is repaired\"}\n",
+                    object);
+        return 1;
+    }
     if (rderr) {
         OUT("{\"error\":\"fields.conf line exceeds %d bytes — refusing to rewrite\"}\n",
             MAX_FIELD_DEF - 1);

@@ -8,6 +8,7 @@
 #include "fixtures.h"
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -883,6 +884,362 @@ static int test_pk_bitmap_before_index_flag(void) {
     return pk_bitmap_after_indexes_run(10, 0);
 }
 
+static int append_env_line(const char *db_root, const char *line) {
+    char base[PATH_MAX], env_path[PATH_MAX + 16];
+    snprintf(base, sizeof(base), "%s", db_root);
+    char *slash = strrchr(base, '/');
+    if (!slash) return -1;
+    *slash = '\0';
+    snprintf(env_path, sizeof(env_path), "%s/db.env", base);
+    FILE *f = fopen(env_path, "a");
+    if (!f) return -1;
+    fprintf(f, "%s\n", line);
+    return fclose(f);
+}
+
+/* D18 (vacuum side): a reshard whose index rebuild fails and whose rollback
+   then fails must end the daemon (no reply), and the next start without the
+   knobs completes the rollback to the untouched object. */
+static int test_vacuum_abort_failure_fail_stops(void) {
+    TestEnv env = {0};
+    if (test_env_start(&env) != 0) return 1;
+    int saved_port = env.port;
+    char saved_db_root[256];
+    snprintf(saved_db_root, sizeof(saved_db_root), "%s", env.db_root);
+    const char *object = "vabortfs";
+
+    char *resp = NULL;
+    TestClientCfg cfg = { .port = env.port, .io_timeout_ms = 60000 };
+    TestClient *tc = tc_connect(&cfg);
+    ASSERT_NOT_NULL(tc, "connect");
+    if (!tc) { test_env_stop(&env); return 1; }
+    tc_request(tc, "{\"mode\":\"add-dir\",\"dir\":\"default\"}", &resp);
+    free(resp); resp = NULL;
+    tc_request(tc,
+        "{\"mode\":\"create-object\",\"dir\":\"default\",\"object\":\"vabortfs\","
+        "\"splits\":8,\"max_key\":16,\"fields\":[\"score:int\",\"title:varchar:64\"],"
+        "\"indexes\":[\"score\"]}", &resp);
+    ASSERT_CONTAINS(resp, "\"status\":\"created\"", "create indexed object");
+    free(resp); resp = NULL;
+    for (int i = 0; i < 20; i++) {
+        char req[256];
+        snprintf(req, sizeof(req),
+            "{\"mode\":\"insert\",\"dir\":\"default\",\"object\":\"vabortfs\","
+            "\"key\":\"k%02d\",\"value\":{\"score\":%d,\"title\":\"t%d\"}}", i, i, i);
+        tc_request(tc, req, &resp);
+        ASSERT_CONTAINS(resp, "\"status\":\"inserted\"", "insert");
+        free(resp); resp = NULL;
+    }
+    tc_close(tc);
+    test_env_stop_keep(&env);
+
+    ASSERT_EQ_INT(append_env_line(saved_db_root, "export INDEX_TEST_FAIL_NEXT_BUILD=5"), 0,
+                  "arm reindex failure");
+    ASSERT_EQ_INT(append_env_line(saved_db_root,
+                                  "export REBUILD_TXN_TEST_ABORT_FAIL_AFTER_DATA=5"), 0,
+                  "arm rollback failure");
+    ASSERT_EQ_INT(test_env_start_at(&env, saved_db_root, saved_port), 0, "restart");
+    if (env.daemon_pid <= 0) { tu_run_cmd("rm -rf '%s'", saved_db_root); return 1; }
+
+    tc = tc_connect(&cfg);
+    ASSERT_NOT_NULL(tc, "reconnect");
+    resp = NULL;
+    if (tc) {
+        (void)tc_request(tc,
+            "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"vabortfs\",\"splits\":16}",
+            &resp);
+        tc_close(tc);
+    }
+    ASSERT_TRUE(!resp || (!strstr(resp, "\"status\"") && !strstr(resp, "\"error\"")),
+                "no reply: the connection closed");
+    if (resp && (strstr(resp, "\"status\"") || strstr(resp, "\"error\"")))
+        fprintf(stderr, "vacuum reply: %s\n", resp);
+    free(resp);
+
+    int exited = 0;
+    for (int t = 0; t < 30000 && !exited; t += 20) {
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        if (waitid(P_PID, (id_t)env.daemon_pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+            si.si_pid == env.daemon_pid) exited = 1;
+        else usleep(20000);
+    }
+    ASSERT_TRUE(exited, "the daemon process exited");
+    test_env_kill(&env);   /* reaps (or kills, on failure) */
+    env.daemon_pid = 0;
+    char base[PATH_MAX];
+    snprintf(base, sizeof(base), "%s", saved_db_root);
+    char *slash = strrchr(base, '/');
+    if (slash) *slash = '\0';
+    ASSERT_EQ_INT(tu_run_cmd("grep -rqF -- 'REBUILD-TXN' '%s/logs'", base), 0,
+                  "error log names REBUILD-TXN");
+    ASSERT_EQ_INT(tu_run_cmd("grep -rqF -- 'aborting, startup recovery finishes the rollback' '%s/logs'",
+                             base), 0, "error log carries the fail-stop text");
+
+    ASSERT_EQ_INT(tu_run_cmd("sed -i.bak -e '/^export INDEX_TEST_FAIL_NEXT_BUILD/d' "
+                             "-e '/^export REBUILD_TXN_TEST_ABORT_FAIL_AFTER_DATA/d' "
+                             "'%s/db.env' && rm -f '%s/db.env.bak'", base, base), 0,
+                  "remove knobs");
+    ASSERT_EQ_INT(test_env_start_at(&env, saved_db_root, saved_port), 0,
+                  "restart completes the rollback");
+    if (env.daemon_pid > 0) {
+        ASSERT_EQ_INT(read_schema_splits(saved_db_root, object), 8,
+                      "schema.conf splits is still 8");
+        ASSERT_EQ_INT(request_count(&env, object), 20, "count 20");
+        tc = tc_connect(&cfg);
+        resp = NULL;
+        if (tc) {
+            tc_request(tc,
+                "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"vabortfs\","
+                "\"criteria\":[{\"field\":\"score\",\"op\":\"eq\",\"value\":\"7\"}]}", &resp);
+            tc_close(tc);
+        }
+        ASSERT_CONTAINS(resp, "\"key\":\"k07\"", "indexed find returns its record");
+        free(resp);
+        test_env_stop(&env);
+    } else {
+        tu_run_cmd("rm -rf '%s'", saved_db_root);
+    }
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
+/* D18 narrowing: a reshard whose index rebuild fails rolls back completely,
+   but the rollback's final cleanup (rmrf of .rebuild_txn.done) fails. That
+   cleanup-only failure must NOT fail-stop: the daemon replies with the
+   normal "original data restored" error, logs a REBUILD-TXN WARN, keeps
+   serving, and the next start removes the leftover .done. The cleanup
+   failure is forced by planting an unremovable entry (a 0500 directory with
+   a file) inside .rebuild_txn.active during the after-stage pause; root
+   ignores directory permissions, so the cleanup-failure assertions only
+   apply to a non-root run. */
+static int test_vacuum_abort_cleanup_only_no_fail_stop(void) {
+    TestEnv env = {0};
+    if (test_env_start(&env) != 0) return 1;
+    int saved_port = env.port;
+    char saved_db_root[256];
+    snprintf(saved_db_root, sizeof(saved_db_root), "%s", env.db_root);
+    const char *object = "vabortcl";
+    int as_root = geteuid() == 0;
+
+    char *resp = NULL;
+    TestClientCfg cfg = { .port = env.port, .io_timeout_ms = 60000 };
+    TestClient *tc = tc_connect(&cfg);
+    ASSERT_NOT_NULL(tc, "connect");
+    if (!tc) { test_env_stop(&env); return 1; }
+    tc_request(tc, "{\"mode\":\"add-dir\",\"dir\":\"default\"}", &resp);
+    free(resp); resp = NULL;
+    tc_request(tc,
+        "{\"mode\":\"create-object\",\"dir\":\"default\",\"object\":\"vabortcl\","
+        "\"splits\":8,\"max_key\":16,\"fields\":[\"score:int\",\"title:varchar:64\"],"
+        "\"indexes\":[\"score\"]}", &resp);
+    ASSERT_CONTAINS(resp, "\"status\":\"created\"", "create indexed object");
+    free(resp); resp = NULL;
+    for (int i = 0; i < 20; i++) {
+        char req[256];
+        snprintf(req, sizeof(req),
+            "{\"mode\":\"insert\",\"dir\":\"default\",\"object\":\"vabortcl\","
+            "\"key\":\"k%02d\",\"value\":{\"score\":%d,\"title\":\"t%d\"}}", i, i, i);
+        tc_request(tc, req, &resp);
+        ASSERT_CONTAINS(resp, "\"status\":\"inserted\"", "insert");
+        free(resp); resp = NULL;
+    }
+    tc_close(tc);
+    test_env_stop_keep(&env);
+
+    ASSERT_EQ_INT(append_env_line(saved_db_root, "export INDEX_TEST_FAIL_NEXT_BUILD=5"), 0,
+                  "arm reindex failure");
+    ASSERT_EQ_INT(append_env_line(saved_db_root,
+                                  "export REBUILD_TEST_PAUSE_PHASE=after-stage\n"
+                                  "export REBUILD_TEST_PAUSE_MS=5000"), 0,
+                  "arm after-stage pause");
+    ASSERT_EQ_INT(test_env_start_at(&env, saved_db_root, saved_port), 0, "restart");
+    if (env.daemon_pid <= 0) { tu_run_cmd("rm -rf '%s'", saved_db_root); return 1; }
+
+    char base[PATH_MAX];
+    snprintf(base, sizeof(base), "%s", saved_db_root);
+    char *slash = strrchr(base, '/');
+    if (slash) *slash = '\0';
+    char resp_path[PATH_MAX + 32];
+    snprintf(resp_path, sizeof(resp_path), "%s/vacuum-reply.txt", base);
+
+    pid_t child = fork();
+    if (child == 0) {
+        TestClient *c = tc_connect(&cfg);
+        if (!c) _exit(2);
+        char *r = NULL;
+        (void)tc_request(c,
+            "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"vabortcl\",\"splits\":16}",
+            &r);
+        tc_close(c);
+        FILE *f = fopen(resp_path, "w");
+        if (f) { if (r) fputs(r, f); fclose(f); }
+        free(r);
+        _exit(0);
+    }
+    ASSERT_TRUE(child > 0, "spawn vacuum request");
+
+    char marker[PATH_MAX], active[PATH_MAX], pin[PATH_MAX], pin_file[PATH_MAX],
+         done[PATH_MAX], done_pin[PATH_MAX];
+    snprintf(marker, sizeof(marker), "%s/default/%s/.rebuild-test-after-stage.active",
+             saved_db_root, object);
+    snprintf(active, sizeof(active), "%s/default/%s/.rebuild_txn.active",
+             saved_db_root, object);
+    snprintf(done, sizeof(done), "%s/default/%s/.rebuild_txn.done",
+             saved_db_root, object);
+    snprintf(pin, sizeof(pin), "%s/pin", active);
+    snprintf(pin_file, sizeof(pin_file), "%s/keep", pin);
+    snprintf(done_pin, sizeof(done_pin), "%s/pin", done);
+    int marker_rc = wait_for_path(marker, 60000);
+    if (marker_rc != 0) test_env_diag_port(&env, "pause-miss");
+    ASSERT_EQ_INT(marker_rc, 0, "rebuild reaches the after-stage pause");
+    ASSERT_EQ_INT(mkdir(pin, 0755), 0, "plant directory in the active txn");
+    ASSERT_EQ_INT(write_text_file(pin_file, "pin\n"), 0, "plant file");
+    ASSERT_EQ_INT(chmod(pin, 0500), 0, "make planted directory unremovable");
+    if (child > 0) waitpid(child, NULL, 0);
+
+    FILE *rf = fopen(resp_path, "r");
+    char reply[1024] = {0};
+    if (rf) { size_t n = fread(reply, 1, sizeof(reply) - 1, rf); reply[n] = '\0'; fclose(rf); }
+    ASSERT_CONTAINS(reply, "original data restored",
+                    "vacuum replies with the normal rollback error");
+
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int exited = waitid(P_PID, (id_t)env.daemon_pid, &si,
+                        WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == env.daemon_pid;
+    ASSERT_TRUE(!exited, "the daemon keeps running (no fail-stop)");
+    ASSERT_EQ_INT(request_count(&env, object), 20, "count 20 after the rollback");
+    ASSERT_EQ_INT(read_schema_splits(saved_db_root, object), 8,
+                  "schema.conf splits restored to 8");
+    if (!as_root) {
+        ASSERT_TRUE(access(done_pin, F_OK) == 0,
+                    "the .done leftover remains after the cleanup failure");
+        ASSERT_EQ_INT(tu_run_cmd("grep -rqF -- 'the rollback completed (original data restored) "
+                                 "but removing' '%s/logs'", base), 0,
+                      "log carries the REBUILD-TXN cleanup WARN");
+        ASSERT_TRUE(tu_run_cmd("grep -rqF -- 'aborting, startup recovery finishes the rollback' "
+                               "'%s/logs'", base) != 0,
+                    "no fail-stop line was logged");
+    } else {
+        /* The harness has no skip counter: report the three assertions as
+           TAP SKIP directives (not counted as passes). */
+        TAP_DIAG("# SKIP running as root: directory permissions do not block "
+                 "removal, so the cleanup-only failure path is not exercised "
+                 "(.done-remains / WARN / no-fail-stop assertions skipped)\n");
+    }
+    chmod(done_pin, 0755);
+    chmod(pin, 0755);
+
+    test_env_stop_keep(&env);
+    ASSERT_EQ_INT(tu_run_cmd("sed -i.bak -e '/^export INDEX_TEST_FAIL_NEXT_BUILD/d' "
+                             "-e '/^export REBUILD_TEST_PAUSE_/d' "
+                             "'%s/db.env' && rm -f '%s/db.env.bak'", base, base), 0,
+                  "remove knobs");
+    ASSERT_EQ_INT(test_env_start_at(&env, saved_db_root, saved_port), 0,
+                  "restart removes the .done leftover");
+    if (env.daemon_pid > 0) {
+        ASSERT_TRUE(access(done, F_OK) != 0, "startup recovery removed .rebuild_txn.done");
+        ASSERT_EQ_INT(request_count(&env, object), 20, "count 20 after restart");
+        tc = tc_connect(&cfg);
+        resp = NULL;
+        if (tc) {
+            tc_request(tc,
+                "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"vabortcl\","
+                "\"criteria\":[{\"field\":\"score\",\"op\":\"eq\",\"value\":\"7\"}]}", &resp);
+            tc_close(tc);
+        }
+        ASSERT_CONTAINS(resp, "\"key\":\"k07\"", "indexed find returns its record");
+        free(resp);
+        test_env_stop(&env);
+    } else {
+        tu_run_cmd("rm -rf '%s'", saved_db_root);
+    }
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
+/* A single insert issued while a reshard (vacuum splits) holds the object's
+   rebuild write lock must block until the rebuild commits, then succeed and
+   land in the rebuilt object. Replaces the auto-vacuum streams-mismatch
+   variant dropped from test_auto_vacuum.c when plain vacuum stopped turning
+   into a rebuild (audit slice 4 D-2/AV-1). The rebuild is held at the
+   after-stage pause seam (REBUILD_TEST_PAUSE_*), so the insert is in flight
+   while the wrlock is held. */
+static int test_rebuild_blocks_concurrent_insert(void) {
+    TestEnv env = {0};
+    if (test_env_start(&env) != 0) return 1;
+    int saved_port = env.port;
+    char saved_db_root[256];
+    snprintf(saved_db_root, sizeof(saved_db_root), "%s", env.db_root);
+    const char *object = "rbinsert";
+    ASSERT_EQ_INT(create_object_with_records(&env, object, 30), 0,
+                  "create concurrent-insert fixture");
+    test_env_stop_keep(&env);
+    ASSERT_EQ_INT(append_env_line(saved_db_root,
+                                  "export REBUILD_TEST_PAUSE_PHASE=after-stage\n"
+                                  "export REBUILD_TEST_PAUSE_MS=3000"), 0,
+                  "arm after-stage pause");
+    ASSERT_EQ_INT(test_env_start_at(&env, saved_db_root, saved_port), 0, "restart");
+    if (env.daemon_pid <= 0) { tu_run_cmd("rm -rf '%s'", saved_db_root); return 1; }
+
+    pid_t vac_pid = trigger_splits_rebuild(&env, object);
+    ASSERT_TRUE(vac_pid > 0, "spawn reshard request");
+    char marker[PATH_MAX];
+    snprintf(marker, sizeof(marker), "%s/default/%s/.rebuild-test-after-stage.active",
+             saved_db_root, object);
+    int marker_rc = wait_for_path(marker, 60000);
+    if (marker_rc != 0) test_env_diag_port(&env, "pause-miss");
+    ASSERT_EQ_INT(marker_rc, 0, "reshard reaches the after-stage pause");
+
+    pid_t ins_pid = -1;
+    if (marker_rc == 0) {
+        ins_pid = fork();
+        if (ins_pid == 0) {
+            TestClientCfg cfg = { .port = env.port, .io_timeout_ms = 60000 };
+            TestClient *tc = tc_connect(&cfg);
+            if (!tc) _exit(2);
+            char *resp = NULL;
+            int rc = tc_request(tc,
+                "{\"mode\":\"insert\",\"dir\":\"default\",\"object\":\"rbinsert\","
+                "\"key\":\"concurrent\",\"value\":{\"score\":999,\"title\":\"c\"}}", &resp);
+            int ok = rc == 0 && resp && SAFE_STRSTR(resp, "\"status\":\"inserted\"");
+            free(resp);
+            tc_close(tc);
+            _exit(ok ? 0 : 3);
+        }
+    }
+    ASSERT_TRUE(ins_pid > 0, "spawn concurrent insert");
+    if (ins_pid > 0) {
+        struct timespec blocked_wait = { 0, 500 * 1000000L };
+        nanosleep(&blocked_wait, NULL);
+        int status = 0;
+        int early = waitpid(ins_pid, &status, WNOHANG);
+        /* The marker is unlinked when the pause ends, so its presence after
+           the check proves the rebuild still held the lock throughout. */
+        int still_paused = access(marker, F_OK) == 0;
+        if (still_paused)
+            ASSERT_EQ_INT(early, 0, "insert blocks while the rebuild holds the write lock");
+        int reaped = early == ins_pid;
+        for (int i = 0; i < 600 && !reaped; i++) {
+            if (waitpid(ins_pid, &status, WNOHANG) == ins_pid) { reaped = 1; break; }
+            struct timespec poll = { 0, 100 * 1000000L };
+            nanosleep(&poll, NULL);
+        }
+        if (!reaped) { kill(ins_pid, SIGKILL); waitpid(ins_pid, NULL, 0); }
+        ASSERT_TRUE(reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                    "insert completes after the rebuild releases the write lock");
+    }
+    int vac_status = 0;
+    if (vac_pid > 0) waitpid(vac_pid, &vac_status, 0);
+    ASSERT_TRUE(WIFEXITED(vac_status) && WEXITSTATUS(vac_status) == 0, "reshard request completed");
+    ASSERT_EQ_INT(read_schema_splits(saved_db_root, object), 16, "reshard committed (splits 16)");
+    ASSERT_EQ_INT(request_count(&env, object), 31, "count includes the concurrent insert");
+    char *got = request_get(&env, object, "concurrent");
+    ASSERT_CONTAINS(got, "\"score\":999", "concurrent insert readable after the reshard");
+    free(got);
+    test_env_stop(&env);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
 #define PACKED_CRASH(name, op, phase) \
     static int name(void) { return packed_crash_case(op, phase); }
 PACKED_CRASH(test_pk_add_stage,    0, "after-stage")
@@ -923,3 +1280,6 @@ TEST_REGISTER("test-rebuild-txn-packed-compact-after-metadata", test_pk_compact_
 TEST_REGISTER("test-rebuild-txn-packed-compact-after-commit", test_pk_compact_commit)
 TEST_REGISTER("test-rebuild-txn-packed-bitmap-after-indexes", test_pk_bitmap_after_indexes)
 TEST_REGISTER("test-rebuild-txn-packed-bitmap-before-index-flag", test_pk_bitmap_before_index_flag)
+TEST_REGISTER("test-vacuum-abort-failure-fail-stops", test_vacuum_abort_failure_fail_stops)
+TEST_REGISTER("test-vacuum-abort-cleanup-only-no-fail-stop", test_vacuum_abort_cleanup_only_no_fail_stop)
+TEST_REGISTER("test-rebuild-blocks-concurrent-insert", test_rebuild_blocks_concurrent_insert)

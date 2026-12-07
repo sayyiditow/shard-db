@@ -138,9 +138,9 @@ static int test_slotcask_v2_crash_run(void) {
     ASSERT_NOT_NULL(tc, "reconnect after restart");
     if (!tc) { test_env_kill(&env2); crash_run_cmd("rm -rf %s", base); return 1; }
 
-    /* Recount via the wire — slotcask_walk_live counts live entries. */
+    /* Count via the wire — summed from the durable kf headers. */
     tc_request(tc,
-        "{\"mode\":\"recount\",\"dir\":\"default\",\"object\":\"crash2\"}", &resp);
+        "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"crash2\"}", &resp);
     int count_after = crash_parse_count(resp);
     free(resp); resp = NULL;
 

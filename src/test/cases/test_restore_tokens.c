@@ -1,6 +1,6 @@
 /* src/test/cases/test_restore_tokens.c
- * Restore merges the backup's object tokens into the running
- * token store (add-only), rewrites the object's tokens.conf, and restore
+ * Restore with restore_tokens:true merges the backup's object tokens into
+ * the running token store (add-only), rewrites the object's tokens.conf, and restore
  * itself is an object-admin (rwx) mode on the JSON path.
  *
  * Requires DISABLE_LOCALHOST_TRUST so loopback doesn't bypass auth: the
@@ -246,10 +246,10 @@ static int test_restore_merges_object_tokens(void) {
                 "rw object token cannot restore");
     free(resp); resp = NULL;
 
-    /* 7. Restore with force=true as the global admin. */
+    /* 7. Restore with force=true and restore_tokens:true as the global admin. */
     snprintf(req, sizeof(req),
         "{\"mode\":\"restore\",\"dir\":\"default\",\"object\":\"tk\","
-        "\"from\":\"%s\",\"force\":true,\"auth\":\"%s\"}", ts, GTOK);
+        "\"from\":\"%s\",\"force\":true,\"restore_tokens\":true,\"auth\":\"%s\"}", ts, GTOK);
     tc_request(tc, req, &resp);
     ASSERT_CONTAINS(resp, "\"status\":\"restored\"", "restore status");
     free(resp); resp = NULL;
