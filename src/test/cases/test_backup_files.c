@@ -11,6 +11,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -290,10 +291,15 @@ static int test_restore_files_refusal(void) {
        daemon can restart), which restore's emptiness rule counts as
        non-empty; clear data/ directly to keep this case about files/. */
     {
-        char cmd[640];
-        snprintf(cmd, sizeof(cmd), "rm -rf '%s/default/bkf3/data'/* '%s/default/bkf3/indexes'/* '%s/default/bkf3/metadata'/*",
-                 env.db_root, env.db_root, env.db_root);
-        ASSERT_TRUE(system(cmd) == 0, "clear live data/indexes/metadata");
+        static const char *const subs[] = { "data", "indexes", "metadata" };
+        int cleared = 1;
+        for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+            char dir[PATH_MAX];
+            snprintf(dir, sizeof(dir), "%s/default/bkf3/%s", env.db_root, subs[i]);
+            /* Recreate each subtree empty (no shell involved). */
+            if (test_rm_rf(dir) != 0 || mkdir(dir, 0755) != 0) cleared = 0;
+        }
+        ASSERT_TRUE(cleared, "clear live data/indexes/metadata");
     }
 
     /* Restore without force. */

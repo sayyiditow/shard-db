@@ -50,16 +50,20 @@ static int test_typed_cache_scale(void) {
     snprintf(tenant, sizeof(tenant), "%s/tcsdir", g_db_root);
     snprintf(conf, sizeof(conf), "%s/schema.conf", g_db_root);
     snprintf(conf_bak, sizeof(conf_bak), "%s/schema.conf.tcs-bak", g_db_root);
-    if (access(conf_bak, F_OK) == 0) {
-        /* A crashed earlier run left the real schema.conf as the backup:
-           do not replace it. */
-        ASSERT_TRUE(0, "no leftover schema.conf backup from an earlier run");
-        return 1;
-    }
-    int had_conf = rename(conf, conf_bak) == 0;
-    if (!had_conf && errno != ENOENT) {
-        /* Could not set the real schema.conf aside: do not overwrite it. */
-        ASSERT_TRUE(0, "back up schema.conf");
+    /* Set the real schema.conf aside with link(): it fails with EEXIST when
+       a backup from a crashed earlier run is still there (never replacing
+       it), without a separate check that could race the operation. */
+    int had_conf = 0;
+    if (link(conf, conf_bak) == 0) {
+        had_conf = 1;
+        if (unlink(conf) != 0) {
+            ASSERT_TRUE(0, "move schema.conf aside");
+            unlink(conf_bak);
+            test_reset_caches();
+            return 1;
+        }
+    } else if (errno != ENOENT) {
+        ASSERT_TRUE(0, "back up schema.conf (a leftover backup from an earlier run, or an error)");
         test_reset_caches();
         return 1;
     }

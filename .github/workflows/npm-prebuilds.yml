@@ -93,6 +93,16 @@ jobs:
         working-directory: npm
         run: npm ci --ignore-scripts
 
+      # npm/package.json overrides tar to ^8 (the node-tar advisories are only
+      # fixed there), which node-gyp 13 cannot use to unpack Node's header
+      # tarball. Point node-gyp at the headers that ship with the runner's Node
+      # so it never downloads or extracts them; the N-API build is unaffected.
+      - name: Use the runner's Node headers
+        run: |
+          nodedir="$(dirname "$(dirname "$(command -v node)")")"
+          test -f "$nodedir/include/node/node_api.h" || { echo "no Node headers under $nodedir"; exit 1; }
+          echo "npm_config_nodedir=$nodedir" >> "$GITHUB_ENV"
+
       - name: prebuildify (linux-x64)
         if: matrix.os == 'ubuntu-latest' && !matrix.cross
         working-directory: npm
