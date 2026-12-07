@@ -1,9 +1,12 @@
 #include "types.h"
 #include "slotcask.h"
 #include "trigram.h"
+#include "typed_row.h"
 #include "bitmap.h"
 #include "io_direct.h"   /* od_seek_data_trusted — sparse copy gate (Task 11) */
 #include <dirent.h>
+#include <sys/statvfs.h>
+#include <limits.h>
 #ifdef TEST_BUILD
 #include "shard_test_ctl.h"
 #endif
@@ -30,17 +33,89 @@ static void dir_du(const char *path, int64_t *acc) {
     closedir(d);
 }
 
+/* ========== REBUILD SPACE PREFLIGHT (T9 R-1) ========== */
+
+#ifdef TEST_BUILD
+/* TEST_BUILD seam (db.env REBUILD_TEST_FREE_BYTES; test-only, not a
+   production setting): > 0 overrides the free bytes statvfs reports. */
+static _Atomic long long g_rebuild_test_free_bytes;
+void rebuild_test_set_free_bytes(long long n) {
+    atomic_store(&g_rebuild_test_free_bytes, n > 0 ? n : 0);
+}
+#endif
+
+/* need = du(<obj>/data) + du(<obj>/indexes); required = need + 5% + 64 MiB;
+   avail = free bytes on the object's filesystem for an unprivileged user.
+   Returns 1 when the rebuild fits (or statvfs failed: a diagnostics failure
+   never blocks a rebuild), 0 when it does not; *need is the required size. */
+int rebuild_space_check(const char *db_root, const char *object,
+                        long long *need, long long *avail) {
+    char obj_dir[PATH_MAX], p[PATH_MAX];
+    snprintf(obj_dir, sizeof(obj_dir), "%s/%s", db_root, object);
+    int64_t used = 0;
+    snprintf(p, sizeof(p), "%s/data", obj_dir);
+    dir_du(p, &used);
+    snprintf(p, sizeof(p), "%s/indexes", obj_dir);
+    dir_du(p, &used);
+    long long required = (long long)used + (long long)used / 20 + 64LL * 1024 * 1024;
+    if (need) *need = required;
+    long long free_bytes = -1;
+#ifdef TEST_BUILD
+    long long inj = atomic_load(&g_rebuild_test_free_bytes);
+    if (inj > 0) free_bytes = inj;
+#endif
+    if (free_bytes < 0) {
+        struct statvfs vs;
+        if (statvfs(obj_dir, &vs) != 0) {
+            if (avail) *avail = -1;
+            return 1;
+        }
+        unsigned long long b = (unsigned long long)vs.f_bavail *
+                               (unsigned long long)vs.f_frsize;
+        free_bytes = b > (unsigned long long)LLONG_MAX ? LLONG_MAX : (long long)b;
+    }
+    if (avail) *avail = free_bytes;
+    return free_bytes >= required ? 1 : 0;
+}
+
+/* dir_du of `path` without its top-level entry named `skip` (when that
+   entry is a directory): sums every other top-level entry — dir_du for
+   directories, st_blocks * 512 for regular files (dir_du of a regular file
+   is 0 because opendir fails) — with dir_du's error conventions (an
+   unreadable entry is skipped). */
+static void dir_du_excluding(const char *path, const char *skip, int64_t *acc) {
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' &&
+            (e->d_name[1] == '\0' ||
+             (e->d_name[1] == '.' && e->d_name[2] == '\0'))) continue;
+        char sub[PATH_MAX];
+        snprintf(sub, sizeof(sub), "%s/%s", path, e->d_name);
+        struct stat st;
+        if (lstat(sub, &st) != 0) continue;
+        if (S_ISREG(st.st_mode))
+            *acc += (int64_t)st.st_blocks * 512;
+        else if (S_ISDIR(st.st_mode) && strcmp(e->d_name, skip) != 0)
+            dir_du(sub, acc);
+    }
+    closedir(d);
+}
+
+/* Disk bytes of the object (du -sb accounting) EXCLUDING <obj>/backup/
+   (SZ-1): a backup is not object data. */
 int cmd_size(const char *db_root, const char *object) {
     char obj_dir[PATH_MAX];
     snprintf(obj_dir, sizeof(obj_dir), "%s/%s", db_root, object);
     int64_t bytes = 0;
-    dir_du(obj_dir, &bytes);
+    dir_du_excluding(obj_dir, "backup", &bytes);
     OUT("%lld\n", (long long)bytes);
     return 0;
 }
 
 int cmd_orphaned(const char *db_root, const char *object) {
-    OUT("%d\n", get_deleted_count(db_root, object));
+    OUT("%lld\n", get_deleted_count_ll(db_root, object));
     return 0;
 }
 
@@ -68,19 +143,22 @@ static int tg_estimate_cb(uint32_t slot, const uint8_t hash16[16],
     (void)slot; (void)hash16; (void)key; (void)klen;
     TgEstimateCtx *c = (TgEstimateCtx *)ctx;
     if (c->sampled >= c->max_sample) return -1;
-    const TypedField *f = &c->ts->fields[c->field_index];
-    const uint8_t *vbase = ((size_t)f->offset + (size_t)f->size > vlen)
-        ? g_zero_field_65537 : (const uint8_t *)value + f->offset;
-    uint16_t actual_len = ((uint16_t)vbase[0] << 8) | (uint16_t)vbase[1];
-    /* actual_len is an on-disk length prefix; clamp it to the field's
-       actual declared content size before reading past vbase + 2
-       (CID 1696427), same pattern as mf_append_field in index.c. */
-    size_t max_content = f->size > 2 ? (size_t)f->size - 2 : 0;
-    if ((size_t)actual_len > max_content) actual_len = (uint16_t)max_content;
-    if (actual_len > 0) {
+    /* Packed records (E-1): resolve the field through the record's own
+       generation view, exactly as the trigram builder (mf_append_field in
+       index.c) does, and extract from the whole span (the builder applies
+       no byte cap; tg_extract_distinct stops at TG_MAX_DISTINCT). NULL and
+       malformed/incomplete rows are skipped and not counted as sampled. */
+    TypedRowView view;
+    TypedRowSpan sp;
+    const uint8_t *vb = NULL;
+    if (typed_row_open(c->ts, (const uint8_t *)value, vlen, hdr2, &view) != 0 ||
+        typed_row_span(&view, (size_t)c->field_index, &sp) != 0)
+        return 0;
+    if (sp.is_null || !sp.complete) return 0;
+    if (typed_span_read(c->ts, (size_t)c->field_index, &sp, &vb) != 0) return 0;
+    if (sp.len > 0) {
         uint8_t trigrams[TG_MAX_DISTINCT][3];
-        size_t n = tg_extract_distinct(vbase + 2, actual_len,
-                                       trigrams, TG_MAX_DISTINCT);
+        size_t n = tg_extract_distinct(vb, sp.len, trigrams, TG_MAX_DISTINCT);
         c->distinct_sum += n;
     }
     c->sampled++;
@@ -126,7 +204,7 @@ int cmd_estimate_index(const char *db_root, const char *object,
     }
 
     Schema sch = load_schema(db_root, object);
-    int live = get_live_count(db_root, object);
+    long long live = get_live_count_ll(db_root, object);
     if (live <= 0) {
         OUT("{\"records\":0,\"sample_size\":0,\"avg_distinct_trigrams\":0,"
             "\"estimated_entries\":0,\"estimated_disk_bytes\":0}\n");
@@ -166,13 +244,21 @@ int cmd_estimate_index(const char *db_root, const char *object,
     long long est_entries = (long long)((double)live * avg_distinct);
     long long est_disk = est_entries * TG_BYTES_PER_ENTRY;
 
-    OUT("{\"records\":%d,\"sample_size\":%zu,"
+    OUT("{\"records\":%lld,\"sample_size\":%zu,"
         "\"avg_distinct_trigrams\":%.1f,"
         "\"estimated_entries\":%lld,"
         "\"estimated_disk_bytes\":%lld}\n",
         live, c.sampled, avg_distinct, est_entries, est_disk);
     return 0;
 }
+
+/* vacuum: `compact` or `splits` -> full rebuild through rebuild_object
+   (replies "rebuilt" / "noop"); no flags -> light in-place compaction
+   (replies "vacuumed"). Also run unattended by the auto-vacuum thread
+   (no flags). The stream count is fixed at create-object: a stored count
+   that differs from slotcask_streams_for_nproc() (CPU change, hand-edited
+   schema.conf) is NOT converted here — it is not a correctness issue, and
+   converting it turned a light vacuum into a long exclusive rebuild. */
 int cmd_vacuum(const char *db_root, const char *object,
                int compact, int new_splits) {
     Schema sch = load_schema(db_root, object);
@@ -181,25 +267,13 @@ int cmd_vacuum(const char *db_root, const char *object,
         return 1;
     }
 
-    /* v2 streams-mismatch detection: if the host's CPU count has changed
-       since create-object (e.g. machine upgraded, container resized, or
-       schema was hand-edited), the on-disk stream count diverges from
-       slotcask_streams_for_nproc(). The fix is a full rebuild — same
-       infrastructure as a splits change. The check folds into both flag
-       paths so a single `vacuum` invocation always converges streams. */
-    int new_streams = 0;
-    int derived = slotcask_streams_for_nproc();
-    if (derived != sch.streams && derived > 0)
-        new_streams = derived;
-
-    /* Heavy path: --compact, --splits, or streams mismatch — all converge
-       through rebuild_object. */
-    if (compact || new_splits > 0 || new_streams > 0) {
+    /* Heavy path: --compact or --splits converge through rebuild_object. */
+    if (compact || new_splits > 0) {
         return rebuild_object(db_root, object, new_splits, compact,
-                               NULL, 0, new_streams);
+                               NULL, 0, 0);
     }
 
-    /* v2 light path: streams already match, no flags. The snake-game pool
+    /* v2 light path: no flags. The snake-game pool
        reuses tombstoned slots inline for new writes, but a delete-heavy /
        no-write workload accumulates sparse non-active seg files. Direction-C
        compaction pair-merges those: live records of the sparsest non-active
@@ -228,7 +302,6 @@ int cmd_vacuum(const char *db_root, const char *object,
         OUT("{\"error\":\"keyfile compaction failed\"}\n");
         return 1;
     }
-    reset_deleted_count(db_root, object);  /* v1 only; no-op for v2 */
     if (skipped || kf_skipped)
         OUT("{\"status\":\"vacuumed\",\"cleaned\":%d%s%s}\n", dropped,
             skipped ? ",\"segments_skipped\":\"pending-markers\"" : "",
@@ -676,18 +749,32 @@ int cmd_backup(const char *db_root, const char *object) {
     if (!failed) {
         char meta_path[PATH_MAX];
         snprintf(meta_path, sizeof(meta_path), "%s/object.json", bak_dir);
-        FILE *mf = fopen(meta_path, "w");
+        /* auto_key: "none", "uuid" or "seq(<name>)". A sequence name may
+           hold JSON-significant characters (", ,, }), so the value is
+           escaped here and read back with the JsonObj helpers. A value that
+           cannot be written fails the backup: the key is never left out. */
+        char ak_raw[160];
+        if (sch.auto_key == AK_UUID)
+            snprintf(ak_raw, sizeof(ak_raw), "uuid");
+        else if (sch.auto_key == AK_SEQ)
+            snprintf(ak_raw, sizeof(ak_raw), "seq(%s)", sch.auto_key_seq_name);
+        else
+            snprintf(ak_raw, sizeof(ak_raw), "none");
+        char *ak_esc = json_escape_const(ak_raw);
+        FILE *mf = ak_esc ? fopen(meta_path, "w") : NULL;
         int ok = mf != NULL;
+        if (!ak_esc) errno = ENOMEM;
         if (mf) {
             /* storage_version slot kept in the backup metadata for forward
                compatibility — every object the daemon writes is v2. */
-            ok = fprintf(mf, "{\"splits\":%d,\"max_key\":%d,\"storage_version\":2,\"streams\":%d,\"layout\":\"packed\",\"files\":1}\n",
-                         sch.splits, sch.max_key, sch.streams) > 0;
+            ok = fprintf(mf, "{\"splits\":%d,\"max_key\":%d,\"storage_version\":2,\"streams\":%d,\"layout\":\"packed\",\"files\":1,\"auto_key\":\"%s\"}\n",
+                         sch.splits, sch.max_key, sch.streams, ak_esc) > 0;
             if (fflush(mf) != 0) ok = 0;
             if (ok && fsync(fileno(mf)) != 0) ok = 0;
             if (fclose(mf) != 0) ok = 0;
         }
         if (!ok) { failed = "object.json"; saved_errno = errno; }
+        free(ak_esc);
     }
     if (!failed && (fsync_dir(bak_dir) != 0 || fsync_dir(bak_parent) != 0)) {
         failed = "directory sync"; saved_errno = errno;
@@ -706,17 +793,51 @@ int cmd_backup(const char *db_root, const char *object) {
 /* Parse object.json written by cmd_backup. splits + max_key are required;
    storage_version + streams are optional (older backups predate them).
    Returns 1 on success. Defaults out_storage_version to 1 / out_streams
-   to 0 when missing, matching legacy semantics. */
+   to 0 when missing, matching legacy semantics. The whole manifest is read
+   (cap OBJECT_META_MAX bytes; a longer one is treated as unreadable, 0).
+   auto_key (optional; older backups lack it) is read with the JsonObj
+   helpers because a sequence name may hold JSON-significant characters:
+   *out_auto_key_state is 0 when absent, 1 when the decoded value (at most
+   OBJECT_META_AUTO_KEY_MAX bytes) was copied to out_auto_key (ak_cap >
+   OBJECT_META_AUTO_KEY_MAX), -1 when present but not decodable, -2 when
+   longer than OBJECT_META_AUTO_KEY_MAX (never truncated). */
+#define OBJECT_META_MAX          4096
+#define OBJECT_META_AUTO_KEY_MAX 160
 static int parse_object_meta(const char *path, int *out_splits, int *out_max_key,
-                              int *out_storage_version, int *out_streams, int *out_packed) {
+                              int *out_storage_version, int *out_streams, int *out_packed,
+                              char *out_auto_key, size_t ak_cap, int *out_auto_key_state) {
+    if (out_auto_key_state) *out_auto_key_state = 0;
+    if (out_auto_key && ak_cap) out_auto_key[0] = '\0';
     FILE *f = fopen(path, "r");
     if (!f) return 0;
-    char buf[256] = {0};
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    char buf[OBJECT_META_MAX + 2];
+    size_t n = fread(buf, 1, OBJECT_META_MAX + 1, f);
     int read_err = ferror(f);
     fclose(f);
-    if (read_err) return 0;
+    if (read_err || n > OBJECT_META_MAX) return 0;
     buf[n] = '\0';
+    if (out_auto_key_state) {
+        size_t jl = n;
+        while (jl > 0 && (buf[jl - 1] == '\n' || buf[jl - 1] == '\r' ||
+                          buf[jl - 1] == ' ' || buf[jl - 1] == '\t')) jl--;
+        JsonObj jo;
+        const char *akv; size_t akvl;
+        if (json_parse_object(buf, jl, &jo) < 0) {
+            /* Not parseable: a present key cannot be trusted. */
+            if (strstr(buf, "\"auto_key\"")) *out_auto_key_state = -1;
+        } else if (json_obj_get(&jo, "auto_key", &akv, &akvl)) {
+            size_t vl = 0;
+            char *v = json_obj_strdup_unescaped(&jo, "auto_key", &vl);
+            if (!v || strlen(v) != vl) *out_auto_key_state = -1;
+            else if (vl > OBJECT_META_AUTO_KEY_MAX) *out_auto_key_state = -2;
+            else if (!out_auto_key || ak_cap <= vl) *out_auto_key_state = -2;
+            else {
+                memcpy(out_auto_key, v, vl + 1);
+                *out_auto_key_state = 1;
+            }
+            free(v);
+        }
+    }
     int splits = -1, max_key = -1, sv = 1, streams = 0;
     const char *p = strstr(buf, "\"splits\":");
     if (p) splits = atoi(p + strlen("\"splits\":"));
@@ -778,17 +899,26 @@ static int schema_conf_line_present(const char *db_root, const char *object) {
     return rc;
 }
 
-/* Append a `dir:object:splits:max_key:2:streams:layout=packed` line to
+/* Append a `dir:object:splits:max_key:2:streams[:auto_key=<v>]:layout=packed` line to
    schema.conf if it isn't already there (shared editor). Caller holds
    objlock_wrlock. Returns 0 on success, -1 on failure (errno preserved);
    a visible-but-unsynced publish (editor rc 1) counts as failure. */
 static int ensure_schema_conf_line(const char *db_root, const char *object,
-                                   int splits, int max_key, int streams) {
+                                   int splits, int max_key, int streams,
+                                   const char *auto_key) {
     char root[PATH_MAX];
     const char *dir;
     if (schema_conf_split_root(db_root, root, sizeof(root), &dir) != 0) return -1;
+    /* Same tail order as create-object: [:auto_key=<v>]:layout=packed.
+       `auto_key` is NULL/"" for none, else a value that passed
+       auto_key_spec_check (no ':' or newline can reach the line). */
+    char tail[16 + OBJECT_META_AUTO_KEY_MAX + 16];
+    if (auto_key && auto_key[0])
+        snprintf(tail, sizeof(tail), ":auto_key=%s:layout=packed", auto_key);
+    else
+        snprintf(tail, sizeof(tail), ":layout=packed");
     SchemaConfSpec spec = { .splits = splits, .max_key = max_key,
-                            .streams = streams, .tail = ":layout=packed" };
+                            .streams = streams, .tail = tail };
     int rc = schema_conf_edit(root, SCO_ADD_IF_ABSENT, dir, object, &spec);
     if (rc != 0) {
         int e = errno ? errno : EIO;
@@ -1107,7 +1237,8 @@ static int restore_abandon(const char *db_root, const char *object, const char *
    the next start; after it the restored data stays (B1). The schema.conf
    line (and a live-absent fields.conf) is installed only after the commit.
    The backup's tokens.conf is not applied here — the JSON dispatcher merges
-   those tokens into the running store after cmd_restore succeeds.
+   those tokens into the running store after cmd_restore succeeds, only
+   when the request carries restore_tokens:true.
    Refuses if any live state would conflict, unless force=1. Holds the
    object's write lock for the whole operation; invalidates the slotcask
    registry + bt/bitmap caches + idx cache + schema caches + counts around
@@ -1224,8 +1355,11 @@ int cmd_restore(const char *db_root, const char *object,
     char meta_src[PATH_MAX];
     snprintf(meta_src, sizeof(meta_src), "%s/object.json", src_dir);
     int bak_splits = 0, bak_max_key = 0, bak_sv = 1, bak_streams = 0, bak_packed = 0;
+    char bak_auto_key[OBJECT_META_AUTO_KEY_MAX + 1];
+    int bak_ak_state = 0;
     int have_meta = parse_object_meta(meta_src, &bak_splits, &bak_max_key,
-                                       &bak_sv, &bak_streams, &bak_packed);
+                                       &bak_sv, &bak_streams, &bak_packed,
+                                       bak_auto_key, sizeof(bak_auto_key), &bak_ak_state);
     if (!have_meta) {
         /* No layout evidence: after the layout migration every live object
            is packed, so unknown bytes must never be copied over it. */
@@ -1241,6 +1375,42 @@ int cmd_restore(const char *db_root, const char *object,
         OUT("{\"error\":\"backup is not a packed v2 object; restore with shard-db 2026.11.2 first\"}\n");
         return 1;
     }
+    /* Manifest auto_key (B-1). The manifest is operator-editable input that
+       becomes a schema.conf line below, so it gets create-object's checks
+       (spec grammar, name charset, max_key) and an invalid value refuses
+       the restore before anything is staged or written, even with force.
+       "none" means no auto_key; a manifest without the key (older backups)
+       skips the check. bak_ak: 0 none/absent, 1 uuid, 2 seq. */
+    int bak_ak = 0;
+    char bak_ak_seq[128] = {0};
+    if (bak_ak_state != 0) {
+        char why[256];
+        why[0] = '\0';
+        if (bak_ak_state == -1)
+            snprintf(why, sizeof(why), "the auto_key value is not a decodable JSON string");
+        else if (bak_ak_state == -2)
+            snprintf(why, sizeof(why), "auto_key value too long (max %d bytes)",
+                     OBJECT_META_AUTO_KEY_MAX);
+        else if (strcmp(bak_auto_key, "none") != 0) {
+            bak_ak = auto_key_spec_check(bak_auto_key, bak_ak_seq, sizeof(bak_ak_seq),
+                                         why, sizeof(why));
+            if (bak_ak == 0) {
+                bak_ak = -1;
+                snprintf(why, sizeof(why), "auto_key is empty; expected 'none', 'uuid' or 'seq(<name>)'");
+            } else if (bak_ak == 1 && bak_max_key < 16) {
+                bak_ak = -1;
+                snprintf(why, sizeof(why), "auto_key=uuid requires max_key>=16 (got %d)", bak_max_key);
+            } else if (bak_ak == 2 && bak_max_key < 8) {
+                bak_ak = -1;
+                snprintf(why, sizeof(why), "auto_key=seq(...) requires max_key>=8 (got %d)", bak_max_key);
+            }
+        }
+        if (bak_ak_state < 0 || bak_ak < 0) {
+            objlock_wrunlock(db_root, object);
+            OUT_ERR_ESC("{\"error\":\"backup manifest has an invalid auto_key (%s); restore refused\"}\n", why);
+            return 1;
+        }
+    }
     {
         /* Shards are routed by hash % splits and records carry their stream
            id, so data restored under a live line with another geometry is
@@ -1248,6 +1418,25 @@ int cmd_restore(const char *db_root, const char *object,
            after the commit is not covered by the restore rollback journal.
            Streams: fewer in the backup than live is safe, more is not. */
         Schema live = load_schema(db_root, object);
+        /* A different auto_key changes how every key is generated and
+           rendered: refused even with force (B-1). Only checked when the
+           manifest carries the key. */
+        if (live.splits > 0 && bak_ak_state == 1) {
+            int live_ak = live.auto_key == AK_UUID ? 1 : live.auto_key == AK_SEQ ? 2 : 0;
+            if (live_ak != bak_ak ||
+                (bak_ak == 2 && strcmp(live.auto_key_seq_name, bak_ak_seq) != 0)) {
+                char live_s[160];
+                if (live_ak == 1) snprintf(live_s, sizeof(live_s), "uuid");
+                else if (live_ak == 2) snprintf(live_s, sizeof(live_s), "seq(%s)", live.auto_key_seq_name);
+                else snprintf(live_s, sizeof(live_s), "none");
+                char msg[512];
+                snprintf(msg, sizeof(msg), "schema mismatch: auto_key live=%s backup=%s; restore refused",
+                         live_s, bak_ak == 0 ? "none" : bak_auto_key);
+                objlock_wrunlock(db_root, object);
+                OUT_ERR_ESC("{\"error\":\"%s\"}\n", msg);
+                return 1;
+            }
+        }
         if (live.splits > 0 &&
             (live.splits != bak_splits || live.max_key != bak_max_key ||
              (live.streams > 0 && bak_streams > live.streams))) {
@@ -1506,7 +1695,8 @@ int cmd_restore(const char *db_root, const char *object,
     }
     if ((restore_test_fault(SHARD_TEST_RF_SCHEMA_INSTALL) ||
          ensure_schema_conf_line(db_root, object, bak_splits, bak_max_key,
-                                 bak_streams) != 0) && !install_fail) {
+                                 bak_streams, bak_ak > 0 ? bak_auto_key : NULL) != 0) &&
+        !install_fail) {
         install_fail = "the schema.conf line"; ierr = errno;
     }
 
@@ -1549,6 +1739,7 @@ int cmd_shard_stats(const char *db_root, const char *object, int as_table) {
     Row *rows = calloc(cap, sizeof(Row));
     if (!rows) { OUT("{\"error\":\"oom\"}\n"); return 1; }
     int nrows = 0;
+    int wrapped_shards = 0;   /* shards whose header has deleted > total */
 
     /* v2 layout: walk data/kf/NNN.kf. Each file is [24B SlotcaskKfHeader]
        [N × 24B SlotcaskKfEntry]. The header carries `total` (live +
@@ -1581,7 +1772,15 @@ int cmd_shard_stats(const char *db_root, const char *object, int as_table) {
             SlotcaskKfHeader hdr;
             if (pread(fd, &hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr)
                 && hdr.magic == SLOTCASK_KF_MAGIC) {
-                live = (uint32_t)(hdr.total - hdr.deleted);
+                /* deleted > total means the counters wrapped (SS-1): report
+                   0 live for the shard (never a ~4e9 underflow) and flag it. */
+                if (hdr.total >= hdr.deleted) {
+                    uint64_t l = hdr.total - hdr.deleted;
+                    live = l > UINT32_MAX ? UINT32_MAX : (uint32_t)l;
+                } else {
+                    live = 0;
+                    wrapped_shards++;
+                }
             }
         }
         close(fd);
@@ -1645,6 +1844,14 @@ int cmd_shard_stats(const char *db_root, const char *object, int as_table) {
             hint = "shard load is skewed — check key distribution";
         }
     }
+    /* Wrapped kf counters override every other hint: the totals above are
+       not trustworthy until a vacuum rewrites the headers. */
+    if (wrapped_shards > 0) {
+        snprintf(hint_buf, sizeof(hint_buf),
+                 "kf counters wrapped on %d shard(s) (deleted > total); run vacuum",
+                 wrapped_shards);
+        hint = hint_buf;
+    }
 
     /* Keyfile-flavored field names — kf shards aren't data shards. */
     const char *count_key = "keyfiles";
@@ -1684,86 +1891,306 @@ int cmd_shard_stats(const char *db_root, const char *object, int as_table) {
     return 0;
 }
 
-/* recount: report current live-record count. For v2 this is kf-derived
-   (sum per-shard kf headers — total - deleted = live), so the result
-   matches what get_live_count returns and `set_count` is a no-op. The
-   command is functionally redundant on v2 since the kf headers are
-   already authoritative; kept as a fast diagnostic / parity wrapper.
-    v1 still has the full text-counts file write path below. */
-int cmd_recount(const char *db_root, const char *object) {
-    Schema sch = load_schema(db_root, object);
-    if (!sch.splits) {
-        OUT("{\"error\":\"object not found\"}\n");
-        return 1;
+/* ========== TRUNCATE ==========
+   A rebuild transaction whose new tree is empty (D8): stage data/ aside,
+   materialise a valid empty data/kf + data/streams durably, republish every
+   index of index.conf empty through the strict durable reindex, commit, and
+   reset the object's sequences only once the commit is proven durable
+   (D19). Any failure or crash before the commit rolls back to the untouched
+   object (rebuild_txn_abort at runtime, recover_transaction_layout at
+   startup); a runtime rollback that itself fails stops the process (D18).
+   Runs under the exclusive object lock (truncate is a mode_is_schema mode). */
+
+/* NULL when truncate may start, else the refusal reason. *err != 0 when an
+   lstat/opendir failed (reply "truncate failed"). Creates a missing data/
+   (rebuild_txn_begin refuses one, and a truncate of it is still well
+   defined). */
+static const char TRUNCATE_DATA_NOT_DIR[] = "data is not a directory";
+
+static const char *truncate_refuse_reason(const char *obj_dir, int *err) {
+    *err = 0;
+    char p[PATH_MAX];
+    struct stat st;
+
+    snprintf(p, sizeof(p), "%s/.rebuild_txn.active", obj_dir);
+    if (lstat(p, &st) == 0)
+        return "an unfinished rebuild transaction exists; restart the daemon to recover it, then truncate";
+    if (errno != ENOENT) { *err = errno; return NULL; }
+
+    DIR *d = opendir(obj_dir);
+    if (!d) { *err = errno ? errno : EIO; return NULL; }
+    struct dirent *e;
+    int restore_stage = 0;
+    errno = 0;
+    while ((e = readdir(d))) {
+        if (strncmp(e->d_name, RESTORE_STAGE_PREFIX,
+                    strlen(RESTORE_STAGE_PREFIX)) != 0) continue;
+        char sp[PATH_MAX];
+        snprintf(sp, sizeof(sp), "%s/%s", obj_dir, e->d_name);
+        /* Same test as restore_recover_impl: only a directory is a stage. */
+        if (lstat(sp, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) { restore_stage = 1; break; }
+        } else if (errno != ENOENT) {
+            *err = errno;
+            closedir(d);
+            return NULL;
+        }
+        errno = 0;
+    }
+    if (!restore_stage && errno != 0) {
+        *err = errno;
+        closedir(d);
+        return NULL;
+    }
+    closedir(d);
+    if (restore_stage)
+        return "an interrupted restore stage exists; restart the daemon to recover it, then truncate";
+
+    const char *legacy[] = { "data.legacy", ".rebuild_legacy_root" };
+    for (size_t i = 0; i < sizeof(legacy) / sizeof(legacy[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", obj_dir, legacy[i]);
+        if (lstat(p, &st) == 0)
+            return "a legacy rebuild state exists; restart the daemon to recover it, then truncate";
+        if (errno != ENOENT) { *err = errno; return NULL; }
     }
 
-    SlotcaskSchemaInfo info = {
-        .splits = sch.splits, .slot_size = sch.slot_size,
-        .streams = sch.streams,
-    };
-    SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
-    if (!sdb) {
-        OUT("{\"error\":\"object not open\"}\n");
-        return 1;
+    snprintf(p, sizeof(p), "%s/data", obj_dir);
+    if (lstat(p, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) return TRUNCATE_DATA_NOT_DIR;
+        return NULL;
     }
-    uint64_t total_hdr = 0, deleted_hdr = 0;
-    if (slotcask_sum_kf_totals(sdb, &total_hdr, &deleted_hdr) != 0) {
-        OUT("{\"error\":\"recount failed\"}\n");
-        return 1;
+    if (errno != ENOENT) { *err = errno; return NULL; }
+    if (mkdir(p, 0755) != 0 || fsync_dir(obj_dir) != 0) {
+        *err = errno ? errno : EIO;
+        return NULL;
     }
-    int live = (int)(total_hdr > deleted_hdr ? total_hdr - deleted_hdr : 0);
-    OUT("{\"count\":%d}\n", live);
-    return 0;
+    return NULL;
 }
 
-/* ========== TRUNCATE ========== */
+/* Reset every sequence of the object (D3) by removing its value files (a
+   missing file reads as 0) and lock files. Safe: every sequence user runs
+   under the object lock truncate holds exclusively. 0, or -1 with errno. */
+static int truncate_reset_sequences(const char *obj_dir) {
+    char seq_dir[PATH_MAX];
+    snprintf(seq_dir, sizeof(seq_dir), "%s/metadata/sequences", obj_dir);
+    DIR *d = opendir(seq_dir);
+    if (!d) return errno == ENOENT ? 0 : -1;
+    int dfd = dirfd(d);
+    int rc = 0, saved = 0;
+    struct dirent *e;
+    errno = 0;
+    while ((e = readdir(d))) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
+            errno = 0;
+            continue;
+        }
+        struct stat st;
+        if (fstatat(dfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) { errno = 0; continue; }
+            rc = -1; saved = errno; break;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            rc = -1; saved = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; break;
+        }
+        if (unlinkat(dfd, e->d_name, 0) != 0 && errno != ENOENT) {
+            rc = -1; saved = errno; break;
+        }
+        errno = 0;
+    }
+    if (rc == 0 && errno != 0) { rc = -1; saved = errno; }
+    closedir(d);
+    if (rc == 0 && fsync_dir(seq_dir) != 0) { rc = -1; saved = errno; }
+    if (rc != 0) errno = saved ? saved : EIO;
+    return rc;
+}
+
+/* fsync every data/streams/NNN/000000.dat of a freshly opened empty tree,
+   then the directories it lives in, data/kf, data and the object dir. The
+   segment files were only created and sized (nothing is written through
+   their mapping), so fsync of the file is the durable step. */
+static int truncate_sync_empty_tree(const char *obj_dir, int streams) {
+    char p[PATH_MAX];
+    for (int i = 0; i < streams; i++) {
+        snprintf(p, sizeof(p), "%s/data/streams/%03d/%06u.dat", obj_dir, i, 0u);
+        if (fsync_file_path(p) != 0) return -1;
+    }
+    for (int i = 0; i < streams; i++) {
+        snprintf(p, sizeof(p), "%s/data/streams/%03d", obj_dir, i);
+        if (fsync_dir(p) != 0) return -1;
+    }
+    const char *dirs[] = { "data/streams", "data/kf", "data" };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", obj_dir, dirs[i]);
+        if (fsync_dir(p) != 0) return -1;
+    }
+    return fsync_dir(obj_dir);
+}
+
+static void truncate_invalidate(const char *db_root, const char *object) {
+    slotcask_registry_invalidate(db_root, object);
+    invalidate_idx_cache(db_root, object);
+    counts_invalidate(db_root, object);
+}
 
 int cmd_truncate(const char *db_root, const char *object) {
     char obj_dir[PATH_MAX];
-    snprintf(obj_dir, sizeof(obj_dir), "%s/%s", db_root, object);
-    struct stat st;
-    if (stat(obj_dir, &st) != 0) {
-        fprintf(stderr, "Error: Object [%s] not found\n", object);
+    if (snprintf(obj_dir, sizeof(obj_dir), "%s/%s", db_root, object) >=
+        (int)sizeof(obj_dir)) {
+        OUT("{\"error\":\"Object path too long\"}\n");
         return 1;
     }
-    invalidate_idx_cache(db_root, object);
-    counts_invalidate(db_root, object);
-
-    /* Drop the cached slotcask handle so the rmrf below doesn't tug on
-       live mmaps. The data/ wipe further down handles the actual file
-       removal — kf + stream files all live under data/. */
-    slotcask_registry_invalidate(db_root, object);
-
-    /* Only delete data, metadata, and index data — preserve config files */
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/data", obj_dir);
-    rmrf(path);
-    snprintf(path, sizeof(path), "%s/metadata", obj_dir);
-    rmrf(path);
-    /* Delete index .idx files but keep index.conf */
-    snprintf(path, sizeof(path), "%s/indexes", obj_dir);
-    DIR *d = opendir(path);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            if (e->d_name[0] == '.') continue;
-            size_t nlen = strlen(e->d_name);
-            if (nlen > 4 && strcmp(e->d_name + nlen - 4, ".idx") == 0) {
-                char fp[PATH_MAX];
-                snprintf(fp, sizeof(fp), "%s/%s", path, e->d_name);
-                unlink(fp);
-            }
-        }
-        closedir(d);
+    Schema sch = load_schema(db_root, object);
+    if (sch.splits == 0) {
+        OUT_ERR_ESC("{\"error\":\"Object [%s] not found. Use create-object first.\"}\n",
+                    object);
+        return 1;
     }
-    /* Recreate data and metadata dirs */
-    snprintf(path, sizeof(path), "%s/data", obj_dir);
-    mkdirp(path);
-    snprintf(path, sizeof(path), "%s/metadata", obj_dir);
-    mkdirp(path);
 
-    set_count(db_root, object, 0);
+    int err = 0;
+    const char *refuse = truncate_refuse_reason(obj_dir, &err);
+    if (refuse == TRUNCATE_DATA_NOT_DIR) {
+        OUT_ERR_ESC("{\"error\":\"truncate refused: %s/data is not a directory\"}\n",
+                    object);
+        return 1;
+    }
+    if (refuse) {
+        OUT("{\"error\":\"truncate refused: %s\"}\n", refuse);
+        return 1;
+    }
+    if (err) {
+        OUT("{\"error\":\"truncate failed: %s\"}\n", strerror(err));
+        return 1;
+    }
+
+    /* An unloadable fields.conf (NUL byte, over-long line, unreadable) would
+       fail the post-truncate reindex AND the rollback reindex: the daemon
+       would fail-stop and recovery restore the same unloadable file. Refuse
+       before the transaction begins. */
+    errno = 0;
+    TypedSchema *trunc_ts = load_typed_schema(db_root, object);
+    if (!trunc_ts) {
+        typed_schema_load_failed_reply(object, errno);
+        return 1;
+    }
+    /* The cached schema can predate an on-disk corruption. */
+    if (fields_conf_preflight_reply(db_root, object) != 0)
+        return 1;
+    /* A stale index.conf spec would fail the post-truncate reindex and the
+       rollback reindex alike: refuse before the transaction begins. */
+    if (index_conf_preflight_reply(db_root, object, trunc_ts) != 0)
+        return 1;
+
+    errno = 0;
+    RebuildTxn *txn = rebuild_txn_begin(db_root, object, sch.splits,
+                                        sch.streams, 1);
+    if (!txn) {
+        /* D18: a begin whose own staging rollback failed never returns, so
+           NULL means no data was moved. */
+        int saved = errno;
+        OUT("{\"error\":\"truncate failed: cannot begin rebuild transaction: %s\"}\n",
+            strerror(saved ? saved : EIO));
+        return 1;
+    }
+    rebuild_test_pause(obj_dir, "after-stage");
+
+    char why[256];
+    SlotcaskDb nd;
+    int nd_open = 0;
+
+    /* Step 4: a valid, durable empty tree (data/kf/NNN.kf for every shard,
+       data/streams/NNN/000000.dat for every stream). Without it a power
+       loss after the commit leaves data/ without kf/ or streams/, which
+       startup validation refuses (T-5). */
+    if (slotcask_open(&nd, obj_dir, sch.splits, sch.streams, sch.slot_size) != 0) {
+        snprintf(why, sizeof(why), "cannot create the empty object: %s",
+                 strerror(errno ? errno : EIO));
+        goto txn_fail;
+    }
+    nd_open = 1;
+    if (slotcask_sync_all_kf(&nd) != 0) {
+        snprintf(why, sizeof(why), "cannot create the empty object: %s",
+                 strerror(errno ? errno : EIO));
+        goto txn_fail;
+    }
+    slotcask_close(&nd);
+    nd_open = 0;
+    if (truncate_sync_empty_tree(obj_dir, sch.streams) != 0) {
+        snprintf(why, sizeof(why), "cannot create the empty object: %s",
+                 strerror(errno ? errno : EIO));
+        goto txn_fail;
+    }
+
+    /* Step 5: republish every index of index.conf empty (strict: every shard
+       durably published). Publication retires cached btree/bitmap mmaps. */
+    truncate_invalidate(db_root, object);
+    {
+        int n = 0, rerr = 0;
+        if (reindex_object_durable_checked_ex(db_root, object, 0, &n, &rerr,
+                                              NULL) != 0) {
+            snprintf(why, sizeof(why), "cannot rebuild empty indexes: %s",
+                     strerror(rerr ? rerr : EIO));
+            goto txn_fail;
+        }
+    }
+    rebuild_test_pause(obj_dir, "after-indexes");
+
+    /* Step 6: commit. */
+    truncate_invalidate(db_root, object);
+    int durable = 0;
+    errno = 0;
+    if (rebuild_txn_commit_ex(txn, &durable) != 0) {
+        snprintf(why, sizeof(why), "cannot commit");
+        goto txn_fail;
+    }
+    int commit_err = errno;
+    rebuild_test_pause(obj_dir, "after-commit");
+    if (!durable) {
+        /* Keep .rebuild_txn.done and the sequences: whichever side of the
+           rename a power loss persists is then consistent (rolled back =
+           old records + old sequences; committed = empty + old sequences). */
+        rebuild_txn_free(txn);
+        truncate_invalidate(db_root, object);
+        LOG_ERROR(LOG_SUB_CONFIG,
+                  "TRUNCATE %s/%s: committed but not proven durable (%s); sequences not reset",
+                  db_root, object, strerror(commit_err ? commit_err : EIO));
+        OUT("{\"error\":\"truncate committed (all records and index entries removed) "
+            "but the commit could not be made durable (directory sync failed: %s); "
+            "the object is already truncated, but a power loss before the storage error is "
+            "resolved can roll it back, losing writes made after this truncate, until it "
+            "is re-run successfully; "
+            "sequences were not reset; re-run truncate once the storage error is resolved\"}\n",
+            strerror(commit_err ? commit_err : EIO));
+        return 1;
+    }
+
+    /* Step 7: sequences, after a durable commit only. */
+    int seq_rc = truncate_reset_sequences(obj_dir);
+    int seq_err = errno;
+
+    /* Step 8: cleanup (a failure is logged; the leftover .rebuild_txn.done
+       is removed by the next begin on this object or the next start). */
+    rebuild_txn_cleanup_committed(txn);
+    rebuild_txn_free(txn);
+    truncate_invalidate(db_root, object);
+    if (seq_rc != 0) {
+        LOG_ERROR(LOG_SUB_CONFIG, "TRUNCATE %s/%s: sequence reset failed: %s",
+                  db_root, object, strerror(seq_err ? seq_err : EIO));
+        OUT("{\"error\":\"truncate committed (all records and index entries removed) "
+            "but the sequence reset failed: %s; re-run truncate\"}\n",
+            strerror(seq_err ? seq_err : EIO));
+        return 1;
+    }
     LOG_AUDIT(LOG_SUB_CONFIG, "TRUNCATE %s", object);
     OUT("{\"status\":\"truncated\",\"object\":\"%s\"}\n", object);
     return 0;
+
+txn_fail:
+    if (nd_open) slotcask_close(&nd);
+    slotcask_registry_invalidate(db_root, object);
+    /* D18: returns only when the rollback completed. */
+    (void)rebuild_txn_abort_or_fail_stop(txn, "truncate", why);
+    rebuild_txn_free(txn);
+    truncate_invalidate(db_root, object);
+    OUT("{\"error\":\"truncate failed: %s; original data restored\"}\n", why);
+    return 1;
 }

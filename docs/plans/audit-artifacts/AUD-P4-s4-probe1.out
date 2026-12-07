@@ -1,0 +1,31 @@
+create t: {"status":"created","object":"t","dir":"d","splits":8,"max_key":8,"value_size":18,"fields":1,"storage_version":2,"streams":8}
+--- vacuum parameter validation (V-1/V-2)
+vacuum splits abc: {"status":"vacuumed","cleaned":0}
+vacuum splits 0: {"status":"vacuumed","cleaned":0}
+vacuum splits -16: {"status":"vacuumed","cleaned":0}
+vacuum typo split: {"status":"vacuumed","cleaned":0}
+vacuum splits 16.5: {"status":"rebuilt","live":5,"splits":16,"streams":8,"slot_size":56,"compact":false,"indexes_rebuilt":0}
+vacuum splits 12: {"error":"splits=12 invalid; must be a power of 2 in {16, 32, 64, 128, 256, 512, 1024, 2048, 4096}"}
+vacuum splits 7: {"error":"splits=7 invalid; must be a power of 2 in {16, 32, 64, 128, 256, 512, 1024, 2048, 4096}"}
+vacuum compact 1: {"status":"vacuumed","cleaned":0}
+vacuum compact yes: {"status":"vacuumed","cleaned":0}
+vacuum splits 8 same: {"status":"rebuilt","live":5,"splits":8,"streams":8,"slot_size":56,"compact":false,"indexes_rebuilt":0}
+--- missing object replies (wire)
+vacuum missing: {"error":"Object [nosuch] not found. Use create-object first."}
+backup missing: {"error":"Object [nosuch] not found. Use create-object first."}
+truncate missing: {"error":"Object [nosuch] not found. Use create-object first."}
+recount missing: {"error":"Object [nosuch] not found. Use create-object first."}
+size missing: {"error":"Object [nosuch] not found. Use create-object first."}
+orphaned missing: {"error":"Object [nosuch] not found. Use create-object first."}
+reindex missing: {"status":"reindexed","objects":0,"skipped":0,"indexes":0,"duration_ms":0}
+restore missing: {"error":"object not found"}
+--- auto_key through backup/restore
+create u: {"status":"created","object":"u","dir":"d","splits":8,"max_key":16,"value_size":18,"fields":1,"storage_version":2,"streams":8}
+insert u: {"status":"inserted","key":"a152f2e4-3f04-4624-945a-495ba8afb1a8"}
+keys u: ["a152f2e4-3f04-4624-945a-495ba8afb1a8"]
+backup u: {"status":"backed_up","path":"/tmp/shard-db-p4s4/db/d/u/backup/20261203_105736"}
+schema.conf before: ['d:u:8:16:2:8:auto_key=uuid:layout=packed']
+restore u: {"status":"restored","object":"u","from":"20261203_105736"}
+schema.conf after: ['d:u:8:16:2:8:layout=packed']
+keys u after restore: ["�R��?\u0004F$�ZI[����"]
+describe u: {"dir":"d","object":"u","splits":8,"max_key":16,"max_value":18,"slot_size":64,"fields":[{"name":"name","type":"varchar","size":8,"spec":"name:varchar:8","capacity":8,"bare":false}],"streams":8,"declaration_layout":"packed","indexes":[],"record_count":1}

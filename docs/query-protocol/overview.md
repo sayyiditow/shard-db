@@ -114,7 +114,7 @@ Applies to `find`, `count`, `aggregate`, `bulk-delete`, `bulk-update`, and objec
 - [CAS](cas.md) — `if_not_exists`, `if:[...]` (flat or nested `{and}/{or}` trees), object-scope guards (`if_match` / `if_no_match`), computed updates (`$incr` / `$copy`), opt-in `return_record` on insert/update/delete
 
 ### Schema
-- [`create-object`](schema-mutations.md), [`add-field`](schema-mutations.md), [`remove-field`](schema-mutations.md), [`rename-field`](schema-mutations.md), [`vacuum`](schema-mutations.md), `truncate`, `recount`, `backup`
+- [`create-object`](schema-mutations.md), [`add-field`](schema-mutations.md), [`remove-field`](schema-mutations.md), [`rename-field`](schema-mutations.md), [`vacuum`](schema-mutations.md), [`truncate`](schema-mutations.md#truncate), `backup`
 
 ### Indexes
 - [`add-index`](index-management.md), [`remove-index`](index-management.md)

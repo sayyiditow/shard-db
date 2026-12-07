@@ -531,6 +531,82 @@ int rebuild_txn_active_layout(const char *eff_root, const char *object) {
     return (seen_layout && layout == 1) ? 1 : 0;
 }
 
+#ifdef TEST_BUILD
+/* TEST_BUILD seams (db.env REBUILD_TXN_TEST_COMMIT_SYNC_FAIL /
+   REBUILD_TXN_TEST_ABORT_FAIL_AFTER_DATA; test-only, not production
+   settings). commit: ONE-SHOT, the next successful commit rename reports
+   its parent-directory sync as failed with this errno. abort: every abort
+   while armed fails with this errno once the live data/ is in place (right
+   after the staged data/ was renamed back, or at once when it already was);
+   0 disarms. */
+static _Atomic int g_rebuild_txn_test_commit_sync_fail;
+static _Atomic int g_rebuild_txn_test_abort_fail_after_data;
+
+void rebuild_txn_test_commit_sync_fail(int err) {
+    atomic_store(&g_rebuild_txn_test_commit_sync_fail, err > 0 ? err : 0);
+}
+
+void rebuild_txn_test_abort_fail_after_data(int err) {
+    atomic_store(&g_rebuild_txn_test_abort_fail_after_data, err > 0 ? err : 0);
+}
+#endif
+
+/* A runtime rollback that did not complete leaves an on-disk state only
+   startup recovery can resolve (the restored data/ may sit over a rebuild's
+   republished indexes or under its new schema.conf geometry); serving it
+   would answer silently wrong. Same shape as restore_fail_stop
+   (query_maint.c): logging is asynchronous and the daemon's stderr may be
+   /dev/null, so write synchronously to the error log file and stderr before
+   aborting. Runtime callers only, never startup recovery. */
+static void rebuild_txn_fail_stop(const RebuildTxn *txn, const char *op,
+                                  const char *why, int rb_err)
+    __attribute__((noreturn));
+static void rebuild_txn_fail_stop(const RebuildTxn *txn, const char *op,
+                                  const char *why, int rb_err) {
+    char msg[PATH_MAX * 2 + 1024];
+    snprintf(msg, sizeof(msg),
+             "REBUILD-TXN %s/%s: %s failed (%s) and the rollback could not be "
+             "completed (%s); aborting, startup recovery finishes the rollback",
+             txn ? txn->db_root : "?", txn ? txn->object : "?",
+             op ? op : "rebuild", why ? why : "unknown error",
+             strerror(rb_err ? rb_err : EIO));
+    LOG_ERROR(LOG_SUB_SLOTCASK, "%s", msg);
+    if (g_log_dir[0]) {
+        FILE *lf = open_log_for_level(1);
+        if (lf) { fprintf(lf, "%s\n", msg); fclose(lf); }
+    }
+    fprintf(stderr, "%s\n", msg);
+    fflush(stderr);
+    abort();
+}
+
+/* Fail-stop is reserved for a rollback that did not complete (abort -1).
+   A rollback that completed (live tree restored, `.rebuild_txn.active`
+   durably renamed to `.done`) and only failed to remove the `.done`
+   leftover (abort 1) keeps serving: the object is consistent, the leftover
+   holds no data the object depends on, and the next rebuild_txn_begin or
+   startup recovery (recover_transaction_layout's has_done branch) removes
+   it. Logged as a REBUILD-TXN WARN; returns 1 so a caller can tell. */
+int rebuild_txn_abort_or_fail_stop(RebuildTxn *txn, const char *op,
+                                   const char *why) {
+    errno = 0;
+    int rc = rebuild_txn_abort(txn);
+    if (rc == 0) return 0;
+    if (rc > 0) {
+        LOG_WARN(LOG_SUB_SLOTCASK,
+                 "REBUILD-TXN %s/%s: %s failed (%s); the rollback completed "
+                 "(original data restored) but removing %s failed; the "
+                 "next rebuild of this object or the next start removes it. "
+                 "While it cannot be removed, every later rebuild/truncate "
+                 "of this object fails and the next start refuses to start; "
+                 "remove it by hand if the failure persists",
+                 txn->db_root, txn->object, op ? op : "rebuild",
+                 why ? why : "unknown error", txn->done);
+        return 1;
+    }
+    rebuild_txn_fail_stop(txn, op, why, errno);
+}
+
 RebuildTxn *rebuild_txn_begin(const char *db_root, const char *object,
                               int old_splits, int old_streams,
                               int indexes_may_change) {
@@ -542,11 +618,45 @@ RebuildTxn *rebuild_txn_begin(const char *db_root, const char *object,
     txn->indexes_may_change = indexes_may_change ? 1 : 0;
 
     struct stat st;
-    if (lstat(txn->active, &st) == 0 || errno != ENOENT ||
+    /* A missing or non-directory data/ (incl. a symlink) would fail the data
+       move below AND its rollback (neither a staged nor a live data/), and
+       leave an unrecoverable .rebuild_txn.active: refuse before anything is
+       created. */
+    int data_rc = lstat(txn->data_dir, &st);
+    if (data_rc != 0 || !S_ISDIR(st.st_mode)) {
+        int e = data_rc != 0 ? errno : ENOTDIR;
+        LOG_ERROR(LOG_SUB_SLOTCASK,
+                  "rebuild txn: cannot begin for %s/%s: data/ missing or not a directory",
+                  db_root, object);
+        rebuild_txn_free(txn);
+        errno = e ? e : ENOTDIR;
+        return NULL;
+    }
+    /* A leftover .done is the evidence of an earlier commit or completed
+       rollback (the rename from .active). Make that rename durable before
+       deleting it, so a power loss can never resurrect .active over a
+       tree that later writes have changed. */
+    if (lstat(txn->done, &st) == 0 && fsync_parent_dir(txn->done) != 0) {
+        LOG_ERROR(LOG_SUB_SLOTCASK,
+                  "rebuild txn: cannot sync leftover %s before removing it: %s",
+                  txn->done, strerror(errno));
+        int e = errno;
+        rebuild_txn_free(txn);
+        errno = e;
+        return NULL;
+    }
+    if (lstat(txn->active, &st) == 0) {
+        rebuild_txn_free(txn);
+        errno = EEXIST;    /* a published transaction is in the way */
+        return NULL;
+    }
+    if (errno != ENOENT ||
         remove_non_authoritative_dir(txn->preparing) != 0 ||
         remove_non_authoritative_dir(txn->done) != 0 ||
         mkdir(txn->preparing, 0755) != 0) {
+        int e = errno;
         rebuild_txn_free(txn);
+        errno = e;
         return NULL;
     }
     char rollback[PATH_MAX], rollback_tmp[PATH_MAX];
@@ -554,17 +664,47 @@ RebuildTxn *rebuild_txn_begin(const char *db_root, const char *object,
                    "fields.conf.rollback") != 0 ||
         path_join2(rollback_tmp, sizeof(rollback_tmp), txn->preparing,
                    "fields.conf.rollback.tmp") != 0 ||
-        copy_regular_file_atomic(txn->fields_path, rollback, rollback_tmp) != 0 ||
-        write_meta(txn, txn->preparing) != 0 ||
-        rename(txn->preparing, txn->active) != 0) {
+        copy_regular_file_atomic(txn->fields_path, rollback, rollback_tmp) != 0) {
+        int e = errno;
         (void)remove_non_authoritative_dir(txn->preparing);
         rebuild_txn_free(txn);
+        errno = e;
+        return NULL;
+    }
+    /* Backstop for every caller: the rollback restores THIS copy, and a
+       rollback whose fields.conf does not load cannot reindex — the daemon
+       would fail-stop and every start would restore the same file. Run the
+       full uncached parse (the one load_typed_schema runs) on the copy, so
+       there is no window between a check of the live file and the copy, and
+       a schema cached before the file was changed cannot hide it. Nothing
+       is published yet: drop the staging and refuse. Callers check the live
+       file earlier for a named reply (fields_conf_preflight_reply). */
+    int copy_rc = fields_conf_check_path(rollback);
+    if (copy_rc != 0) {
+        LOG_ERROR(LOG_SUB_SLOTCASK,
+                  "rebuild txn: cannot begin for %s/%s: fields.conf does not load (%s)",
+                  db_root, object,
+                  copy_rc == EBADMSG ? "NUL byte" :
+                  copy_rc == EILSEQ ? "a field line does not parse" :
+                  copy_rc == EPROTO ? "packed layout bind failed" : strerror(copy_rc));
+        (void)remove_non_authoritative_dir(txn->preparing);
+        rebuild_txn_free(txn);
+        errno = copy_rc;
+        return NULL;
+    }
+    if (write_meta(txn, txn->preparing) != 0 ||
+        rename(txn->preparing, txn->active) != 0) {
+        int e = errno;
+        (void)remove_non_authoritative_dir(txn->preparing);
+        rebuild_txn_free(txn);
+        errno = e;
         return NULL;
     }
     /* `active` must be durable before the data tree is moved, or a power loss
        could persist the data move without the evidence needed to undo it. If
        the sync fails nothing has moved yet: un-publish and fail the begin. */
     if (fsync_parent_dir(txn->active) != 0) {
+        int e = errno;
         if (rename(txn->active, txn->preparing) == 0)
             (void)remove_non_authoritative_dir(txn->preparing);
         else
@@ -572,6 +712,7 @@ RebuildTxn *rebuild_txn_begin(const char *db_root, const char *object,
                       "rebuild txn: cannot un-publish %s after failed sync: %s",
                       txn->active, strerror(errno));
         rebuild_txn_free(txn);
+        errno = e;
         return NULL;
     }
     slotcask_registry_invalidate(db_root, object);
@@ -580,10 +721,17 @@ RebuildTxn *rebuild_txn_begin(const char *db_root, const char *object,
     if (rename(txn->data_dir, txn->legacy_data) != 0 ||
         fsync_parent_dir(txn->legacy_data) != 0 ||
         fsync_parent_dir(txn->data_dir) != 0) {
+        int stage_err = errno ? errno : EIO;
         LOG_ERROR(LOG_SUB_SLOTCASK, "rebuild txn: cannot stage data for %s/%s: %s",
-                  db_root, object, strerror(errno));
-        (void)rebuild_txn_abort(txn);
+                  db_root, object, strerror(stage_err));
+        /* D18: a failed rollback here may leave data/ staged inside
+           .rebuild_txn.active while the object is served; the next registry
+           open would materialise an empty tree whose writes the next start
+           discards. Returns only when the rollback completed. */
+        (void)rebuild_txn_abort_or_fail_stop(txn, "rebuild txn begin",
+                                             "cannot stage data");
         rebuild_txn_free(txn);
+        errno = stage_err;
         return NULL;
     }
     return txn;
@@ -606,7 +754,8 @@ int rebuild_txn_set_indexes_may_change(RebuildTxn *txn) {
     return 0;
 }
 
-int rebuild_txn_commit(RebuildTxn *txn) {
+int rebuild_txn_commit_ex(RebuildTxn *txn, int *durable) {
+    if (durable) *durable = 0;
     if (!txn) return -1;
     if (rename(txn->active, txn->done) != 0) {
         LOG_ERROR(LOG_SUB_SLOTCASK, "rebuild txn: commit rename failed: %s",
@@ -615,11 +764,29 @@ int rebuild_txn_commit(RebuildTxn *txn) {
     }
     /* The rename is the commit point and has happened; returning failure now
        would send callers to rebuild_txn_abort, which cannot run once `active`
-       is gone. So a failed directory sync is logged, not propagated. */
-    if (fsync_parent_dir(txn->done) != 0)
+       is gone. So a failed directory sync is logged and reported through
+       *durable, not propagated (errno is left set for the caller). */
+    int sync_rc = fsync_parent_dir(txn->done);
+#ifdef TEST_BUILD
+    {
+        int inj = atomic_exchange(&g_rebuild_txn_test_commit_sync_fail, 0);
+        if (sync_rc == 0 && inj > 0) { sync_rc = -1; errno = inj; }
+    }
+#endif
+    if (sync_rc != 0) {
+        int e = errno;
         LOG_ERROR(LOG_SUB_SLOTCASK, "rebuild txn: commit rename not proven durable (parent sync failed): %s",
-                  strerror(errno));
+                  strerror(e));
+        errno = e;
+        return 0;
+    }
+    if (durable) *durable = 1;
     return 0;
+}
+
+int rebuild_txn_commit(RebuildTxn *txn) {
+    int durable = 0;
+    return rebuild_txn_commit_ex(txn, &durable);
 }
 
 int rebuild_txn_abort(RebuildTxn *txn) {
@@ -647,6 +814,20 @@ int rebuild_txn_abort(RebuildTxn *txn) {
     } else if (!has_live) {
         return -1;
     }
+#ifdef TEST_BUILD
+    {
+        /* Fires with the live data/ in place: right after the staged data/
+           was renamed back, or (a re-run) when it already was. */
+        int inj = atomic_load(&g_rebuild_txn_test_abort_fail_after_data);
+        if (inj > 0) {
+            LOG_ERROR(LOG_SUB_SLOTCASK,
+                      "rebuild txn: test seam failing abort for %s/%s (errno=%d)",
+                      txn->db_root, txn->object, inj);
+            errno = inj;
+            return -1;
+        }
+    }
+#endif
 
     char fields_tmp[PATH_MAX];
     if (snprintf(fields_tmp, sizeof(fields_tmp), "%s.rollback.tmp.%d",
@@ -660,15 +841,30 @@ int rebuild_txn_abort(RebuildTxn *txn) {
     invalidate_idx_cache(txn->db_root, txn->object);
     slotcask_registry_invalidate(txn->db_root, txn->object);
     if (txn->indexes_may_change) {
-        int ignored = 0;
-        if (reindex_object_checked(txn->db_root, txn->object, 0,
-                                   &ignored) != 0) return -1;
+        /* Lenient on purpose (D20): an fsync error here must not fail a
+           rollback that otherwise worked. Unconfirmed durability is
+           reported so the operator can reindex once storage is healthy. */
+        int ignored = 0, unconfirmed = 0;
+        if (reindex_object_checked_ex(txn->db_root, txn->object, 0,
+                                      &ignored, NULL, &unconfirmed,
+                                      NULL) != 0) return -1;
+        if (unconfirmed)
+            LOG_WARN(LOG_SUB_SLOTCASK,
+                     "rollback reindex durability unconfirmed for %s/%s; "
+                     "run reindex on it once storage is healthy",
+                     txn->db_root, txn->object);
     }
     slotcask_registry_invalidate(txn->db_root, txn->object);
     if (rename(txn->active, txn->done) != 0 ||
         fsync_parent_dir(txn->done) != 0) return -1;
+    /* The rollback is complete and durable here: the live data/,
+       fields.conf, schema.conf geometry and (when flagged) indexes are
+       restored, and `.rebuild_txn.done` is the non-authoritative leftover
+       that startup recovery and the next rebuild_txn_begin both remove.
+       A failure to remove it is reported as 1, distinct from -1 (rollback
+       incomplete), so runtime callers need not fail-stop for it. */
     rebuild_txn_cleanup_committed(txn);
-    return verify_absent(txn->done);
+    return verify_absent(txn->done) == 0 ? 0 : 1;
 }
 
 void rebuild_txn_cleanup_committed(RebuildTxn *txn) {
@@ -857,10 +1053,18 @@ static int recover_transaction_layout(const char *obj_dir) {
             rc = -1;
         } else {
             rc = rebuild_txn_abort(txn);
-            if (rc != 0)
+            if (rc > 0) {
+                /* Rollback completed; only the .done leftover remains. Same
+                   outcome as the has_done branch failing its cleanup. */
+                LOG_ERROR(LOG_SUB_SLOTCASK,
+                          "RECOVERY: rollback completed under %s but %s could not be removed",
+                          obj_dir, txn->done);
+                rc = -1;
+            } else if (rc != 0) {
                 LOG_ERROR(LOG_SUB_SLOTCASK,
                           "RECOVERY: rollback failed under %s; preserving active state",
                           obj_dir);
+            }
         }
     }
     rebuild_txn_free(txn);

@@ -1747,10 +1747,18 @@ parse_fail:
 
 parsed:;
     char idx_fields[MAX_FIELDS][256];
-    int nidx = load_index_fields(db_root, object, idx_fields, MAX_FIELDS);
-    for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';  /* re-term for static analyzer; see storage.c:991 comment */
     enum IndexType idx_types[MAX_FIELDS];
-    load_index_types(db_root, object, idx_types, MAX_FIELDS);
+    int nidx = load_index_specs(db_root, object, idx_fields, idx_types,
+                                MAX_FIELDS);
+    if (nidx < 0) {
+        /* D16: fail before any mutation rather than skip index upkeep. */
+        int e = errno ? errno : EIO;
+        OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
+        for (int i = 0; i < key_count_i; i++) free(keys[i]);
+        free(keys); free(klens); free(raw);
+        return 1;
+    }
+    for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';  /* re-term for static analyzer; see storage.c:991 comment */
     TypedSchema *ts = load_typed_schema(db_root, object);
 
     /* Compute hashes + shard_ids; bucket-sort into per-shard worker arrays.
@@ -2413,10 +2421,18 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
     };
     SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
     char idx_fields[MAX_FIELDS][256];
-    int nidx = load_index_fields(db_root, object, idx_fields, MAX_FIELDS);
-    for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';
     enum IndexType idx_types[MAX_FIELDS];
-    load_index_types(db_root, object, idx_types, MAX_FIELDS);
+    int nidx = load_index_specs(db_root, object, idx_fields, idx_types,
+                                MAX_FIELDS);
+    if (nidx < 0) {
+        /* D16: fail before any mutation rather than skip index upkeep. */
+        int e = errno ? errno : EIO;
+        OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
+        free_criteria_tree(cas_tree);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree);
+        return 1;
+    }
+    for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';
 
     if (!sdb || matched == 0) {
         LOG_INFO(LOG_SUB_QUERY, "BULK-DELETE %s matched=%d deleted=0 skipped=%d (v2)",
@@ -2646,8 +2662,15 @@ int cmd_bulk_update(const char *db_root, const char *object,
         return 1;
     }
     char idx_fields[MAX_FIELDS][256];
-    int nidx = load_index_fields(db_root, object, idx_fields, MAX_FIELDS);
-    if (nidx < 0) nidx = 0;
+    int nidx = load_index_specs(db_root, object, idx_fields, NULL, MAX_FIELDS);
+    if (nidx < 0) {
+        /* D16: fail before any mutation rather than skip index upkeep. */
+        int e = errno ? errno : EIO;
+        OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
+        free(keys); free(klens); free(m);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
+        return 1;
+    }
     size_t patch_len = strlen(value_json);
     size_t per_row = 512 + patch_len + 256 + (nidx ? typed_bulk_index_bridge_bytes(1) : 0);
     size_t cap = g_query_buffer_max_bytes / 2;

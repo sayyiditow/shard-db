@@ -1,8 +1,9 @@
 /* Maintenance-command validation regressions.
  *
  * These tests exercise the public JSON/TCP and exported-command boundaries:
- * missing schemas, schema-valid objects that cannot be opened, and recount
- * failures after a registry handle has already been cached.
+ * missing schemas, schema-valid objects that cannot be opened, and count
+ * reads after a registry handle has already been cached. The `recount` mode
+ * was removed (audit slice 4, D-1): it now answers the unknown-mode error.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -21,6 +22,15 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* Exact bare-integer reply "1" (optional trailing whitespace only): a
+   prefix match would also accept "10", "1x" or "1{...}". */
+static int resp_is_one(const char *resp) {
+    if (!resp || resp[0] != '1') return 0;
+    for (const char *p = resp + 1; *p; p++)
+        if (*p != '\n' && *p != '\r' && *p != ' ' && *p != '\t') return 0;
+    return 1;
+}
 
 static int request_response(TestClient *tc, const char *json, char **resp,
                             const char *desc) {
@@ -61,16 +71,6 @@ static int test_vacuum_recount_missing_object_run(void) {
     free(resp); resp = NULL;
 
     if (request_response(tc,
-            "{\"mode\":\"recount\",\"dir\":\"default\",\"object\":\"ghost\"}",
-            &resp, "recount missing object responds")) {
-        ASSERT_CONTAINS(resp, "\"error\"",
-                        "recount missing object reports an error");
-        ASSERT_TRUE(!SAFE_STRSTR(resp, "\"count\""),
-                    "recount missing object does not report a count");
-    }
-    free(resp); resp = NULL;
-
-    if (request_response(tc,
             "{\"mode\":\"create-object\",\"dir\":\"default\","
             "\"object\":\"real_empty\",\"splits\":8,\"max_key\":16,"
             "\"fields\":[\"v:int\"]}",
@@ -92,11 +92,11 @@ static int test_vacuum_recount_missing_object_run(void) {
 
     if (request_response(tc,
             "{\"mode\":\"recount\",\"dir\":\"default\",\"object\":\"real_empty\"}",
-            &resp, "recount real empty object responds")) {
-        ASSERT_TRUE(!SAFE_STRSTR(resp, "\"error\""),
-                    "recount real empty object succeeds");
-        ASSERT_CONTAINS(resp, "\"count\":0",
-                        "recount real empty object reports zero");
+            &resp, "removed recount mode responds")) {
+        ASSERT_CONTAINS(resp, "{\"error\":\"Unknown mode: recount\"}",
+                        "recount is an unknown mode");
+        ASSERT_TRUE(!SAFE_STRSTR(resp, "\"count\""),
+                    "removed recount does not report a count");
     }
     free(resp);
 
@@ -131,23 +131,6 @@ static int test_vacuum_recount_command_boundary_missing_object_run(void) {
     ASSERT_EQ_INT(rc, 1, "vacuum command rejects missing schema");
     ASSERT_CONTAINS(resp, "\"error\":\"object not found\"",
                     "vacuum command uses maintenance missing-schema error");
-    free(resp); resp = NULL; resp_len = 0;
-
-    capture = open_memstream(&resp, &resp_len);
-    ASSERT_NOT_NULL(capture, "capture recount output");
-    if (!capture) return 1;
-
-    previous_out = g_out;
-    g_out = capture;
-    rc = cmd_recount(effective_root, "ghost");
-    fclose(capture);
-    g_out = previous_out;
-
-    ASSERT_EQ_INT(rc, 1, "recount command rejects missing schema");
-    ASSERT_CONTAINS(resp, "\"error\":\"object not found\"",
-                    "recount command uses maintenance missing-schema error");
-    ASSERT_TRUE(!SAFE_STRSTR(resp, "\"count\""),
-                "recount command does not publish a missing-object count");
     free(resp);
     return 0;
 }
@@ -269,7 +252,7 @@ cleanup:
 TEST_REGISTER("test-startup-refuses-unreadable-kf-maintenance",
               test_startup_refuses_unreadable_kf_maintenance_run)
 
-static int test_recount_kf_header_read_failure_run(void) {
+static int test_count_kf_header_read_failure_run(void) {
     if (geteuid() == 0) {
         TAP_DIAG("# skipping: running as root, chmod-based kf-read failure "
                  "injection does not apply\n");
@@ -290,45 +273,45 @@ static int test_recount_kf_header_read_failure_run(void) {
     char *resp = NULL;
     if (request_response(tc,
             "{\"mode\":\"add-dir\",\"dir\":\"default\"}",
-            &resp, "add default directory for recount read failure")) {
+            &resp, "add default directory for count read failure")) {
         ASSERT_CONTAINS(resp, "\"status\"",
-                        "recount-read-failure directory added");
+                        "count-read-failure directory added");
     }
     free(resp); resp = NULL;
 
     if (request_response(tc,
             "{\"mode\":\"create-object\",\"dir\":\"default\","
-            "\"object\":\"recount_read_fail\",\"splits\":8,\"max_key\":16,"
+            "\"object\":\"count_read_fail\",\"splits\":8,\"max_key\":16,"
             "\"fields\":[\"v:int\"]}",
-            &resp, "create object for recount read failure")) {
+            &resp, "create object for count read failure")) {
         ASSERT_CONTAINS(resp, "\"status\":\"created\"",
-                        "recount-read-failure object created");
+                        "count-read-failure object created");
     }
     free(resp); resp = NULL;
 
     if (request_response(tc,
             "{\"mode\":\"insert\",\"dir\":\"default\","
-            "\"object\":\"recount_read_fail\",\"key\":\"k1\","
+            "\"object\":\"count_read_fail\",\"key\":\"k1\","
             "\"value\":{\"v\":1}}",
-            &resp, "insert recount control record")) {
+            &resp, "insert count control record")) {
         ASSERT_TRUE(!SAFE_STRSTR(resp, "\"error\""),
-                    "recount control record inserted");
+                    "count control record inserted");
     }
     free(resp); resp = NULL;
 
     if (request_response(tc,
-            "{\"mode\":\"recount\",\"dir\":\"default\","
-            "\"object\":\"recount_read_fail\"}",
-            &resp, "control recount responds")) {
-        ASSERT_CONTAINS(resp, "\"count\":1", "control recount reports one");
+            "{\"mode\":\"count\",\"dir\":\"default\","
+            "\"object\":\"count_read_fail\"}",
+            &resp, "control count responds")) {
+        ASSERT_TRUE(resp_is_one(resp), "control count reports one");
     }
     free(resp); resp = NULL;
 
     char kf_path[PATH_MAX];
     snprintf(kf_path, sizeof(kf_path),
-             "%s/default/recount_read_fail/data/kf/000.kf", env.db_root);
+             "%s/default/count_read_fail/data/kf/000.kf", env.db_root);
     int kf_fd = open(kf_path, O_RDONLY);
-    ASSERT_TRUE(kf_fd >= 0, "open kf shard fd before recount read failure");
+    ASSERT_TRUE(kf_fd >= 0, "open kf shard fd before count read failure");
     if (kf_fd < 0) {
         tc_close(tc);
         test_env_stop(&env);
@@ -336,7 +319,7 @@ static int test_recount_kf_header_read_failure_run(void) {
     }
     struct stat kf_st;
     int fstat_rc = fstat(kf_fd, &kf_st);
-    ASSERT_EQ_INT(fstat_rc, 0, "fstat kf shard before recount read failure");
+    ASSERT_EQ_INT(fstat_rc, 0, "fstat kf shard before count read failure");
     if (fstat_rc != 0) {
         close(kf_fd);
         tc_close(tc);
@@ -353,27 +336,26 @@ static int test_recount_kf_header_read_failure_run(void) {
            mmaps+caches every kf shard when the object enters the
            registry. A chmod after that point is invisible to the cached
            reader — the established mapping stays readable, exactly like
-           every other kfcache-based read (get/insert/scan). Recount must
+           every other kfcache-based read (get/insert/scan). Count must
            therefore keep serving the correct count from the cached
-           headers. The "recount failed" error path remains as defensive
-           code for a shard that is unreadable at first acquire. */
+           headers. */
         if (request_response(tc,
-                "{\"mode\":\"recount\",\"dir\":\"default\","
-                "\"object\":\"recount_read_fail\"}",
-                &resp, "recount with revoked permissions responds")) {
-            ASSERT_CONTAINS(resp, "\"count\":1",
-                            "cached recount stays correct after permission revocation");
+                "{\"mode\":\"count\",\"dir\":\"default\","
+                "\"object\":\"count_read_fail\"}",
+                &resp, "count with revoked permissions responds")) {
+            ASSERT_TRUE(resp_is_one(resp) && !SAFE_STRSTR(resp, "\"error\""),
+                        "cached count stays correct after permission revocation");
             ASSERT_TRUE(!SAFE_STRSTR(resp, "\"error\""),
-                        "cached recount does not fail");
+                        "cached count does not fail");
         }
         free(resp); resp = NULL;
         ASSERT_EQ_INT(fchmod(kf_fd, original_mode), 0,
                       "restore cached object's kf shard permissions");
         if (request_response(tc,
-                "{\"mode\":\"recount\",\"dir\":\"default\","
-                "\"object\":\"recount_read_fail\"}",
-                &resp, "control recount responds")) {
-            ASSERT_CONTAINS(resp, "\"count\":1", "control recount reports one");
+                "{\"mode\":\"count\",\"dir\":\"default\","
+                "\"object\":\"count_read_fail\"}",
+                &resp, "control count responds")) {
+            ASSERT_TRUE(resp_is_one(resp), "control count reports one");
         }
         free(resp); resp = NULL;
     }
@@ -385,5 +367,5 @@ static int test_recount_kf_header_read_failure_run(void) {
     return 0;
 }
 
-TEST_REGISTER("test-recount-kf-header-read-failure",
-              test_recount_kf_header_read_failure_run)
+TEST_REGISTER("test-count-kf-header-read-failure",
+              test_count_kf_header_read_failure_run)

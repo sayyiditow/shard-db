@@ -53,6 +53,10 @@
                                         once records-per-shard crosses 500K. */
 #define MAX_SPLITS       4096
 
+/* Error text for an invalid split count; keep in sync with is_valid_splits
+   (MIN_SPLITS..MAX_SPLITS, powers of two). */
+#define SPLITS_RANGE_MSG "must be a power of 2 in {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}"
+
 /* True iff n ∈ {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}. */
 static inline int is_valid_splits(int n) {
     if (n < MIN_SPLITS || n > MAX_SPLITS) return 0;
@@ -1041,7 +1045,46 @@ int load_index_fields(const char *db_root, const char *object, char fields[][256
    each indexed field at the same position. Returns the same count. Legacy
    bare lines (no :type suffix) default to IT_BTREE. */
 int load_index_types(const char *db_root, const char *object, enum IndexType *types, int max_fields);
+/* Runtime index list (names + types) in one call. >= 0: number of specs
+   copied (<= max_fields); -1: index.conf could not be read (non-ENOENT
+   open error or read error), errno set — never cached, so the next call
+   re-reads. A missing index.conf is 0 specs (cached). When the cache is
+   full the freshly read list is returned uncached. Write paths must fail
+   the request on -1; read paths treat it as "no index" (scan fallback).
+   load_index_fields / load_index_types are wrappers returning -1 too. */
+int load_index_specs(const char *db_root, const char *object,
+                     char fields[][256], enum IndexType *types,
+                     int max_fields);
 void invalidate_idx_cache(const char *db_root, const char *object);
+#ifdef TEST_BUILD
+/* Home bucket of <db_root>:<object> in the runtime index-list cache. */
+int idx_cache_test_home_slot(const char *db_root, const char *object);
+#endif
+
+/* index.conf line limit (D15): the same 255-byte limit create-object and
+   add-index enforce on an index spec. Every reader that feeds an index
+   build or the runtime list reads through index_conf_read_line; a longer
+   line is skipped and logged (never split, never fatal). */
+#define INDEX_CONF_LINE_MAX 255
+/* Reads one index.conf line into buf (cap must be INDEX_CONF_LINE_MAX + 1).
+   Returns 1: a line was consumed. Either *overlong == 0 and buf holds its
+              content (no '\n'; may be empty), or *overlong is non-zero and
+              buf is "": INDEX_CONF_OVERLONG (1) when the line had more than
+              INDEX_CONF_LINE_MAX content bytes, INDEX_CONF_EMBEDDED_NUL (2)
+              when it held a NUL byte (over-long wins when both apply); the
+              line was drained to its '\n' or EOF without allocating.
+           0: clean EOF before any byte.
+          -1: read error (ferror), errno set (EIO when the stream left 0),
+              or cap == 0 (EINVAL). */
+int index_conf_read_line(FILE *fp, char *buf, size_t cap, int *overlong);
+/* Non-zero *overlong values (both mean "invalid, skipped"; callers test it
+   as a boolean): over INDEX_CONF_LINE_MAX bytes, or an embedded NUL byte
+   (the over-long check wins when both apply). cap == 0 -> -1, EINVAL. */
+#define INDEX_CONF_OVERLONG     1
+#define INDEX_CONF_EMBEDDED_NUL 2
+/* Log text for a non-zero *overlong: "longer than 255 bytes" or
+   "with an embedded NUL byte". */
+const char *index_conf_invalid_reason(int overlong);
 
 /* Parsed index spec from a wire string or index.conf line. Centralises
    the suffix-recognition logic so create-object, add-index, and the
@@ -1078,10 +1121,52 @@ void free_enum_values(TypedField *f);
    Returns the line without its trailing '\n' (caller frees), or NULL:
    clean EOF sets *err = 0, a read error sets *err = errno, and a line
    whose content reaches max_len before its newline sets *err = EOVERFLOW
-   (the rest of the offending line is consumed). Never returns a line of
+   (the rest of the offending line is consumed), and a line holding an
+   embedded NUL byte sets *err = EBADMSG (the whole line is consumed; the
+   next line is read intact — never merged). Never returns a line of
    max_len bytes or longer. Deliberately not getline(): no feature-macro
-   regime questions on macOS. */
+   regime questions on macOS. fields.conf readers refuse the object on
+   EBADMSG with the named error "fields.conf contains a NUL byte". */
 char *conf_read_line(FILE *fp, size_t max_len, int *err);
+/* Named reply for a fields.conf that does not load, by cause code (the
+   errno load_typed_schema leaves on NULL, or a fields_conf_check_* result):
+     EBADMSG   "fields.conf contains a NUL byte; object [<obj>] is refused
+               until the file is repaired"
+     EOVERFLOW "fields.conf line exceeds 65535 bytes; object [<obj>] …"
+     EILSEQ    "fields.conf has a field line that does not parse (unknown
+               type or invalid modifier); object [<obj>] …"
+     EPROTO    "fields.conf does not bind to a valid packed layout; …"
+     ENOENT    "fields.conf missing for [<obj>]"
+     other     "fields.conf of object [<obj>] cannot be read or parsed (see
+               the error log); refusing" (read errors; ENODATA for an
+               unusable schema.conf layout; ENOSPC for a full typed cache). */
+void typed_schema_load_failed_reply(const char *object, int load_errno);
+/* UNCACHED full check of a fields.conf file: runs the exact parse and
+   packed bind load_typed_schema runs (typed_schema_parse_stream), on the
+   file as it is now. 0 when it loads, else the cause code above (EBADMSG,
+   EOVERFLOW — wins when the same line also holds a NUL —, EILSEQ, EPROTO,
+   ENOMEM, ENOENT / the fopen or read errno). load_typed_schema answers from
+   its cache, so a schema cached before the file was changed still
+   "loads": the rebuild entry points check the live file, and
+   rebuild_txn_begin checks the copied fields.conf.rollback (the file a
+   rollback restores). Logs on failure. */
+int fields_conf_check_path(const char *path);
+/* fields_conf_check_path on <db_root>/<object>/fields.conf. */
+int fields_conf_check_on_disk(const char *db_root, const char *object);
+/* fields_conf_check_on_disk + typed_schema_load_failed_reply: 0 ok, 1 when
+   it replied a refusal. */
+int fields_conf_preflight_reply(const char *db_root, const char *object);
+#ifdef TEST_BUILD
+/* db.env REBUILD_TEST_SKIP_FIELDS_PREFLIGHT: non-zero makes
+   fields_conf_preflight_reply pass, leaving only rebuild_txn_begin's check
+   of the copied fields.conf.rollback (tests only). */
+void rebuild_test_skip_fields_preflight(int on);
+#endif
+/* As conf_read_line, but byte-exact: an embedded NUL is kept as content
+   (never merging two lines) and *out_len is the content length, NULs
+   included. Used by the index.conf rewriters, which copy a line holding a
+   NUL through unchanged (D15, like an over-long line). */
+char *conf_read_line_n(FILE *fp, size_t max_len, int *err, size_t *out_len);
 char *typed_decode_bounded_size(const TypedSchema *ts,const uint8_t *data,int len,
     uint8_t hdr2,size_t budget,size_t *allocated);
 char *typed_decode_bounded(const TypedSchema *ts,const uint8_t *data,int len,
@@ -1137,7 +1222,6 @@ int   typed_decode_stream(const TypedSchema *ts, const uint8_t *data,
    trim-encoded records). Fields beyond data_len return NULL (== empty/default). */
 char *typed_get_field_str(const TypedSchema *ts, const uint8_t *data,
                            int data_len, int field_idx, uint8_t hdr2);
-extern const uint8_t g_zero_field_65537[65537];
 void encode_field(const TypedField *f, const char *val, uint8_t *out);
 /* Checked conversion boundary: returns 0 on success, -1 on
    validation failure with a field-specific message in err (if non-NULL).
@@ -1295,21 +1379,34 @@ typedef struct SlotRef {
 } SlotRef;
 
 void update_count(const char *db_root, const char *object, int delta);
-void set_count(const char *db_root, const char *object, int count);
 void update_deleted_count(const char *db_root, const char *object, int delta);
-void reset_deleted_count(const char *db_root, const char *object);
+/* Saturate at INT_MAX (never wrap). For heuristics / size hints only:
+   print, answer or compare large counts with the _ll forms. */
 int get_deleted_count(const char *db_root, const char *object);
 int get_live_count(const char *db_root, const char *object);
-/* Full-width counterpart to get_live_count() — returns the true 64-bit
-   live record count with no truncation. Use this (not get_live_count)
-   anywhere the count may exceed INT_MAX, e.g. auto-reshard's 1B+ bands. */
+/* Full-width counterparts — the true 64-bit live / deleted record counts
+   with no truncation. Use these (not the int forms) anywhere the count
+   may exceed INT_MAX or is printed, e.g. count / orphaned / vacuum-check /
+   auto-reshard's 1B+ bands. */
 long long get_live_count_ll(const char *db_root, const char *object);
+long long get_deleted_count_ll(const char *db_root, const char *object);
+/* Vacuum recommendation (vacuum-check and the auto-vacuum sweep): both
+   thresholds must clear — deleted >= min_deleted (absolute floor) and
+   deleted * 100 >= (live + deleted) * pct. Computed in 64-bit so objects
+   past 21M tombstones / 214M records are still recommended (VC-1); exact
+   for deleted < 9e16 and live + deleted < 9e16 / pct. */
+static inline int vacuum_recommended(long long live, long long deleted,
+                                     int min_deleted, int pct) {
+    long long total = live + deleted;
+    return deleted >= (long long)min_deleted && total > 0 &&
+           deleted * 100 >= total * (long long)pct;
+}
 /* Schema-aware sibling of get_live_count_ll() — skips the internal
    load_schema() call for callers that already have a Schema in hand. */
 long long get_live_count_ll_for_schema(const char *db_root, const char *object,
                                         const Schema *sc);
 /* Persist any in-memory counts cache for the object back to disk. Called
-   from vacuum / recount / shutdown so cmd_size on the next process boot
+   from vacuum / shutdown so cmd_size on the next process boot
    reflects recent updates. */
 void counts_flush(const char *db_root, const char *object);
 void counts_flush_all(void);
@@ -1457,21 +1554,52 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
    When composites_only is non-zero, only fields containing '+' (composite
    indexes) are rebuilt. */
 int reindex_object(const char *eff_root, const char *object, int composites_only);
+/* Every reindex_object_checked* form reads index.conf through
+   index_conf_read_line: a line longer than INDEX_CONF_LINE_MAX is skipped
+   (LOG_ERROR, never split) and counted in *out_skipped_specs (may be NULL).
+   A stale spec — one naming a field fields.conf does not declare — is
+   skipped the same way (LOG_WARN, counted) in every form, strict included,
+   so the rollback reindex of an aborted rebuild and startup recovery always
+   complete; `#` lines are ignored like the runtime loader does.
+   reindex_object (above) is the lenient count-or-zero wrapper; it has no
+   caller that reports success to a client. */
 int reindex_object_checked(const char *eff_root, const char *object,
-                           int composites_only, int *out_count);
-/* Same as reindex_object_checked, but on failure also reports the errno
-   behind the failure via out_errno (may be NULL if the caller only needs
-   the pass/fail result). */
+                           int composites_only, int *out_count,
+                           int *out_skipped_specs);
+/* Lenient form: same as reindex_object_checked, but on failure also
+   reports the errno behind the failure via out_errno, and sets
+   *out_unconfirmed = 1 when the build succeeded but its durability is
+   unconfirmed (any of out_errno / out_unconfirmed / out_skipped_specs may
+   be NULL). Used only by rebuild_txn_abort's rollback reindex (D20), which
+   logs a WARN on an unconfirmed build. */
 int reindex_object_checked_ex(const char *eff_root, const char *object,
                               int composites_only, int *out_count,
-                              int *out_errno);
-/* Strict form used by reindex and the rebuild-txn paths: succeeds only
-   when the build reports INDEX_BUILD_OK AND every requested shard was
-   durably published (all_requested_shards_published). An unconfirmed
-   build is a failure here, never a pass. */
+                              int *out_errno, int *out_unconfirmed,
+                              int *out_skipped_specs);
+/* Strict form: succeeds only when the build reports INDEX_BUILD_OK AND
+   every requested shard was durably published
+   (all_requested_shards_published). An unconfirmed build is a failure
+   here, never a pass. Users: cmd_reindex (every object, I-2), the reshard
+   commit in rebuild_object_v2, and cmd_truncate (T4). */
 int reindex_object_durable_checked_ex(const char *eff_root, const char *object,
                                       int composites_only, int *out_count,
-                                      int *out_errno);
+                                      int *out_errno, int *out_skipped_specs);
+/* Rebuild preflight: scan index.conf for a spec naming a field `ts` does not
+   declare. 0 = clean (also: no index.conf, ts NULL); 1 = stale spec found
+   (first offending field / whole line copied to bad_field / bad_spec, either
+   may be NULL); -1 = index.conf unreadable (errno set). Over-long, empty and
+   `#` lines are ignored (every reader skips them). */
+int index_conf_check_fields(const char *eff_root, const char *object,
+                            const TypedSchema *ts,
+                            char *bad_field, size_t bad_field_cap,
+                            char *bad_spec, size_t bad_spec_cap);
+/* index_conf_check_fields + the client reply: returns 0 when clean; else
+   emits {"error":"index.conf names unknown field <f> (index spec <s>);
+   remove that spec with remove-index first"} (or "cannot read index.conf:
+   <strerror>") and returns 1. Called by every rebuild_txn_begin caller
+   (rebuild_object_v2, cmd_truncate) before the transaction begins. */
+int index_conf_preflight_reply(const char *eff_root, const char *object,
+                               const TypedSchema *ts);
 /* Rebuild ONLY the selected shards' bitmaps for every bitmap field
    (bmfix startup repair + cmd_reindex's healing path). only_shards is
    NULL (all shards) or splits bytes with nonzero = rebuild that shard.
@@ -1665,13 +1793,13 @@ int rebuild_object(const char *db_root, const char *object,
                    int new_splits, int drop_tombstoned,
                    char (*added_lines)[MAX_FIELD_DEF], int n_added,
                    int new_streams_arg);
-int cmd_recount(const char *db_root, const char *object);
 int cmd_shard_stats(const char *db_root, const char *object, int as_table);
 int cmd_truncate(const char *db_root, const char *object);
 int cmd_backup(const char *db_root, const char *object);
 /* Symmetric to backup: copies data/ + indexes/ + metadata/ from
    <obj>/backup/<from>/ over the live tree. force=1 overwrites
-   non-empty live subtrees. Holds objlock_wrlock. */
+   non-empty live subtrees. Holds objlock_wrlock. The manifest's auto_key
+   (object.json) is validated and must match a live line's auto_key. */
 int cmd_restore(const char *db_root, const char *object,
                 const char *from, int force);
 int cmd_sequence(const char *db_root, const char *object, const char *seq_name, const char *action, int batch_size);
@@ -1719,6 +1847,12 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
                       const char *fields_json, const char *indexes_json,
                       int splits, int max_key, int if_not_exists,
                       const char *auto_key_spec);
+/* Non-emitting auto_key spec checker shared by create-object and restore
+   (backup manifest). Returns 0 none (NULL/""), 1 uuid, 2 seq(<name>) with
+   the name in out_seq_name (seq_cap bytes), or -1 with the plain reason in
+   `why` (why_cap >= 1; 256 bytes fit every message). */
+int auto_key_spec_check(const char *spec, char *out_seq_name, size_t seq_cap,
+                        char *why, size_t why_cap);
 /* Drops an object entirely: data, metadata, indexes, fields.conf, indexes/,
    counts, and the schema.conf line. Invalidates caches. if_exists=1 makes
    the call idempotent (no-op if the object is already gone). */
@@ -1807,10 +1941,57 @@ const char *rebuild_txn_legacy_root(const RebuildTxn *txn);
 /* Record (durably) that index files are about to be rewritten, so abort and
    recovery reindex against the restored keyfile. Idempotent. 0 ok, -1 failed. */
 int rebuild_txn_set_indexes_may_change(RebuildTxn *txn);
+/* As rebuild_txn_commit; additionally *durable = 1 when the parent-directory
+   sync after the commit rename succeeded, 0 when it failed (still logged;
+   errno is left set). On -1 (rename failed) *durable is 0. */
+int rebuild_txn_commit_ex(RebuildTxn *txn, int *durable);
 int rebuild_txn_commit(RebuildTxn *txn);
+/* 0 rollback complete and its .rebuild_txn.done removed; 1 rollback complete
+   and durable but removing .rebuild_txn.done failed (cleanup-only: the next
+   begin or startup recovery removes it); -1 rollback incomplete. */
 int rebuild_txn_abort(RebuildTxn *txn);
+/* Runtime callers only (never startup recovery). Runs rebuild_txn_abort;
+   returns 0 when it completed, 1 when it completed but only the .done
+   cleanup failed (logged as a REBUILD-TXN WARN, no fail-stop); otherwise
+   (rollback incomplete) writes a synchronous
+   "REBUILD-TXN <root>/<obj>: <op> failed (<why>) ..." line to the error log
+   and stderr and abort()s the process (D18): startup recovery
+   (recover_transaction_layout) then completes the rollback or refuses to
+   start. */
+int rebuild_txn_abort_or_fail_stop(RebuildTxn *txn, const char *op,
+                                   const char *why);
 void rebuild_txn_cleanup_committed(RebuildTxn *txn);
 void rebuild_txn_free(RebuildTxn *txn);
+/* No-op unless the test-only db.env knobs REBUILD_TEST_PAUSE_PHASE/_MS are
+   set: then marks <obj_dir>/.rebuild-test-<phase>.active and sleeps. */
+void rebuild_test_pause(const char *obj_dir, const char *phase);
+/* T9 R-1 rebuild free-space preflight (query_maint.c): 1 fits (or statvfs
+   failed), 0 does not; *need = du(data)+du(indexes)+5%+64 MiB, *avail = free
+   bytes (-1 unknown). */
+int rebuild_space_check(const char *db_root, const char *object,
+                        long long *need, long long *avail);
+#ifdef TEST_BUILD
+/* db.env REBUILD_TEST_FREE_BYTES: > 0 overrides the preflight's free bytes. */
+void rebuild_test_set_free_bytes(long long n);
+/* Auto-reshard failure memory (AR-1, server.c). Not thread-safe: call only
+   while no auto-reshard thread runs in this process. */
+int  ar_failed_contains(const char *dir, const char *obj);
+void ar_failed_note(const char *dir, const char *obj);
+void auto_reshard_test_failed_reset(void);
+int  auto_reshard_test_failed_count(void);
+long long auto_reshard_test_skips(void);
+/* Runs auto_reshard_sweep_one on one object (caller binds g_out). */
+void auto_reshard_test_sweep_object(const char *dir_name, const char *eff,
+                                    const char *obj_name);
+#endif
+#ifdef TEST_BUILD
+/* One-shot: the next successful commit rename reports its directory sync as
+   failed with this errno (db.env REBUILD_TXN_TEST_COMMIT_SYNC_FAIL). */
+void rebuild_txn_test_commit_sync_fail(int err);
+/* Sticky while > 0: every rebuild_txn_abort fails with this errno once the
+   live data/ is in place (db.env REBUILD_TXN_TEST_ABORT_FAIL_AFTER_DATA). */
+void rebuild_txn_test_abort_fail_after_data(int err);
+#endif
 
 /* logging — see src/db/log.h for the macros + subsystem registry. */
 #include "log.h"

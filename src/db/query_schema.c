@@ -249,10 +249,16 @@ static int rewrite_fields_conf_for_edit(const char *obj_dir,
         char *line = conf_read_line(fin, MAX_FIELD_DEF, &rderr);
         if (!line) {
             if (rderr) {
-                LOG_ERROR(LOG_SUB_CONFIG,
-                          "rewrite_fields_conf_for_edit: fields.conf line exceeds "
-                          "%d bytes — refusing to rewrite a schema we cannot "
-                          "parse faithfully", MAX_FIELD_DEF - 1);
+                if (rderr == EBADMSG)
+                    LOG_ERROR(LOG_SUB_CONFIG,
+                              "rewrite_fields_conf_for_edit: fields.conf contains a "
+                              "NUL byte — refusing to rewrite a schema we cannot "
+                              "parse faithfully");
+                else
+                    LOG_ERROR(LOG_SUB_CONFIG,
+                              "rewrite_fields_conf_for_edit: fields.conf line exceeds "
+                              "%d bytes — refusing to rewrite a schema we cannot "
+                              "parse faithfully", MAX_FIELD_DEF - 1);
                 fclose(fin);
                 fclose(fout);
                 unlink(fpath_new);
@@ -397,9 +403,29 @@ int selective_reindex_dirty(const char *db_root, const char *object,
 
     char affected_specs[MAX_FIELDS][256];
     int n_aff = 0;
-    char line[512];
-    while (fgets(line, sizeof(line), ic)) {
-        line[strcspn(line, "\n")] = '\0';
+    char line[INDEX_CONF_LINE_MAX + 1];
+    int lineno = 0;
+    for (;;) {
+        int overlong = 0;
+        int rrc = index_conf_read_line(ic, line, sizeof(line), &overlong);
+        if (rrc == 0) break;
+        if (rrc < 0) {
+            int e = errno ? errno : EIO;
+            LOG_ERROR(LOG_SUB_CONFIG, "selective reindex: cannot read %s: %s",
+                      ic_path, strerror(e));
+            fclose(ic);
+            errno = e;
+            return -1;
+        }
+        lineno++;
+        if (overlong) {
+            /* D15: skipped, never split into garbage specs. */
+            LOG_ERROR(LOG_SUB_CONFIG,
+                      "selective reindex: %s line %d: index spec %s skipped",
+                      ic_path, lineno, index_conf_invalid_reason(overlong));
+            (*out_skipped)++;
+            continue;
+        }
         if (!line[0]) continue;
         /* Index spec form: <fname>[+<fname>...][':' index-type-tail].
            Match any '+'-separated token against dirty_names[]. */
@@ -581,11 +607,15 @@ int cmd_edit_fields(const char *db_root, const char *object,
         OUT("{\"error\":\"Object [%s] not found\"}\n", object);
         return 1;
     }
+    errno = 0;
     TypedSchema *old_ts = load_typed_schema(db_root, object);
     if (!old_ts) {
-        OUT("{\"error\":\"fields.conf missing for [%s]\"}\n", object);
+        typed_schema_load_failed_reply(object, errno);
         return 1;
     }
+    /* The cached schema can predate an on-disk corruption. */
+    if (fields_conf_preflight_reply(db_root, object) != 0)
+        return 1;
 
     /* Parse each edit line, validate name/type, look up target field. */
     TypedField parsed[MAX_FIELDS];
@@ -1001,21 +1031,29 @@ int validate_packed_field_type(const char *field_spec) {
     return rc;
 }
 
-/* Validate + parse the auto_key spec. Returns 0 on AK_NONE, 1 on
-   AK_UUID, 2 on AK_SEQ (with seq_name filled). On invalid input writes
-   the {"error":...} JSON to OUT and returns -1. Empty/NULL → 0. */
-static int parse_auto_key_spec(const char *spec, char *out_seq_name, size_t seq_cap) {
+/* Validate + parse an auto_key spec without emitting anything. Returns 0
+   for none (NULL/empty), 1 for uuid, 2 for seq(<name>) (name copied into
+   out_seq_name, seq_cap bytes), or -1 with the plain (unescaped) reason in
+   `why` (why_cap >= 1). The forbidden name characters (: / + \\ space tab CR
+   LF ( )) are what keeps the value from breaking the ':'-separated
+   schema.conf line, so callers that turn untrusted input (a backup
+   manifest) into a schema.conf line must use this check. The unknown-mode
+   message echoes at most 64 bytes of `spec`, cut on a UTF-8 character
+   boundary and followed by "..." when longer. */
+int auto_key_spec_check(const char *spec, char *out_seq_name, size_t seq_cap,
+                        char *why, size_t why_cap) {
+    if (why && why_cap) why[0] = '\0';
     if (!spec || !spec[0]) return 0;
     if (strcmp(spec, "uuid") == 0) return 1;
     if (strncmp(spec, "seq(", 4) == 0) {
         size_t slen = strlen(spec);
         if (slen < 6 || spec[slen - 1] != ')') {
-            OUT("{\"error\":\"Invalid auto_key=seq(...) form; expected seq(<name>)\"}\n");
+            snprintf(why, why_cap, "Invalid auto_key=seq(...) form; expected seq(<name>)");
             return -1;
         }
         size_t nlen = slen - 5;  /* "seq(" + ")" */
         if (nlen >= seq_cap) {
-            OUT("{\"error\":\"auto_key=seq(<name>): name too long (max %zu)\"}\n", seq_cap - 1);
+            snprintf(why, why_cap, "auto_key=seq(<name>): name too long (max %zu)", seq_cap - 1);
             return -1;
         }
         /* Validate name characters: no `:`, `/`, `+`, spaces, `)` etc. */
@@ -1023,20 +1061,41 @@ static int parse_auto_key_spec(const char *spec, char *out_seq_name, size_t seq_
             char c = spec[4 + i];
             if (c == ':' || c == '/' || c == '+' || c == '\\' || c == ' ' ||
                 c == '\t' || c == '\n' || c == '\r' || c == '(' || c == ')') {
-                OUT("{\"error\":\"Invalid sequence name in auto_key=seq(...)\"}\n");
+                snprintf(why, why_cap, "Invalid sequence name in auto_key=seq(...)");
                 return -1;
             }
         }
         if (nlen == 0) {
-            OUT("{\"error\":\"auto_key=seq(): sequence name is empty\"}\n");
+            snprintf(why, why_cap, "auto_key=seq(): sequence name is empty");
             return -1;
         }
         memcpy(out_seq_name, spec + 4, nlen);
         out_seq_name[nlen] = '\0';
         return 2;
     }
-    OUT("{\"error\":\"Unknown auto_key mode '%s'; expected 'uuid' or 'seq(<name>)'\"}\n", spec);
+    /* Echo at most 64 bytes of the value; never split a UTF-8 character. */
+    size_t slen = strlen(spec), cut = slen;
+    const char *ell = "";
+    if (slen > 64) {
+        /* When byte 64 is a UTF-8 continuation byte, the character holding
+           it started inside the 64-byte prefix and would be split: step
+           back to its lead byte and cut there, dropping it whole. */
+        cut = 64;
+        while (cut > 0 && ((unsigned char)spec[cut] & 0xC0) == 0x80) cut--;
+        ell = "...";
+    }
+    snprintf(why, why_cap, "Unknown auto_key mode '%.*s%s'; expected 'uuid' or 'seq(<name>)'",
+             (int)cut, spec, ell);
     return -1;
+}
+
+/* create-object wrapper: on invalid input replies {"error":<why>} (JSON
+   escaped) and returns -1. Empty/NULL -> 0. */
+static int parse_auto_key_spec(const char *spec, char *out_seq_name, size_t seq_cap) {
+    char why[256];
+    int rc = auto_key_spec_check(spec, out_seq_name, seq_cap, why, sizeof(why));
+    if (rc < 0) OUT_ERR_ESC("{\"error\":\"%s\"}\n", why);
+    return rc;
 }
 
 /* Worker for parallel bitmap-shard materialisation inside cmd_create_object.
@@ -1210,7 +1269,7 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
        this regularity. */
     if (splits <= 0) splits = DEFAULT_SPLITS;
     if (!is_valid_splits(splits)) {
-        OUT("{\"error\":\"splits=%d invalid; must be a power of 2 in {16, 32, 64, 128, 256, 512, 1024, 2048, 4096}\"}\n",
+        OUT("{\"error\":\"splits=%d invalid; " SPLITS_RANGE_MSG "\"}\n",
             splits);
         return 1;
     }
@@ -2213,9 +2272,14 @@ int cmd_describe_object(const char *db_root, const char *dir, const char *object
     snprintf(eff_obj, sizeof(eff_obj), "%s/%s", dir, object);
 
     Schema sch = load_schema(effective_root, object);
+    errno = 0;
     TypedSchema *ts = load_typed_schema(effective_root, object);
+    int ts_err = ts ? 0 : errno;
 
     char *fields_json=typed_schema_fields_json(effective_root,object,ts,g_query_buffer_max_bytes);
+    if(!fields_json&&(ts_err==EBADMSG||errno==EBADMSG)){
+        OUT_ERR_ESC("{\"error\":\"fields.conf contains a NUL byte; object [%s] is refused until the file is repaired\"}\n",object);
+        return 1;}
     if(!fields_json){OUT("{\"error\":\"invalid or unreadable schema declaration\"}\n");return 1;}
     size_t used=strlen(fields_json)+1;
     char *indexes_json=used<g_query_buffer_max_bytes?
@@ -2235,7 +2299,7 @@ int cmd_describe_object(const char *db_root, const char *dir, const char *object
 
     OUT(",\"indexes\":%s",indexes_json);free(indexes_json);
 
-    int rc_count = get_live_count(db_root, eff_obj);
-    OUT(",\"record_count\":%d}\n", rc_count);
+    long long rc_count = get_live_count_ll(db_root, eff_obj);
+    OUT(",\"record_count\":%lld}\n", rc_count);
     return 0;
 }

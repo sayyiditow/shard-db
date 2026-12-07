@@ -100,6 +100,9 @@ typedef struct {
     int         used;
     int         opening;   /* 1 while some thread's slotcask_open() is in
                                flight for this key; see slotcask_registry_get. */
+    int         tomb;      /* 1: freed slot inside a probe chain (key
+                               cleared). Probes pass over it; insertion
+                               reuses it. EMPTY = !used && !opening && !tomb. */
 } RegEntry;
 
 /* objlock.c */
@@ -210,7 +213,8 @@ struct IdxCache {
     char fields[MAX_FIELDS][256];
     enum IndexType types[MAX_FIELDS];
     int nfields;
-    int used;
+    int used;   /* 0 = EMPTY, 1 = LIVE, 2 = TOMB (invalidated; keeps the
+                   probe chain intact, see load_index_specs in config.c) */
 };
 
 /* server.c */

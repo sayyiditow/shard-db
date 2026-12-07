@@ -12,6 +12,127 @@ waits on that same pool in `slotcask_open`, so with every IO worker parked on th
 (observed on macOS CI's small pool; reachable on any host whose shard count reaches the pool size). Warmup now uses the new
 non-blocking `objlock_try_rdlock` and skips the shard when a writer holds or is queued for the lock (best-effort warmup).
 
+**Audit slice 4: maintenance modes (docs/plans/2026-12-03-audit-slice4-maintenance-fixes.md).**
+- **Breaking: `recount` is removed** (JSON mode, text command, CLI usage line, shard-cli menu, `npm/index.d.ts`). Record
+  counts live in the keyfile headers and are always current, so it only duplicated `count`; a request now answers
+  `Unknown mode: recount`. Use `count` / `orphaned`.
+- **Breaking: `restore` restores tokens only with `"restore_tokens":true`** (default off; `npm/index.d.ts` gains
+  `restore_tokens?`). It used to merge the backup's object tokens every time, so a token revoked after the backup came
+  back silently. Existing scripts that rely on the merge must add the flag.
+- **Breaking: `restore` refuses an unregistered `dir`** (`Unknown dir: <dir>`), like every other mode (a `../outside`
+  value used to reach the filesystem on the trusted path).
+- **Breaking (small): `size` excludes `<obj>/backup/`** — a backup used to double the reported size.
+- **Breaking: `vacuum` rejects malformed `splits` / `compact`** (`splits must be a positive integer`,
+  `compact must be true or false`) instead of silently running the light vacuum; the invalid-splits text now lists 8
+  (`must be a power of 2 in {8, 16, …, 4096}`).
+- **Breaking: plain `vacuum` (and the auto-vacuum thread) no longer turns into a full rebuild when the host CPU count no
+  longer matches the object's stream count.** The stream count is fixed at `create-object`; the mismatch is not a
+  correctness issue and the conversion made an unattended light vacuum a long exclusive rebuild.
+- **Breaking: a rebuild-transaction rollback that fails now stops the process.** A `vacuum compact`/`splits`, add-field,
+  edit-field, reshard or `truncate` (also from the auto-vacuum / auto-reshard threads) whose rollback also failed used to
+  reply `rollback incomplete, restart required` and keep serving a half-rolled-back object (restored records over
+  empty indexes, or under the new geometry). The process now logs `REBUILD-TXN …: … aborting, startup recovery finishes
+  the rollback` and aborts — the client's connection closes with no reply, and an **embedded host (the npm package) is
+  terminated too** — and the next start completes the rollback or refuses to start (`RECOVERY: rollback failed under
+  …`). During the auto-reshard hour a restarted daemon re-runs the sweep after 5 s, so a runtime-only rollback failure
+  can repeat until the hour passes. A rollback that completed and only failed to remove its `.rebuild_txn.done`
+  leftover does **not** stop the process: it replies the normal `…; original data restored` error and logs a
+  `REBUILD-TXN …: … the rollback completed (original data restored) but removing … failed` WARN; the next rebuild of
+  the object or the next start removes the leftover (while it cannot be removed, later rebuilds/`truncate` of the
+  object fail and the next start refuses).
+- **A stale `index.conf` line no longer wedges an object.** A line naming a field `fields.conf` does not declare (hand
+  edits only) used to fail every index rebuild, the rollback's included: a reshard or `truncate` of such an object
+  stopped the process and the next start refused (`RECOVERY: rollback failed under …`) until the line was deleted by
+  hand; the startup bitmap repair failed too and disabled writes to the object. Now every rebuild that runs a
+  transaction (`vacuum compact`/`splits`, add-field, edit-field, `truncate`, auto-vacuum, auto-reshard) refuses up
+  front with `index.conf names unknown field <f> (index spec <spec>); remove that spec with remove-index first`
+  (nothing staged), and every index rebuild (`reindex`, the rollback's, startup recovery, the bitmap repair) skips such
+  a line with a `WARN` — `reindex` counts it in `"skipped_invalid_specs"` and rebuilds the valid indexes instead of
+  failing. `#` lines in `index.conf` are now ignored by the rebuilders as the runtime loader already did.
+- **`truncate` is rewritten on the rebuild transaction** (the one `vacuum` uses). Before: a restart after `truncate`
+  was refused (`metadata validation failed`: `data/kf` and `data/streams` were gone), index files under
+  `indexes/<field>/` survived (indexed aggregates returned phantom groups), and a crash mid-truncate left a half-deleted
+  object. Now: an empty valid tree is created, every index is republished empty through the strict durable reindex,
+  the transaction commits, and **sequences are reset** (documented; like `RESTART IDENTITY`) only after the commit is
+  proven durable. Failure or crash before the commit rolls back to the untouched object (`truncate failed: …; original
+  data restored`). New replies: `truncate refused: …` (unfinished rebuild/restore/legacy state, or a non-directory
+  `data`), `truncate committed … could not be made durable …; the object is already truncated, but a power loss …
+  can roll it back, losing writes made after this truncate, until it is re-run successfully; sequences were not
+  reset; …` (after a directory-sync
+  failure the object is empty but a power loss can still roll it back, discarding writes accepted since),
+  `truncate committed … sequence reset failed …`. Because `data/` now holds an empty tree, a later `restore` without
+  `force` refuses with `data/ is not empty`.
+- **Backup/restore keep `auto_key`.** The manifest records it; a recreated `schema.conf` line carries it (it was
+  dropped, so restored auto-key objects rendered binary keys as garbage). An invalid manifest value refuses the restore
+  up front even with `force` (`backup manifest has an invalid auto_key (…); restore refused`); a live object with a
+  different `auto_key` refuses with `schema mismatch: auto_key live=… backup=…; restore refused`. `create-object`'s
+  `Unknown auto_key mode '…'` reply is now JSON-escaped and echoes at most 64 bytes of the value.
+- **64-bit counts.** `count`, `orphaned`, `describe-object`, `vacuum-check`, aggregate `count(*)`, `estimate-index` and
+  add-index / explain record counts print 64-bit values (they wrapped above 2.1 billion); the internal `int` getters
+  saturate instead of wrapping. The vacuum recommendation (manual `vacuum-check` and auto-vacuum) is computed in 64-bit,
+  so objects past ~21 million tombstones / ~214 million records are recommended again. `shard-stats` clamps a shard with
+  `deleted > total` to 0 records and hints `kf counters wrapped on N shard(s) (deleted > total); run vacuum`.
+- **`estimate-index` reads packed records** (it decoded the removed legacy layout and reported garbage averages);
+  NULL rows are skipped.
+- **Strict durable reindex.** `reindex` (every object, not only after a bitmap repair) and the reshard commit fail
+  instead of succeeding when the new index files cannot be confirmed durable (`reindex failed`;
+  `Failed to rebuild indexes; original data restored`). The rollback's own reindex stays lenient and logs
+  `rollback reindex durability unconfirmed for …; run reindex on it once storage is healthy`.
+- **`index.conf` lines are limited to 255 bytes everywhere.** Readers used to split a longer line into garbage specs
+  (different buffer sizes per reader; a line with an embedded NUL byte was silently cut at the NUL, and the rewriters
+  merged it with the next line, orphaning that spec); now every
+  build/runtime/display reader skips such a line with a log line, `reindex`
+  reports `"skipped_invalid_specs":N`, rewriters copy it through unchanged, `remove-index` deletes it by exact text, and
+  `add-index` refuses a longer spec (`index spec too long (max 255 bytes)`; `fields[]` entries used to be dropped
+  silently).
+- **A NUL byte in `fields.conf` / `index.conf` no longer merges lines.** Every conf reader now shares one byte-wise
+  line reader. A `fields.conf` line with an embedded NUL used to be cut at the NUL and joined with the next line, so
+  the next field silently vanished or changed type (`b:int\0x` + `c:int` read as `b:intc:int`). Such an object is now
+  refused with `fields.conf contains a NUL byte; object [<obj>] is refused until the file is repaired` (describe-object,
+  add-field, edit-field, rename-field, remove-field; record reads and writes fail because the schema does not load),
+  and the file is never rewritten. `index.conf` readers skip such a line with a log line (naming the embedded NUL) and
+  the index rewriters copy it through byte-exact.
+- **No rebuild transaction on an unloadable `fields.conf`.** `truncate` (and, as a backstop, every rebuild transaction)
+  now refuses before anything is staged when the object's schema does not load (NUL byte, a line of 64 KiB or more,
+  missing file): `fields.conf contains a NUL byte; …`, `fields.conf line exceeds 65535 bytes; object [<obj>] is refused
+  until the file is repaired`, or `fields.conf missing for [<obj>]`. Before, `truncate` started the transaction, its
+  reindex and the rollback's reindex both failed, the daemon stopped, and startup recovery restored the same
+  unloadable `fields.conf`, so the daemon refused to start even after `fields.conf` was repaired by hand. `vacuum`
+  compact/splits answered `fields.conf missing`; it now names the cause. The check runs the loader's full parse and
+  packed bind on the **live file on disk**, so a change made after the schema was cached (a hand edit while running) is
+  refused too, and `rebuild_txn_begin` runs it again on the copy it would restore (`fields.conf.rollback`), leaving
+  nothing staged on failure. New named errors: `fields.conf has a field line that does not parse (unknown type or
+  invalid modifier); …` and `fields.conf does not bind to a valid packed layout; …` (both `… object [<obj>] is refused
+  until the file is repaired`). A line that is both over 64 KiB and holds a NUL reports the over-long error. Other read
+  failures answer `fields.conf of object [<obj>] cannot be read or parsed (see the error log); refusing` (they used to
+  say `fields.conf missing`). An object already stuck this way is unlocked by repairing
+  `<obj>/.rebuild_txn.active/fields.conf.rollback`, not the live `fields.conf`.
+- **Writes refuse when `index.conf` cannot be read** (`cannot read index.conf: <strerror>`), instead of writing without
+  index maintenance and caching "no indexes" for good; the failure is never cached and reads fall back to a scan. A full
+  index-list cache now returns the freshly read list instead of "no indexes".
+- **Stale cached index list after `add-index` / `remove-index` fixed.** Invalidating one object's cached index list could
+  leave another object's entry unreachable behind the freed slot, so a later lookup returned that object's OLD list:
+  writes skipped the new index and finds through it silently missed rows. The cache (and the slotcask object registry,
+  which had the same probe-chain hole and could hand a rebuild a stale `SlotcaskDb`) now uses tombstones.
+- **Rebuild free-space preflight.** `vacuum compact`/`splits`, add-field and edit-field refuse up front with
+  `insufficient free space for rebuild: need about <N> bytes, <M> available` (about `du(data)+du(indexes)` + 5% + 64 MiB)
+  instead of failing hours in; a record that cannot be written into the rebuilt object names its errno
+  (`insert into the rebuilt object failed: <strerror>`, or the `kf shard full` text).
+- **Auto-reshard remembers a failing object** for the rest of the process and skips it with one WARN per sweep (it
+  retried a failing rebuild every night); a restart or a manual `vacuum --splits=N` retries.
+- **Light-vacuum segment compaction no longer leaks slot tails.** A record migrated into a larger free slot left the old
+  tombstone's bytes after it and never returned the remainder to the free pool; the tail is now zeroed and returned.
+- A rebuild (`vacuum compact`/`splits`, add-field, edit-field, auto-vacuum, auto-reshard) or `truncate` of an object
+  whose `data` is missing or not a directory — **including a symlinked `data/`** (checked with `lstat`; a symlink was
+  never a supported layout) — is refused up front with `Failed to begin rebuild transaction` (reason in the error log)
+  or `truncate refused: <object>/data is not a directory`, instead of failing mid-way. Mount another volume at the
+  object directory or `DB_ROOT` instead of symlinking `data/`.
+- `reindex` of an object that does not exist answers `Object [<obj>] not found` (it answered success); a dir-only
+  `reindex` of an unregistered dir answers `Unknown dir`.
+- Documented residuals: a committed rebuild whose cleanup failed keeps `.rebuild_txn.done` (the whole pre-rebuild
+  `data/`) until the next rebuild of the object or the next start, and `size` counts it meanwhile; after a non-durable
+  commit, `vacuum`/add-field/edit-field/reshard still answer success and a power loss can roll them back.
+
 **Audit leftovers: `drop-object` journal, shared `schema.conf` writer, restore geometry (docs/plans/2026-12-01-audit-leftovers-fix.md).**
 - **Breaking: `restore` refuses a backup whose `splits` / `max_key` differ from the live `schema.conf` line, or that has more
   streams than the live line, even with `force:true`.** `force` used to restore the data and keep the live line, leaving

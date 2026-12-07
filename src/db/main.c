@@ -47,7 +47,6 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "  bulk-insert <object> [file]          Bulk insert JSON array\n");
         fprintf(stderr, "  bulk-delete <object> [file]          Bulk delete\n");
         fprintf(stderr, "  vacuum <object>                      Clean tombstones\n");
-        fprintf(stderr, "  recount <object>                     Recalculate count\n");
         fprintf(stderr, "  truncate <object>                    Delete all data\n");
         fprintf(stderr, "  backup <object>                      Backup data\n");
         fprintf(stderr, "  restore <object> <timestamp> [--force]\n");

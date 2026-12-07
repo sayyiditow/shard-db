@@ -334,9 +334,6 @@ declare namespace ShardDb {
         /** Full rebuild with a new shard count; also triggers reindex. */
         splits?: number }
 
-    | { mode: 'recount'
-        dir: string; object: string }
-
     | { mode: 'backup'
         dir: string; object: string }
 
@@ -345,7 +342,11 @@ declare namespace ShardDb {
         /** Timestamp directory name under <obj>/backup/. */
         from: string
         /** Required if the live object isn't empty. */
-        force?: boolean }
+        force?: boolean
+        /** Also merge the backup's object tokens into the token store
+         *  (add-only). Default false: a token revoked after the backup
+         *  is not restored. */
+        restore_tokens?: boolean }
 
     | { mode: 'sequence'
         dir: string; object: string

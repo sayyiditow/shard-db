@@ -705,6 +705,16 @@ static AggCell *agg_cells_alloc(size_t, _Atomic size_t *, size_t);
 static void agg_cells_free(AggCell *, int);
 static void agg_cells_dispose(AggCell *, size_t);
 static int agg_cell_count(AggCell *, int64_t);
+
+/* Largest keyset capacity hint <= `hint` whose allocation fits the
+   per-query buffer budget (QUERY_BUFFER_MB); never below 16. */
+static size_t agg_keyset_hint_clamp(size_t hint) {
+    size_t bytes = 0;
+    while (hint > 16 && (keyset_allocation_bytes(hint, &bytes) != 0 ||
+                         bytes > g_query_buffer_max_bytes))
+        hint /= 2;
+    return hint;
+}
 static int agg_cell_from_num(const AggNumSpec *, const AggNum *, enum AggFn,
                              int64_t, AggCell *);
 static int agg_cell_text(AggCell *, const char *, size_t, int);
@@ -4987,11 +4997,11 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
                 needs_presence_filter = 1;
         }
         if (!needs_presence_filter) {
-            int n = get_live_count(db_root, object);
+            long long n = get_live_count_ll(db_root, object);
             if (want_total)
-                OUT("{\"rows\":{\"%s\":%d},\"total\":1}\n", specs[0].alias, n);
+                OUT("{\"rows\":{\"%s\":%lld},\"total\":1}\n", specs[0].alias, n);
             else
-                OUT("{\"%s\":%d}\n", specs[0].alias, n);
+                OUT("{\"%s\":%lld}\n", specs[0].alias, n);
             return 0;
         }
     }
@@ -5080,7 +5090,7 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
             }
             for (int i = 0; i < nspecs && !err; i++)
                 if (specs[i].fn == AGG_COUNT && !specs[i].field[0] &&
-                    agg_cell_count(&cells[i], (int64_t)get_live_count(db_root, object)))
+                    agg_cell_count(&cells[i], (int64_t)get_live_count_ll(db_root, object)))
                     err = errno;
             if (err) {
                 agg_cells_free(cells, nspecs);
@@ -5458,7 +5468,11 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
                Lock-free keyset_insert (CAS) keeps it parallel-safe across
                the shard-fan-out workers in btree_dispatch. */
             int total = get_live_count(db_root, object);
-            KeySet *ks = keyset_new((size_t)(total > 0 ? total : 16) + 16);
+            /* Allocation sized from the live count: clamp to what the
+               query budget can hold (a saturated count must not become a
+               multi-GB keyset). A keyset that fills sets sk.full and the
+               caller falls back below. */
+            KeySet *ks = keyset_new(agg_keyset_hint_clamp((size_t)(total > 0 ? total : 16) + 16));
             if (ks) {
                 StreamKeysetCtx sk = {
                     .ks = ks, .primary_crit = crit,
@@ -6742,8 +6756,11 @@ vs_skip: ;  /* empty statement: pre-C23, a label cannot be followed
                 int sec_aborted = 0;
                 int live_s = get_live_count(db_root, object);
                 if (live_s <= 0) live_s = 1024;
-                int per_s_hint = (live_s + n_idx_s - 1) / n_idx_s;
-                int per_s_arena = per_s_hint * 12; /* avg 8-12B per entry */
+                /* live_s saturates at INT_MAX: widen before adding/multiplying. */
+                long long per_s_hint_ll = ((long long)live_s + n_idx_s - 1) / n_idx_s;
+                int per_s_hint = per_s_hint_ll > INT_MAX ? INT_MAX : (int)per_s_hint_ll;
+                long long per_s_arena_ll = (long long)per_s_hint * 12; /* avg 8-12B per entry */
+                int per_s_arena = per_s_arena_ll > INT_MAX ? INT_MAX : (int)per_s_arena_ll;
                 SecMapBuildWorker *sw = calloc((size_t)n_idx_s,
                                                sizeof(SecMapBuildWorker));
                 if (!sw) { sec_aborted = 1; goto sec_aborted_label; }
@@ -6828,7 +6845,8 @@ sec_aborted_label:
         int live_for_pass1 = get_live_count(db_root, object);
         if (live_for_pass1 <= 0) live_for_pass1 = 1024;
         if (n_idx_g >= 4 && live_for_pass1 >= 100000) {
-            int per_worker_hint = (live_for_pass1 + n_idx_g - 1) / n_idx_g;
+            /* live_for_pass1 saturates at INT_MAX: widen before adding. */
+            int per_worker_hint = (int)(((long long)live_for_pass1 + n_idx_g - 1) / n_idx_g);
             size_t per_worker_hbk_bytes = 0;
             if (hbk_ready) {
                 size_t cap = 64;

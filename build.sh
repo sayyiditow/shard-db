@@ -281,6 +281,9 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_rebuild_recovery.c \
     src/test/cases/test_rebuild_validation.c \
     src/test/cases/test_rebuild_txn_recovery.c \
+    src/test/cases/test_truncate_txn.c \
+    src/test/cases/test_rebuild_space_preflight.c \
+    src/test/cases/test_rebuild_failure_text.c \
     src/test/cases/test_slotcask_resplit.c \
     src/test/cases/test_per_tenant_auth.c \
     src/test/cases/test_stress_no_hang.c \
@@ -315,6 +318,8 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_backup_files.c \
     src/test/cases/test_backup_copy_sparse.c \
     src/test/cases/test_restore_tokens.c \
+    src/test/cases/test_restore_tokens_opt_in.c \
+    src/test/cases/test_backup_restore_auto_key.c \
     src/test/cases/test_token_overwrite.c \
     src/test/cases/test_cli_insert_request.c \
     src/test/cases/test_kfcache_sync_range.c \
@@ -328,6 +333,9 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_kfm2_replay_own_slot.c \
     src/test/cases/test_deferred_tombstone_after_barrier.c \
     src/test/cases/test_shard_stats_hint.c \
+    src/test/cases/test_count_saturation.c \
+    src/test/cases/test_vacuum_recommend_overflow.c \
+    src/test/cases/test_estimate_index_packed.c \
     src/test/cases/test_startup_validator.c \
     src/test/cases/test_legacy_root_refused.c \
     src/test/cases/test_index_splits_curve.c \
@@ -335,6 +343,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_count_varchar_field.c \
     src/test/cases/test_get_fields.c \
     src/test/cases/test_vacuum_recount_validation.c \
+    src/test/cases/test_vacuum_param_validation.c \
     src/test/cases/test_slotcask_basic.c \
     src/test/cases/test_slotcask_v2_object.c \
     src/test/cases/test_slotcask_cas.c \
@@ -548,6 +557,15 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_reindex_bitmap_resplit.c \
     src/test/cases/test_drop_object_read_wire.c \
     src/test/cases/test_registry_uaf_invalidate.c \
+    src/test/cases/test_slotcask_registry_tombstone.c \
+    src/test/cases/test_idx_cache_tombstone.c \
+    src/test/cases/test_index_conf_read_line.c \
+    src/test/cases/test_index_conf_nul_rewriters.c \
+    src/test/cases/test_fields_conf_nul.c \
+    src/test/cases/test_reindex_strict_durable.c \
+    src/test/cases/test_index_conf_stale_field.c \
+    src/test/cases/test_auto_reshard_failed_list.c \
+    src/test/cases/test_compact_tail_probe.c \
     src/test/cases/test_bulk_lookup_kf_held_gap.c \
     src/test/cases/test_varlen_scan_resync.c \
     src/test/cases/test_varlen_scan_resync_odirect.c \

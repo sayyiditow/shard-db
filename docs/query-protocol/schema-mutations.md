@@ -390,14 +390,14 @@ Maintenance — reclaim deleted-record slots, drop tombstoned fields, or reshard
 
 | Call | What it does |
 |---|---|
-| `{"mode":"vacuum",...}` | Direction-C seg compaction — sparse non-active seg files are pair-merged into denser ones via kf-repoint, then unlinked. Active seg of each stream is never touched. *Also*: if the host's CPU count has changed since `create-object` and `slotcask_streams_for_nproc()` no longer matches `schema.streams`, the call automatically promotes to a full rebuild that re-routes records into the new stream layout. Idempotent. |
+| `{"mode":"vacuum",...}` | Light, in-place compaction: sparse non-active seg files are pair-merged into denser ones via kf-repoint, then unlinked (a migrated record that lands in a larger free slot has the rest of that slot zeroed and returned to the free pool), and keyfile shards are compacted. Active seg of each stream is never touched. Never rebuilds: since 2026.11.3 a stream count that differs from what this host would pick today (`slotcask_streams_for_nproc()`) no longer promotes the call to a full rebuild — the stream count is fixed at `create-object` and a mismatch is not a correctness issue. Idempotent. |
 | `{"mode":"vacuum","compact":true}` | Full rebuild. Drops tombstoned fields, shrinks `slot_size`, reclaims deleted-record space (runs even when there is nothing to drop). Indexes preserved. Supported on packed-layout objects; an object whose every field is tombstoned is refused. |
-| `{"mode":"vacuum","splits":N}` | Full rebuild with a new shard count. Re-hashes data; hash routing identity is preserved. **Triggers a full reindex** — see below. Also folds in the streams-mismatch check on the same rebuild, so you never need a second call. |
+| `{"mode":"vacuum","splits":N}` | Full rebuild with a new shard count. Re-hashes data; hash routing identity is preserved. **Triggers a full reindex** — see below. `splits` equal to the current value (and no `compact`) answers `{"status":"noop","reason":"no change requested"}`. |
 | `{"mode":"vacuum","compact":true,"splits":N}` | Both — compact schema and reshard in one pass. |
 
 ### Why `splits` triggers reindex (2026.05.1+)
 
-Each indexed field is sharded into `index_splits_for(splits)` btree files (`<obj>/indexes/<field>/<NNN>.idx`). Changing `splits` changes the per-field shard count, so the on-disk `NNN.idx` files for the old layout become unreachable orphans. `vacuum --splits` calls `reindex_object()` after the data rebuild, which:
+Each indexed field is sharded into `index_splits_for(splits)` btree files (`<obj>/indexes/<field>/<NNN>.idx`). Changing `splits` changes the per-field shard count, so the on-disk `NNN.idx` files for the old layout become unreachable orphans. `vacuum --splits` runs the strict durable reindex after the data rebuild (since 2026.11.3: an index set whose publication cannot be confirmed durable rolls the reshard back with `Failed to rebuild indexes; original data restored` instead of committing), which:
 
 1. Wipes every per-field idx directory (`indexes/<field>/`).
 2. Rebuilds each indexed field at the new `index_splits_for(splits)` shard count.
@@ -410,40 +410,46 @@ Plain `vacuum --compact` (no `splits`) leaves indexes alone — the per-field sh
 - Many deletes → `vacuum-check` flags objects where tombstoned ≥10% and total ≥1000.
 - Removed fields → `compact` to reclaim their bytes.
 - Shard skew from growth → `splits:N` to even out load. See [`shard-stats`](diagnostics.md).
-- **CPU upgrade or container resize** (v2) → the next default `vacuum` self-heals: it detects `slotcask_streams_for_nproc() ≠ schema.streams` and dispatches to the rebuild path, after which records route by the new stream count. The auto-vacuum thread picks this up automatically once any object also crosses the deletion-pct threshold; for an explicit fix, run `./shard-db vacuum <dir> <obj>`.
+- A CPU upgrade or container resize does **not** need a vacuum: the stream count is fixed at `create-object` and a different host CPU count is harmless (2026.11.3 removed the automatic streams conversion from `vacuum` and the auto-vacuum thread).
+
+### Parameters
+
+- `splits`: absent or `null` = no reshard. Otherwise a bare JSON integer or a quoted string of digits, ≥ 1; anything else (`"abc"`, `0`, `-16`, `16.5`, `true`) is refused with `splits must be a positive integer` and nothing runs (2026.11.3; it used to fall back to a light vacuum). A positive value that is not a power of 2 in [8, 4096] is refused with `splits=<n> invalid; must be a power of 2 in {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}`.
+- `compact`: absent/`null` = false; `true`, `false`, `"true"`, `"false"` accepted; anything else (`1`, `"yes"`) is refused with `compact must be true or false`.
+
+### Free-space preflight and failures
+
+A full rebuild (`compact`, `splits`, add-field, edit-field) first checks the object's filesystem for about `du(data/) + du(indexes/)` plus 5% plus 64 MiB of free space and refuses with `insufficient free space for rebuild: need about <N> bytes, <M> available` before anything is staged. A rebuild that fails rolls back (`<reason>; original data restored`); a record that cannot be written into the new object names its errno (`Rebuild walk failed: insert into the rebuilt object failed: <strerror>`). If the rollback itself fails, the process stops (see [Crash safety](../concepts/storage-model.md)); the next start completes the rollback or refuses to start. A committed rebuild whose cleanup failed leaves `<obj>/.rebuild_txn.done` (the whole pre-rebuild `data/`) until the next rebuild of that object or the next start removes it; `size` counts it meanwhile.
 
 ### Locks
 
 All vacuum flavors take the object's write lock. Normal ops block for the duration of the rebuild.
 
-Response (v2 light path): `{"status":"vacuumed","cleaned":<seg-files-dropped>}`.
-Response (heavy path — `compact`, `splits`, or streams-mismatch): `{"status":"rebuilt","live":N,"splits":N,"streams":N,"slot_size":N,"compact":true|false,"indexes_rebuilt":N}`.
+Response (v2 light path): `{"status":"vacuumed","cleaned":<seg-files-dropped>}`, plus `"segments_skipped":"pending-markers"` and/or `"kf_skipped":"pending-markers"` when segment or keyfile compaction was skipped because commit markers are pending (run `vacuum` again later).
+Response (heavy path — `compact` or `splits`): `{"status":"rebuilt","live":N,"splits":N,"streams":N,"slot_size":N,"compact":true|false,"indexes_rebuilt":N}`.
+Response (`splits` unchanged, no `compact`): `{"status":"noop","reason":"no change requested"}`.
 
-A full rebuild (`vacuum` with `compact`, `splits`, or streams correction; field add/edit/remove rebuilds) validates every live kf reference before it copies anything. If any live kf entry points to a missing or unreadable segment record, the rebuild aborts with `{"error":"Rebuild aborted: N invalid live kf reference(s); original data restored"}` and leaves the pre-rebuild object intact. Operators should restore from backup or use the previous release's repair tool (2026.07.1 `rebuild-kf`) against a backup copy.
+A full rebuild (`vacuum` with `compact` or `splits`; field add/edit/remove rebuilds) validates every live kf reference before it copies anything. If any live kf entry points to a missing or unreadable segment record, the rebuild aborts with `{"error":"Rebuild aborted: N invalid live kf reference(s); original data restored"}` and leaves the pre-rebuild object intact. Operators should restore from backup or use the previous release's repair tool (2026.07.1 `rebuild-kf`) against a backup copy.
 
 ## truncate
 
-Delete all records; schema and indexes survive.
+Delete all records; schema and index declarations survive.
 
 ```json
 {"mode":"truncate","dir":"<dir>","object":"<obj>"}
 ```
 
-- Fast: zeroes out every kf shard (slot array + header counters) and drops every seg file; resets total/deleted to 0. Schema and `fields.conf` stay intact.
-- Indexes are emptied.
-- Field schema (including tombstones) stays intact.
+- Runs as a rebuild transaction (since 2026.11.3), like `vacuum compact`: the old `data/` is staged aside, a valid empty object is created (an empty keyfile shard per `splits`, one empty segment file per stream), every index in `index.conf` is republished empty with the strict durable reindex, and the transaction commits. `schema.conf`, `fields.conf` (tombstones included), `index.conf`, `tokens.conf`, `files/` and `backup/` are untouched.
+- **Sequences are reset** (like SQL `RESTART IDENTITY`): every `metadata/sequences/*` value — including the `auto_key=seq(...)` sequence and `default=seq(...)` field sequences — starts again from 0. The reset runs only after the commit is proven durable; an interruption after the commit but before the reset leaves the old sequence values until `truncate` is re-run.
+- **Crash/failure safety:** a failure or crash before the commit rolls back to the untouched object (old records, valid indexes, old sequences) — at runtime with `truncate failed: <why>; original data restored`, after a crash through startup recovery. A runtime rollback that itself fails stops the process; the next start completes the rollback or refuses to start (see [Crash safety](../concepts/storage-model.md)). After the commit the object is empty and consistent and a restart is accepted (before 2026.11.3 a restart after `truncate` was refused because `data/kf` and `data/streams` were missing, and index files under `indexes/<field>/` survived so indexed aggregates returned phantom groups).
+- If the commit's directory sync fails, the reply is `truncate committed (all records and index entries removed) but the commit could not be made durable (directory sync failed: …); the object is already truncated, but a power loss before the storage error is resolved can roll it back, losing writes made after this truncate, until it is re-run successfully; sequences were not reset; …`. The object is empty and keeps accepting writes, but a power loss before the storage error is resolved can still roll the truncate back to the old data, discarding writes accepted since; re-run `truncate` once the storage error is resolved.
+- Refused (`truncate refused: …`) while an unfinished rebuild transaction, an interrupted restore stage or a legacy rebuild state exists (restart the daemon to recover it, then truncate), or when `<obj>/data` is not a directory.
+- Because `data/` now holds an empty tree, a later `restore` without `force` refuses with `data/ is not empty (use force=true to overwrite)`.
+- Takes the object's exclusive lock for the duration (like `vacuum`).
 
 Response: `{"status":"truncated","object":"..."}`.
 
-## recount
-
-Rescans every shard, counts live/tombstoned slots, and rewrites `metadata/counts`. Use when `size` returns numbers that look wrong (e.g., after a crash or manual disk edit).
-
-```json
-{"mode":"recount","dir":"<dir>","object":"<obj>"}
-```
-
-Response: `{"count":N,"orphaned":M}`.
+`recount` was removed in 2026.11.3: record counts live in the keyfile headers and are always current, so it only duplicated `count`. Use `count` (live) and `orphaned` (tombstoned).
 
 ## backup
 
@@ -463,11 +469,10 @@ Backup holds the object's exclusive lock for the whole copy — every request on
 |---|---|---|
 | `add-field`, `remove-field`, `vacuum --compact`, `vacuum --splits` | `objlock_wrlock` | All other ops on this object (reads + writes). |
 | `rename-field` | `objlock_wrlock` | Same. |
-| `truncate` | `objlock_wrlock` | Same. |
+| `truncate` | `objlock_wrlock` | Same (runs as a rebuild transaction). |
 | `add-index`, `remove-index` | `objlock_wrlock` | Same — both unlink()+rebuild index files in place; needs exclusivity against concurrent on-the-fly index writes (2026.07.1). |
 | `backup` | `objlock_wrlock` | All other ops on this object (reads + writes). |
 | `create-object`, `drop-object` | `objlock_wrlock` (own name) | All other ops on that object name. |
-| `recount` | `objlock_rdlock` | Only schema mutations. |
 | Normal CRUD / queries | `objlock_rdlock` | Only schema mutations. |
 
 Held only for the rebuild duration. For multi-second rebuilds, clients see temporarily-blocked queries; consider running these in a maintenance window.

@@ -63,6 +63,13 @@ clean-open evidence.
 | `Pre-flight failed on field [<f>]: key '<k>': <reason>` | Packed `edit-field`: an existing row does not fit the new declaration (nothing changed). | Widen the declaration or fix the row. |
 | `compact refused: every field is tombstoned; …` | `vacuum compact` would leave no field. | Keep or re-add a field first. |
 | `Rebuild walk failed: field '<f>' key '<k>': <reason>` | Packed rebuild aborted mid-walk; original data restored. | Read the reason. |
+| `Rebuild walk failed: insert into the rebuilt object failed: <strerror>; original data restored` | A rebuild (`vacuum compact`/`splits`, add-field, edit-field) could not write a record into the new object; the errno names the cause (2026.11.3; the text used to be generic). | Fix the named cause (space, permissions), then retry. |
+| `Rebuild walk failed: kf shard full: 2^31 slot limit reached; vacuum or increase splits (vacuum --splits=N); original data restored` | The rebuilt object's keyfile shard hit its growth ceiling. | Rebuild with a larger `splits`. |
+| `index.conf names unknown field <f> (index spec <spec>); remove that spec with remove-index first` | Rebuild preflight (2026.11.3): `<obj>/indexes/index.conf` has a line naming a field `fields.conf` does not declare (a hand edit). `vacuum compact`/`splits`, add-field, edit-field and `truncate` (also auto-vacuum / auto-reshard) refuse before the rebuild transaction begins; the object is unchanged. `cannot read index.conf: <strerror>` when the file cannot be read. | `remove-index` with the exact spec text, then retry. `reindex` skips such a line (`skipped_invalid_specs`) but does not remove it. |
+| `insufficient free space for rebuild: need about <N> bytes, <M> available` | Rebuild preflight (2026.11.3): `vacuum compact`/`splits`, add-field and edit-field need about the size of `data/` + `indexes/` plus 5% plus 64 MiB free on the object's filesystem. Refused before anything is staged; the object is unchanged. | Free space (old backups under `<obj>/backup/`, a leftover `.rebuild_txn.done`), then retry. |
+| `splits must be a positive integer` | `vacuum` `splits` is not a bare integer or a quoted string of digits ≥ 1 (e.g. `"abc"`, `0`, `-16`, `16.5`, `true`). Nothing is run (2026.11.3; malformed values used to fall back to a light vacuum). | Pass an integer, or omit `splits`. |
+| `compact must be true or false` | `vacuum` `compact` is not `true`/`false`/`"true"`/`"false"`/`null`. | Pass a boolean. |
+| `splits=<n> invalid; must be a power of 2 in {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` | `create-object` or `vacuum` `splits` is not an allowed value. | Use one of the listed values. |
 | `Invalid field name: <name>` | Same, from `remove-field`. | Fix the name. |
 | `key must not be empty` | `insert`, `update` or `delete` with `"key":""`. | Supply a non-empty key. |
 | `key exceeds max_key (N)` | `insert` key longer than the object's `max_key`. (`update`/`delete` of an oversize key report the key as not found.) | Use a shorter key. |
@@ -128,6 +135,9 @@ clean-open evidence.
 |---|---|---|
 | `field is required` | `remove-index` with neither `field` nor `fields`. | Add one. |
 | `fields must be a JSON array` | `fields` wasn't an array. | Pass `["a","b"]`. |
+| `index spec too long (max 255 bytes)` | `add-index` (`field` or any `fields[]` element) longer than 255 bytes, or whose canonical `index.conf` line (with an auto-added `:bitmap` suffix) would be. Every `index.conf` reader skips a longer line, so it is refused up front (2026.11.3; `fields[]` entries of 255+ bytes used to be dropped silently). | Use shorter field names. |
+| `Failed to rewrite index.conf: <strerror>` | `remove-index` could not read or rewrite `index.conf`; the original file is left untouched. | Fix the cause and retry. |
+| `cannot read index.conf: <strerror>` | A write (`insert`, `update`, `delete`, any bulk write) could not read the object's `index.conf` (any open error other than "missing", or a read error). The write is refused before anything changes (2026.11.3; it used to proceed without index maintenance and cache "no indexes"). The failure is not cached: the next request re-reads. Reads fall back to a scan meanwhile. | Fix permissions/disk on `<obj>/indexes/index.conf`. |
 
 The `remove-index` response `{"status":"not_indexed","field":"x"}` is **not an error** — it's the idempotent-no-op response when the field wasn't indexed.
 
@@ -171,7 +181,7 @@ staging layout and manual recovery.
 | `backup not found: <from>` | No such directory under `<obj>/backup/`. | List `<obj>/backup/`. |
 | `objlock_wrlock failed for restore` | The object lock could not be taken. | Retry. |
 | `restore refused: an earlier interrupted restore of this object could not be rolled back; see the error log` | A leftover staging directory cannot be rolled back (e.g. a non-directory `rb/`). Nothing was changed by this call. | Recover manually (backup.md → Interrupted restores), then retry. |
-| `<sub>/ is not empty (use force=true to overwrite)` | The live subtree is non-empty and `force` was not set. | Pass `force:true`. |
+| `<sub>/ is not empty (use force=true to overwrite)` | The live subtree is non-empty and `force` was not set. Since 2026.11.3 `truncate` leaves a valid empty tree in `data/` (empty keyfile shards and one empty segment per stream), so a non-force restore after a `truncate` is refused with `data/ is not empty`. | Pass `force:true`. |
 | `files/ is not empty (use force=true to overwrite)` | The backup governs `files/` and live `files/` is non-empty. | Pass `force:true`. |
 | `backup has no layout metadata (object.json); restore refused` | The backup predates layout capture. | Restore it with the release that wrote it. |
 | `backup layout (<a>) does not match the live object's layout (<b>); restore refused — …` | A pre-migration backup into a migrated object. | Restore into a scratch object, then migrate. |
@@ -180,6 +190,8 @@ staging layout and manual recovery.
 | `fields.conf differs between live and backup (use force=true to overwrite)` | Field sets differ and `force` was not set. | Pass `force:true`. |
 | `cannot read schema.conf: <errno>; restore refused` | `schema.conf` is unreadable. | Check permissions/disk. |
 | `backup manifest (object.json) lacks a valid storage_version/streams; cannot recreate the schema.conf line; restore refused` | The line is missing and the manifest cannot recreate it. | Repair `schema.conf` by hand or restore a newer backup. |
+| `backup manifest has an invalid auto_key (<why>); restore refused` | The backup's `object.json` carries an `auto_key` that is not `none`, `uuid` or a valid `seq(<name>)`, is longer than 160 bytes, is not a decodable JSON string, or does not fit the manifest's `max_key` (uuid needs ≥ 16, seq ≥ 8). `<why>` is the `create-object` wording (e.g. `Unknown auto_key mode '...'`, `auto_key=uuid requires max_key>=16 (got N)`). Refused before anything is staged, even with `force`. | Repair the manifest from the live object's `schema.conf` line, or restore another backup. |
+| `schema mismatch: auto_key live=<x> backup=<y>; restore refused` | The backup was taken with a different `auto_key` mode than the live object (2026.11.3 manifests record it; older backups skip this check). Refused even with `force`; nothing was changed. | Restore into an object created with the backup's `auto_key`. |
 | `restore failed at <step>: <errno>; the live object was not changed` | A pre-commit step failed (staging directory/copy/sync, directory preparation, swap marker, fields.conf). | Fix the cause (disk space, permissions) and retry. |
 | `restore failed at <step>: <errno>; rolled back, the live object was not changed` | A post-SWAP step failed (swap of `<name>`, directory sync, swap-marker removal/sync); the rollback completed. | Fix the cause and retry. |
 | `restore committed but <file> could not be installed: <errno>; the backup data is live; re-run restore with force=true` | The data is committed but a live-absent `fields.conf` or the `schema.conf` line could not be written. | Fix the cause and re-run the same restore (idempotent). |
@@ -211,6 +223,10 @@ Some responses look error-ish but are normal:
 - `{"status":"not_indexed","field":"..."}` — `remove-index` on a non-existent index. Idempotent no-op.
 - `{"status":"exists","field":"..."}` — `add-index` without `force:true` on an already-indexed field.
 - `{"count":0}` — a count/find with no matches. Normal.
+- `{"status":"noop","reason":"no change requested"}` — `vacuum` with `splits` equal to the current value and no `compact`. Nothing was rebuilt.
+- `"segments_skipped":"pending-markers"` / `"kf_skipped":"pending-markers"` in a `{"status":"vacuumed",...}` reply — the light vacuum skipped segment or keyfile compaction because commit markers are pending; run `vacuum` again later.
+- `"skipped_invalid_specs":N` in a `reindex` reply — `N` `index.conf` lines longer than 255 bytes were skipped (logged with file and line number). They are neither built nor maintained; remove each with `remove-index` and its exact text.
+- `shard-stats` hint `kf counters wrapped on N shard(s) (deleted > total); run vacuum` — a shard's keyfile header has `deleted > total`; its `records` value is clamped to 0 instead of a ~4e9 underflow. `vacuum` rebuilds the counters.
 
 ## Debugging
 
@@ -419,10 +435,14 @@ Complements the table above for bulk modes.
 | `Too many fields (max N)` | More than `MAX_FIELDS` fields. | Fewer fields. |
 | `Too many fields in one edit (max N)` | Batch over the per-edit limit. | Split it. |
 | `compact refused: every field is tombstoned; an object needs at least one field` | `vacuum`/compaction would leave zero live fields. | Add a field first. |
-| `fields.conf missing` | The object has no `fields.conf`. | Restore it from backup. |
-| `fields.conf missing for [<obj>]` | Same, named. | Same. |
+| `fields.conf missing for [<obj>]` | The object has no `fields.conf` (`vacuum` used to answer the unnamed `fields.conf missing`). Other load failures have their own rows below. | Restore it from backup. |
 | `fields.conf not found for object [<obj>]` | Same, in the loader. | Same. |
 | `fields.conf line exceeds N bytes` | A line is over the length limit. | Shorten it. |
+| `fields.conf contains a NUL byte; object [<obj>] is refused until the file is repaired` | A `fields.conf` line holds an embedded NUL byte (corruption or a bad hand edit). The line is never truncated or merged with the next one; describe-object, rename-field and remove-field refuse too, and nothing is rewritten. `truncate`, `vacuum` compact/splits (incl. auto-vacuum/auto-reshard), add-field and edit-field check the **live file on disk** with the loader's full parse (so a change made after the schema was cached is caught) and refuse before any rebuild transaction starts; `rebuild_txn_begin` also checks its copy (`fields.conf.rollback`) and refuses, leaving nothing staged. Requests on the object fail because the schema does not load. | Stop the daemon, remove the NUL byte from `fields.conf` (for example `tr -d '\000'` into a copy, then check the lines), restart. |
+| `fields.conf line exceeds 65535 bytes; object [<obj>] is refused until the file is repaired` | `fields.conf` holds a line of 64 KiB or more. When the same line also holds a NUL byte, this error is the one reported. `truncate`, `vacuum` compact/splits (incl. auto-vacuum/auto-reshard), add-field and edit-field check the **live file on disk** with the loader's full parse (so a change made after the schema was cached is caught) and refuse before any rebuild transaction starts; `rebuild_txn_begin` also checks its copy (`fields.conf.rollback`) and refuses, leaving nothing staged. Requests on the object fail because the schema does not load. | Stop the daemon, shorten or remove the line, restart. |
+| `fields.conf of object [<obj>] cannot be read or parsed (see the error log); refusing` | `fields.conf` cannot be opened or read (I/O error), the object's `schema.conf` line is unusable, or the schema cache is full; the error log names the cause. `truncate`, `vacuum` compact/splits (incl. auto-vacuum/auto-reshard), add-field and edit-field check the **live file on disk** with the loader's full parse (so a change made after the schema was cached is caught) and refuse before any rebuild transaction starts; `rebuild_txn_begin` also checks its copy (`fields.conf.rollback`) and refuses, leaving nothing staged. Requests on the object fail because the schema does not load. | Fix the cause named in the error log, retry. |
+| `fields.conf has a field line that does not parse (unknown type or invalid modifier); object [<obj>] is refused until the file is repaired` | A field line reads fine but does not parse: an unknown type, a zero size, or a contradictory nullability modifier (for example `b:int:not_null:nullable`). `truncate`, `vacuum` compact/splits (incl. auto-vacuum/auto-reshard), add-field and edit-field check the **live file on disk** with the loader's full parse (so a change made after the schema was cached is caught) and refuse before any rebuild transaction starts; `rebuild_txn_begin` also checks its copy (`fields.conf.rollback`) and refuses, leaving nothing staged. Requests on the object fail because the schema does not load. | Fix the line by hand (the error log names the field), restart. |
+| `fields.conf does not bind to a valid packed layout; object [<obj>] is refused until the file is repaired` | Every line parses but the declarations do not form a valid packed layout (for example a file with no field line at all). `truncate`, `vacuum` compact/splits (incl. auto-vacuum/auto-reshard), add-field and edit-field check the **live file on disk** with the loader's full parse (so a change made after the schema was cached is caught) and refuse before any rebuild transaction starts; `rebuild_txn_begin` also checks its copy (`fields.conf.rollback`) and refuses, leaving nothing staged. Requests on the object fail because the schema does not load. | Restore `fields.conf` from a backup or fix the declarations, restart. |
 | `fields.conf does not match the loaded schema; refusing to rebuild` | The on-disk `fields.conf` differs from the loaded schema. | Restart or `reindex`; do not hand-edit while running. |
 | `Cannot write fields.conf.new` | The temp file for a field edit could not be created. | Check space and permissions. |
 | `cannot write fields.conf` | `create-object` could not write `fields.conf`. | Same. |
@@ -478,7 +498,11 @@ Complements the table above for bulk modes.
 | `backup failed at <step>: <strerror>` | A backup step failed; the partial backup is removed. | Fix and retry. |
 | `keyfile compaction failed` | `vacuum`'s keyfile compaction failed. | Check the log; retry. |
 | `segment compaction failed` | Segment compaction failed. | Same. |
-| `recount failed` | `recount` failed. | Retry. |
+| `truncate refused: <reason>` | The object has an unfinished rebuild transaction, an interrupted restore stage or a legacy rebuild state (`restart the daemon to recover it, then truncate`), or `<obj>/data` is not a directory. Nothing was changed. | Restart so startup recovery finishes the earlier operation, then truncate again; repair a non-directory `data`. |
+| `truncate failed: <strerror>` / `truncate failed: cannot begin rebuild transaction: <strerror>` | A check or the transaction start failed before any data moved. | Fix the cause and retry. |
+| `truncate failed: <why>; original data restored` | A step of the truncate transaction failed (`cannot create the empty object: …`, `cannot rebuild empty indexes: …`, `cannot commit`); the rollback restored the old records, indexes and sequences. | Fix the cause and retry. |
+| `truncate committed (all records and index entries removed) but the commit could not be made durable (directory sync failed: <strerror>); the object is already truncated, but a power loss before the storage error is resolved can roll it back, losing writes made after this truncate, until it is re-run successfully; sequences were not reset; re-run truncate once the storage error is resolved` | The object is empty but a power loss now could still roll the truncate back (and discard writes accepted since). Sequences keep their values so both outcomes stay consistent. | Resolve the storage error, then re-run `truncate`. |
+| `truncate committed (all records and index entries removed) but the sequence reset failed: <strerror>; re-run truncate` | The data is gone; the sequences were not reset. | Re-run `truncate`. |
 | `object has no typed schema` | A mode that needs `fields.conf` ran on an object without one. | Check the object. |
 | `Unknown sequence action: <a>` | `sequence` action is not a known one. | Fix it. |
 | `sequence reset failed: <strerror>` | The sequence file could not be reset. | Check permissions. |
@@ -496,6 +520,27 @@ Complements the table above for bulk modes.
 | `put-file requires "data" (base64) or "path" (server-local)` | Neither source given. | Provide one. |
 | `Missing file or data` | A delimited `bulk-insert`/`bulk-update` request with neither `file` nor `data`. | Provide one. |
 | `invalid match mode (use prefix\|suffix\|contains\|glob)` | `list-files` `match` is not one of the four. | Use one. |
+
+`recount` was removed in 2026.11.3 (use `count`); a `recount` request answers `Unknown mode: recount`.
+
+A rebuild transaction (`vacuum compact`/`splits`, add-field, edit-field, `truncate`, auto-vacuum, auto-reshard) that fails
+and whose rollback then also fails no longer replies `rollback incomplete, restart required` and keeps serving: the process
+logs `REBUILD-TXN <db_root>/<object>: <op> failed (<why>) and the rollback could not be completed (<errno>); aborting,
+startup recovery finishes the rollback` and aborts (the client sees the connection close with no reply; an embedded host
+such as the npm package is terminated too). The next start completes the rollback or refuses to start with
+`RECOVERY: rollback failed under <obj_dir>; preserving active state` in the error log. **Stuck because the rolled-back
+`fields.conf` does not load** (a `fields.conf` that does not load — NUL byte, a line of 64 KiB or more, an unparsable line — reached a transaction before
+2026.11.3's checks; the rollback reindex then cannot run): repair `<obj_dir>/.rebuild_txn.active/fields.conf.rollback`, not the live
+`fields.conf` — recovery copies the rollback file over the live one on every start — then start again; the rollback
+completes and reindexes. Exception: when the rollback
+completed and only removing the `.rebuild_txn.done` leftover failed, the process keeps serving, the client gets the
+normal `<reason>; original data restored` reply, and the log carries the WARN `REBUILD-TXN <db_root>/<object>: <op>
+failed (<why>); the rollback completed (original data restored) but removing <path> failed; the next rebuild of this
+object or the next start removes it. While it cannot be removed, every later rebuild/truncate of this object fails and
+the next start refuses to start; remove it by hand if the failure persists` (a start that still cannot remove it logs `RECOVERY: rollback completed under
+<obj_dir> but <path> could not be removed` and refuses). A rollback whose index rebuild
+could not be confirmed durable logs the WARN `rollback reindex durability unconfirmed for <db_root>/<object>; run
+reindex on it once storage is healthy`.
 
 ### Auth, tenants and addresses
 

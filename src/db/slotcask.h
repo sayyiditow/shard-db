@@ -439,6 +439,9 @@ int  slotcask_validate_segment_files(const char *data_dir, int num_streams);
 int  slotcask_open(SlotcaskDb *db, const char *data_dir,
                    int num_shards, int num_streams, int slot_size);
 void slotcask_close(SlotcaskDb *db);
+/* msync every keyfile shard of an open handle through its kfcache mapping
+   (truncate's empty tree). 0, or -1 with errno set. */
+int slotcask_sync_all_kf(SlotcaskDb *db);
 
 /* Direction-C seg compaction. For each stream, pair-merges sparse non-active
    seg files into denser ones — donor's live records are migrated into
@@ -1294,6 +1297,23 @@ void slotcask_registry_invalidate(const char *effective_root,
 
 void slotcask_registry_shutdown(void);
 
+#ifdef TEST_BUILD
+/* Registry probe-chain introspection for test-slotcask-registry-tombstone.
+   All three scan under the registry lock. */
+/* Home bucket of <effective_root>:<object>. */
+int slotcask_test_reg_home_slot(const char *effective_root, const char *object);
+/* FULL-table scan (never the probe): number of LIVE entries whose key is
+   <effective_root>:<object> (0 = not registered; >1 = duplicate). */
+int slotcask_test_registry_contains(const char *effective_root,
+                                    const char *object);
+/* Slot of the first LIVE entry for the key (full-table scan), or -1. */
+int slotcask_test_registry_slot_of(const char *effective_root,
+                                   const char *object);
+/* Slot state: 0 EMPTY, 1 LIVE, 2 OPENING, 3 TOMB; -1 for an out-of-range
+   slot. Slot index is reduced modulo the bucket count. */
+int slotcask_test_reg_slot_state(int slot);
+#endif
+
 /* ============================================================ Query primitives
  *
  * Below APIs feed the query layer (find/count/aggregate/keys/fetch). Both
@@ -1412,8 +1432,9 @@ int slotcask_scan_live_kf_one(SlotcaskDb *db, int kf_shard_id,
                               int *stop_flag);
 
 /* Count live records by walking kf entries only — no seg I/O.
-   Used by cmd_recount where the caller only needs the total count,
-   not the values. ~50× faster than slotcask_walk_live on a counter
+   For callers (diagnostics, tests) that only need the total count,
+   not the values; `count` itself sums the kf headers instead
+   (slotcask_sum_kf_totals). ~50× faster than slotcask_walk_live on a counter
    workload at 1M records. */
 int64_t slotcask_count_live(SlotcaskDb *db);
 

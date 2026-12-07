@@ -864,12 +864,15 @@ static int typed_bulk_command(const char *root,const char *object,
         OUT("{\"error\":\"invalid packed bulk input\"}\n");return 1;
     }
     char indexes[MAX_FIELDS][256];enum IndexType index_types[MAX_FIELDS];
-    int nidx=load_index_fields(root,object,indexes,MAX_FIELDS);
+    int nidx=load_index_specs(root,object,indexes,index_types,MAX_FIELDS);
     if(nidx<0){
-        if(o->agg){o->agg->fatal="cannot load indexes";o->agg->global_error=1;return 1;}
-        OUT("{\"error\":\"cannot load indexes\"}\n");return 1;
+        /* D16: fail before any mutation rather than skip index upkeep. */
+        static __thread char ixerr[160];
+        int e=errno?errno:EIO;
+        snprintf(ixerr,sizeof(ixerr),"cannot read index.conf: %s",strerror(e));
+        if(o->agg){o->agg->fatal=ixerr;o->agg->global_error=1;return 1;}
+        OUT("{\"error\":\"%s\"}\n",ixerr);return 1;
     }
-    load_index_types(root,object,index_types,MAX_FIELDS);
     SlotcaskDb *owned SDB_REG_REF=NULL;
     BulkRows b={.update=update};b.memory.limit=g_query_buffer_max_bytes;
     atomic_init(&b.memory.used,0);char *json=NULL;

@@ -3,7 +3,7 @@
  * Single-connection invoice bench: 1M records, 64 fields, 14 indexes.
  * Realistic wide-record schema. Output covers bulk-insert (no idx),
  * read latencies, add-indexes, bulk-insert (with idx), 13 indexed
- * find queries, range/fetch/keys, deletes, vacuum, recount, disk usage.
+ * find queries, range/fetch/keys, deletes, vacuum, count, disk usage.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -725,8 +725,8 @@ static int bench_invoice_run(void)
         free(req);
         bench_table_run(tc, "VACUUM",
             "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"bench\"}");
-        bench_table_run(tc, "RECOUNT",
-            "{\"mode\":\"recount\",\"dir\":\"default\",\"object\":\"bench\"}");
+        bench_table_run(tc, "COUNT",
+            "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"bench\"}");
         bench_table_section_end();
     }
 

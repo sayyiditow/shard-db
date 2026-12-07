@@ -54,6 +54,7 @@ Stores the concatenation of `country` + `zip` as the index key. Accelerates quer
 ### Behavior
 
 - If the index already exists and `force:true` is not set: `{"status":"exists","field":"..."}`.
+- A spec (or `fields[]` element) longer than 255 bytes, or whose canonical `index.conf` line would be (e.g. an auto-promoted `:bitmap` suffix on a long bool name), is refused with `index spec too long (max 255 bytes)` — the same limit `create-object` enforces (2026.11.3; `fields[]` entries used to be dropped silently).
 - Build pipeline by type:
     - **btree** — external-merge sort: per-kf-shard parallel walks spill sorted runs to temp files; per-output-shard k-way merge feeds a streaming `bulk_build`. Bounded per-worker memory (`INDEX_BUILD_BUDGET_MB`), tight prefix-compressed leaves. Files: `<obj>/indexes/<field>/<NNN>.idx` (`index_splits_for(splits)` shards).
     - **bitmap** — parallel kf-shard walks write `bm_set` directly into mmap'd `.bm` files. No accumulation (mmap is the durable store). Files: `<obj>/indexes/<field>/<NNN>.bm` (1:1 with data shards).
@@ -75,8 +76,10 @@ Projects the on-disk size and per-record trigram count for a hypothetical trigra
 Samples up to 1024 live records, extracts distinct trigrams per record, returns aggregated stats:
 
 ```json
-{"records":N,"sample_size":S,"avg_distinct_trigrams":A,"projected_entries":E,"projected_bytes":B}
+{"records":N,"sample_size":S,"avg_distinct_trigrams":A,"estimated_entries":E,"estimated_disk_bytes":B}
 ```
+
+`records` is the live record count (64-bit); `estimated_entries` is `floor(records × avg_distinct_trigrams)`. Records whose field is NULL (or unreadable) are skipped and do not count toward `sample_size`. Since 2026.11.3 the field is read from the packed record layout (earlier releases decoded it with the removed legacy layout and reported garbage averages).
 
 Only `:trigram` specs are supported today (btree and bitmap sizes are derivable from `live × per_entry` directly). See [Concepts → Indexes](../concepts/indexes.md#trigram-cost-notes) for the cost model.
 
@@ -100,7 +103,7 @@ Only `:trigram` specs are supported today (btree and bitmap sizes are derivable 
 {"mode":"remove-index","dir":"<dir>","object":"<obj>","fields":["email","body:trigram","city+country"]}
 ```
 
-Same exact-name rule applies per entry in the array.
+Same exact-name rule applies per entry in the array. Entries longer than 255 bytes are ignored in the array form; use the single-`field` form to remove an over-long line.
 
 ### Behavior
 
@@ -109,7 +112,8 @@ Same exact-name rule applies per entry in the array.
     - **bitmap** → `<NNN>.bm` files + bm_cache invalidation + the `<field>/` directory
     - **trigram** → `<NNN>.tg` files + btree_cache invalidation + the `<field>/` directory
 - No match (wrong name, wrong/missing type suffix, or already removed) → `{"status":"not_indexed","field":"..."}`, not an error.
-- Rewrites `index.conf` without the removed entry.
+- Rewrites `index.conf` without the removed entry. Every other line is copied through unchanged, however long; a read or write error aborts the rewrite and leaves the original file untouched (`Failed to rewrite index.conf: <strerror>`).
+- An `index.conf` line longer than 255 bytes (only possible by hand-editing, or from an `add-index` of a 256-299-byte spec before 2026.11.3) is never built or maintained — every reader skips it and logs it. Remove it with the single-`field` form and its exact text: the line is deleted and no index files are touched.
 - Invalidates `g_idx_cache` for the object.
 - Idempotent: removing an already-removed (or never-existent) index is safe and returns `not_indexed`, not an error.
 
@@ -154,6 +158,18 @@ ls  $DB_ROOT/<dir>/<obj>/indexes/<field>/        # per-shard files: NNN.idx (btr
 `index.conf` lines are canonical specs: bare `field` for btree, `field:bitmap`, `field:bitmap(N)`, or `field:trigram`. A field with multiple index types appears on multiple lines. Use [`stats`](diagnostics.md) to see the B+ tree mmap cache hit rate (`bt_cache.hits / misses`) which covers both `.idx` and `.tg` files; bitmap cache stats appear under `bm_cache.*`.
 
 Stale orphan files from a previous, higher `splits` value would survive `add-index` (it only writes `0..index_splits_for(splits)-1`); use `./shard-db reindex <dir> <obj>` to wipe and rebuild every per-field idx directory cleanly.
+
+## reindex
+
+```json
+{"mode":"reindex"}
+{"mode":"reindex","dir":"<dir>"}
+{"mode":"reindex","dir":"<dir>","object":"<obj>"}
+```
+
+Rebuilds every index of every matching object from the data shards. Since 2026.11.3 every object uses the strict durable build: an object whose new index files cannot all be confirmed durably published counts as failed (`{"error":"reindex failed",...}`) instead of reindexed. An `object` that matches no `schema.conf` line answers `Object [<obj>] not found`; a `dir` alone that is not registered answers `Unknown dir: <dir>`.
+
+Response: `{"status":"reindexed","objects":N,"skipped":N,"indexes":N,"duration_ms":T}`. When `index.conf` lines longer than 255 bytes were skipped, both this reply and the `reindex failed` error carry `"skipped_invalid_specs":N` (the log names each file and line number). A line that names a field `fields.conf` does not declare (a hand-edited, stale spec) is skipped the same way — logged as a `WARN` and counted in `skipped_invalid_specs` — and the object's valid indexes are still rebuilt. Such a line makes `vacuum compact`/`splits`, add-field, edit-field and `truncate` refuse up front (`index.conf names unknown field <f> (index spec <spec>); remove that spec with remove-index first`); remove it with `remove-index` and the exact spec text (for a composite, the whole `a+b` spec).
 
 ## When to force-rebuild
 

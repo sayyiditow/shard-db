@@ -1894,6 +1894,13 @@ static void index_canonical_line(char *out, size_t out_size,
 int cmd_add_index(const char *db_root, const char *object,
                          const char *field, int force) {
     uint64_t t_start = now_ms();
+    /* D15: index.conf lines are limited to INDEX_CONF_LINE_MAX bytes (the
+       create-object limit); every reader skips a longer line. */
+    if (!field || strlen(field) > INDEX_CONF_LINE_MAX) {
+        OUT("{\"error\":\"index spec too long (max %d bytes)\"}\n",
+            INDEX_CONF_LINE_MAX);
+        return -1;
+    }
     /* Parse the spec via the canonical helper so `name`, `name:btree`,
        `name:bitmap[(N)]`, `name:trigram`, and composite `a+b` all funnel
        through one grammar. Auto-promote bare bool/enum names to bitmap
@@ -1924,6 +1931,12 @@ int cmd_add_index(const char *db_root, const char *object,
     /* Compose the canonical index.conf line for dedupe + write. */
     char canon[300];
     index_canonical_line(canon, sizeof(canon), eff, type, max_values);
+    if (strlen(canon) > INDEX_CONF_LINE_MAX) {
+        /* An auto-promoted type suffix pushed the line over the limit. */
+        OUT("{\"error\":\"index spec too long (max %d bytes)\"}\n",
+            INDEX_CONF_LINE_MAX);
+        return -1;
+    }
 
     Schema sch = load_schema(db_root, object);
     char conf_path[PATH_MAX];
@@ -1986,7 +1999,7 @@ int cmd_add_index(const char *db_root, const char *object,
 
     invalidate_idx_cache(db_root, object);
     uint64_t duration_ms = now_ms() - t_start;
-    int records = get_live_count(db_root, object);
+    long long records = get_live_count_ll(db_root, object);
     if (records < 0) records = 0;
     if (build_result.status == INDEX_BUILD_DURABILITY_UNCONFIRMED ||
         metadata_result.status == INDEX_BUILD_DURABILITY_UNCONFIRMED) {
@@ -1994,7 +2007,7 @@ int cmd_add_index(const char *db_root, const char *object,
             "is unconfirmed\"}\n");
         return 1;
     }
-    OUT("{\"status\":\"indexed\",\"field\":\"%s\",\"records\":%d,\"duration_ms\":%llu}\n",
+    OUT("{\"status\":\"indexed\",\"field\":\"%s\",\"records\":%lld,\"duration_ms\":%llu}\n",
         field, records, (unsigned long long)duration_ms);
     return 0;
 }
@@ -3026,7 +3039,13 @@ int cmd_add_indexes(const char *db_root, const char *object,
             const char *start = p;
             while (*p && *p != '"') p++;
             int flen = (int)(p - start);
-            if (flen > 0 && flen < 255) {
+            if (flen > INDEX_CONF_LINE_MAX) {
+                /* D15: refused up front (was: silently dropped). */
+                OUT("{\"error\":\"index spec too long (max %d bytes)\"}\n",
+                    INDEX_CONF_LINE_MAX);
+                return 1;
+            }
+            if (flen > 0) {
                 memcpy(fields[nfields], start, flen);
                 fields[nfields][flen] = '\0';
                 nfields++;
@@ -3079,6 +3098,18 @@ int cmd_add_indexes(const char *db_root, const char *object,
                     maxes[i] = 65535;
                 }
             }
+        }
+    }
+
+    for (int i = 0; i < nfields; i++) {
+        char canonical[300];
+        index_canonical_line(canonical, sizeof(canonical),
+                             names[i], types[i], maxes[i]);
+        if (strlen(canonical) > INDEX_CONF_LINE_MAX) {
+            /* An auto-promoted type suffix pushed the line over the limit. */
+            OUT("{\"error\":\"index spec too long (max %d bytes)\"}\n",
+                INDEX_CONF_LINE_MAX);
+            return 1;
         }
     }
 
@@ -3292,7 +3323,7 @@ int cmd_add_indexes(const char *db_root, const char *object,
 
     invalidate_idx_cache(db_root, object);
     uint64_t duration_ms = now_ms() - t_start;
-    int records = get_live_count(db_root, object);
+    long long records = get_live_count_ll(db_root, object);
     if (records < 0) records = 0;
     if (build_result.status == INDEX_BUILD_DURABILITY_UNCONFIRMED ||
         metadata_result.status == INDEX_BUILD_DURABILITY_UNCONFIRMED) {
@@ -3305,12 +3336,12 @@ int cmd_add_indexes(const char *db_root, const char *object,
          btree present, all exist  → {"status":"all_exist"}
          btree built (>=1)         → {"status":"indexed","count":N,"records":..,"duration_ms":..} */
     if (btree_count == 0) {
-        OUT("{\"status\":\"ok\",\"records\":%d,\"duration_ms\":%llu}\n",
+        OUT("{\"status\":\"ok\",\"records\":%lld,\"duration_ms\":%llu}\n",
             records, (unsigned long long)duration_ms);
     } else if (actual_count == 0) {
         OUT("{\"status\":\"all_exist\"}\n");
     } else {
-        OUT("{\"status\":\"indexed\",\"count\":%d,\"records\":%d,\"duration_ms\":%llu}\n",
+        OUT("{\"status\":\"indexed\",\"count\":%d,\"records\":%lld,\"duration_ms\":%llu}\n",
             actual_count, records, (unsigned long long)duration_ms);
     }
     return 0;
@@ -3364,6 +3395,71 @@ static void unlink_index_by_line(const char *db_root, const char *object,
     }
 }
 
+/* Rewrite index.conf without every line equal to `spec` (whole-line
+   compare). A rewriter copies every other line through UNCHANGED, however
+   long (D15: never split, never drop — an over-long line must stay
+   removable; a line holding an embedded NUL is copied through byte-exact).
+   Lines are read with conf_read_line_n (exact content, up to 64 KiB); a read error, an allocation failure, a line over 64 KiB or a
+   write error ABORTS the rewrite and leaves the original file untouched.
+   Returns 0 (with *found / matched / *matched_overlong set) or -1 with
+   errno. A missing index.conf is 0 with *found = 0. */
+static int index_conf_remove_line(const char *conf_path, const char *spec,
+                                  int *found, char *matched,
+                                  size_t matched_cap, int *matched_overlong) {
+    *found = 0;
+    *matched_overlong = 0;
+    if (matched_cap) matched[0] = '\0';
+    FILE *cf = fopen(conf_path, "r");
+    if (!cf) return errno == ENOENT ? 0 : -1;
+    char tmp_path[PATH_MAX];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.new", conf_path);
+    FILE *nf = fopen(tmp_path, "w");
+    if (!nf) { int e = errno; fclose(cf); errno = e; return -1; }
+    int err = 0;
+    for (;;) {
+        int rerr = 0;
+        size_t llen = 0;
+        char *line = conf_read_line_n(cf, 65536, &rerr, &llen);
+        if (!line) {
+            if (rerr != 0 || ferror(cf)) err = rerr ? rerr : EIO;
+            break;
+        }
+        /* Length-exact compare: a line holding an embedded NUL never
+           matches the spec that is its prefix, and is copied through. */
+        if (llen == strlen(spec) && memcmp(line, spec, llen) == 0) {
+            if (!*found) {
+                if (strlen(line) > INDEX_CONF_LINE_MAX) *matched_overlong = 1;
+                else if (matched_cap) snprintf(matched, matched_cap, "%s", line);
+            }
+            *found = 1;
+            free(line);
+            continue;
+        }
+        if (fwrite(line, 1, llen, nf) != llen || fputc('\n', nf) == EOF)
+            err = errno ? errno : EIO;
+        free(line);
+        if (err) break;
+    }
+    fclose(cf);
+    if (fflush(nf) != 0 && !err) err = errno ? errno : EIO;
+    if (ferror(nf) && !err) err = EIO;
+    if (fclose(nf) != 0 && !err) err = errno ? errno : EIO;
+    if (err) {
+        unlink(tmp_path);
+        *found = 0;
+        errno = err;
+        return -1;
+    }
+    if (rename(tmp_path, conf_path) != 0) {
+        int e = errno;
+        unlink(tmp_path);
+        *found = 0;
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+
 int cmd_remove_index(const char *db_root, const char *object, const char *field) {
     if (!field || !field[0]) {
         OUT("{\"error\":\"field is required\"}\n");
@@ -3377,48 +3473,34 @@ int cmd_remove_index(const char *db_root, const char *object, const char *field)
     /* Rewrite index.conf without the target line; capture the matched
        line so the typed unlink below sees the canonical form (and can
        distinguish btree / bitmap / trigram). */
-    int found = 0;
-    char matched_line[256] = {0};
-    FILE *cf = fopen(conf_path, "r");
-    if (cf) {
-        char tmp_path[PATH_MAX];
-        snprintf(tmp_path, sizeof(tmp_path), "%s.new", conf_path);
-        FILE *nf = fopen(tmp_path, "w");
-        if (!nf) { fclose(cf); OUT("{\"error\":\"Cannot write index.conf.new\"}\n"); return 1; }
-
-        char line[256];
-        while (fgets(line, sizeof(line), cf)) {
-            char stripped[256];
-            strncpy(stripped, line, sizeof(stripped) - 1);
-            stripped[sizeof(stripped) - 1] = '\0';
-            stripped[strcspn(stripped, "\n")] = '\0';
-            if (strcmp(stripped, field) == 0) {
-                found = 1;
-                strncpy(matched_line, stripped, sizeof(matched_line) - 1);
-                matched_line[sizeof(matched_line) - 1] = '\0';
-                continue;
-            }
-            fprintf(nf, "%s", line);
-        }
-        fclose(cf);
-        fclose(nf);
-        if (rename(tmp_path, conf_path) != 0) {
-            unlink(tmp_path);
-            OUT("{\"error\":\"Failed to rewrite index.conf\"}\n");
-            return 1;
-        }
+    int found = 0, overlong = 0;
+    char matched_line[INDEX_CONF_LINE_MAX + 1] = {0};
+    if (index_conf_remove_line(conf_path, field, &found, matched_line,
+                               sizeof(matched_line), &overlong) != 0) {
+        OUT("{\"error\":\"Failed to rewrite index.conf: %s\"}\n", strerror(errno));
+        return 1;
     }
 
     if (!found) {
-        OUT("{\"status\":\"not_indexed\",\"field\":\"%s\"}\n", field);
+        OUT_ERR_ESC("{\"status\":\"not_indexed\",\"field\":\"%s\"}\n", field);
         return 0;
     }
 
-    unlink_index_by_line(db_root, object, matched_line, sch.splits);
+    if (overlong) {
+        /* D15: a line over INDEX_CONF_LINE_MAX was never built by any reader
+           (all of them skip it), and a truncated copy of it would name the
+           wrong index files — remove the line only. */
+        LOG_WARN(LOG_SUB_INDEX,
+                 "REMOVE-INDEX %s/%s: removed an over-long index.conf line "
+                 "(%zu bytes); no index files were touched",
+                 db_root, object, strlen(field));
+    } else {
+        unlink_index_by_line(db_root, object, matched_line, sch.splits);
+    }
     invalidate_idx_cache(db_root, object);
 
     LOG_AUDIT(LOG_SUB_INDEX, "REMOVE-INDEX %s/%s: %s", db_root, object, field);
-    OUT("{\"status\":\"removed\",\"field\":\"%s\"}\n", field);
+    OUT_ERR_ESC("{\"status\":\"removed\",\"field\":\"%s\"}\n", field);
     return 0;
 }
 
@@ -3440,7 +3522,7 @@ int cmd_remove_indexes(const char *db_root, const char *object, const char *fiel
             const char *start = p;
             while (*p && *p != '"') p++;
             int flen = (int)(p - start);
-            if (flen > 0 && flen < 255) {
+            if (flen > 0 && flen <= INDEX_CONF_LINE_MAX) {
                 memcpy(fields[nfields], start, flen);
                 fields[nfields][flen] = '\0';
                 nfields++;
@@ -3462,31 +3544,14 @@ int cmd_remove_indexes(const char *db_root, const char *object, const char *fiel
         char conf_path[PATH_MAX];
         snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
 
-        int found = 0;
-        char matched_line[256] = {0};
-        FILE *cf = fopen(conf_path, "r");
-        if (cf) {
-            char tmp_path[PATH_MAX];
-            snprintf(tmp_path, sizeof(tmp_path), "%s.new", conf_path);
-            FILE *nf = fopen(tmp_path, "w");
-            if (!nf) { fclose(cf); continue; }
-            char line[256];
-            while (fgets(line, sizeof(line), cf)) {
-                char stripped[256];
-                strncpy(stripped, line, sizeof(stripped) - 1);
-                stripped[sizeof(stripped) - 1] = '\0';
-                stripped[strcspn(stripped, "\n")] = '\0';
-                if (strcmp(stripped, fields[i]) == 0) {
-                    found = 1;
-                    strncpy(matched_line, stripped, sizeof(matched_line) - 1);
-                    matched_line[sizeof(matched_line) - 1] = '\0';
-                    continue;
-                }
-                fprintf(nf, "%s", line);
-            }
-            fclose(cf);
-            fclose(nf);
-            if (rename(tmp_path, conf_path) != 0) { unlink(tmp_path); continue; }
+        int found = 0, overlong = 0;
+        char matched_line[INDEX_CONF_LINE_MAX + 1] = {0};
+        if (index_conf_remove_line(conf_path, fields[i], &found, matched_line,
+                                   sizeof(matched_line), &overlong) != 0) {
+            LOG_ERROR(LOG_SUB_INDEX,
+                      "REMOVE-INDEX %s/%s: rewrite of index.conf failed for %s: %s",
+                      db_root, object, fields[i], strerror(errno));
+            continue;
         }
 
         if (found) {
@@ -4496,6 +4561,108 @@ static void index_conf_line_resolve(const char *line, const TypedSchema *ts,
     name_out[name_cap - 1] = '\0';
 }
 
+/* 1 when a resolved index.conf spec names a field the typed schema does not
+   declare (a removed field counts as unknown); the first such name is copied
+   to `bad` (may be NULL). `eff_name` / `is_composite` come from
+   index_conf_line_resolve. A line parse_index_spec rejects resolves to the
+   whole line as its name, which is never a field, so it is reported too.
+   Such a spec cannot be built: every index builder fails on it. */
+static int index_spec_unknown_field(const char *eff_name, int is_composite,
+                                    const TypedSchema *ts, char *bad,
+                                    size_t bad_cap) {
+    char fb[256];
+    snprintf(fb, sizeof(fb), "%s", eff_name);
+    if (!is_composite) {
+        if (typed_field_index(ts, fb) >= 0) return 0;
+        if (bad && bad_cap) snprintf(bad, bad_cap, "%s", fb);
+        return 1;
+    }
+    char *save = NULL;
+    for (char *tok = strtok_r(fb, "+", &save); tok;
+         tok = strtok_r(NULL, "+", &save)) {
+        if (typed_field_index(ts, tok) >= 0) continue;
+        if (bad && bad_cap) snprintf(bad, bad_cap, "%s", tok);
+        return 1;
+    }
+    return 0;
+}
+
+int index_conf_check_fields(const char *eff_root, const char *object,
+                            const TypedSchema *ts,
+                            char *bad_field, size_t bad_field_cap,
+                            char *bad_spec, size_t bad_spec_cap) {
+    if (bad_field && bad_field_cap) bad_field[0] = '\0';
+    if (bad_spec && bad_spec_cap) bad_spec[0] = '\0';
+    if (!ts) return 0;
+    char ic_path[PATH_MAX];
+    snprintf(ic_path, sizeof(ic_path), "%s/%s/indexes/index.conf",
+             eff_root, object);
+    FILE *ic = fopen(ic_path, "r");
+    if (!ic) {
+        if (errno == ENOENT) return 0;
+        return -1;
+    }
+    char line[INDEX_CONF_LINE_MAX + 1];
+    int rc = 0;
+    for (;;) {
+        int overlong = 0;
+        int rrc = index_conf_read_line(ic, line, sizeof(line), &overlong);
+        if (rrc == 0) break;
+        if (rrc < 0) {
+            int e = errno ? errno : EIO;
+            fclose(ic);
+            errno = e;
+            return -1;
+        }
+        /* Over-long lines are skipped by every reader (D15); not a blocker. */
+        if (overlong || !line[0] || line[0] == '#') continue;
+        enum IndexType t;
+        uint32_t mv;
+        int is_composite = 0;
+        char name[256];
+        index_conf_line_resolve(line, ts, &t, &mv, &is_composite, name,
+                                sizeof(name));
+        if (index_spec_unknown_field(name, is_composite, ts, bad_field,
+                                     bad_field_cap)) {
+            if (bad_spec && bad_spec_cap)
+                snprintf(bad_spec, bad_spec_cap, "%s", line);
+            rc = 1;
+            break;
+        }
+    }
+    fclose(ic);
+    return rc;
+}
+
+int index_conf_preflight_reply(const char *eff_root, const char *object,
+                               const TypedSchema *ts) {
+    /* No schema: index_conf_check_fields would pass (it validates against
+       ts), so refuse here rather than let a rebuild transaction start on an
+       object whose fields.conf cannot be loaded. */
+    if (!ts) {
+        typed_schema_load_failed_reply(object, EINVAL);
+        return 1;
+    }
+    char bad_field[256], bad_spec[INDEX_CONF_LINE_MAX + 1];
+    int rc = index_conf_check_fields(eff_root, object, ts,
+                                     bad_field, sizeof(bad_field),
+                                     bad_spec, sizeof(bad_spec));
+    if (rc == 0) return 0;
+    char msg[INDEX_CONF_LINE_MAX + 512];
+    if (rc < 0) {
+        snprintf(msg, sizeof(msg), "cannot read index.conf: %s",
+                 strerror(errno ? errno : EIO));
+    } else {
+        snprintf(msg, sizeof(msg),
+                 "index.conf names unknown field %s (index spec %s); "
+                 "remove that spec with remove-index first",
+                 bad_field, bad_spec);
+        LOG_WARN(LOG_SUB_REINDEX, "%s/%s: %s", eff_root, object, msg);
+    }
+    OUT_ERR_ESC("{\"error\":\"%s\"}\n", msg);
+    return 1;
+}
+
 /* Rebuild every index for one object: read index.conf for the field list,
    publish replacement shards, then remove type-specific obsolete files in a single
    kf-scan via build_indexes_streaming_multi (one pass, all fields).
@@ -4505,7 +4672,11 @@ static void index_conf_line_resolve(const char *line, const TypedSchema *ts,
    compatibility wrapper below retains the historic count-or-zero result. */
 static int reindex_object_checked_impl(const char *eff_root, const char *object,
                                        int composites_only, int *out_count,
-                                       int *out_errno, int require_durable) {
+                                       int *out_errno, int require_durable,
+                                       int *out_unconfirmed,
+                                       int *out_skipped_specs) {
+    if (out_unconfirmed) *out_unconfirmed = 0;
+    if (out_skipped_specs) *out_skipped_specs = 0;
     if (!out_count) return -1;
     *out_count = 0;
 #ifdef TEST_BUILD
@@ -4540,16 +4711,40 @@ static int reindex_object_checked_impl(const char *eff_root, const char *object,
         return -1;
     }
     int nf = 0;
-    char fline[512];
-    while (fgets(fline, sizeof(fline), ic) && nf < MAX_FIELDS) {
-        fline[strcspn(fline, "\n")] = '\0';
-        if (!fline[0]) continue;
+    int skipped = 0;
+    int lineno = 0;
+    char fline[INDEX_CONF_LINE_MAX + 1];
+    while (nf < MAX_FIELDS) {
+        int overlong = 0;
+        int rrc = index_conf_read_line(ic, fline, sizeof(fline), &overlong);
+        if (rrc == 0) break;
+        if (rrc < 0) {
+            int e = errno ? errno : EIO;
+            fclose(ic);
+            free(field_specs);
+            LOG_ERROR(LOG_SUB_REINDEX, "REINDEX %s/%s: cannot read %s: %s",
+                      eff_root, object, ic_path, strerror(e));
+            if (out_errno) *out_errno = e;
+            return -1;
+        }
+        lineno++;
+        if (overlong) {
+            /* D15: never split an over-long line into garbage specs. */
+            LOG_ERROR(LOG_SUB_REINDEX,
+                      "REINDEX %s/%s: %s line %d: index spec %s skipped "
+                      "(remove it with remove-index)",
+                      eff_root, object, ic_path, lineno,
+                      index_conf_invalid_reason(overlong));
+            skipped++;
+            continue;
+        }
+        if (!fline[0] || fline[0] == '#') continue;
         if (composites_only && !strchr(fline, '+')) continue;
-        strncpy(field_specs[nf], fline, 511);
-        field_specs[nf][511] = '\0';
+        snprintf(field_specs[nf], 512, "%s", fline);
         nf++;
     }
     fclose(ic);
+    if (out_skipped_specs) *out_skipped_specs = skipped;
     if (nf == 0) { free(field_specs); return 0; }
 
     LOG_INFO(LOG_SUB_REINDEX, "REINDEX %s/%s: starting (%d indexes%s)...",
@@ -4589,6 +4784,24 @@ static int reindex_object_checked_impl(const char *eff_root, const char *object,
         char eff_name[256];
         index_conf_line_resolve(field_specs[i], ts, &t, &max_values,
                                 &is_composite, eff_name, sizeof(eff_name));
+        char bad[256];
+        if (index_spec_unknown_field(eff_name, is_composite, ts, bad,
+                                     sizeof(bad))) {
+            /* A stale spec (its field is not in fields.conf) cannot be
+               built; skip it in every mode so a reindex — above all the
+               rollback reindex of an aborted rebuild and startup recovery —
+               always completes. Reported via skipped_invalid_specs. */
+            LOG_WARN(LOG_SUB_REINDEX,
+                     "REINDEX %s/%s: index spec '%s' names unknown field '%s'; "
+                     "skipped (remove it with remove-index)",
+                     eff_root, object, field_specs[i], bad);
+            skipped++;
+            continue;
+        }
+        /* Keep field_specs[] aligned with descs[] for
+           reindex_cleanup_obsolete. */
+        if (n_desc != i)
+            memcpy(field_specs[n_desc], field_specs[i], 512);
 
         strncpy(d->name, eff_name, 255); d->name[255] = '\0';
         d->bm_max_values = max_values;
@@ -4620,6 +4833,8 @@ static int reindex_object_checked_impl(const char *eff_root, const char *object,
         }
         n_desc++;
     }
+    nf = n_desc;
+    if (out_skipped_specs) *out_skipped_specs = skipped;
 
     index_build_result build_result = index_build_ok();
     if (n_desc > 0)
@@ -4639,6 +4854,10 @@ static int reindex_object_checked_impl(const char *eff_root, const char *object,
         if (out_errno) *out_errno = failure_errno;
         return -1;
     }
+    if (out_unconfirmed &&
+        (build_result.status != INDEX_BUILD_OK ||
+         !build_result.all_requested_shards_published))
+        *out_unconfirmed = 1;
     if (build_result.all_requested_shards_published)
         reindex_cleanup_obsolete(eff_root, object, field_specs, descs, nf,
                                  sch.splits, index_splits_for(sch.splits));
@@ -4650,23 +4869,28 @@ static int reindex_object_checked_impl(const char *eff_root, const char *object,
 }
 
 int reindex_object_checked(const char *eff_root, const char *object,
-                           int composites_only, int *out_count) {
+                           int composites_only, int *out_count,
+                           int *out_skipped_specs) {
     return reindex_object_checked_impl(eff_root, object, composites_only,
-                                       out_count, NULL, 0);
+                                       out_count, NULL, 0, NULL,
+                                       out_skipped_specs);
 }
 
 int reindex_object_checked_ex(const char *eff_root, const char *object,
                               int composites_only, int *out_count,
-                              int *out_errno) {
+                              int *out_errno, int *out_unconfirmed,
+                              int *out_skipped_specs) {
     return reindex_object_checked_impl(eff_root, object, composites_only,
-                                       out_count, out_errno, 0);
+                                       out_count, out_errno, 0,
+                                       out_unconfirmed, out_skipped_specs);
 }
 
 int reindex_object_durable_checked_ex(const char *eff_root, const char *object,
                                       int composites_only, int *out_count,
-                                      int *out_errno) {
+                                      int *out_errno, int *out_skipped_specs) {
     return reindex_object_checked_impl(eff_root, object, composites_only,
-                                       out_count, out_errno, 1);
+                                       out_count, out_errno, 1, NULL,
+                                       out_skipped_specs);
 }
 
 /* Rebuild ONLY the selected shards' bitmaps for every bitmap field — the
@@ -4718,10 +4942,30 @@ int bitmap_rebuild_shards_durable(const char *eff_root, const char *object,
         if (out_errno) *out_errno = errno;
         return -1;
     }
-    char line[512];
+    char line[INDEX_CONF_LINE_MAX + 1];
     int rc = 0;
-    while (fgets(line, sizeof(line), ic)) {
-        line[strcspn(line, "\n")] = '\0';
+    int lineno = 0;
+    for (;;) {
+        int overlong = 0;
+        int rrc = index_conf_read_line(ic, line, sizeof(line), &overlong);
+        if (rrc == 0) break;
+        if (rrc < 0) {
+            int e = errno ? errno : EIO;
+            LOG_ERROR(LOG_SUB_REINDEX, "BMFIX-RECOVER %s/%s: cannot read %s: %s",
+                      eff_root, object, ic_path, strerror(e));
+            if (out_errno) *out_errno = e;
+            rc = -1;
+            break;
+        }
+        lineno++;
+        if (overlong) {
+            /* D15: skipped, never split (the full reindex skips it too). */
+            LOG_ERROR(LOG_SUB_REINDEX,
+                      "BMFIX-RECOVER %s/%s: %s line %d: index spec %s "
+                      "skipped", eff_root, object, ic_path, lineno,
+                      index_conf_invalid_reason(overlong));
+            continue;
+        }
         if (!line[0] || line[0] == '#') continue;
         if (strchr(line, '+')) continue;    /* composites are btree-only */
         enum IndexType t = IT_BTREE;
@@ -4731,6 +4975,17 @@ int bitmap_rebuild_shards_durable(const char *eff_root, const char *object,
         index_conf_line_resolve(line, ts, &t, &max_values, &is_composite,
                                 name, sizeof(name));
         if (t != IT_BITMAP) continue;
+        char bad[256];
+        if (index_spec_unknown_field(name, is_composite, ts, bad,
+                                     sizeof(bad))) {
+            /* Stale spec: no such field, so no bitmap to repair. Skipping
+               it keeps the repair (and the object's writes) alive. */
+            LOG_WARN(LOG_SUB_REINDEX,
+                     "BMFIX-RECOVER %s/%s: %s line %d: bitmap spec names "
+                     "unknown field '%s'; skipped (remove it with remove-index)",
+                     eff_root, object, ic_path, lineno, bad);
+            continue;
+        }
         index_build_result r = build_bitmap_pass(eff_root, object, &sch, ts,
                                                  name, max_values, 0,
                                                  only_shards);
@@ -4752,7 +5007,8 @@ int bitmap_rebuild_shards_durable(const char *eff_root, const char *object,
 int reindex_object(const char *eff_root, const char *object,
                    int composites_only) {
     int count = 0;
-    return reindex_object_checked(eff_root, object, composites_only, &count) == 0
+    return reindex_object_checked(eff_root, object, composites_only, &count,
+                                  NULL) == 0
                ? count : 0;
 }
 
@@ -4790,6 +5046,12 @@ static void reindex_clean_legacy(const char *eff_root, const char *object) {
 }
 
 int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_filter, int composites_only) {
+    /* A dir-only filter must name a registered dir; an object filter that
+       matches no schema.conf line is answered below (X-1). */
+    if (dir_filter && !obj_filter && !is_valid_dir(dir_filter)) {
+        OUT_ERR_ESC("{\"error\":\"Unknown dir: %s\"}\n", dir_filter);
+        return -1;
+    }
     char scpath[PATH_MAX];
     snprintf(scpath, sizeof(scpath), "%s/schema.conf", db_root);
     FILE *sf = fopen(scpath, "r");
@@ -4803,6 +5065,8 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
     int objects_skipped = 0;
     int objects_failed = 0;
     int indexes_rebuilt = 0;
+    int skipped_specs = 0;
+    int matched = 0;
 
     char line[1024];
     while (fgets(line, sizeof(line), sf)) {
@@ -4822,6 +5086,7 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
 
         if (dir_filter && strcmp(dir, dir_filter) != 0) continue;
         if (obj_filter && strcmp(obj, obj_filter) != 0) continue;
+        matched = 1;
 
         char eff_root[PATH_MAX];
         snprintf(eff_root, sizeof(eff_root), "%s/%s", db_root, dir);
@@ -4849,13 +5114,15 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
             slotcask_bmfix_marked_shards(data_dir, 0, NULL) != 0 ||
             slotcask_bmfix_disabled_exists(data_dir) != 0;
         int n = 0;
+        int obj_skipped = 0;
         int rebuild_rc;
         if (repair_pending && !composites_only) {
             int eno = 0;
             int removed = 0;
             rebuild_rc = reindex_object_durable_checked_ex(eff_root, obj,
                                                            composites_only,
-                                                           &n, &eno);
+                                                           &n, &eno,
+                                                           &obj_skipped);
             if (rebuild_rc == 0) {
                 /* Durably publish the kf directory before the repair
                    markers may be cleared (same rule as the startup
@@ -4881,8 +5148,13 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
                          dir, obj, E);
             }
         } else {
-            rebuild_rc = reindex_object_checked(eff_root, obj,
-                                                composites_only, &n);
+            /* Strict durable build for every object (I-2): an index set
+               whose publication durability is unconfirmed counts as a
+               failed object, never as reindexed. */
+            rebuild_rc = reindex_object_durable_checked_ex(eff_root, obj,
+                                                           composites_only,
+                                                           &n, NULL,
+                                                           &obj_skipped);
             if (repair_pending) {
                 LOG_WARN(LOG_SUB_REINDEX,
                          "REINDEX %s/%s: composites-only reindex leaves bitmap repair pending",
@@ -4890,6 +5162,7 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
             }
         }
         objlock_wrunlock(eff_root, obj);
+        skipped_specs += obj_skipped;
         if (rebuild_rc != 0) {
             objects_failed++;
         } else if (n > 0) {
@@ -4901,16 +5174,27 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
     }
     fclose(sf);
 
-    uint64_t t1 = now_ms_coarse();
-    if (objects_failed > 0) {
-        OUT("{\"error\":\"reindex failed\",\"objects\":%d,\"failed\":%d,"
-            "\"skipped\":%d,\"indexes\":%d,\"duration_ms\":%llu}\n",
-            objects_rebuilt, objects_failed, objects_skipped, indexes_rebuilt,
-            (unsigned long long)(t1 - t0));
+    if (obj_filter && !matched) {
+        OUT_ERR_ESC("{\"error\":\"Object [%s] not found\"}\n", obj_filter);
         return -1;
     }
-    OUT("{\"status\":\"reindexed\",\"objects\":%d,\"skipped\":%d,\"indexes\":%d,\"duration_ms\":%llu}\n",
-        objects_rebuilt, objects_skipped, indexes_rebuilt,
+
+    uint64_t t1 = now_ms_coarse();
+    /* index.conf lines over INDEX_CONF_LINE_MAX bytes were skipped (D15);
+       reported only when present so the healthy reply is unchanged. */
+    char skipped_part[48] = "";
+    if (skipped_specs > 0)
+        snprintf(skipped_part, sizeof(skipped_part),
+                 ",\"skipped_invalid_specs\":%d", skipped_specs);
+    if (objects_failed > 0) {
+        OUT("{\"error\":\"reindex failed\",\"objects\":%d,\"failed\":%d,"
+            "\"skipped\":%d,\"indexes\":%d%s,\"duration_ms\":%llu}\n",
+            objects_rebuilt, objects_failed, objects_skipped, indexes_rebuilt,
+            skipped_part, (unsigned long long)(t1 - t0));
+        return -1;
+    }
+    OUT("{\"status\":\"reindexed\",\"objects\":%d,\"skipped\":%d,\"indexes\":%d%s,\"duration_ms\":%llu}\n",
+        objects_rebuilt, objects_skipped, indexes_rebuilt, skipped_part,
         (unsigned long long)(t1 - t0));
     return 0;
 }

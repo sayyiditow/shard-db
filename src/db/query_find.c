@@ -653,7 +653,7 @@ int packed_read_decl_lines(const char *obj_dir, char ***lines_out, size_t *n_out
         int rderr = 0;
         char *line = conf_read_line(f, MAX_FIELD_DEF, &rderr);
         if (!line) {
-            if (rderr) goto fail;
+            if (rderr) goto fail;   /* any read failure (EBADMSG NUL byte, EOVERFLOW, I/O) -> -1 */
             break;
         }
         if (line[0] == '\0' || line[0] == '#' || !strchr(line, ':')) { free(line); continue; }
@@ -1146,6 +1146,17 @@ static void packed_fail_text(V2RebuildCtx *ctx, int bad_field, size_t klen,
     packed_json_safe(ctx->why);
 }
 
+/* R-2: the failing errno of a rebuild re-insert, as operator text. */
+static void rebuild_insert_fail_text(V2RebuildCtx *ctx, int e) {
+    if (e == KF_ECAP)
+        snprintf(ctx->why, sizeof(ctx->why), "%s", SHARD_FULL_MSG);
+    else
+        snprintf(ctx->why, sizeof(ctx->why),
+                 "insert into the rebuilt object failed: %s",
+                 strerror(e ? e : EIO));
+    packed_json_safe(ctx->why);
+}
+
 /* v2_rebuild_walk_cb's slot_changed branch for packed objects. */
 static int packed_rebuild_walk(V2RebuildCtx *ctx, const void *key, size_t klen,
                                const void *value, size_t vlen, uint8_t hdr2) {
@@ -1164,8 +1175,9 @@ static int packed_rebuild_walk(V2RebuildCtx *ctx, const void *key, size_t klen,
     SlotcaskUpsertOpts o = {0};
     o.record_hdr2 = typed_schema_hdr2(ctx->new_ts);
     if (slotcask_insert_with_hooks(ctx->new_db, -1, key, klen, out, outlen, &o, NULL) != 0) {
+        int e = errno;
         free(out);
-        snprintf(ctx->why, sizeof(ctx->why), "insert into the rebuilt object failed");
+        rebuild_insert_fail_text(ctx, e);
         ctx->error = 1;
         return 1;
     }
@@ -1299,6 +1311,8 @@ int v2_rebuild_walk_cb(const uint8_t hash16[16],
         vopts.record_hdr2 = hdr2;
         if (slotcask_insert_with_hooks(ctx->new_db, -1, key, klen, value, vlen,
                                         &vopts, NULL) != 0) {
+            int e = errno;
+            rebuild_insert_fail_text(ctx, e);
             LOG_ERROR(LOG_SUB_CONFIG,
                       "rebuild_v2: insert failed at copied record %llu (klen=%zu)",
                       (unsigned long long)(ctx->live_count + 1u), klen);
@@ -1312,7 +1326,7 @@ int v2_rebuild_walk_cb(const uint8_t hash16[16],
     return packed_rebuild_walk(ctx, key, klen, value, vlen, hdr2);
 }
 
-static void rebuild_test_pause(const char *obj_dir, const char *phase) {
+void rebuild_test_pause(const char *obj_dir, const char *phase) {
     if (!g_db || g_rebuild_test_pause_ms <= 0 ||
         strcmp(g_rebuild_test_pause_phase, phase) != 0) return;
     char marker[PATH_MAX];
@@ -1366,9 +1380,26 @@ static int rebuild_bitmap_indexes(const char *db_root, const char *object,
     size_t pos = 0;
     int n = 0, rc = 0;
     pos += (size_t)snprintf(json + pos, cap - pos, "[");
-    char line[512];
-    while (fgets(line, sizeof(line), ic)) {
-        line[strcspn(line, "\n")] = '\0';
+    char line[INDEX_CONF_LINE_MAX + 1];
+    int lineno = 0;
+    for (;;) {
+        int overlong = 0;
+        int rrc = index_conf_read_line(ic, line, sizeof(line), &overlong);
+        if (rrc == 0) break;
+        if (rrc < 0) {
+            LOG_ERROR(LOG_SUB_CONFIG, "rebuild bitmaps: cannot read %s: %s",
+                      ic_path, strerror(errno ? errno : EIO));
+            rc = -1;
+            break;
+        }
+        lineno++;
+        if (overlong) {
+            /* D15: skipped, never split into garbage specs. */
+            LOG_ERROR(LOG_SUB_CONFIG,
+                      "rebuild bitmaps: %s line %d: index spec %s skipped",
+                      ic_path, lineno, index_conf_invalid_reason(overlong));
+            continue;
+        }
         if (!line[0]) continue;
         ParsedIndexSpec ps;
         if (parse_index_spec(line, &ps) != 0) continue;
@@ -1472,6 +1503,22 @@ int rebuild_object_v2(const char *db_root, const char *object,
        restored byte-identical, post-recovery bitmap finds short).
        Recovery cost is paid only on the abort path, where a full reindex
        of the restored object is cheap relative to the rebuild itself. */
+    /* A stale index.conf spec (a field fields.conf does not declare) fails
+       every index build — including the rollback reindex of an aborted
+       rebuild. Refuse before the transaction begins. */
+    if (index_conf_preflight_reply(db_root, object, old_ts) != 0)
+        return 1;
+    {
+        /* T9 R-1: refuse a rebuild that would likely run out of space hours
+           in, before anything is staged (the noop early-return in
+           rebuild_object_packed runs first). */
+        long long need = 0, avail = 0;
+        if (!rebuild_space_check(db_root, object, &need, &avail)) {
+            OUT("{\"error\":\"insufficient free space for rebuild: need about %lld bytes, %lld available\"}\n",
+                need, avail);
+            return 1;
+        }
+    }
     RebuildTxn *txn = rebuild_txn_begin(db_root, object,
                                         old_sch->splits, old_sch->streams, 1);
     if (!txn) {
@@ -1628,7 +1675,9 @@ int rebuild_object_v2(const char *db_root, const char *object,
                     fclose(fin);
                     fclose(fout);
                     unlink(fpath_new);
-                    failure = "fields.conf line exceeds limit; refusing to rewrite";
+                    failure = rderr == EBADMSG
+                        ? "fields.conf contains a NUL byte; refusing to rewrite"
+                        : "fields.conf line exceeds limit; refusing to rewrite";
                     goto txn_fail;
                 }
                 break;   /* EOF */
@@ -1713,8 +1762,11 @@ int rebuild_object_v2(const char *db_root, const char *object,
     }
 
     int idx_rebuilt = 0;
+    /* Strict (I-2): a reshard whose new index set is not durably published
+       rolls back instead of committing over unconfirmed index files. */
     if (splits_changed &&
-        reindex_object_checked(db_root, object, 0, &idx_rebuilt) != 0) {
+        reindex_object_durable_checked_ex(db_root, object, 0, &idx_rebuilt,
+                                          NULL, NULL) != 0) {
         failure = "Failed to rebuild indexes";
         goto txn_fail;
     }
@@ -1748,8 +1800,6 @@ int rebuild_object_v2(const char *db_root, const char *object,
     rebuild_txn_cleanup_committed(txn);
     rebuild_txn_free(txn);
     txn = NULL;
-    reset_deleted_count(db_root, object);
-    set_count(db_root, object, live_count > INT_MAX ? INT_MAX : (int)live_count);
 
     LOG_AUDIT(LOG_SUB_CONFIG, "REBUILD-V2 %s/%s: live=%llu, splits=%d→%d, streams=%d→%d, slot_size=%d→%d, compact=%d, idx_rebuilt=%d",
             db_root, object, (unsigned long long)live_count, old_sch->splits, new_sch->splits,
@@ -1765,16 +1815,11 @@ txn_fail:
     if (new_open) slotcask_close(&new_db);
     free(walk_ctx.backfill);
     slotcask_registry_invalidate(db_root, object);
-    int abort_rc = rebuild_txn_abort(txn);
+    /* D18: returns only when the rollback completed; otherwise the process
+       fail-stops and startup recovery finishes the rollback. */
+    (void)rebuild_txn_abort_or_fail_stop(txn, "rebuild", failure);
     rebuild_txn_free(txn);
-    if (abort_rc != 0)
-        LOG_ERROR(LOG_SUB_CONFIG,
-                  "rebuild_v2: abort failed for %s/%s; startup recovery required",
-                  db_root, object);
-    if (abort_rc == 0)
-        OUT("{\"error\":\"%s; original data restored\"}\n", failure);
-    else
-        OUT("{\"error\":\"%s; rollback incomplete, restart required\"}\n", failure);
+    OUT("{\"error\":\"%s; original data restored\"}\n", failure);
     return 1;
 }
 
@@ -1897,16 +1942,24 @@ int rebuild_object(const char *db_root, const char *object,
         OUT("{\"error\":\"Object [%s] not found\"}\n", object);
         return 1;
     }
+    errno = 0;
     TypedSchema *old_ts = load_typed_schema(db_root, object);
     if (!old_ts) {
-        OUT("{\"error\":\"fields.conf missing\"}\n");
+        /* Refuse before any rebuild transaction: an unloadable fields.conf
+           would also fail the rollback's reindex (fail-stop) and recovery
+           would restore the same unloadable file. */
+        typed_schema_load_failed_reply(object, errno);
         return 1;
     }
+    /* The cached schema can predate an on-disk corruption: check the live
+       file too (rebuild_txn_begin repeats it as a backstop). */
+    if (fields_conf_preflight_reply(db_root, object) != 0)
+        return 1;
 
     int old_splits = old_sch.splits;
     int new_splits = new_splits_arg > 0 ? new_splits_arg : old_splits;
     if (!is_valid_splits(new_splits)) {
-        OUT("{\"error\":\"splits=%d invalid; must be a power of 2 in {16, 32, 64, 128, 256, 512, 1024, 2048, 4096}\"}\n",
+        OUT("{\"error\":\"splits=%d invalid; " SPLITS_RANGE_MSG "\"}\n",
             new_splits);
         return 1;
     }

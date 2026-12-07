@@ -96,6 +96,24 @@ static int test_describe_run(void) {
     ASSERT_CONTAINS(resp, "\"indexes\":[]", "empty object indexes=[]");
     free(resp); resp = NULL;
 
+    /* index.conf read error (a directory opens for reading but every read
+       fails with EISDIR): the whole describe fails, never a partial index
+       list reported as success. */
+    {
+        char icdir[600];
+        snprintf(icdir, sizeof(icdir), "%s/default/dsc_empty/indexes/index.conf",
+                 env.db_root);
+        ASSERT_EQ_INT(tu_run_cmd("mkdir -p '%s'", icdir), 0,
+                      "replace index.conf with a directory");
+        tc_request(tc, "{\"mode\":\"describe-object\",\"dir\":\"default\",\"object\":\"dsc_empty\"}", &resp);
+        ASSERT_CONTAINS(resp, "invalid or unreadable index declaration",
+                        "index.conf read error fails describe-object");
+        ASSERT_TRUE(!SAFE_STRSTR(resp, "\"indexes\":"),
+                    "no partial index list on an index.conf read error");
+        free(resp); resp = NULL;
+        ASSERT_EQ_INT(tu_run_cmd("rmdir '%s'", icdir), 0, "restore index.conf state");
+    }
+
     /* not found */
     tc_request(tc, "{\"mode\":\"describe-object\",\"dir\":\"default\",\"object\":\"does_not_exist\"}", &resp);
     ASSERT_CONTAINS(resp, "not found", "describe missing → error");

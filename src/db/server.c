@@ -371,7 +371,7 @@ static AdminLevel mode_admin_level(const char *mode) {
         if (strcmp(mode, srv[i]) == 0) return ADMIN_SERVER;
     if (strcmp(mode, "create-object") == 0) return ADMIN_TENANT;
     static const char *obj[] = {
-        "truncate", "vacuum", "backup", "restore", "recount",
+        "truncate", "vacuum", "backup", "restore",
         "add-field", "edit-field", "remove-field", "rename-field",
         "add-index", "remove-index",
         "drop-object",
@@ -565,7 +565,7 @@ static int save_tokens_conf_full(const char *db_root,
     return rc;
 }
 
-/* After a successful restore: add the backup's object tokens (if the backup
+/* After a successful restore with restore_tokens:true: add the backup's object tokens (if the backup
    carries a tokens.conf) to the running token store and rewrite the object's
    live tokens.conf from the store, like add-token. A token string that is
    already present (in any scope) is left exactly as it is, nothing is ever
@@ -982,6 +982,50 @@ static int bulk_data_parse(const JsonObj *req, char **data, size_t *len) {
     *data = json_obj_strdup_unescaped(req, "data", len);
     if (!*data) { OUT("{\"error\":\"invalid data\"}\n"); return 1; }
     return 0;
+}
+
+/* vacuum `splits`: absent or JSON null -> *out = 0 (no reshard). Otherwise a
+   bare JSON integer or a quoted string of digits only, value in
+   [1, INT_MAX]. 0 = ok, 1 = reply printed (malformed). Range/power-of-two
+   validity is checked later by rebuild_object (SPLITS_RANGE_MSG). */
+static int vacuum_parse_splits(const JsonObj *req, int *out) {
+    *out = 0;
+    const char *v; size_t vl;
+    if (!json_obj_get(req, "splits", &v, &vl)) return 0;
+    while (vl > 0 && (v[0] == ' ' || v[0] == '\t' || v[0] == '\r' || v[0] == '\n')) { v++; vl--; }
+    while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' ||
+                      v[vl - 1] == '\r' || v[vl - 1] == '\n')) vl--;
+    if (vl == 4 && memcmp(v, "null", 4) == 0) return 0;
+    if (vl >= 2 && v[0] == '"' && v[vl - 1] == '"') { v++; vl -= 2; }
+    long long n = 0;
+    int ok = vl > 0 && vl <= 10;
+    for (size_t i = 0; ok && i < vl; i++) {
+        if (v[i] < '0' || v[i] > '9') { ok = 0; break; }
+        n = n * 10 + (v[i] - '0');
+    }
+    if (!ok || n < 1 || n > INT_MAX) {
+        OUT("{\"error\":\"splits must be a positive integer\"}\n");
+        return 1;
+    }
+    *out = (int)n;
+    return 0;
+}
+
+/* vacuum `compact`: absent or JSON null -> 0; true / false / "true" /
+   "false" accepted; anything else -> reply printed, returns 1. */
+static int vacuum_parse_compact(const JsonObj *req, int *out) {
+    *out = 0;
+    const char *v; size_t vl;
+    if (!json_obj_get(req, "compact", &v, &vl)) return 0;
+    while (vl > 0 && (v[0] == ' ' || v[0] == '\t' || v[0] == '\r' || v[0] == '\n')) { v++; vl--; }
+    while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' ||
+                      v[vl - 1] == '\r' || v[vl - 1] == '\n')) vl--;
+    if (vl == 4 && memcmp(v, "null", 4) == 0) return 0;
+    if (vl >= 2 && v[0] == '"' && v[vl - 1] == '"') { v++; vl -= 2; }
+    if (vl == 4 && memcmp(v, "true", 4) == 0) { *out = 1; return 0; }
+    if (vl == 5 && memcmp(v, "false", 5) == 0) { *out = 0; return 0; }
+    OUT("{\"error\":\"compact must be true or false\"}\n");
+    return 1;
 }
 
 void dispatch_json_query(const char *raw_db_root, const char *json, const char *client_ip) {
@@ -1656,20 +1700,19 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 /* Build effective root for this dir */
                 char eff[PATH_MAX];
                 snprintf(eff, sizeof(eff), "%s/%s", g_db_root, dirs_copy[di]);
-                /* Read counts (single file, single read) */
-                int count = get_live_count(eff, de->d_name);
-                int deleted = get_deleted_count(eff, de->d_name);
+                /* Read counts (64-bit: printed values, VC-1/C-1) */
+                long long count = get_live_count_ll(eff, de->d_name);
+                long long deleted = get_deleted_count_ll(eff, de->d_name);
                 /* Recommend vacuum when both thresholds clear:
                      deleted >= VACUUM_RECOMMEND_MIN_DELETED  (absolute floor)
                      deleted * 100 >= total * VACUUM_RECOMMEND_TOMBSTONE_PCT
                    Defaults (1000, 10%) match the pre-2026.05.2 hardcoded
                    values. Tunable via db.env. */
-                int total = count + deleted;
-                int recommend = (deleted >= g_vacuum_recommend_min_deleted
-                                 && total > 0
-                                 && deleted * 100 >= total * g_vacuum_recommend_pct);
+                int recommend = vacuum_recommended(count, deleted,
+                                                   g_vacuum_recommend_min_deleted,
+                                                   g_vacuum_recommend_pct);
                 if (deleted > 0) {
-                    OUT("%s{\"dir\":\"%s\",\"object\":\"%s\",\"count\":%d,\"orphaned\":%d,\"vacuum\":%s}",
+                    OUT("%s{\"dir\":\"%s\",\"object\":\"%s\",\"count\":%lld,\"orphaned\":%lld,\"vacuum\":%s}",
                         printed ? "," : "", dirs_copy[di], de->d_name, count, deleted,
                         recommend ? "true" : "false");
                     printed++;
@@ -1885,18 +1928,27 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
        backup's bundled fields.conf + object.json and reinstates them
        under the object's wrlock. */
     if (strcmp(mode, "restore") == 0) {
+        if (!is_valid_dir(dir)) {
+            OUT_ERR_ESC("{\"error\":\"Unknown dir: %s\"}\n", dir);
+            free(mode); free(dir); free(object);
+            return;
+        }
         char db_root_eff[PATH_MAX];
         build_effective_root(db_root_eff, sizeof(db_root_eff), dir);
         char *fromv = json_obj_strdup(&req, "from");
         int force = json_obj_is_true(&req, "force");
-        if (cmd_restore(db_root_eff, object, fromv, force) == 0) restore_merge_object_tokens(raw_db_root, dir, object, fromv);
+        /* The backup's object tokens are merged only on request (RS-2):
+           a token revoked after the backup must not come back silently. */
+        int restore_tokens = json_obj_is_true(&req, "restore_tokens");
+        if (cmd_restore(db_root_eff, object, fromv, force) == 0 && restore_tokens)
+            restore_merge_object_tokens(raw_db_root, dir, object, fromv);
         free(fromv);
         free(mode); free(dir); free(object);
         return;
     }
 
     if (!is_valid_dir(dir)) {
-        OUT("{\"error\":\"Unknown dir: %s\"}\n", dir);
+        OUT_ERR_ESC("{\"error\":\"Unknown dir: %s\"}\n", dir);
         free(mode); free(dir); free(object);
         return;
     }
@@ -2501,11 +2553,10 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     } else if (strcmp(mode, "vacuum") == 0) {
         /* Optional flags: "compact":true and "splits":N route to rebuild_object;
            no flags means fast in-place tombstone reclaim. */
-        char *splits_s  = json_obj_strdup(&req, "splits");
-        int compact = json_obj_is_true(&req, "compact");
-        int new_splits = splits_s ? atoi(splits_s) : 0;
-        cmd_vacuum(db_root, object, compact, new_splits);
-        free(splits_s);
+        int compact = 0, new_splits = 0;
+        if (vacuum_parse_splits(&req, &new_splits) == 0 &&
+            vacuum_parse_compact(&req, &compact) == 0)
+            cmd_vacuum(db_root, object, compact, new_splits);
     } else if (strcmp(mode, "rename-field") == 0) {
         char *oldn = json_obj_strdup(&req, "old");
         char *newn = json_obj_strdup(&req, "new");
@@ -2553,8 +2604,6 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             else cmd_remove_fields(db_root, object, names, nnames);
             free(fields_arr);
         }
-    } else if (strcmp(mode, "recount") == 0) {
-        cmd_recount(db_root, object);
     } else if (strcmp(mode, "shard-stats") == 0) {
         char *fmt = json_obj_strdup(&req, "format");
         cmd_shard_stats(db_root, object, fmt && strcmp(fmt, "table") == 0);
@@ -2930,7 +2979,7 @@ void server_process_fast(const char *db_root, const char *line, const char *clie
        remove-index\tobj\tfield
        bulk-insert\tobj\tfile
        bulk-delete\tobj\tfile
-       vacuum\tobj / recount\tobj / truncate\tobj / backup\tobj
+       vacuum\tobj / truncate\tobj / backup\tobj
        put-file\tobj\tpath / get-file-path\tobj\tfilename
     */
     /* Per-object locking for this dispatch — same policy as JSON mode.
@@ -3013,8 +3062,6 @@ void server_process_fast(const char *db_root, const char *line, const char *clie
     } else if (strcasecmp(cmd, "vacuum") == 0) {
         /* Legacy fast path always does fast in-place vacuum; JSON mode carries the flags. */
         cmd_vacuum(eff_root, object, 0, 0);
-    } else if (strcasecmp(cmd, "recount") == 0) {
-        cmd_recount(eff_root, object);
     } else if (strcasecmp(cmd, "truncate") == 0) {
         cmd_truncate(eff_root, object);
     } else if (strcasecmp(cmd, "put-file") == 0) {
@@ -3729,19 +3776,17 @@ static void auto_vacuum_sweep_one(const char *dir_name, const char *eff,
     /* A bitmap-escape object must never be vacuumed: the rebuild would
        write the damaged bitmaps. First check before any work (silent). */
     if (slotcask_bmfix_object_disabled(eff, obj_name)) return;
-    int count = get_live_count(eff, obj_name);
-    int deleted = get_deleted_count(eff, obj_name);
-    int total = count + deleted;
-    int recommend = (deleted >= g_vacuum_recommend_min_deleted
-                     && total > 0
-                     && deleted * 100 >= total * g_vacuum_recommend_pct);
-    if (!recommend) return;
-    /* recommend already implies total > 0 (see the
-       g_vacuum_recommend_min_deleted >= deleted check and total > 0
-       gate above), so the divide is safe. */
-    int pct_observed = (deleted * 100) / total;
+    /* 64-bit counts: saturated int counts would wrongly recommend (or
+       miss) vacuum on objects past INT_MAX records (VC-1). */
+    long long count = get_live_count_ll(eff, obj_name);
+    long long deleted = get_deleted_count_ll(eff, obj_name);
+    long long total = count + deleted;
+    if (!vacuum_recommended(count, deleted, g_vacuum_recommend_min_deleted,
+                            g_vacuum_recommend_pct)) return;
+    /* recommend already implies total > 0, so the divide is safe. */
+    int pct_observed = (int)((deleted * 100) / total);
     LOG_INFO(LOG_SUB_VACUUM,
-        "AUTO-VACUUM start %s/%s (live=%d deleted=%d pct=%d)",
+        "AUTO-VACUUM start %s/%s (live=%lld deleted=%lld pct=%d)",
         dir_name, obj_name, count, deleted, pct_observed);
     uint64_t obj_t0 = now_ms();
     if (objlock_wrlock(eff, obj_name) != 0) {
@@ -3855,6 +3900,47 @@ typedef struct {
 
 typedef struct { int reshaped; } AutoReshardSweepCtx;
 
+/* AR-1: objects whose auto-reshard failed, remembered for the rest of the
+   process so a failing rebuild is not retried every night (D10: in-memory
+   only; a restart or a manual `vacuum --splits=N` is the operator's
+   explicit retry). Touched only by the single auto-reshard thread (and by
+   TEST_BUILD entry points while that thread is not running), so no
+   locking. A full list drops the oldest entry. */
+#define AR_FAILED_MAX 64
+typedef struct { char dir[256]; char obj[256]; } ArFailedEntry;
+static ArFailedEntry g_ar_failed[AR_FAILED_MAX];
+static int g_ar_failed_n;      /* live entries */
+static int g_ar_failed_head;   /* index of the oldest entry */
+
+#ifdef TEST_BUILD
+#define AR_FAILED_STATIC
+static long long g_auto_reshard_test_skips;
+#else
+#define AR_FAILED_STATIC static
+#endif
+
+AR_FAILED_STATIC int ar_failed_contains(const char *dir, const char *obj) {
+    for (int i = 0; i < g_ar_failed_n; i++) {
+        const ArFailedEntry *e = &g_ar_failed[(g_ar_failed_head + i) % AR_FAILED_MAX];
+        if (strcmp(e->dir, dir) == 0 && strcmp(e->obj, obj) == 0) return 1;
+    }
+    return 0;
+}
+
+AR_FAILED_STATIC void ar_failed_note(const char *dir, const char *obj) {
+    if (ar_failed_contains(dir, obj)) return;
+    int slot;
+    if (g_ar_failed_n < AR_FAILED_MAX) {
+        slot = (g_ar_failed_head + g_ar_failed_n) % AR_FAILED_MAX;
+        g_ar_failed_n++;
+    } else {
+        slot = g_ar_failed_head;                     /* drop the oldest */
+        g_ar_failed_head = (g_ar_failed_head + 1) % AR_FAILED_MAX;
+    }
+    snprintf(g_ar_failed[slot].dir, sizeof(g_ar_failed[slot].dir), "%s", dir);
+    snprintf(g_ar_failed[slot].obj, sizeof(g_ar_failed[slot].obj), "%s", obj);
+}
+
 static void auto_reshard_sweep_one(const char *dir_name, const char *eff,
                                     const char *obj_name, void *ctx_) {
     AutoReshardSweepCtx *ctx = (AutoReshardSweepCtx *)ctx_;
@@ -3866,6 +3952,16 @@ static void auto_reshard_sweep_one(const char *dir_name, const char *eff,
     long long live = get_live_count_ll_for_schema(eff, obj_name, &sch);
     int target = reshard_target_for_count(live);
     if (target <= sch.splits) return;
+    if (ar_failed_contains(dir_name, obj_name)) {
+#ifdef TEST_BUILD
+        g_auto_reshard_test_skips++;
+#endif
+        LOG_WARN(LOG_SUB_VACUUM,
+                 "AUTO-RESHARD %s/%s: previous AUTO-RESHARD attempt failed; "
+                 "skipping until restart; run vacuum --splits=%d manually",
+                 dir_name, obj_name, target);
+        return;
+    }
 
     LOG_WARN(LOG_SUB_VACUUM,
         "AUTO-RESHARD %s/%s: starting %d -> %d splits (live=%lld) "
@@ -3906,10 +4002,25 @@ static void auto_reshard_sweep_one(const char *dir_name, const char *eff,
         }
     } else {
         LOG_ERROR(LOG_SUB_VACUUM,
-            "AUTO-RESHARD %s/%s: vacuum --splits=%d failed",
+            "AUTO-RESHARD %s/%s: vacuum --splits=%d failed; not retried until restart",
             dir_name, obj_name, target);
+        ar_failed_note(dir_name, obj_name);
     }
 }
+
+#ifdef TEST_BUILD
+void auto_reshard_test_failed_reset(void) {
+    g_ar_failed_n = 0;
+    g_ar_failed_head = 0;
+}
+int auto_reshard_test_failed_count(void) { return g_ar_failed_n; }
+long long auto_reshard_test_skips(void) { return g_auto_reshard_test_skips; }
+void auto_reshard_test_sweep_object(const char *dir_name, const char *eff,
+                                    const char *obj_name) {
+    AutoReshardSweepCtx ctx = {0};
+    auto_reshard_sweep_one(dir_name, eff, obj_name, &ctx);
+}
+#endif
 
 static void *auto_reshard_thread(void *arg) {
     AutoReshardArg *a = (AutoReshardArg *)arg;

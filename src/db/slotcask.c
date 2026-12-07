@@ -979,7 +979,7 @@ retry_kfcache_acquire:
        install, so an evicted-and-reopened entry re-warns — accepted);
        this runs on every kfcache miss, not once per daemon. No
        mutation: vacuum's kf-compact step and resplit recompute the
-       counters from a real scan and heal; recount/reindex do not. */
+       counters from a real scan and heal; reindex does not. */
     if (h->hdr && h->hdr->deleted > h->hdr->total &&
         !atomic_load_explicit(&e->unbooked_reuse_warned,
                               memory_order_relaxed)) {
@@ -4412,7 +4412,8 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
                        already double-counts in the empty-slot branch
                        below; both are the same torn-writeback window, are
                        bounded to one record per event, and are repaired
-                       by `recount`.
+                       by the next `vacuum` (its kf-compact step recomputes
+                       the header counters).
                        Durability: the slot may still be dirty in the mmap
                        (the K flush that should have synced it failed and
                        retained this marker), and the caller clears the
@@ -5324,12 +5325,13 @@ int slotcask_validate_segment_files(const char *data_dir, int num_streams) {
         int state = stream_segment_state(stream_dir);
         if (state == STREAM_SEGMENTS_ERROR && errno == ENOENT) {
             /* schema.conf's declared stream count can legitimately exceed
-               what's on disk (CPU-upgrade resize, hand-edited schema.conf) --
-               slotcask_open() transparently mkdirp's any missing stream
-               directory on the next real open, and `vacuum` rebalances
-               existing segments across the new count. That's the documented
-               self-heal path, so a missing-directory count mismatch alone
-               isn't corruption and must not block startup. */
+               what's on disk (hand-edited schema.conf) -- slotcask_open()
+               transparently mkdirp's any missing stream directory on the
+               next real open, and records keep routing by
+               hash[15] % streams. The stream count is fixed at
+               create-object (`vacuum` no longer converts it), so a
+               missing-directory count mismatch alone isn't corruption and
+               must not block startup. */
             continue;
         }
         if (state == STREAM_SEGMENTS_INVALID) {
@@ -11459,9 +11461,15 @@ static void reg_key(char out[PATH_MAX], const char *effective_root,
     snprintf(out, PATH_MAX, "%s:%s", effective_root, object);
 }
 
-/* Linear probe from path_hash. Returns the matching bucket (used=1, key matches),
-   or the first empty bucket (used=0) suitable for insertion. -1 if the table is
-   completely full. */
+/* Linear probe from path_hash. Slot states: EMPTY (!used && !opening &&
+   !tomb), LIVE (used), OPENING (opening, key set, !used), TOMB (tomb, key
+   cleared). Returns the slot whose key matches and is LIVE or OPENING;
+   passes over TOMB slots and over LIVE/OPENING slots of other keys; stops
+   only at an EMPTY slot. When no key matched, returns the FIRST TOMB seen
+   (insertion reuses it), else the EMPTY slot at which it stopped, else -1
+   (no EMPTY and no TOMB: table full). At most SLOTCASK_REG_BUCKETS probes.
+   A freed slot inside a chain is a TOMB, never EMPTY, so entries stored
+   behind it stay reachable for lookup AND invalidation (D21). */
 /* The registry table, lock, and cond live in the g_db ShardDb, which is
    THREAD-LOCAL (embedded.c __thread g_db). Threads spawned outside the
    embedded/server bind paths (direct API callers, test pthreads) start with
@@ -11475,12 +11483,41 @@ static void registry_bind_g_db(void) {
 static int reg_probe(const char *key) {
     uint32_t h = path_hash(key);
     int idx = (int)(h % SLOTCASK_REG_BUCKETS);
+    int first_tomb = -1;
     for (int i = 0; i < SLOTCASK_REG_BUCKETS; i++) {
         int s = (idx + i) % SLOTCASK_REG_BUCKETS;
-        if (!g_reg[s].used) return s;
-        if (strcmp(g_reg[s].key, key) == 0) return s;
+        if (g_reg[s].used || g_reg[s].opening) {
+            if (strcmp(g_reg[s].key, key) == 0) return s;
+            continue;
+        }
+        if (g_reg[s].tomb) {
+            if (first_tomb < 0) first_tomb = s;
+            continue;
+        }
+        return first_tomb >= 0 ? first_tomb : s;   /* EMPTY: end of chain */
     }
-    return -1;
+    return first_tomb;
+}
+
+/* Turn a slot freed inside a probe chain into a TOMB (caller holds
+   g_reg_lock). If the NEXT slot is EMPTY no chain continues past this
+   slot, so the trailing run of TOMBs ending here is converted back to
+   EMPTY (backward cleanup; LIVE and OPENING slots are never touched), so
+   churn through many distinct keys cannot exhaust the EMPTY slots. */
+static void reg_free_slot(int slot) {
+    g_reg[slot].used = 0;
+    g_reg[slot].opening = 0;
+    g_reg[slot].db = NULL;
+    g_reg[slot].key[0] = '\0';
+    g_reg[slot].tomb = 1;
+    int next = (slot + 1) % SLOTCASK_REG_BUCKETS;
+    if (g_reg[next].used || g_reg[next].opening || g_reg[next].tomb) return;
+    int s = slot;
+    for (int i = 0; i < SLOTCASK_REG_BUCKETS; i++) {
+        if (!g_reg[s].tomb || g_reg[s].used || g_reg[s].opening) break;
+        g_reg[s].tomb = 0;
+        s = (s + SLOTCASK_REG_BUCKETS - 1) % SLOTCASK_REG_BUCKETS;
+    }
 }
 
 SlotcaskDb *slotcask_registry_get(const char *effective_root,
@@ -11521,8 +11558,11 @@ SlotcaskDb *slotcask_registry_get(const char *effective_root,
             return db;
         }
         if (g_reg[slot].opening) {
-            /* Someone else is opening this key (or a colliding one) —
-               wait for them to finish, then re-probe from scratch. */
+            /* Someone else is opening this SAME key (reg_probe returns an
+               OPENING slot only on a key match; openings of other keys are
+               passed over) — wait for them to finish, then re-probe from
+               scratch. Every opener broadcasts g_reg_cond on both success
+               and failure, under g_reg_lock. */
             pthread_cond_wait(&g_reg_cond, &g_reg_lock);
             continue;
         }
@@ -11534,6 +11574,7 @@ SlotcaskDb *slotcask_registry_get(const char *effective_root,
            first, orphaning this reservation. */
         int reserved = slot;
         snprintf(g_reg[reserved].key, sizeof(g_reg[reserved].key), "%s", key);
+        g_reg[reserved].tomb = 0;
         g_reg[reserved].opening = 1;
         pthread_mutex_unlock(&g_reg_lock);
 
@@ -11554,8 +11595,9 @@ SlotcaskDb *slotcask_registry_get(const char *effective_root,
         pthread_mutex_lock(&g_reg_lock);
         if (open_rc != 0 || !db) {
             if (db) free(db);
-            g_reg[reserved].opening = 0;
-            g_reg[reserved].key[0] = '\0';
+            /* TOMB, never EMPTY: other keys may have been inserted beyond
+               this slot while it was reserved. */
+            reg_free_slot(reserved);
             pthread_cond_broadcast(&g_reg_cond);
             pthread_mutex_unlock(&g_reg_lock);
             fprintf(stderr, "slotcask_registry: open failed for %s/%s: %s\n",
@@ -11601,9 +11643,7 @@ void slotcask_registry_invalidate(const char *effective_root,
     SlotcaskDb *db = NULL;
     if (slot >= 0 && g_reg[slot].used) {
         db = g_reg[slot].db;
-        g_reg[slot].used = 0;
-        g_reg[slot].key[0] = '\0';
-        g_reg[slot].db = NULL;
+        reg_free_slot(slot);
     }
     pthread_mutex_unlock(&g_reg_lock);
 
@@ -11623,13 +11663,73 @@ void slotcask_registry_shutdown(void) {
             g_reg[i].db = NULL;
             g_reg[i].used = 0;
             g_reg[i].key[0] = '\0';
+            g_reg[i].tomb = 1;
             pthread_mutex_unlock(&g_reg_lock);
             slotcask_registry_put(db);
             pthread_mutex_lock(&g_reg_lock);
         }
     }
+    /* TOMBs may become EMPTY only when no probe chain remains: no OPENING
+       slot and no LIVE one. The loop above drops g_reg_lock around each
+       put, so a concurrent open can publish a new LIVE entry (or start an
+       OPENING one) behind a TOMB after the loop passed it; clearing that
+       TOMB would strand the entry (lookups stop at the EMPTY before it and
+       a second open would insert a duplicate). Leave the TOMBs then. */
+    int chain_in_use = 0;
+    for (int i = 0; i < SLOTCASK_REG_BUCKETS; i++)
+        if (g_reg[i].opening || g_reg[i].used) { chain_in_use = 1; break; }
+    if (!chain_in_use)
+        for (int i = 0; i < SLOTCASK_REG_BUCKETS; i++) g_reg[i].tomb = 0;
     pthread_mutex_unlock(&g_reg_lock);
 }
+
+#ifdef TEST_BUILD
+int slotcask_test_reg_home_slot(const char *effective_root, const char *object) {
+    char key[PATH_MAX];
+    reg_key(key, effective_root, object);
+    return (int)(path_hash(key) % SLOTCASK_REG_BUCKETS);
+}
+
+int slotcask_test_registry_contains(const char *effective_root,
+                                    const char *object) {
+    registry_bind_g_db();
+    char key[PATH_MAX];
+    reg_key(key, effective_root, object);
+    int n = 0;
+    pthread_mutex_lock(&g_reg_lock);
+    for (int s = 0; s < SLOTCASK_REG_BUCKETS; s++)
+        if (g_reg[s].used && strcmp(g_reg[s].key, key) == 0) n++;
+    pthread_mutex_unlock(&g_reg_lock);
+    return n;
+}
+
+int slotcask_test_registry_slot_of(const char *effective_root,
+                                   const char *object) {
+    registry_bind_g_db();
+    char key[PATH_MAX];
+    reg_key(key, effective_root, object);
+    int found = -1;
+    pthread_mutex_lock(&g_reg_lock);
+    for (int s = 0; s < SLOTCASK_REG_BUCKETS; s++)
+        if (g_reg[s].used && strcmp(g_reg[s].key, key) == 0) { found = s; break; }
+    pthread_mutex_unlock(&g_reg_lock);
+    return found;
+}
+
+int slotcask_test_reg_slot_state(int slot) {
+    if (slot < 0) return -1;
+    registry_bind_g_db();
+    int s = slot % SLOTCASK_REG_BUCKETS;
+    int st;
+    pthread_mutex_lock(&g_reg_lock);
+    if (g_reg[s].used) st = 1;
+    else if (g_reg[s].opening) st = 2;
+    else if (g_reg[s].tomb) st = 3;
+    else st = 0;
+    pthread_mutex_unlock(&g_reg_lock);
+    return st;
+}
+#endif
 
 /* Contract: caller holds objlock_wrlock, or the reserved live context
    (shared objlock + pinned registry instance + all writer gates) — see
@@ -12319,9 +12419,8 @@ int slotcask_walk_one_shard_streaming(SlotcaskDb *db, int kf_shard_id,
 
 /* Count-only variant — sums live kf entries (flag=1) across every kf
    shard without touching the segcache. Pure mmap reads of 24-byte kf
-   entries. Used by cmd_recount on v2 — was paying full segcache_acquire
-   + 100B value memcpy per record (1M records → ~270ms) just to bump a
-   counter; this is ~5ms on the same dataset. */
+   entries. Avoids a segcache_acquire + value memcpy per record (1M
+   records: ~5ms instead of ~270ms with a full walk). */
 int64_t slotcask_count_live(SlotcaskDb *db) {
     if (!db) return 0;
     int64_t total = 0;
@@ -12770,6 +12869,7 @@ static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
     if (slot_idx >= c->free_count) { c->rc = -1; return 1; }
 
     uint32_t target_off = c->free_offs[slot_idx];
+    uint32_t slot_cap = c->free_caps[slot_idx];   /* 0 = unbounded */
     c->free_next = slot_idx + 1;
 
     /* The slot we are about to consume may still sit in the stream's
@@ -12849,7 +12949,19 @@ static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
     seg_record_emit(rh.map + target_off, (int)donor_rec_size,
                     hash16, key, (size_t)klen, value, vlen,
                     rec[19]); /* preserve the donor record's generation */
-    if (durability_msync_range(rh.map, target_off, donor_rec_size) != 0) {
+    /* M-1: the consumed slot can be larger than the migrated record. Zero
+       its tail (the same invariant the insert reuse path keeps: no stale
+       bytes of the old tombstone past the record header) and return the
+       remainder to the stream's free pool below, or that space would leak
+       until a rebuild. The tail is synced with the record. */
+    size_t sync_len = donor_rec_size;
+    uint32_t tail_len = 0;
+    if (slot_cap > (uint32_t)donor_rec_size) {
+        tail_len = slot_cap - (uint32_t)donor_rec_size;
+        memset(rh.map + target_off + donor_rec_size, 0, tail_len);
+        sync_len = slot_cap;
+    }
+    if (durability_msync_range(rh.map, target_off, sync_len) != 0) {
         segcache_release(&rh);
         kfcache_release(&kh);
         c->rc = -1;
@@ -12862,6 +12974,11 @@ static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
     if (c->touched_shards) c->touched_shards[kfshard] = 1;
     segcache_release(&rh);
     kfcache_release(&kh);
+    if (tail_len > 0)
+        (void)pool_push_free_cap(&c->db->streams[c->stream_id],
+                                 (uint16_t)c->recipient_fid,
+                                 target_off + (uint32_t)donor_rec_size,
+                                 tail_len, c->db->slot_size);
     durability_test_pause(c->db->data_dir, "compact-after-kf-repoint");
     return 0;
 }
@@ -13031,6 +13148,25 @@ static int compact_sync_all_kf(SlotcaskDb *db, const uint8_t *touched_shards) {
         if (rc == 0) atomic_fetch_add(&g_compact_kf_shard_syncs, 1);
 #endif
         if (rc == 0 && kf_bmfix_fault(SHARD_TEST_BMFIX_COMPACT_KFSYNC)) { rc = -1; saved = EIO; }
+        if (rc != 0) { errno = saved ? saved : EIO; return -1; }
+    }
+    return 0;
+}
+
+/* Make every keyfile shard of an open handle durable through its kfcache
+   mapping (msync; a raw fsync is not enough on macOS for MAP_SHARED pages).
+   Same loop as compact_sync_all_kf(db, NULL) without its compaction-only
+   test counter and fault. Returns 0, or -1 with errno set. */
+int slotcask_sync_all_kf(SlotcaskDb *db) {
+    if (!db) { errno = EINVAL; return -1; }
+    for (int s = 0; s < db->num_shards; s++) {
+        char kf_path[PATH_MAX];
+        kf_path_for(kf_path, db->data_dir, s);
+        SlotcaskKfHandle kh;
+        if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 1) != 0) return -1;
+        int rc = (kh.hdr && msync(kh.hdr, kh.map_size, MS_SYNC) != 0) ? -1 : 0;
+        int saved = errno;
+        kfcache_release(&kh);
         if (rc != 0) { errno = saved ? saved : EIO; return -1; }
     }
     return 0;
