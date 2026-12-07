@@ -310,7 +310,20 @@ int cmd_vacuum(const char *db_root, const char *object,
         OUT("{\"status\":\"vacuumed\",\"cleaned\":%d}\n", dropped);
     return 0;
 }
+#ifdef TEST_BUILD
+static long long g_reshard_test_count_scale = 1;
+void reshard_test_set_count_scale(long long n) {
+    if (n > 0) g_reshard_test_count_scale = n > 1000000 ? 1000000 : n;
+}
+#endif
 int reshard_target_for_count(long long live) {
+#ifdef TEST_BUILD
+    /* Only small counts are scaled: a test seeds a few thousand real rows
+       to stand in for a band's worth, while fabricated multi-billion
+       counts must keep their true band. */
+    if (g_reshard_test_count_scale > 1 && live > 0 && live < 1000000LL)
+        live *= g_reshard_test_count_scale;
+#endif
     if (live >= 5000000000LL)  return 4096;  /* 5B+ (ceiling, no further auto action) */
     if (live >= 1000000000LL)  return 2048;  /* 1B-5B */
     if (live >= 200000000LL)   return 1024;  /* 200M-1B */

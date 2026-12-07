@@ -445,6 +445,11 @@ int load_db_root(char *out, size_t outlen) {
             /* Test-only knob: disables the per-command fields.conf preflights
                so tests reach the rebuild_txn_begin backstop. */
             rebuild_test_skip_fields_preflight(atoi(p + 35));
+        } else if (strncmp(p, "RESHARD_TEST_COUNT_SCALE=", 25) == 0) {
+            /* Test-only knob; not a documented production setting. The live
+               count is multiplied by this before the reshard sizing table
+               is consulted, so tests cross a band with a small seed. */
+            reshard_test_set_count_scale(atoll(p + 25));
         } else if (strncmp(p, "REBUILD_TEST_FREE_BYTES=", 24) == 0) {
             /* Test-only knob; not a documented production setting. > 0
                overrides the free bytes the rebuild space preflight sees. */
@@ -977,7 +982,8 @@ Schema load_schema(const char *effective_root, const char *object) {
     for (int i = 0; i < SCHEMA_BUCKETS; i++) {
         int slot = (idx + i) % SCHEMA_BUCKETS;
         if (!g_schema_cache[slot].used) break;
-        if (strcmp(g_schema_cache[slot].name, cache_key) == 0) {
+        if (g_schema_cache[slot].used == 1 &&
+            strcmp(g_schema_cache[slot].name, cache_key) == 0) {
             Schema s = g_schema_cache[slot].schema;
             pthread_mutex_unlock(&g_schema_lock);
             return s;
@@ -1122,14 +1128,28 @@ Schema load_schema(const char *effective_root, const char *object) {
 
     pthread_mutex_lock(&g_schema_lock);
     uint32_t sidx = str_hash(cache_key) % SCHEMA_BUCKETS;
-    for (int i = 0; i < SCHEMA_BUCKETS; i++) {
+    int stored = 0, tomb = -1;
+    for (int i = 0; i < SCHEMA_BUCKETS && !stored; i++) {
         int slot = (sidx + i) % SCHEMA_BUCKETS;
-        if (!g_schema_cache[slot].used) {
-            strncpy(g_schema_cache[slot].name, cache_key, 511);
-            g_schema_cache[slot].schema = s;
-            g_schema_cache[slot].used = 1;
-            break;
+        if (g_schema_cache[slot].used == 1 &&
+            strcmp(g_schema_cache[slot].name, cache_key) == 0) {
+            stored = 1;     /* raced: keep the entry already stored (it may be
+                               fresher than our copy, read before an
+                               invalidation) */
+        } else if (g_schema_cache[slot].used == 2) {
+            if (tomb < 0) tomb = slot;             /* reusable, keep scanning */
+        } else if (!g_schema_cache[slot].used) {
+            int at = tomb >= 0 ? tomb : slot;
+            strncpy(g_schema_cache[at].name, cache_key, 511);
+            g_schema_cache[at].schema = s;
+            g_schema_cache[at].used = 1;
+            stored = 1;
         }
+    }
+    if (!stored && tomb >= 0) {                    /* table full of live+tombs */
+        strncpy(g_schema_cache[tomb].name, cache_key, 511);
+        g_schema_cache[tomb].schema = s;
+        g_schema_cache[tomb].used = 1;
     }
     pthread_mutex_unlock(&g_schema_lock);
     return s;
@@ -1401,7 +1421,8 @@ int load_fields_conf(const char *db_root, const char *object,
     for (int i = 0; i < FIELDS_BUCKETS; i++) {
         int slot = (idx + i) % FIELDS_BUCKETS;
         if (!g_fields_cache[slot].used) break;
-        if (strcmp(g_fields_cache[slot].name, cache_key) == 0) {
+        if (g_fields_cache[slot].used == 1 &&
+            strcmp(g_fields_cache[slot].name, cache_key) == 0) {
             int n = g_fields_cache[slot].nfields;
             for (int j = 0; j < n && j < max_fields; j++)
                 memcpy(fields[j], g_fields_cache[slot].fields[j], 256);
@@ -1430,16 +1451,29 @@ int load_fields_conf(const char *db_root, const char *object,
     /* Store in cache */
     pthread_mutex_lock(&g_fields_lock);
     uint32_t sidx = str_hash(cache_key) % FIELDS_BUCKETS;
-    for (int i = 0; i < FIELDS_BUCKETS; i++) {
+    int fstored = 0, ftomb = -1;
+    for (int i = 0; i < FIELDS_BUCKETS && !fstored; i++) {
         int slot = (sidx + i) % FIELDS_BUCKETS;
-        if (!g_fields_cache[slot].used) {
-            strncpy(g_fields_cache[slot].name, cache_key, 255);
-            g_fields_cache[slot].nfields = count;
+        int at = -1;
+        if (g_fields_cache[slot].used == 1 &&
+            strcmp(g_fields_cache[slot].name, cache_key) == 0) fstored = 1;  /* raced: keep the stored entry */
+        else if (g_fields_cache[slot].used == 2) { if (ftomb < 0) ftomb = slot; }
+        else if (!g_fields_cache[slot].used) at = ftomb >= 0 ? ftomb : slot;
+        if (at >= 0) {
+            strncpy(g_fields_cache[at].name, cache_key, 255);
+            g_fields_cache[at].nfields = count;
             for (int j = 0; j < count; j++)
-                memcpy(g_fields_cache[slot].fields[j], fields[j], 256);
-            g_fields_cache[slot].used = 1;
-            break;
+                memcpy(g_fields_cache[at].fields[j], fields[j], 256);
+            g_fields_cache[at].used = 1;
+            fstored = 1;
         }
+    }
+    if (!fstored && ftomb >= 0) {
+        strncpy(g_fields_cache[ftomb].name, cache_key, 255);
+        g_fields_cache[ftomb].nfields = count;
+        for (int j = 0; j < count; j++)
+            memcpy(g_fields_cache[ftomb].fields[j], fields[j], 256);
+        g_fields_cache[ftomb].used = 1;
     }
     pthread_mutex_unlock(&g_fields_lock);
 
@@ -2373,20 +2407,104 @@ fail:
     return rc;
 }
 
+/* ---- typed-schema cache table (see TypedCacheEntry in shard_db_internal.h).
+   Every helper below runs with g_typed_lock held. ---- */
+static struct TypedCacheEntry *typed_cache_find(const char *key) {
+    if (!g_typed_cap) return NULL;
+    uint32_t h = str_hash(key);
+    for (int i = 0; i < g_typed_cap; i++) {
+        struct TypedCacheEntry *e = g_typed_cache[(h + (uint32_t)i) & (uint32_t)(g_typed_cap - 1)];
+        if (!e) return NULL;
+        if (e->used == 1 && strcmp(e->name, key) == 0) return e;
+    }
+    return NULL;
+}
+
+static int typed_cache_live(void) { return g_typed_live; }
+
+/* Rebuild the table without tombstones, doubling it when live entries fill
+   more than a quarter of it; tombstoned entries go to the free list. */
+static int typed_cache_rehash(int live) {
+    int newcap = g_typed_cap ? g_typed_cap : TYPED_BUCKETS;
+    while ((live + 1) * 4 > newcap) newcap *= 2;
+    struct TypedCacheEntry **nt = calloc((size_t)newcap, sizeof(*nt));
+    if (!nt) return -1;
+    for (int i = 0; i < g_typed_cap; i++) {
+        struct TypedCacheEntry *e = g_typed_cache[i];
+        if (!e) continue;
+        if (e->used != 1) { e->next_free = g_typed_free; g_typed_free = e; continue; }
+        uint32_t h = str_hash(e->name);
+        for (int j = 0; j < newcap; j++) {
+            int slot = (int)((h + (uint32_t)j) & (uint32_t)(newcap - 1));
+            if (!nt[slot]) { nt[slot] = e; break; }
+        }
+    }
+    free(g_typed_cache);
+    g_typed_cache = nt;
+    g_typed_cap = newcap;
+    g_typed_n = live;
+    g_typed_live = live;
+    return 0;
+}
+
+/* Insert `ts` under `key` (caller checked the key is absent). Returns the
+   entry, or NULL (errno ENOSPC at the live-entry cap, ENOMEM). */
+static struct TypedCacheEntry *typed_cache_insert(const char *key, const TypedSchema *ts) {
+    if (!g_typed_cap || (g_typed_n + 1) * 2 > g_typed_cap) {
+        int live = typed_cache_live();
+        if (live >= TYPED_MAX_ENTRIES) { errno = ENOSPC; return NULL; }
+        if (typed_cache_rehash(live) != 0) { errno = ENOMEM; return NULL; }
+    }
+    /* The cap is enforced on every insert, not only when a rehash is due:
+       typed_n counts live entries plus tombstones, so it bounds the live
+       count from above; only when it reaches the cap is an exact count taken. */
+    if (g_typed_n >= TYPED_MAX_ENTRIES && typed_cache_live() >= TYPED_MAX_ENTRIES) {
+        errno = ENOSPC;
+        return NULL;
+    }
+    uint32_t h = str_hash(key);
+    for (int i = 0; i < g_typed_cap; i++) {
+        int slot = (int)((h + (uint32_t)i) & (uint32_t)(g_typed_cap - 1));
+        struct TypedCacheEntry *e = g_typed_cache[slot];
+        if (e && e->used == 1) continue;
+        if (!e) {                              /* chain end: new entry */
+            if (g_typed_free) { e = g_typed_free; g_typed_free = e->next_free; }
+            else e = malloc(sizeof(*e));
+            if (!e) { errno = ENOMEM; return NULL; }
+            g_typed_cache[slot] = e;
+            g_typed_n++;
+        }                                      /* else: tombstone, recycled */
+        snprintf(e->name, sizeof(e->name), "%s", key);
+        e->schema = *ts;
+        e->used = 1;
+        e->next_free = NULL;
+        g_typed_live++;
+        return e;
+    }
+    errno = ENOSPC;
+    return NULL;
+}
+
+/* Tombstone one entry: free its heap state; the memory is kept so a pointer
+   a caller still holds never dangles into freed memory. */
+static void typed_cache_drop(struct TypedCacheEntry *e) {
+    for (int fi = 0; fi < e->schema.nfields; fi++)
+        free_enum_values(&e->schema.fields[fi]);
+    if (e->used == 1) g_typed_live--;
+    e->used = 2;
+    e->name[0] = '\0';
+}
+
 TypedSchema *load_typed_schema(const char *db_root, const char *object) {
     char cache_key[512];
     snprintf(cache_key, sizeof(cache_key), "%s:%s", db_root, object);
 
-    uint32_t idx = str_hash(cache_key) % TYPED_BUCKETS;
     pthread_mutex_lock(&g_typed_lock);
-    for (int i = 0; i < TYPED_BUCKETS; i++) {
-        int slot = (idx + i) % TYPED_BUCKETS;
-        if (!g_typed_cache[slot].used) break;
-        if (strcmp(g_typed_cache[slot].name, cache_key) == 0) {
-            TypedSchema *ts = &g_typed_cache[slot].schema;
-            pthread_mutex_unlock(&g_typed_lock);
-            return ts->typed ? ts : NULL;
-        }
+    struct TypedCacheEntry *hit = typed_cache_find(cache_key);
+    if (hit) {
+        TypedSchema *ts = &hit->schema;
+        pthread_mutex_unlock(&g_typed_lock);
+        return ts->typed ? ts : NULL;
     }
     pthread_mutex_unlock(&g_typed_lock);
 
@@ -2433,49 +2551,27 @@ TypedSchema *load_typed_schema(const char *db_root, const char *object) {
         return NULL;   /* not cached; next load retries the file */
     }
 
-    /* Store in cache, capture the slot we wrote to so we can return the
-       pointer without doing a second (lock-free) linear-probe lookup. */
+    /* Store in cache. The returned pointer is to a heap entry that is never
+       freed before shutdown, so it stays valid after the unlock. */
     pthread_mutex_lock(&g_typed_lock);
-    uint32_t sidx = str_hash(cache_key) % TYPED_BUCKETS;
-    int written_slot = -1;
-    int raced_slot = -1;
-    for (int i = 0; i < TYPED_BUCKETS; i++) {
-        int slot = (sidx + i) % TYPED_BUCKETS;
-        /* Another thread may have parsed and stored this object while we
-           parsed: keep its entry (callers may already hold its pointer)
-           and drop our copy instead of caching a duplicate. */
-        if (g_typed_cache[slot].used &&
-            strncmp(g_typed_cache[slot].name, cache_key, 511) == 0) {
-            raced_slot = slot;
-            break;
-        }
-        if (!g_typed_cache[slot].used) {
-            strncpy(g_typed_cache[slot].name, cache_key, 511);
-            g_typed_cache[slot].schema = ts;
-            g_typed_cache[slot].used = 1;
-            written_slot = slot;
-            break;
-        }
+    struct TypedCacheEntry *e = typed_cache_find(cache_key);
+    int raced = e != NULL;      /* another thread stored this object first:
+                                   keep its entry (callers may hold the
+                                   pointer) and drop our redundant copy */
+    int ins_errno = 0;
+    if (!e) {
+        e = typed_cache_insert(cache_key, &ts);
+        if (!e) ins_errno = errno;
     }
-    /* Snapshot the return pointer while still holding the lock. The cache
-       slots are persistent (TYPED_BUCKETS fixed at compile time, never
-       freed individually) so the pointer stays valid after unlock — same
-       contract as the cache-hit return at line 833. */
-    if (raced_slot >= 0) written_slot = raced_slot;
-    TypedSchema *result = (written_slot >= 0 &&
-                           g_typed_cache[written_slot].schema.typed)
-        ? &g_typed_cache[written_slot].schema
-        : NULL;
+    TypedSchema *result = (e && e->schema.typed) ? &e->schema : NULL;
     pthread_mutex_unlock(&g_typed_lock);
-    if (raced_slot >= 0) {
-        typed_schema_release(&ts);   /* lost the race: our copy is redundant */
-    } else if (written_slot < 0) {
-        /* Cache full (a pre-existing limit): the parsed copy is not stored;
-           free it and name the cause. */
-        LOG_ERROR(LOG_SUB_CONFIG, "%s/%s: typed schema cache full — load refused",
-                  db_root, object);
+    if (raced) {
         typed_schema_release(&ts);
-        errno = ENOSPC;
+    } else if (!e) {
+        LOG_ERROR(LOG_SUB_CONFIG, "%s/%s: typed schema cache cannot store the schema (%s) — load refused",
+                  db_root, object, strerror(ins_errno));
+        typed_schema_release(&ts);
+        errno = ins_errno;
     }
     return result;
 }
@@ -4905,8 +5001,8 @@ void invalidate_schema_caches(const char *db_root, const char *object) {
     /* schema cache */
     pthread_mutex_lock(&g_schema_lock);
     for (int i = 0; i < SCHEMA_BUCKETS; i++) {
-        if (g_schema_cache[i].used && strcmp(g_schema_cache[i].name, key) == 0) {
-            g_schema_cache[i].used = 0;
+        if (g_schema_cache[i].used == 1 && strcmp(g_schema_cache[i].name, key) == 0) {
+            g_schema_cache[i].used = 2;      /* tombstone: keeps probe chains intact */
             g_schema_cache[i].name[0] = '\0';
         }
     }
@@ -4915,8 +5011,8 @@ void invalidate_schema_caches(const char *db_root, const char *object) {
     /* fields cache */
     pthread_mutex_lock(&g_fields_lock);
     for (int i = 0; i < FIELDS_BUCKETS; i++) {
-        if (g_fields_cache[i].used && strcmp(g_fields_cache[i].name, key) == 0) {
-            g_fields_cache[i].used = 0;
+        if (g_fields_cache[i].used == 1 && strcmp(g_fields_cache[i].name, key) == 0) {
+            g_fields_cache[i].used = 2;      /* tombstone: keeps probe chains intact */
             g_fields_cache[i].name[0] = '\0';
         }
     }
@@ -4924,18 +5020,8 @@ void invalidate_schema_caches(const char *db_root, const char *object) {
 
     /* typed cache */
     pthread_mutex_lock(&g_typed_lock);
-    for (int i = 0; i < TYPED_BUCKETS; i++) {
-        if (g_typed_cache[i].used && strcmp(g_typed_cache[i].name, key) == 0) {
-            /* Free any heap-owned per-field state (enum_values today;
-               room for future per-field heap allocations). */
-            TypedSchema *ts = &g_typed_cache[i].schema;
-            for (int fi = 0; fi < ts->nfields; fi++) {
-                free_enum_values(&ts->fields[fi]);
-            }
-            g_typed_cache[i].used = 0;
-            g_typed_cache[i].name[0] = '\0';
-        }
-    }
+    struct TypedCacheEntry *te = typed_cache_find(key);
+    if (te) typed_cache_drop(te);
     pthread_mutex_unlock(&g_typed_lock);
 }
 
@@ -5621,18 +5707,24 @@ void schema_caches_shutdown(void) {
     }
     pthread_mutex_unlock(&g_fields_lock);
 
-    /* typed cache — need to free enum_values heap state */
+    /* typed cache — free enum_values heap state, every entry and the table */
     pthread_mutex_lock(&g_typed_lock);
-    for (int i = 0; i < TYPED_BUCKETS; i++) {
-        if (g_typed_cache[i].used) {
-            TypedSchema *ts = &g_typed_cache[i].schema;
-            for (int fi = 0; fi < ts->nfields; fi++) {
-                free_enum_values(&ts->fields[fi]);
-            }
-            g_typed_cache[i].used = 0;
-            g_typed_cache[i].name[0] = '\0';
-        }
+    for (int i = 0; i < g_typed_cap; i++) {
+        struct TypedCacheEntry *e = g_typed_cache[i];
+        if (!e) continue;
+        if (e->used == 1) typed_cache_drop(e);
+        free(e);
     }
+    while (g_typed_free) {
+        struct TypedCacheEntry *e = g_typed_free;
+        g_typed_free = e->next_free;
+        free(e);
+    }
+    free(g_typed_cache);
+    g_typed_cache = NULL;
+    g_typed_cap = 0;
+    g_typed_n = 0;
+    g_typed_live = 0;
     pthread_mutex_unlock(&g_typed_lock);
 
     /* index cache */

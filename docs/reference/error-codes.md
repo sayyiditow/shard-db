@@ -528,7 +528,8 @@ and whose rollback then also fails no longer replies `rollback incomplete, resta
 logs `REBUILD-TXN <db_root>/<object>: <op> failed (<why>) and the rollback could not be completed (<errno>); aborting,
 startup recovery finishes the rollback` and aborts (the client sees the connection close with no reply; an embedded host
 such as the npm package is terminated too). The next start completes the rollback or refuses to start with
-`RECOVERY: rollback failed under <obj_dir>; preserving active state` in the error log. **Stuck because the rolled-back
+`RECOVERY: rollback failed under <obj_dir>; preserving active state` in the error log (the line also names the
+`.rebuild_txn.active/fields.conf.rollback` copy to repair when `fields.conf` does not load). **Stuck because the rolled-back
 `fields.conf` does not load** (a `fields.conf` that does not load — NUL byte, a line of 64 KiB or more, an unparsable line — reached a transaction before
 2026.11.3's checks; the rollback reindex then cannot run): repair `<obj_dir>/.rebuild_txn.active/fields.conf.rollback`, not the live
 `fields.conf` — recovery copies the rollback file over the live one on every start — then start again; the rollback

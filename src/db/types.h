@@ -1973,6 +1973,7 @@ int rebuild_space_check(const char *db_root, const char *object,
 #ifdef TEST_BUILD
 /* db.env REBUILD_TEST_FREE_BYTES: > 0 overrides the preflight's free bytes. */
 void rebuild_test_set_free_bytes(long long n);
+void reshard_test_set_count_scale(long long n);
 /* Auto-reshard failure memory (AR-1, server.c). Not thread-safe: call only
    while no auto-reshard thread runs in this process. */
 int  ar_failed_contains(const char *dir, const char *obj);

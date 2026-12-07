@@ -559,6 +559,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_registry_uaf_invalidate.c \
     src/test/cases/test_slotcask_registry_tombstone.c \
     src/test/cases/test_idx_cache_tombstone.c \
+    src/test/cases/test_typed_cache_scale.c \
     src/test/cases/test_index_conf_read_line.c \
     src/test/cases/test_index_conf_nul_rewriters.c \
     src/test/cases/test_fields_conf_nul.c \
