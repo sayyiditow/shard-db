@@ -73,7 +73,12 @@ static int fabricate_kf_total(const char *kf_path, uint64_t total) {
     return (n == (ssize_t)sizeof(total)) ? 0 : -1;
 }
 
-#define GROWN_BASE_COUNT 1050000
+/* Real seed rows per under-split object. The daemon runs with
+   RESHARD_TEST_COUNT_SCALE=RESHARD_SCALE (test-only knob), so the sizing table
+   sees GROWN_BASE_COUNT * RESHARD_SCALE = 1,050,000 -- inside the 1M-10M
+   band (target 16) -- without inserting a million rows. */
+#define GROWN_BASE_COUNT 21000
+#define RESHARD_SCALE    50
 #define GROWN_CHUNK      50000
 
 /* Append formatted request data without allowing a truncated snprintf result
@@ -134,8 +139,9 @@ static void ar_write_env(const char *base, const char *db_root, int port,
         "export FCACHE_MAX=4096\n"
         "export TLS_ENABLE=0\n"
         "export AUTO_RESHARD_ENABLE=%d\n"
-        "export AUTO_RESHARD_HOUR=%d\n",
-        db_root, port, base, enable, hour);
+        "export AUTO_RESHARD_HOUR=%d\n"
+        "export RESHARD_TEST_COUNT_SCALE=%d\n",
+        db_root, port, base, enable, hour, RESHARD_SCALE);
     if (throttle_ms > 0)
         fprintf(f, "export AUTO_RESHARD_THROTTLE_MS=%d\n", throttle_ms);
     fclose(f);
@@ -148,7 +154,9 @@ static void ar_write_env(const char *base, const char *db_root, int port,
    the green-path assertion count is unchanged. */
 static int ar_start_daemon(const char *base, int port, pid_t *out_pid) {
     char shard_db_abs[PATH_MAX];
-    const char *sdb_rel = "./build/bin/shard-db";
+    /* The TEST_BUILD daemon carries the RESHARD_TEST_COUNT_SCALE knob. */
+    const char *sdb_rel = "./build/bin/shard-db-test-server";
+    if (access(sdb_rel, X_OK) != 0) sdb_rel = "./build/bin/shard-db";
     if (access(sdb_rel, X_OK) != 0) sdb_rel = "./shard-db";
     if (!realpath(sdb_rel, shard_db_abs)) return 0;
     pid_t pid = fork();
@@ -310,7 +318,7 @@ static int test_auto_reshard_run(void) {
     tc_request(tc, "{\"mode\":\"add-dir\",\"dir\":\"default\"}", &resp); free(resp); resp = NULL;
 
     /* Object 1: under-split. splits=8, seeded with GROWN_BASE_COUNT
-       (1,050,000) real records (falls in the 1M-10M band -> target=16 > 8).
+       (21,000, scaled x50 by the test knob) real records (falls in the 1M-10M band -> target=16 > 8).
        Real records, not a fabricated kf header total, because
        rebuild_object_v2 now hard-fails a reshard whose copied live count
        doesn't match the source header's declared total (see this file's
@@ -350,7 +358,7 @@ static int test_auto_reshard_run(void) {
             free(resp); resp = NULL;
         }
         free(bulk);
-        ASSERT_TRUE(all_ok, "grown seeded with 1,050,000 real records");
+        ASSERT_TRUE(all_ok, "grown seeded with 21,000 real records (scaled x50 to 1,050,000)");
     }
 
     /* Object 2: already correctly sized. splits=64, live stays tiny
@@ -457,7 +465,7 @@ static int test_auto_reshard_run(void) {
     ASSERT_EQ_INT(wctx.sent, wctx.ok, "no insert on 'grown' errored after reshard");
     tc_request(tc, "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"grown\"}", &resp);
     ASSERT_EQ_INT(tu_parse_count(resp), GROWN_BASE_COUNT + wctx.ok,
-                  "grown's count matches the 1,050,000 seeded records plus the "
+                  "grown's count matches the 21,000 seeded records plus the "
                   "writer's successful post-reshard inserts (rebuild preserved "
                   "every seeded record and inserts land in the rebuilt kf+segments)");
     free(resp); resp = NULL;
@@ -685,7 +693,7 @@ static int test_auto_reshard_throttle_run(void) {
             free(resp); resp = NULL;
         }
         free(bulk);
-        ASSERT_TRUE(all_ok, "grown_* seeded with 1,050,000 real records");
+        ASSERT_TRUE(all_ok, "grown_* seeded with 21,000 real records (scaled x50 to 1,050,000)");
     }
 
     /* Phase 2: clean stop, restart with the sweep armed (see ar_write_env).

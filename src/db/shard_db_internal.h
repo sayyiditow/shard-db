@@ -200,11 +200,19 @@ struct FieldsCache {
     int used;
 };
 
-#define TYPED_BUCKETS 256
+/* Typed-schema cache: an open-addressed table of heap entries. A
+   TypedSchema is ~150 KB, so entries are allocated on first use and never
+   freed before shutdown: the pointer load_typed_schema returns stays valid,
+   and an invalidated entry becomes a tombstone (used == 2) that keeps probe
+   chains intact and is recycled by a later insert. The table doubles as it
+   fills, up to TYPED_MAX_ENTRIES live objects. */
+#define TYPED_BUCKETS 256            /* initial table size (power of two) */
+#define TYPED_MAX_ENTRIES 65536      /* live typed schemas per process */
 struct TypedCacheEntry {
     char name[512];
     TypedSchema schema;
-    int used;
+    int used;                        /* 1 live, 2 tombstone */
+    struct TypedCacheEntry *next_free;
 };
 
 #define IDX_BUCKETS 256
@@ -350,7 +358,11 @@ struct ShardDb {
     pthread_mutex_t     fields_lock;
 
     /* typed schema cache */
-    struct TypedCacheEntry typed_cache[TYPED_BUCKETS];
+    struct TypedCacheEntry **typed_cache;   /* table of entries, NULL = never used */
+    int                    typed_cap;       /* table size, power of two; 0 = unallocated */
+    int                    typed_n;         /* non-NULL table slots (live + tombstones) */
+    int                    typed_live;      /* live entries (used == 1) */
+    struct TypedCacheEntry *typed_free;     /* recycled entries awaiting reuse */
     pthread_mutex_t        typed_lock;
 
     /* index cache */
@@ -518,6 +530,10 @@ extern ShardDb *g_shard_db_instance;
 #define g_fields_cache              (g_db->fields_cache)
 #define g_fields_lock               (g_db->fields_lock)
 #define g_typed_cache               (g_db->typed_cache)
+#define g_typed_cap                 (g_db->typed_cap)
+#define g_typed_n                   (g_db->typed_n)
+#define g_typed_live                (g_db->typed_live)
+#define g_typed_free                (g_db->typed_free)
 #define g_typed_lock                (g_db->typed_lock)
 #define g_idx_cache                 (g_db->idx_cache)
 #define g_idx_lock                  (g_db->idx_lock)

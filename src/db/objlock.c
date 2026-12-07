@@ -1062,8 +1062,11 @@ static int recover_transaction_layout(const char *obj_dir) {
                 rc = -1;
             } else if (rc != 0) {
                 LOG_ERROR(LOG_SUB_SLOTCASK,
-                          "RECOVERY: rollback failed under %s; preserving active state",
-                          obj_dir);
+                          "RECOVERY: rollback failed under %s; preserving active state "
+                          "(if fields.conf of this object does not load, repair the "
+                          "copy %s/fields.conf.rollback — recovery restores that copy "
+                          "over fields.conf — then start again)",
+                          obj_dir, txn->active);
             }
         }
     }

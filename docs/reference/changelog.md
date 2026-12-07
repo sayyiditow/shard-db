@@ -6,6 +6,16 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**The typed-schema cache no longer caps a process at 256 objects.** It was 256 fixed slots (about 150 KB each) with no
+tombstones: the 257th loaded object could not load its schema (every request on it failed), and dropping or rewriting an
+object cleared a slot in the middle of a probe chain, so the entries behind it were re-parsed into duplicate slots until the
+cache filled. Entries are now allocated on first use, invalidation leaves a tombstone, and the table grows up to 65 536 live
+objects per process (see [limits](limits.md)). The schema and field-list caches use the same tombstones.
+
+**The startup refusal after a failed rollback now names the file to repair.** `RECOVERY: rollback failed under <obj_dir>`
+also prints the `.rebuild_txn.active/fields.conf.rollback` copy that recovery restores over `fields.conf`.
+
+
 **Startup warmup no longer deadlocks against a schema rebuild.** The per-shard kf warmup task ran on an IO-pool worker and
 blocked on the object's rdlock; a rebuild holding the wrlock (`add-field`, `reindex`, `vacuum --splits` right after start)
 waits on that same pool in `slotcask_open`, so with every IO worker parked on the rdlock the rebuild never finished
