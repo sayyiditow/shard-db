@@ -16,6 +16,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -191,15 +192,27 @@ static int test_remove_field_typed_index(void) {
        name are removed before the name becomes live ---- */
     rft_mk(tc, "pr", F, "[\"name\",\"age\"]", 8);
     {
-        char p[PATH_MAX], cmd[PATH_MAX * 2];
+        char p[PATH_MAX];
         snprintf(p, sizeof(p), "%s/d/pr/indexes/index.conf", root);
         FILE *cf = fopen(p, "a");
         ASSERT_NOT_NULL(cf, "open index.conf");
         if (cf) { fputs("fresh:bitmap\nage+fresh\n", cf); fclose(cf); }
-        snprintf(cmd, sizeof(cmd), "mkdir -p '%s/d/pr/indexes/fresh/.spill_0' '%s/d/pr/indexes/age+fresh' && "
-                 "echo x > '%s/d/pr/indexes/fresh/.spill_0/w0_s0.bin' && echo x > '%s/d/pr/indexes/fresh/000.idx'",
-                 root, root, root, root);
-        ASSERT_EQ_INT(system(cmd), 0, "plant stale index entries");
+        {
+            const char *dirs[] = {"fresh", "fresh/.spill_0", "age+fresh"};
+            int okp = 1;
+            for (int k = 0; k < 3; k++) {
+                snprintf(p, sizeof(p), "%s/d/pr/indexes/%s", root, dirs[k]);
+                if (mkdir(p, 0755) != 0 && errno != EEXIST) okp = 0;
+            }
+            const char *files[] = {"fresh/.spill_0/w0_s0.bin", "fresh/000.idx"};
+            for (int k = 0; k < 2; k++) {
+                snprintf(p, sizeof(p), "%s/d/pr/indexes/%s", root, files[k]);
+                FILE *xf = fopen(p, "w");
+                if (!xf) { okp = 0; continue; }
+                fputs("x\n", xf); fclose(xf);
+            }
+            ASSERT_TRUE(okp, "plant stale index entries");
+        }
     }
     r = rft_req(tc, "{\"mode\":\"add-field\",\"dir\":\"d\",\"object\":\"pr\",\"fields\":[\"fresh:varchar:8\"]}");
     ASSERT_TRUE(rft_has(r, "\"status\":\"rebuilt\""), "add-field of a name with stale index entries");

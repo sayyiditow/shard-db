@@ -69,7 +69,8 @@ static void spf_mk(TestEnv *env, const char *obj) {
 /* Restart the daemon on the same root/port with SCHEMA_TEST_FAIL_PUBLISH=<v>. */
 static int spf_arm(TestEnv *env, const char *root, int port, const char *value) {
     test_env_stop_keep(env);
-    tu_run_cmd("sed -i '/SCHEMA_TEST_FAIL_PUBLISH/d' \"$(dirname '%s')/db.env\"", root);
+    tu_run_cmd("grep -v SCHEMA_TEST_FAIL_PUBLISH \"$(dirname '%s')/db.env\" > \"$(dirname '%s')/db.env.tmp\"; "
+               "mv \"$(dirname '%s')/db.env.tmp\" \"$(dirname '%s')/db.env\"", root, root, root, root);
     if (value && value[0])
         tu_run_cmd("echo 'export SCHEMA_TEST_FAIL_PUBLISH=%s' >> \"$(dirname '%s')/db.env\"", value, root);
     return test_env_start_at(env, root, port);

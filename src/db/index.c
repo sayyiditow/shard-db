@@ -3697,13 +3697,11 @@ int index_dir_move(const char *db_root, const char *object,
     snprintf(parent, sizeof(parent), "%s/%s/indexes", db_root, object);
     index_dir_cache_invalidate(db_root, object, old_dir, splits);
     index_dir_cache_invalidate(db_root, object, new_dir, splits);
-    struct stat st;
-    if (lstat(from, &st) != 0) return errno == ENOENT ? 0 : -1;   /* created lazily */
     if (strcmp(old_dir, new_dir) == 0) return 0;
     /* The target is spec-less here (purge + the dropped old specs), so a
        leftover tree is an orphan. */
     if (index_dir_remove_tree(to) != 0) return -1;
-    if (rename(from, to) != 0) return -1;
+    if (rename(from, to) != 0) return errno == ENOENT ? 0 : -1;   /* created lazily */
     (void)fsync_dir(parent);
     return 0;
 }

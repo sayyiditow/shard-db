@@ -5256,6 +5256,16 @@ int cmd_add_fields(const char *db_root, const char *object,
     return rc;
 }
 
+/* Append a + b + "\n" to buf (never past cap; callers size buf exactly). */
+static void ftext_put(char *buf, size_t cap, size_t *len, const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (*len + la + lb + 1 >= cap) return;
+    memcpy(buf + *len, a, la); *len += la;
+    memcpy(buf + *len, b, lb); *len += lb;
+    buf[(*len)++] = '\n';
+    buf[*len] = '\0';
+}
+
 int fields_line_is_removed(const char *line) {
     size_t n = strlen(line);
     return n >= 8 && strcmp(line + n - 8, ":removed") == 0;
@@ -5359,8 +5369,8 @@ int cmd_remove_fields(const char *db_root, const char *object,
                 if (token_matches(ln, nlen, names[r])) { tombstone_this = 1; break; }
             }
         }
-        flen += (size_t)snprintf(ftext + flen, cap - flen, "%s%s\n", ln,
-                                 tombstone_this && !fields_line_is_removed(ln) ? ":removed" : "");
+        ftext_put(ftext, cap, &flen, ln,
+                  tombstone_this && !fields_line_is_removed(ln) ? ":removed" : "");
     }
 
     /* Forward-only order (every crash prefix is inert): (a) index specs off,
@@ -5549,10 +5559,8 @@ int cmd_rename_field(const char *db_root, const char *object,
             size_t nlen = colon ? (size_t)(colon - ln) : strlen(ln);
             hit = token_matches(ln, nlen, old_name);
         }
-        if (hit)
-            flen += (size_t)snprintf(ftext + flen, cap - flen, "%s%s\n", new_name, colon ? colon : "");
-        else
-            flen += (size_t)snprintf(ftext + flen, cap - flen, "%s\n", ln);
+        if (hit) ftext_put(ftext, cap, &flen, new_name, colon ? colon : "");
+        else ftext_put(ftext, cap, &flen, ln, "");
     }
 
     /* Forward-only order (every crash prefix is inert, no rename-back):
