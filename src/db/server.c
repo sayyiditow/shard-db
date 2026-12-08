@@ -901,6 +901,21 @@ static int bulk_req_has(const JsonObj *req, const char *name) {
         if (req->f[i].nlen == strlen(name) && !memcmp(req->f[i].name, name, req->f[i].nlen)) return 1;
     return 0;
 }
+/* Parse a JSON integer or digit-only string in [0, INT_MAX]. Returns 0 and
+   fills *out, or -1 when the value is anything else (negative, fractional,
+   non-numeric, > INT_MAX, quoted with non-digits). */
+static int parse_nonneg_int(const char *v, size_t vl, int *out) {
+    if (vl >= 2 && v[0] == '"' && v[vl - 1] == '"') { v++; vl -= 2; }
+    int ok = vl > 0 && vl <= 10;
+    long long n = 0;
+    for (size_t i = 0; ok && i < vl; i++) {
+        if (v[i] < '0' || v[i] > '9') ok = 0; else n = n * 10 + (v[i] - '0');
+    }
+    if (!ok || n > INT_MAX) return -1;
+    *out = (int)n;
+    return 0;
+}
+
 /* Returns 0 and fills criteria, limit and dry, or prints the request error and returns 1. */
 static int bulk_req_check(const JsonObj *req, int kind, int *criteria, int *limit, int *dry) {
     static const char *const universe[] = { "criteria", "keys", "file", "records", "data", "value", "if", "limit" };
@@ -926,14 +941,10 @@ static int bulk_req_check(const JsonObj *req, int kind, int *criteria, int *limi
     *limit = 0;
     const char *lv; size_t ll;
     if (json_obj_get(req, "limit", &lv, &ll)) {
-        if (ll >= 2 && lv[0] == '"' && lv[ll - 1] == '"') { lv++; ll -= 2; }
-        int ok = ll > 0 && ll <= 10;
-        long long n = 0;
-        for (size_t i = 0; ok && i < ll; i++) {
-            if (lv[i] < '0' || lv[i] > '9') ok = 0; else n = n * 10 + (lv[i] - '0');
+        if (parse_nonneg_int(lv, ll, limit) != 0) {
+            OUT("{\"error\":\"invalid limit\"}\n");
+            return 1;
         }
-        if (!ok || n > INT_MAX) { OUT("{\"error\":\"invalid limit\"}\n"); return 1; }
-        *limit = (int)n;
     }
     *dry = json_obj_is_true(req, "dry_run");
     return 0;
@@ -2622,23 +2633,43 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     } else if (strcmp(mode, "backup") == 0) {
         cmd_backup(db_root, object);
     } else if (strcmp(mode, "put-file") == 0) {
-        char *data = json_obj_strdup(&req, "data");
-        if (data) {
-            char *filename = json_obj_strdup(&req, "filename");
-            int if_not_exists = json_obj_is_true(&req, "if_not_exists");
-            if (!filename)
+        /* `data` (inline base64) and `path` (server-local) are exclusive.
+           Presence is keyed on the JSON member, so `"data":null` plus a
+           path is an error rather than falling through to the path form. */
+        const char *dval = NULL; size_t dlen = 0;
+        const char *pval = NULL; size_t plen = 0;
+        int has_data = json_obj_get(&req, "data", &dval, &dlen);
+        char *filename = json_obj_strdup(&req, "filename");
+        int if_not_exists = json_obj_is_true(&req, "if_not_exists");
+        if (has_data) {
+            if (!filename) {
                 OUT("{\"error\":\"filename is required when uploading via data\"}\n");
-            else
-                cmd_put_file_b64(db_root, object, filename, data, strlen(data), if_not_exists);
-            free(filename);
+            } else if (json_obj_get(&req, "path", &pval, &plen)) {
+                OUT("{\"error\":\"data and path are mutually exclusive\"}\n");
+            } else if (dlen < 2 || dval[0] != '"' || dval[dlen - 1] != '"') {
+                /* null, numbers, booleans, arrays, objects: never decoded. */
+                OUT("{\"error\":\"data must be a base64 string\"}\n");
+            } else {
+                /* Decode JSON escapes before the strict base64 pass so `\/`
+                   and friends reach the decoder as their real bytes. A NUL
+                   escape is rejected (decoded length, not strlen, is passed
+                   on so nothing after it is silently dropped). */
+                char *dec = NULL; size_t declen = 0;
+                if (json_unescape_cstring(dval + 1, dlen - 2, &dec, &declen) != 0)
+                    OUT("{\"error\":\"invalid base64\"}\n");
+                else
+                    cmd_put_file_b64(db_root, object, filename, dec, declen, if_not_exists);
+                free(dec);
+            }
         } else {
             char *path = json_obj_strdup(&req, "path");
             if (path && !server_paths_allowed(client_ip, &req)) OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
+            else if (path && if_not_exists) OUT("{\"error\":\"if_not_exists is not supported with path\"}\n");
             else if (path) cmd_put_file(db_root, object, path);
             else OUT("{\"error\":\"put-file requires \\\"data\\\" (base64) or \\\"path\\\" (server-local)\"}\n");
             free(path);
         }
-        free(data);
+        free(filename);
     } else if (strcmp(mode, "get-file") == 0) {
         char *filename = json_obj_strdup(&req, "filename");
         if (filename) cmd_get_file_b64(db_root, object, filename);
@@ -2655,18 +2686,43 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         else OUT("{\"error\":\"filename is required\"}\n");
         free(filename);
     } else if (strcmp(mode, "list-files") == 0) {
-        char *pattern = json_obj_strdup(&req, "pattern");
-        char *prefix  = json_obj_strdup(&req, "prefix");
+        size_t pat_len = 0, pre_len = 0;
+        char *pattern = json_obj_strdup_unescaped(&req, "pattern", &pat_len);
+        char *prefix  = json_obj_strdup_unescaped(&req, "prefix", &pre_len);
+        /* A present, non-null member that cannot be decoded (bad escape,
+           out of memory) or decodes to an embedded NUL must not degrade to
+           "no filter": answer an error instead. */
+        int pat_bad = 0;
+        {
+            const char *xv; size_t xl;
+            if (json_obj_get(&req, "pattern", &xv, &xl) && !(xl == 4 && !memcmp(xv, "null", 4)) &&
+                (!pattern || strlen(pattern) != pat_len)) pat_bad = 1;
+            if (json_obj_get(&req, "prefix", &xv, &xl) && !(xl == 4 && !memcmp(xv, "null", 4)) &&
+                (!prefix || strlen(prefix) != pre_len)) pat_bad = 1;
+        }
         char *match   = json_obj_strdup(&req, "match");
-        char *off_s   = json_obj_strdup(&req, "offset");
-        char *lim_s   = json_obj_strdup(&req, "limit");
-        int off = off_s ? atoi(off_s) : 0;
-        int lim = lim_s ? atoi(lim_s) : 0;
+        /* offset/limit: absent (or limit:0) keeps the historical meaning; a
+           present value must be a JSON integer or digit-only string in
+           [0, INT_MAX], otherwise a wrapped atoi would return a wrong page. */
+        const char *ov; size_t ol;
+        const char *lv; size_t ll;
+        int off = 0, lim = 0;
+        int bad = 0;
+        if (json_obj_get(&req, "offset", &ov, &ol) &&
+            parse_nonneg_int(ov, ol, &off) != 0) bad = 1;
+        if (!bad && json_obj_get(&req, "limit", &lv, &ll) &&
+            parse_nonneg_int(lv, ll, &lim) != 0) bad = 2;
         /* Backward compat: bare "prefix" without explicit "match" keeps
            pre-2026.05 prefix semantics. New API is "pattern" + "match". */
         const char *pat_use = pattern ? pattern : prefix;
         const char *match_use = match ? match : "prefix";
-        if (*match_use && strcmp(match_use, "prefix") != 0 &&
+        if (pat_bad) {
+            OUT("{\"error\":\"invalid pattern\"}\n");
+        } else if (bad == 1) {
+            OUT("{\"error\":\"invalid offset\"}\n");
+        } else if (bad == 2) {
+            OUT("{\"error\":\"invalid limit\"}\n");
+        } else if (*match_use && strcmp(match_use, "prefix") != 0 &&
             strcmp(match_use, "suffix") != 0 &&
             strcmp(match_use, "contains") != 0 &&
             strcmp(match_use, "glob") != 0) {
@@ -2674,7 +2730,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         } else {
             cmd_list_files(db_root, object, pat_use, match_use, off, lim);
         }
-        free(pattern); free(prefix); free(match); free(off_s); free(lim_s);
+        free(pattern); free(prefix); free(match);
     } else if (strcmp(mode, "aggregate") == 0) {
         char *crit = json_obj_strdup_raw(&req, "criteria");
         char *ob   = json_obj_strdup(&req, "order_by");
@@ -5369,13 +5425,28 @@ int cmd_put_file_tcp(int port, const char *dir, const char *object,
     const char *filename = strrchr(local_path, '/');
     filename = filename ? filename + 1 : local_path;
 
-    /* Build JSON: {"mode":"put-file","dir":"D","object":"O","filename":"F","data":"B64"[,"if_not_exists":true]} */
-    size_t json_cap = enc_sz + 256 + strlen(dir) + strlen(object) + strlen(filename);
+    /* Build JSON: {"mode":"put-file","dir":"D","object":"O","filename":"F","data":"B64"[,"if_not_exists":true]}
+       Names are JSON-escaped so a local path containing a quote or
+       backslash can never produce a malformed request. */
+    char *edir = json_escape_const(dir);
+    char *eobj = json_escape_const(object);
+    char *efile = json_escape_const(filename);
+    if (!edir || !eobj || !efile) {
+        free(edir); free(eobj); free(efile); free(enc);
+        fprintf(stderr, "{\"error\":\"out of memory\"}\n");
+        return 1;
+    }
+    size_t json_cap = enc_sz + 256 + strlen(edir) + strlen(eobj) + strlen(efile);
     char *json = malloc(json_cap);
-    if (!json) { free(enc); fprintf(stderr, "{\"error\":\"out of memory\"}\n"); return 1; }
+    if (!json) {
+        free(edir); free(eobj); free(efile); free(enc);
+        fprintf(stderr, "{\"error\":\"out of memory\"}\n");
+        return 1;
+    }
     int jl = snprintf(json, json_cap,
         "{\"mode\":\"put-file\",\"dir\":\"%s\",\"object\":\"%s\",\"filename\":\"%s\",%s\"data\":\"%s\"}",
-        dir, object, filename, if_not_exists ? "\"if_not_exists\":true," : "", enc);
+        edir, eobj, efile, if_not_exists ? "\"if_not_exists\":true," : "", enc);
+    free(edir); free(eobj); free(efile);
     free(enc);
     if (jl < 0 || (size_t)jl >= json_cap) {
         free(json); fprintf(stderr, "{\"error\":\"json build failed\"}\n"); return 1;
@@ -5397,19 +5468,34 @@ int cmd_put_file_tcp(int port, const char *dir, const char *object,
 /* CLI: send get-file JSON, parse response, decode base64, write to out_path (NULL=stdout). */
 int cmd_get_file_tcp(int port, const char *dir, const char *object,
                      const char *filename, const char *out_path) {
-    char json[1024];
-    int jl = snprintf(json, sizeof(json),
+    char *edir = json_escape_const(dir);
+    char *eobj = json_escape_const(object);
+    char *efile = json_escape_const(filename);
+    if (!edir || !eobj || !efile) {
+        free(edir); free(eobj); free(efile);
+        fprintf(stderr, "{\"error\":\"out of memory\"}\n"); return 1;
+    }
+    size_t req_cap = strlen(edir) + strlen(eobj) + strlen(efile) + 96;
+    char *json = malloc(req_cap);
+    if (!json) {
+        free(edir); free(eobj); free(efile);
+        fprintf(stderr, "{\"error\":\"out of memory\"}\n"); return 1;
+    }
+    int jl = snprintf(json, req_cap,
         "{\"mode\":\"get-file\",\"dir\":\"%s\",\"object\":\"%s\",\"filename\":\"%s\"}",
-        dir, object, filename);
-    if (jl < 0 || jl >= (int)sizeof(json)) {
-        fprintf(stderr, "{\"error\":\"request too long\"}\n"); return 1;
+        edir, eobj, efile);
+    free(edir); free(eobj); free(efile);
+    if (jl < 0 || (size_t)jl >= req_cap) {
+        free(json); fprintf(stderr, "{\"error\":\"request too long\"}\n"); return 1;
     }
 
     char *resp = NULL; size_t resp_len = 0;
     if (query_collect(port, json, (size_t)jl, &resp, &resp_len) != 0) {
+        free(json);
         fprintf(stderr, "{\"error\":\"cannot connect to port %d\"}\n", port);
         return 1;
     }
+    free(json);
 
     /* NUL-terminate for JSON parsing. */
     char *resp_z = malloc(resp_len + 1);
@@ -5442,17 +5528,80 @@ int cmd_get_file_tcp(int port, const char *dir, const char *object,
 
     int ofd = STDOUT_FILENO;
     int close_out = 0;
+    int using_tmp = 0;
+    char tmp_out[PATH_MAX];
+    mode_t keep_mode = 0;
+    int have_mode = 0;
     if (out_path) {
-        ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (ofd < 0) {
+        /* Replace an absent or single-link regular file atomically (tmp +
+           rename) so a failed write leaves the old destination intact.
+           Symlinks, FIFOs and devices (e.g. /dev/null) are written through
+           directly as before, and so is a hard-linked file (rename would
+           break the other links and ownership). */
+        struct stat ost;
+        int exists = lstat(out_path, &ost) == 0;
+        /* Rename-over only for a single-link regular file the caller owns
+           and can write: anything else (read-only, someone else's file)
+           keeps the old write-through behaviour. */
+        int direct = exists && !(S_ISREG(ost.st_mode) && ost.st_nlink <= 1 &&
+                                 ost.st_uid == geteuid() && access(out_path, W_OK) == 0);
+        if (!direct) {
+            int opened = 0;
+            for (int attempt = 0; attempt < 8 && !opened; attempt++) {
+                uint64_t nonce = now_us() ^ ((uint64_t)getpid() << 32) ^ (uint64_t)attempt;
+                int k = snprintf(tmp_out, sizeof(tmp_out), "%s.tmp.%d.%llu",
+                                 out_path, (int)getpid(), (unsigned long long)nonce);
+                if (k < 0 || (size_t)k >= sizeof(tmp_out)) break;  /* ENAMETOOLONG */
+                ofd = open(tmp_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+                if (ofd >= 0) {
+                    opened = 1;
+                    using_tmp = 1;
+                    if (exists) { keep_mode = ost.st_mode & 07777; have_mode = 1; }
+                    if (exists) (void)fchown(ofd, (uid_t)-1, ost.st_gid);   /* keep the group; failure is harmless */
+                } else if (errno != EEXIST) {
+                    break;
+                }
+            }
+            if (!opened) direct = 1;  /* write through as today */
+        }
+        if (direct) {
+            ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (ofd < 0) {
+                free(raw); free(data); free(status); free(resp_z);
+                fprintf(stderr, "{\"error\":\"cannot open output %s\"}\n", out_path);
+                return 1;
+            }
+        } else if (have_mode && fchmod(ofd, keep_mode) != 0) {
+            close(ofd); unlink(tmp_out);
             free(raw); free(data); free(status); free(resp_z);
-            fprintf(stderr, "{\"error\":\"cannot open output %s\"}\n", out_path);
+            fprintf(stderr, "{\"error\":\"cannot set output mode %s\"}\n", out_path);
             return 1;
         }
         close_out = 1;
     }
     int werr = write_all(ofd, raw, raw_len);
-    if (close_out) close(ofd);
+    if (using_tmp && werr == 0 && fsync(ofd) != 0) werr = -1;
+    if (close_out && close(ofd) != 0) werr = -1;
+    if (using_tmp) {
+        if (werr == 0 && rename(tmp_out, out_path) != 0) {
+            if (errno == EPERM || errno == EACCES) {
+                /* Defensive: the destination is caller-owned and writable, so a
+                   refused rename is unexpected; write through as before. */
+                int wfd = open(out_path, O_WRONLY | O_TRUNC);
+                if (wfd >= 0) {
+                    werr = write_all(wfd, raw, raw_len);
+                    if (close(wfd) != 0) werr = -1;
+                } else {
+                    werr = -1;
+                }
+            } else {
+                werr = -1;
+            }
+        } else if (werr == 0) {
+            (void)fsync_parent_dir(out_path);
+        }
+        unlink(tmp_out);   /* no-op after a successful rename */
+    }
     free(raw); free(data); free(status); free(resp_z);
     if (werr != 0) { fprintf(stderr, "{\"error\":\"write failed\"}\n"); return 1; }
     if (out_path) fprintf(stderr, "{\"status\":\"ok\",\"filename\":\"%s\",\"bytes\":%zu,\"out\":\"%s\"}\n",

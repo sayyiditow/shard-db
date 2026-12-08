@@ -214,6 +214,20 @@ page = JSON.parse(await db.query({
 
 `order_by` must be an indexed field.
 
+## Files
+
+`put-file` / `get-file` / `get-file-path` / `delete-file` / `list-files` work the same as over TCP. Two limits to know about in the embedded transport:
+
+- `put-file` `data` must be a JSON string of canonical padded base64; `if_not_exists` is create-once (atomic `link`, needs a hard-link filesystem) and is refused with `path`.
+- `get-file` refuses a file whose base64 reply is larger than `MAX_REQUEST_SIZE` — the embedded default is 32 MiB, so files over about 24 MiB are refused — even though `shard_db_query` has no request-size limit of its own. Raise `MAX_REQUEST_SIZE` in the embedding process's `db.env`, or read the file with `get-file-path` (which returns the absolute server path and discloses `DB_ROOT`).
+
+```js
+await db.query({ mode: 'put-file', dir: 'myapp', object: 'docs',
+                 filename: 'a.bin', data: buf.toString('base64') })
+const path = JSON.parse(await db.query({ mode: 'get-file-path', dir: 'myapp',
+                 object: 'docs', filename: 'a.bin' })).path
+```
+
 ## Log handler
 
 Silent by default. Register a callback to receive errors, warnings, and slow-query events:

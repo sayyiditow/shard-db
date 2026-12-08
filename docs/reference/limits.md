@@ -62,8 +62,9 @@ Changing these requires recompiling. Most don't need to change.
 
 | Thing | Limit | Notes |
 |---|---|---|
-| Filename | 255 bytes, plain basename | No `/`, `\`, `..`, control chars. |
+| Filename | 255 bytes, plain basename | No `/`, `\`, `..`, control chars, or the reserved `.upload-tmp.<digits>.<digits>` shape. |
 | File size (base64 variant) | ~24 MB at default config | Bounded by `MAX_REQUEST_SIZE / 1.33`. Raise `MAX_REQUEST_SIZE` to lift. |
+| `get-file` reply | `MAX_REQUEST_SIZE` base64 bytes (or `MAX_LINE` when unset), every transport | A file whose base64 would exceed the cap is refused with `file too large for get-file ...; use get-file-path`. This holds for embedded/npm callers too, so files stored over the cap are only readable via `get-file-path`. |
 | File size (server-local variant) | unbounded | Limited only by disk. |
 | `list-files` walk cost | O(file count) | Single `opendir(<obj>/files)` + `readdir` loop; comfortable up to several million files on ext4/XFS. |
 

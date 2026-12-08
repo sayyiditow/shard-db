@@ -358,12 +358,21 @@ declare namespace ShardDb {
     | { mode: 'put-file'
         dir: string; object: string
         filename?: string
-        /** Base64-encoded bytes (remote-safe form). */
+        /** Base64-encoded bytes (remote-safe form). Must be a JSON string of
+         *  canonical, padded standard base64 (`A-Za-z0-9+/`, `=` only as the
+         *  final one or two characters; no whitespace). `null`/numbers/objects
+         *  are refused. */
         data?: string
         /** Server-local path (admin fast path) — mutually exclusive with filename/data. */
         path?: string
+        /** Create-once. Not allowed with `path`; needs a filesystem with hard
+         *  links (`atomic create not supported on this filesystem` otherwise). */
         if_not_exists?: boolean }
 
+    /** Refused when the base64 reply would exceed MAX_REQUEST_SIZE (about
+     *  24 MiB at the default 32 MiB) — including on this embedded
+     *  transport. Read larger files with `get-file-path`, or raise
+     *  MAX_REQUEST_SIZE in the process's db.env. */
     | { mode: 'get-file'
         dir: string; object: string; filename: string }
 
@@ -379,6 +388,8 @@ declare namespace ShardDb {
         match?: 'prefix' | 'suffix' | 'contains' | 'glob'
         /** Legacy alias for pattern + match:"prefix". */
         prefix?: string
+        /** Non-negative integers (or digit-only strings). A negative,
+         *  fractional, non-numeric or > INT_MAX value is an error. */
         offset?: number; limit?: number }
 
     // ── Diagnostics ───────────────────────────────────────────────────────

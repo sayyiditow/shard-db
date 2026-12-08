@@ -565,6 +565,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_index_spec_validation.c \
     src/test/cases/test_remove_field_typed_index.c \
     src/test/cases/test_schema_publish_failure.c \
+    src/test/cases/test_files_audit.c \
     src/test/cases/test_index_conf_read_line.c \
     src/test/cases/test_index_conf_nul_rewriters.c \
     src/test/cases/test_fields_conf_nul.c \

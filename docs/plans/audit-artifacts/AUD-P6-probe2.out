@@ -1,0 +1,54 @@
+{"mode": "create-object", "dir": "d", "object": "f", "splits": 8, "max_key": 16, "fields": ["a:int"]} => {"status":"created","object":"f","dir":"d","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8} 
+== if_not_exists race (20 parallel)
+stored replies: 1 of 20
+== list-files edge cases
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "a.txt", "data": "MQ=="} => {"status":"stored","filename":"a.txt","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b.txt", "data": "MQ=="} => {"status":"stored","filename":"b.txt","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "c.log", "data": "MQ=="} => {"status":"stored","filename":"c.log","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "A.TXT", "data": "MQ=="} => {"status":"stored","filename":"A.TXT","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "x[1].txt", "data": "MQ=="} => {"status":"stored","filename":"x[1].txt","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "x*.txt", "data": "MQ=="} => {"status":"stored","filename":"x*.txt","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "new\nline", "data": "MQ=="} => {"error":"invalid filename"} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "a"} => {"files":["a.txt"],"total":1,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "txt", "match": "suffix"} => {"files":["a.txt","b.txt","x*.txt","x[1].txt"],"total":4,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "*.txt", "match": "glob"} => {"files":["a.txt","b.txt","x*.txt","x[1].txt"],"total":4,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "x[1]*", "match": "glob"} => {"files":[],"total":0,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "[", "match": "glob"} => {"files":[],"total":0,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "x*", "match": "prefix"} => {"files":["x*.txt"],"total":1,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "", "match": "contains"} => {"files":["A.TXT","a.txt","b.txt","c.log","race.bin","x*.txt","x[1].txt"],"total":7,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "match": ""} => {"files":["A.TXT","a.txt","b.txt","c.log","race.bin","x*.txt","x[1].txt"],"total":7,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "match": "regex"} => {"error":"invalid match mode (use prefix|suffix|contains|glob)"} 
+{"mode": "list-files", "dir": "d", "object": "f", "match": 5} => {"error":"invalid match mode (use prefix|suffix|contains|glob)"} 
+{"mode": "list-files", "dir": "d", "object": "f", "offset": -1} => {"files":["A.TXT","a.txt","b.txt","c.log","race.bin","x*.txt","x[1].txt"],"total":7,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "offset": "abc"} => {"files":["A.TXT","a.txt","b.txt","c.log","race.bin","x*.txt","x[1].txt"],"total":7,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "offset": 99999} => {"files":[],"total":7,"offset":99999,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "limit": -5} => {"files":["A.TXT","a.txt","b.txt","c.log","race.bin","x*.txt","x[1].txt"],"total":7,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "limit": 0} => {"files":["A.TXT","a.txt","b.txt","c.log","race.bin","x*.txt","x[1].txt"],"total":7,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "limit": "2"} => {"files":["A.TXT","a.txt"],"total":7,"offset":0,"limit":2} 
+{"mode": "list-files", "dir": "d", "object": "f", "limit": 99999999999} => {"files":["A.TXT","a.txt","b.txt","c.log","race.bin","x*.txt","x[1].txt"],"total":7,"offset":0,"limit":1215752191} 
+{"mode": "list-files", "dir": "d", "object": "f", "offset": 2, "limit": 2} => {"files":["b.txt","c.log"],"total":7,"offset":2,"limit":2} 
+{"mode": "list-files", "dir": "d", "object": "f", "offset": 3000000000} => {"files":["A.TXT","a.txt","b.txt","c.log","race.bin","x*.txt","x[1].txt"],"total":7,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "A", "match": "prefix"} => {"files":["A.TXT"],"total":1,"offset":0,"limit":100000} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": 123} => {"files":[],"total":0,"offset":0,"limit":100000} 
+== orphan temp visibility
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "zz"} => {"files":["zz.tmp.123.456"],"total":1,"offset":0,"limit":100000} 
+== get-file edge
+{"mode": "get-file", "dir": "d", "object": "f", "filename": "subdir"} => {"error":"read failed"} 
+{"mode": "delete-file", "dir": "d", "object": "f", "filename": "subdir"} => {"error":"unlink failed: Is a directory","filename":"subdir"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "subdir", "data": "eA=="} => {"error":"rename failed"} 
+{"mode": "list-files", "dir": "d", "object": "f", "pattern": "sub"} => {"files":[],"total":0,"offset":0,"limit":100000} 
+{"mode": "get-file", "dir": "d", "object": "f", "filename": "sl"} => {"status":"ok","filename":"sl","bytes":8,"data":"aC1lbTc4MAo="} 
+{"mode": "delete-file", "dir": "d", "object": "f", "filename": "sl"} => {"status":"deleted","filename":"sl"} 
+== big file
+{"mode": "get-file", "dir": "d", "object": "f", "filename": "big"} => {"status":"ok","filename":"big","bytes":314572800,"data":"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eH
+419430461 145.49163246154785
+== put-file larger than MAX_REQUEST_SIZE
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "huge", "data": "eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl5eXl => {"error":"Request too large (max 33554431 bytes)"} 
+== truncate / drop
+{"mode": "truncate", "dir": "d", "object": "f"} => {"status":"truncated","object":"f"} 
+after truncate files: 9
+== backup/restore
+{"mode": "backup", "dir": "d", "object": "f"} => {"status":"backed_up","path":"/tmp/claude-1000/s6/run2/db/d/f/backup/20261209_040734"} 
+{"mode": "delete-file", "dir": "d", "object": "f", "filename": "a.txt"} => {"status":"deleted","filename":"a.txt"} 
+{"mode": "drop-object", "dir": "d", "object": "f"} => {"status":"dropped","dir":"d","object":"f"} 
+dropped tree exists: False

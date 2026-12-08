@@ -972,9 +972,15 @@ size_t b64_encoded_size(size_t raw_len);
 size_t b64_decoded_maxsize(size_t b64_len);
 void b64_encode(const uint8_t *raw, size_t raw_len, char *out);
 int b64_decode(const char *b64, size_t b64_len, uint8_t *out, size_t *out_len);
+/* Strict variant for wire uploads: no whitespace, len % 4 == 0, '=' only in
+   the final 0-2 positions. Empty input is valid (0 bytes). */
+int b64_decode_strict(const char *b64, size_t len, uint8_t *out, size_t *out_len);
 
 /* Filename sanitizer — rejects /, \, .., control chars, empty, >255 bytes */
 int valid_filename(const char *name);
+/* True iff `name` is the reserved upload-temp shape
+   `.upload-tmp.<digits>.<digits>` (open_upload_tmp's output). */
+int is_upload_tmp_name(const char *name);
 int is_valid_object(const char *name);
 
 /* CalVer version helpers (util.c) — parse yyyy.mm.N, compare numerically. */

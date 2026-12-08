@@ -1,0 +1,27 @@
+# Phase 3 slice 6: files (put-file, get-file, get-file-path, delete-file, list-files)
+
+Status: WALKTHROUGH DONE (2026-12-09). Findings only; no fix plan yet.
+Probes: `docs/plans/audit-artifacts/AUD-P6-probe1..3.py` (+ `.out`), live against scratch daemons.
+
+## Findings
+
+| ID | Sev | Area | Finding |
+|---|---|---|---|
+| FL-1 | **major (silent: CAS violation)** | put-file if_not_exists | LIVE-CONFIRMED (probe3: 12 parallel uploads, 6 MB each: round 3 reported `stored` 4 times, rounds 1-2 once). `cmd_put_file_b64` checks `stat(dest)` then decodes, writes, fsyncs and `rename()`s over dest, so several callers that all passed the stat each get `stored` and the last rename wins. The documented "fails with file exists" guarantee does not hold under concurrency; callers that used it as a create-once lock all believe they won. Fix shape: publish with `link(tmp, dest)` (EEXIST -> `file exists`) when `if_not_exists`. |
+| FL-2 | **major (silent: wrong data stored)** | put-file `data` | LIVE-CONFIRMED (probe1). `data` that is not a string is not rejected: `null` stores the 3 bytes decoded from the text `null`, `123` stores 2 bytes, `true` stores 3. Lenient base64 also accepts missing padding (`aGk`), over-padding (`aGk==`) and embedded spaces. A client bug sending a number or null creates a garbage file with `status:stored`. |
+| FL-3 | **major (availability)** | get-file | LIVE-CONFIRMED (probe2: 300 MB file returned a 419 MB reply). `cmd_get_file_b64` mallocs the whole file plus its base64 (about 2.33x file size) with no cap; it is not bound by `MAX_REQUEST_SIZE` (put-file refuses over 32 MB) or `QUERY_BUFFER_MB`, but the server-local `path` variant stores files of any size. One get-file of a multi-GB file can OOM-kill the daemon. |
+| FL-4 | minor-major (loud: empty reply) | put-file `path` | LIVE-CONFIRMED (probe1). `cmd_put_file` reports every failure with `fprintf(stderr, ...)`, not `OUT`: a missing source, a directory or `/dev/zero` as source, or a quote in the name returns an EMPTY wire reply (no `{"error"}`). The daemon's stderr gets the text. Clients cannot tell failure from a dropped connection. |
+| FL-5 | minor | put-file `path` | LIVE-CONFIRMED. The path variant never calls `valid_filename` on the basename (leading-dot, control-char and over-long names pass or die at the OS), echoes `dest` unescaped in the reply, and silently ignores `if_not_exists:true` (doc says "no CAS", but the flag is accepted and overwrites). Should refuse the flag. |
+| FL-6 | minor | upload temp files | LIVE-CONFIRMED (probe2). Temp names `<dest>.tmp.<pid>.<nonce>` live in `files/` with no startup sweep: a crash mid-upload leaves a torn file that `list-files` shows as a normal file and `get-file` returns. A live upload is likewise visible and readable while in flight. |
+| FL-7 | minor | filename length | LIVE-CONFIRMED (probe1). `valid_filename` allows 255 bytes, but the temp name adds about 25 more, so names of roughly 230-255 bytes fail with `cannot create <full tmp path>` (echoes the path). Names that valid_filename accepts must be storable. |
+| FL-8 | minor | list-files params | LIVE-CONFIRMED (probe2). `offset`/`limit` go through `atoi`: `"offset":"abc"`, `-1`, `-5`, `0` silently default; `limit:99999999999` wraps to 1215752191 (echoed); `offset:3000000000` wraps to 0 and returns the first page as if offset 0 (silent wrong page). No error for non-numeric. |
+| FL-9 | minor | list-files vs names | `.hidden` is storable and gettable but never listed (dot-files skipped, which also hides nothing useful: temp files are not dot-led). `total` is the post-filter match count (doc says so; code comment says "unfiltered"). |
+| FL-10 | minor (info) | get-file-path | Answers the absolute server path for any filename, existing or not, to a read-only token. By design (admin fast path) but leaks DB_ROOT to `r` tokens. Not checked against the doc's permission table. |
+| FL-11 | minor (CLI) | cmd_put_file_tcp / cmd_get_file_tcp | CODE-READ. JSON is built with `%s` from dir/object/local basename, unescaped (a local file named with `"` or `\` sends malformed JSON); `get-file <out>` opens with `O_TRUNC` directly, so a write error leaves a truncated destination instead of tmp + rename. |
+| FL-12 | note | truncate / drop / backup | LIVE-CONFIRMED. `truncate` leaves `files/` untouched (9 files remained); `drop-object` removes it; backup includes `files/`. Document the `truncate` behaviour. |
+
+## Checked and fine
+Object/dir validation (unknown object and dir answered before any dir is created); filename rejects `..`, `/`, `\`, `"`, control chars, NUL, `..` escapes; auth matrix with `DISABLE_LOCALHOST_TRUST=1` (r token: read modes only; bad token refused everywhere; `path` variant needs trusted address or global admin token); atomic temp + rename + parent-dir fsync with fail-closed durability replies; delete-file of a missing name and of a directory; put-file onto a directory name answers `rename failed`; get-file of a directory answers `read failed`; request-size cap (32 MB) enforced; list-files match modes (`prefix|suffix|contains|glob`, invalid mode refused), alphabetical sort, `offset > total`; put/delete run under the object read lock (drop-object is excluded).
+
+## Not examined
+Disk-full behaviour (ENOSPC mid-write is handled by the checked write/fsync paths; not injected); macOS case-insensitive collisions (`A.TXT` vs `a.txt` share one file there); restore interaction with a concurrent put-file.
