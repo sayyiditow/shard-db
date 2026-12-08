@@ -677,14 +677,15 @@ int main(int argc, char *argv[]) {
                 "       Soft-removes (tombstones) the field. Batch via JSON query.\n");
             return 1;
         }
-        size_t cap = strlen(argv[2]) + strlen(argv[3]) + strlen(argv[4]) + 96;
+        char *ef = json_escape_const(argv[4]);
+        size_t cap = strlen(argv[2]) + strlen(argv[3]) + (ef ? strlen(ef) : 0) + 96;
         char *json = malloc(cap);
-        if (!json) { fprintf(stderr, "Error: out of memory\n"); return 1; }
+        if (!json || !ef) { free(json); free(ef); fprintf(stderr, "Error: out of memory\n"); return 1; }
         snprintf(json, cap,
             "{\"mode\":\"remove-field\",\"dir\":\"%s\",\"object\":\"%s\",\"fields\":[\"%s\"]}",
-            argv[2], argv[3], argv[4]);
+            argv[2], argv[3], ef);
         int rc = cmd_query_json(port, json);
-        free(json);
+        free(json); free(ef);
         return rc;
     }
     if (strcmp(cmd, "rename-field") == 0) {
@@ -692,14 +693,16 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Usage: shard-db rename-field <dir> <object> <old> <new>\n");
             return 1;
         }
-        size_t cap = strlen(argv[2]) + strlen(argv[3]) + strlen(argv[4]) + strlen(argv[5]) + 96;
+        char *eo = json_escape_const(argv[4]);
+        char *en = json_escape_const(argv[5]);
+        size_t cap = strlen(argv[2]) + strlen(argv[3]) + (eo ? strlen(eo) : 0) + (en ? strlen(en) : 0) + 96;
         char *json = malloc(cap);
-        if (!json) { fprintf(stderr, "Error: out of memory\n"); return 1; }
+        if (!json || !eo || !en) { free(json); free(eo); free(en); fprintf(stderr, "Error: out of memory\n"); return 1; }
         snprintf(json, cap,
             "{\"mode\":\"rename-field\",\"dir\":\"%s\",\"object\":\"%s\",\"old\":\"%s\",\"new\":\"%s\"}",
-            argv[2], argv[3], argv[4], argv[5]);
+            argv[2], argv[3], eo, en);
         int rc = cmd_query_json(port, json);
-        free(json);
+        free(json); free(eo); free(en);
         return rc;
     }
 

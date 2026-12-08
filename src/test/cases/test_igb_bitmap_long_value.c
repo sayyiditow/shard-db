@@ -214,8 +214,8 @@ static void create_obj(TestClient *tc, const char *obj, const char *idx) {
     snprintf(req, sizeof(req),
              "{\"mode\":\"create-object\",\"dir\":\"default\","
              "\"object\":\"%s\",\"splits\":8,\"max_key\":16,"
-             "\"fields\":[\"v:varchar:4096\"]%s%s}",
-             obj, idx ? ",\"indexes\":[" : "", idx ? idx : "");
+             "\"fields\":[\"v:varchar:4096\"]%s%s%s}",
+             obj, idx ? ",\"indexes\":[" : "", idx ? idx : "", idx ? "]" : "");
     tc_request(tc, req, &resp);
     ASSERT_CONTAINS(resp, "\"created\"", "object created");
     free(resp);

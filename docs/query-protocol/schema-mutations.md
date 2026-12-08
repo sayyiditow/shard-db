@@ -6,6 +6,8 @@ Evolve object schemas without downtime. All mutations are atomic at the object l
 
 Create a new typed object. See [Quick start](../getting-started/quickstart.md) for a full example.
 
+**Field names** (new names in `create-object`, `add-field` and the `rename-field` target): ASCII letters, digits, `_`, `-` and `.`, first character a letter, digit or `_`, at most 127 bytes, not `index.conf` or `index.conf.*`, and unique ignoring ASCII case (`Name` and `name` share one index directory on case-insensitive filesystems). Existing fields with other names keep loading. `indexes` must be a JSON array of strings; negative `max_key` / `splits` are errors (0 or absent uses the default). A refused `create-object` leaves nothing on disk, so the name can be created again. `if_not_exists:true` answers `exists` without comparing the requested schema to the existing object.
+
 ```json
 {
   "mode": "create-object",
@@ -113,7 +115,7 @@ The dict form (`{"k1":{...},"k2":{...}}`) has keys baked into the wire shape —
 
 ## drop-object
 
-Remove an object entirely: data, indexes, metadata, files, `fields.conf` and its `schema.conf` line.
+Remove an object entirely: data, indexes, metadata, files, `backup/` (every backup of the object), `fields.conf` and its `schema.conf` line. There is no confirmation parameter, and auto-key sequences are deleted with the object (a recreated object restarts them at 1).
 
 ```json
 {"mode":"drop-object","dir":"<dir>","object":"<obj>","if_exists":true}
@@ -338,15 +340,19 @@ Metadata-only; no data rewrite.
 
 ### What happens
 
-1. Rewrites `fields.conf` with the new name.
-2. Rewrites `indexes/index.conf` and renames `indexes/<old>/` → `indexes/<new>/` (per-shard directory rename — all `NNN.idx` files travel with the rename, no rebuild required).
-3. For composite indexes, rewrites parts that reference the old name and renames the composite directory accordingly.
-4. Invalidates caches.
+Forward-only order, so a failure or crash at any step leaves a correct (at worst unindexed) field and never a live index spec over missing files:
+
+1. Index specs naming the old field (plain, typed `:bitmap` / `:trigram` / `bitmap(N)`, and composite parts) are taken off `index.conf` (queries scan meanwhile, results stay correct).
+2. `fields.conf` is rewritten with the new name (checked write, durable publish).
+3. The per-shard index directories are moved (`indexes/<old>/` to `indexes/<new>/`, composites such as `a+b` included): a directory rename, no rebuild.
+4. The new-name specs (type suffix kept) are published to `index.conf`; caches are invalidated.
+
+Stale index specs or directories still naming the new name are removed first. If a step fails after `fields.conf` changed, nothing is renamed back: the reply says which specs to restore with `add-index`. A publish whose parent-directory sync is unconfirmed continues and the reply carries `"warning":"directory sync unconfirmed"`.
 
 ### Constraints
 
-- Both names must pass `valid_field_name()` (no `:`, `+`, `/`, spaces).
-- `new` must not collide with an existing field.
+- `new` must satisfy the field-name rule (see [create-object](#create-object)) and must not equal any active field ignoring case: a case-only rename (`name` to `Name`) is refused.
+- `old` is only looked up, so fields whose names predate the rule stay renamable.
 
 Response: `{"status":"renamed","old":"...","new":"..."}`.
 
@@ -366,7 +372,7 @@ Tombstones one or more fields. Bytes stay reserved in every record's payload unt
 ### What happens
 
 1. Appends `:removed` to each field's line in `fields.conf`.
-2. **Auto-drops** any index referencing a removed field (including composites).
+2. **Auto-drops** any index referencing a removed field (plain, `:bitmap` / `:trigram` / `bitmap(N)`, and composites; `indexes_dropped` counts the removed `index.conf` lines). Order: the specs come off `index.conf` first, then `fields.conf` is tombstoned (checked, durable publish; on failure the original `index.conf` is restored), then the index files are unlinked, so a crash leaves the field unindexed (scan, correct), never a live spec over missing files.
 3. Queries treating those fields return empty values. Single `insert`/`update` reject a removed field's name as an unknown field (`unknown field '<name>'`); `bulk-insert` and `bulk-update` still ignore it. After `vacuum compact` purges the tombstone the name is unknown everywhere.
 
 ### Why tombstone vs delete

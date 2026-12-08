@@ -32,6 +32,8 @@ Suffix the field name to pick a non-default index type:
 
 A field may have multiple index types simultaneously (e.g. both `username` and `username:trigram`). The planner picks per-query.
 
+**Spec contract (`create-object`, `add-index`, `add-indexes`):** the field must exist and be active (a missing or tombstoned field answers `index field [x] not found`), `:bitmap` needs a `bool`, `varchar` or `enum` field, `:trigram` needs a `varchar` field, composites (`a+b`) are btree-only with distinct, non-empty parts, and an explicit bitmap cap is in `[2, 65535]`. A spec naming the same canonical index twice in one `create-object` is refused. Lines already in `index.conf` are never re-validated, so objects created by older releases (for example an `age:bitmap` on an `int`) keep rebuilding through `add-field`, `edit-field`, `vacuum` and `reindex`.
+
 ### Multiple fields (parallel build)
 
 ```json
@@ -91,7 +93,7 @@ Only `:trigram` specs are supported today (btree and bitmap sizes are derivable 
 {"mode":"remove-index","dir":"<dir>","object":"<obj>","field":"email"}
 ```
 
-**`field` must be the exact index name as stored in `index.conf`** — bare (`"email"`) for a plain btree index, or with the type suffix (`"email:trigram"`, `"status:bitmap"`) for a typed index. There is no bare-name fallback, even when it's the only index on that field: `"email"` will never match a stored `"email:trigram"` line. This is deliberate, not a bug — a field can have **both** a bare btree index and a typed sibling registered at the same time (see `add-index` above), so the engine cannot safely guess which one a bare name is asking for. If you're unsure of the exact stored name, check `index.conf` (see Inspection below) before calling `remove-index`.
+**`field` is the index name as stored in `index.conf`** — bare (`"email"`) for a plain btree index, or with the type suffix (`"email:trigram"`, `"status:bitmap"`) for a typed one. An exact line match always wins. A request WITHOUT a suffix that matches no line exactly removes the single line whose field name equals it (`remove-index tag` removes `tag:bitmap`); when several lines match (`name:bitmap` and `name:trigram`) the request is refused with `ambiguous index [...]` and the lines are listed. A request WITH a suffix matches exactly only (`tag:btree` never removes `tag:bitmap`).
 
 ```json
 {"mode":"remove-index","dir":"<dir>","object":"<obj>","field":"body:trigram"}
@@ -103,7 +105,7 @@ Only `:trigram` specs are supported today (btree and bitmap sizes are derivable 
 {"mode":"remove-index","dir":"<dir>","object":"<obj>","fields":["email","body:trigram","city+country"]}
 ```
 
-Same exact-name rule applies per entry in the array. Entries longer than 255 bytes are ignored in the array form; use the single-`field` form to remove an over-long line.
+Same resolution rule applies per entry; every entry is resolved first, so one ambiguous entry refuses the whole batch with nothing changed, and `index.conf` is published once for the whole batch. Entries longer than 255 bytes are ignored in the array form; use the single-`field` form to remove an over-long line.
 
 ### Behavior
 

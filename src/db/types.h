@@ -1034,6 +1034,16 @@ int  validate_packed_field_type(const char *field_spec);
    ENDS in ":removed" as a tombstone; ":removed" inside a default literal is
    data. Every remove/rename/compact/add decision must use this, never strstr. */
 int  fields_line_is_removed(const char *line);
+/* NEW field names (create-object, add-field, rename-field target): ASCII
+   [A-Za-z0-9_.-], first char [A-Za-z0-9_], 1..127 bytes, and not (ignoring
+   ASCII case) `index.conf` or `index.conf.*` (names that live in indexes/).
+   Existing names are only looked up, never re-validated. */
+int  field_name_valid(const char *name);
+/* Reply for a refused new field name: `invalid field name [<name>]: ...`. */
+void field_name_invalid_reply(const char *name);
+/* 1 when `name` equals, ignoring ASCII case, an ACTIVE (non-tombstoned)
+   field of `ts`. */
+int  field_name_case_collides(const TypedSchema *ts, const char *name);
 /* Reads fields.conf declaration lines exactly as load_typed_schema counts
    them (blank, '#' and colon-less lines skipped). 0 ok; caller releases with
    packed_free_decl_lines. */
@@ -1104,6 +1114,74 @@ typedef struct {
     int            is_composite;      /* 1 if name contains '+' */
 } ParsedIndexSpec;
 int parse_index_spec(const char *spec, ParsedIndexSpec *out);
+/* Wire-entry index-spec contract (create-object, add-index, add-indexes, the
+   text add-index path): `ps` is already parsed AND auto-promoted. Checks that
+   every `+` part is non-empty and names an ACTIVE field of `ts`, composite
+   parts are distinct and btree-only, bitmap needs bool/varchar/enum, trigram
+   needs varchar, an explicit bitmap cap is in [2, BM_HARD_CEILING]. Returns 0,
+   or -1 with a plain-text reason in err (callers JSON-escape it). Existing
+   index.conf lines are NEVER re-validated: only wire entry points call this. */
+/* ---- index.conf handling for schema mutations (remove-field, rename-field,
+   remove-index, purge-on-revive); all in index.c ---- */
+typedef struct {
+    char (*lines)[INDEX_CONF_LINE_MAX + 1];   /* matched lines, CANONICALISED (typed) */
+    char (*new_lines)[INDEX_CONF_LINE_MAX + 1]; /* rename mode: the renamed spec of each lines[i] */
+    int   n_lines;
+    char *drop_text;   size_t drop_len;       /* index.conf without the matched lines */
+    char *rename_text; size_t rename_len;     /* rename mode: matched parts renamed in place */
+    char (*dir_pairs)[2][INDEX_CONF_LINE_MAX + 2]; /* rename mode: de-duplicated {old_dir,new_dir} */
+    int   n_pairs;
+    char *orig_text;   size_t orig_len;       /* original file bytes, as read */
+    int   orig_exists;                        /* index.conf existed */
+} IndexResolve;
+/* Match index.conf lines naming any of names[0..n) (parts of a `+` composite
+   included; typed suffixes kept). new_names != NULL: rename mode. Lines that
+   parse_index_spec rejects: removed by the legacy raw-token match in remove
+   mode, left untouched in rename mode. Over-long / NUL lines are never
+   touched. Returns 0, or -1 with errno. */
+int  index_conf_resolve_fields(const char *db_root, const char *object,
+                               const char (*names)[256], int n,
+                               const char (*new_names)[256], IndexResolve *out);
+void index_resolve_free(IndexResolve *r);
+/* 1 when `name` (plain or `+` composite) is made of plain path components. */
+int  index_dirname_safe(const char *name);
+void unlink_index_by_line(const char *db_root, const char *object,
+                          const char *conf_line, int splits);
+/* Durable index.conf publish: -1 (errno), 0 published, 1 published but the
+   parent-directory sync is unconfirmed. */
+int  index_conf_publish_text(const char *conf_path, const char *text, size_t len);
+/* Invalidate btree/bm/tg caches for every shard path of indexes/<dir>. */
+void index_dir_cache_invalidate(const char *db_root, const char *object,
+                                const char *dir, int splits);
+/* Remove indexes/<dir> (files plus `.spill_*` subdirectories, no symlink
+   following); ENOENT is success, a plain file or other nesting fails. */
+int  index_dir_remove_tree(const char *path);
+/* Move indexes/<old> to indexes/<new>: caches invalidated, an existing
+   target tree removed first, a missing source (lazily created) skipped.
+   0 or -1 with errno. */
+int  index_dir_move(const char *db_root, const char *object,
+                    const char *old_dir, const char *new_dir, int splits);
+/* Purge-on-revive: before `name` becomes a live field, drop index.conf lines
+   naming it (ignoring ASCII case) and remove their directories and
+   indexes/<name>. -1 aborts the caller; 1 = published, sync unconfirmed. */
+int  index_purge_name(const char *db_root, const char *object, const char *name);
+#ifdef TEST_BUILD
+/* SCHEMA_TEST_FAIL_PUBLISH=<which>:<errno>:<skip>:<n> (which: 1 fields,
+   2 index, 3 sync; 3 makes index publishes report rc 1). */
+void schema_test_set_publish_fail(int which, int err, int skip, int n);
+int  schema_test_publish_hook(int which);
+#endif
+int index_spec_check(const TypedSchema *ts, const ParsedIndexSpec *ps,
+                     const char *raw, char *err, size_t cap);
+/* Same contract for a raw wire spec of an existing object: parses, applies the
+   auto-bitmap rule, and skips the check when the canonical line is already in
+   index.conf (so `add-index ... force` can rebuild a legacy line). */
+int index_spec_check_request(const char *db_root, const char *object,
+                             const char *spec, char *err, size_t cap);
+/* Batch form for the JSON `fields` array: every spec is checked before any is
+   built; first failure wins. */
+int index_specs_check_batch(const char *db_root, const char *object,
+                            const char *fields_json, char *err, size_t cap);
 
 /* The canonical auto-bitmap rule. Today: bool and enum fields whose
    spec was bare (no explicit :type) become bitmap. Single source of

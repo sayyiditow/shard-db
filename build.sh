@@ -560,6 +560,11 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_slotcask_registry_tombstone.c \
     src/test/cases/test_idx_cache_tombstone.c \
     src/test/cases/test_typed_cache_scale.c \
+    src/test/cases/test_field_name_validation.c \
+    src/test/cases/test_edit_field_single_reply.c \
+    src/test/cases/test_index_spec_validation.c \
+    src/test/cases/test_remove_field_typed_index.c \
+    src/test/cases/test_schema_publish_failure.c \
     src/test/cases/test_index_conf_read_line.c \
     src/test/cases/test_index_conf_nul_rewriters.c \
     src/test/cases/test_fields_conf_nul.c \

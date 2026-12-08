@@ -1,0 +1,16 @@
+from AUD_P5_harness import *
+p=start(); c=C()
+c.q({"mode":"add-dir","dir":"d"})
+def show(l,r): print(f"{l:34} {r.strip()[:230]}")
+c.q({"mode":"create-object","dir":"d","object":"o","splits":8,"max_key":16,"fields":["age:int","name:varchar:20","n2:int"]})
+vals={f"k{i}":{"age":i,"name":"nm%d"%i,"n2":i} for i in range(400)}
+show("bulk",c.q({"mode":"bulk-insert","dir":"d","object":"o","records":vals})[:100])
+show("add-index age:bitmap (400 distinct)",c.q({"mode":"add-index","dir":"d","object":"o","field":"age:bitmap"}))
+show("insert new distinct",c.q({"mode":"insert","dir":"d","object":"o","key":"x1","value":{"age":9999,"name":"z","n2":1}}))
+show("count age=9999",c.q({"mode":"count","dir":"d","object":"o","criteria":[{"field":"age","op":"eq","value":9999}]}))
+show("add-index name:trigram on int",c.q({"mode":"add-index","dir":"d","object":"o","field":"age:trigram"}))
+show("add-index nonexistent f",c.q({"mode":"add-index","dir":"d","object":"o","field":"zzz:bitmap"}))
+show("add-index ../../esc",c.q({"mode":"add-index","dir":"d","object":"o","field":"../../esc"}))
+show("conf",open(f"{ROOT}/db/d/o/indexes/index.conf").read().replace("\n","|"))
+print(subprocess.run(f"ls {ROOT}/db {ROOT}/db/d; ls {ROOT}/db/d/o/indexes",shell=True,capture_output=True,text=True).stdout)
+stop(p)

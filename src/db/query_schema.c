@@ -936,6 +936,7 @@ int cmd_edit_fields(const char *db_root, const char *object,
         .rebuild_indexes = edit_finalize_indexes,
         .ctx = &finalize_ctx,
         .indexes_may_change = n_dirty > 0,
+        .quiet_status = 1,   /* cmd_edit_fields sends the one reply */
     };
     int rc = rebuild_object_v2(db_root, object, &old_sch, old_ts,
                                 &new_sch, &new_ts, new_to_old,
@@ -1184,6 +1185,28 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
     }
     int nfields=0,total_value_size=0;
     for(;nfields<(int)parsed_fields;nfields++){
+        {
+            /* New names only: ASCII allow-list, and no two names equal
+               ignoring case (one index directory on macOS/APFS). */
+            const char *fc = strchr(field_specs[nfields], ':');
+            size_t fl = fc ? (size_t)(fc - field_specs[nfields]) : 0;
+            char fname[256];
+            if (fl >= sizeof(fname)) fl = sizeof(fname) - 1;
+            memcpy(fname, field_specs[nfields], fl);
+            fname[fl] = '\0';
+            if (!field_name_valid(fname)) {
+                field_name_invalid_reply(fname);
+                return 1;
+            }
+            for (int pj = 0; pj < nfields; pj++) {
+                const char *pc = strchr(field_specs[pj], ':');
+                size_t pl = pc ? (size_t)(pc - field_specs[pj]) : 0;
+                if (pl == fl && strncasecmp(field_specs[pj], fname, fl) == 0) {
+                    OUT_ERR_ESC("{\"error\":\"duplicate field [%s] (names are compared ignoring case)\"}\n", fname);
+                    return 1;
+                }
+            }
+        }
         int field_size = validate_packed_field_type(field_specs[nfields]);
         if (field_size <= 0) {
             OUT("{\"error\":\"invalid field type: \\\"%s\\\" — valid types: varchar:N, int, long, short, double, float, bool, byte, date, datetime, datetimems, time, timestamp, uuid, ipv4, ipv6, currency, numeric:P,S, enum(v1,v2,...)\"}\n",
@@ -1267,13 +1290,21 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
        power of 2 in [8, 4096]. The per-shard index layout
        (index_splits_for(splits) — see types.h for the curve) relies on
        this regularity. */
-    if (splits <= 0) splits = DEFAULT_SPLITS;
+    if (splits < 0) {
+        OUT("{\"error\":\"splits must be >= 0 (0 or absent uses the default)\"}\n");
+        return 1;
+    }
+    if (max_key < 0) {
+        OUT("{\"error\":\"max_key must be >= 0 (0 or absent uses the default)\"}\n");
+        return 1;
+    }
+    if (splits == 0) splits = DEFAULT_SPLITS;
     if (!is_valid_splits(splits)) {
         OUT("{\"error\":\"splits=%d invalid; " SPLITS_RANGE_MSG "\"}\n",
             splits);
         return 1;
     }
-    if (max_key <= 0) max_key = 64;
+    if (max_key == 0) max_key = 64;
     if (max_key > MAX_KEY_CEILING) {
         OUT("{\"error\":\"max_key %d exceeds ceiling %d — keys larger than this bloat slot_size; use a shorter key (UUIDs are 36B)\"}\n",
             max_key, MAX_KEY_CEILING);
@@ -1283,6 +1314,22 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
     if (pkr_slot_bound(&packed_ts.packed, (size_t)max_key, &packed_slot) != DEC_OK ||
         packed_slot > INT_MAX) {
         OUT("{\"error\":\"packed schema exceeds the maximum slot size\"}\n");
+        return 1;
+    }
+
+    /* Parse + validate auto_key_spec BEFORE any write: a refusal here must
+       leave nothing behind (a half-created object would answer `object already
+       exists` to every retry). Refuses cross-version invariants (uuid needs
+       max_key>=16, seq needs max_key>=8). */
+    char auto_seq_name[128] = {0};
+    int auto_key_kind = parse_auto_key_spec(auto_key_spec, auto_seq_name, sizeof(auto_seq_name));
+    if (auto_key_kind < 0) return 1;  /* error already emitted */
+    if (auto_key_kind == 1 && max_key < 16) {
+        OUT("{\"error\":\"auto_key=uuid requires max_key>=16 (got %d)\"}\n", max_key);
+        return 1;
+    }
+    if (auto_key_kind == 2 && max_key < 8) {
+        OUT("{\"error\":\"auto_key=seq(...) requires max_key>=8 (got %d)\"}\n", max_key);
         return 1;
     }
 
@@ -1305,178 +1352,89 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
     struct ParsedIdx pidx[MAX_FIELDS];
     int npidx = 0;
 
-    /* Type token (the substring after the first ':') of the first field
-       named fname, or NULL. First-name-match-wins: a duplicate field
-       name resolves to its first declaration. */
-    #define FIELD_TYPE_TOKEN(fname, fnlen)                                    \
-        ({                                                                    \
-            const char *_tok = NULL;                                          \
-            for (int _i = 0; _i < nfields; _i++) {                            \
-                const char *_c = strchr(field_specs[_i], ':');                \
-                if (!_c) continue;                                            \
-                int _nlen = (int)(_c - field_specs[_i]);                      \
-                if (_nlen != (fnlen)) continue;                               \
-                if (memcmp(field_specs[_i], (fname), _nlen) != 0) continue;   \
-                _tok = _c + 1;                                                \
-                break;                                                        \
-            }                                                                 \
-            _tok;                                                             \
-        })
-    /* The delimiter tail check is what keeps "timestamp" from matching
-       "time"; an enum spec continues with '(' after the token, so it can
-       never pass this check — FIELD_TYPE_PREFIX_IS covers it. */
-    #define FIELD_TYPE_IS(fname, fnlen, expected_tname)                       \
-        ({                                                                    \
-            const char *_tok = FIELD_TYPE_TOKEN((fname), (fnlen));            \
-            int _matched = 0;                                                 \
-            if (_tok) {                                                       \
-                size_t _elen = strlen(expected_tname);                        \
-                if (strncmp(_tok, (expected_tname), _elen) == 0 &&            \
-                    (_tok[_elen] == '\0' || _tok[_elen] == ':'))              \
-                    _matched = 1;                                             \
-            }                                                                 \
-            _matched;                                                         \
-        })
-    #define FIELD_TYPE_PREFIX_IS(fname, fnlen, prefix)                        \
-        ({                                                                    \
-            const char *_tok = FIELD_TYPE_TOKEN((fname), (fnlen));            \
-            int _matched = _tok != NULL &&                                    \
-                           strncmp(_tok, (prefix), strlen(prefix)) == 0;      \
-            _matched;                                                         \
-        })
-
     if (indexes_json && indexes_json[0]) {
         const char *p=json_skip(indexes_json);
-        if (*p == '[') {
-            p++;
-            while (*p) {
-                p = json_skip(p);
-                if (*p == ']') break;
-                if (*p == ',') { p++; continue; }
-                if (*p == '"') {
-                    p++;
-                    const char *istart = p;
-                    while (*p && *p != '"') p++;
-                    int ilen = (int)(p - istart);
-                    if (*p == '"') p++;
-
-                    if (ilen <= 0 || ilen >= 256) {
-                        OUT("{\"error\":\"invalid index spec (empty or >255 chars)\"}\n");
-                        return 1;
-                    }
-                    if (npidx >= MAX_FIELDS) {
-                        OUT("{\"error\":\"too many index specs (max %d)\"}\n", MAX_FIELDS);
-                        return 1;
-                    }
-
-                    char raw_spec[256];
-                    memcpy(raw_spec, istart, ilen);
-                    raw_spec[ilen] = '\0';
-
-                    /* Canonical syntactic parse — same helper reindex uses
-                       (config.c::parse_index_spec). Errors out on
-                       unparsable `bitmap(N)`. */
-                    ParsedIndexSpec ps;
-                    if (parse_index_spec(raw_spec, &ps) != 0) {
-                        OUT("{\"error\":\"invalid index spec \\\"%s\\\"\"}\n", raw_spec);
-                        return 1;
-                    }
-                    /* Cap range check (semantic, not syntactic). */
-                    if (ps.type == IT_BITMAP && ps.max_values != 0 &&
-                        (ps.max_values < 2 || ps.max_values > BM_HARD_CEILING)) {
-                        OUT("{\"error\":\"bitmap cap %u out of range [2, %u] in \\\"%s\\\"\"}\n",
-                            ps.max_values, BM_HARD_CEILING, raw_spec);
-                        return 1;
-                    }
-                    /* Composite indexes are btree-only in 2026.05.7. */
-                    if (ps.is_composite && ps.type != IT_BTREE) {
-                        OUT("{\"error\":\"composite indexes are btree-only (got \\\"%s\\\"); declare each field separately if you need bitmap/trigram\"}\n",
-                            raw_spec);
-                        return 1;
-                    }
-
-                    /* Walk the composite — validate every part exists and
-                       that the field's storage type matches the index
-                       type's contract. */
-                    char check[256];
-                    strncpy(check, ps.name, 255); check[255] = '\0';
-                    char *_tok_save = NULL; char *tok = strtok_r(check, "+", &_tok_save);
-                    while (tok) {
-                        int tok_len = (int)strlen(tok);
-                        int found = 0;
-                        for (int i = 0; i < nfields; i++) {
-                            const char *c = strchr(field_specs[i], ':');
-                            int nlen = c ? (int)(c - field_specs[i]) : (int)strlen(field_specs[i]);
-                            if (tok_len == nlen && memcmp(tok, field_specs[i], nlen) == 0) {
-                                found = 1; break;
-                            }
-                        }
-                        if (!found) {
-                            OUT("{\"error\":\"index field \\\"%s\\\" not found in fields\"}\n", tok);
-                            return 1;
-                        }
-                        if (!ps.is_composite) {
-                            if (ps.type == IT_BITMAP) {
-                                if (!FIELD_TYPE_IS(tok, tok_len, "bool") &&
-                                    !FIELD_TYPE_IS(tok, tok_len, "varchar") &&
-                                    !FIELD_TYPE_PREFIX_IS(tok, tok_len, "enum(")) {
-                                    OUT("{\"error\":\"bitmap index requires bool, varchar or enum field (got \\\"%s\\\")\"}\n", tok);
-                                    return 1;
-                                }
-                            } else if (ps.type == IT_TRIGRAM) {
-                                if (!FIELD_TYPE_IS(tok, tok_len, "varchar")) {
-                                    OUT("{\"error\":\"trigram index requires varchar field (got \\\"%s\\\")\"}\n", tok);
-                                    return 1;
-                                }
-                            }
-                        }
-                        tok = strtok_r(NULL, "+", &_tok_save);
-                    }
-
-                    /* Auto-promote (single source of truth for the rule —
-                       config.c::idx_should_auto_bitmap). Find this field's
-                       FieldType from field_specs[], pass to the rule. For
-                       FT_ENUM also pick the right bitmap cap: 1-byte enum
-                       gets the default (256), 2-byte enum needs 65535 so
-                       the dict can grow to the enum's full domain. */
-                    if (!ps.is_composite) {
-                        int fnlen2 = (int)strlen(ps.name);
-                        for (int i = 0; i < nfields; i++) {
-                            const char *c = strchr(field_specs[i], ':');
-                            if (!c) continue;
-                            int nl = (int)(c - field_specs[i]);
-                            if (nl != fnlen2) continue;
-                            if (memcmp(field_specs[i], ps.name, nl) != 0) continue;
-                            TypedField tf = {0};
-                            parse_field_type(c + 1, &tf);
-                            if (idx_should_auto_bitmap(ps.had_explicit_type, tf.type)) {
-                                ps.type = IT_BITMAP;
-                            }
-                            /* 2-byte enums need the full-domain cap whether the
-                               bitmap came from a bare promote or an explicit
-                               name:bitmap (explicit bitmap(N) overrides). */
-                            if (ps.type == IT_BITMAP && tf.type == FT_ENUM &&
-                                tf.enum_width == 2 && ps.max_values == 0) {
-                                ps.max_values = 65535;
-                            }
-                            free_enum_values(&tf);
-                            break;
-                        }
-                    }
-
-                    strncpy(pidx[npidx].name, ps.name, sizeof(pidx[npidx].name) - 1);
-                    pidx[npidx].name[sizeof(pidx[npidx].name) - 1] = '\0';
-                    pidx[npidx].type = ps.type;
-                    pidx[npidx].max_values = ps.max_values;
-                    npidx++;
-                } else p++;
+        if (*p != '[') {
+            OUT("{\"error\":\"indexes must be an array of strings\"}\n");
+            return 1;
+        }
+        p++;
+        while (*p) {
+            p = json_skip(p);
+            if (*p == ']') break;
+            if (*p == ',') { p++; continue; }
+            if (*p != '"') {
+                OUT("{\"error\":\"indexes must be an array of strings\"}\n");
+                return 1;
             }
+            p++;
+            const char *istart = p;
+            while (*p && *p != '"') p++;
+            int ilen = (int)(p - istart);
+            if (*p == '"') p++;
+
+            if (ilen <= 0 || ilen >= 256) {
+                OUT("{\"error\":\"invalid index spec (empty or >255 chars)\"}\n");
+                return 1;
+            }
+            if (npidx >= MAX_FIELDS) {
+                OUT("{\"error\":\"too many index specs (max %d)\"}\n", MAX_FIELDS);
+                return 1;
+            }
+
+            char raw_spec[256];
+            memcpy(raw_spec, istart, ilen);
+            raw_spec[ilen] = '\0';
+
+            /* Canonical syntactic parse — same helper reindex uses
+               (config.c::parse_index_spec). */
+            ParsedIndexSpec ps;
+            if (parse_index_spec(raw_spec, &ps) != 0) {
+                OUT_ERR_ESC("{\"error\":\"invalid index spec \\\"%s\\\"\"}\n", raw_spec);
+                return 1;
+            }
+
+            /* Auto-promote (single source of truth for the rule —
+               config.c::idx_should_auto_bitmap) BEFORE the contract check
+               and the duplicate check, so a bool `flag` listed bare and as
+               `flag:bitmap` is one canonical index. For FT_ENUM also pick
+               the right bitmap cap: 1-byte enum gets the default (256),
+               2-byte enum needs 65535 so the dict can grow to the enum's
+               full domain. */
+            if (!ps.is_composite) {
+                int fi = typed_field_index(&packed_ts, ps.name);
+                if (fi >= 0) {
+                    const TypedField *tf = &packed_ts.fields[fi];
+                    if (idx_should_auto_bitmap(ps.had_explicit_type, tf->type))
+                        ps.type = IT_BITMAP;
+                    if (ps.type == IT_BITMAP && tf->type == FT_ENUM &&
+                        tf->enum_width == 2 && ps.max_values == 0)
+                        ps.max_values = 65535;
+                }
+            }
+
+            /* Same wire contract as add-index (index.c::index_spec_check):
+               field exists, type contract, composite rules, cap range. */
+            char chk_err[320];
+            if (index_spec_check(&packed_ts, &ps, raw_spec, chk_err, sizeof(chk_err)) != 0) {
+                OUT_ERR_ESC("{\"error\":\"%s\"}\n", chk_err);
+                return 1;
+            }
+
+            for (int di = 0; di < npidx; di++) {
+                if (pidx[di].type == ps.type && strcmp(pidx[di].name, ps.name) == 0) {
+                    OUT_ERR_ESC("{\"error\":\"duplicate index spec [%s]\"}\n", raw_spec);
+                    return 1;
+                }
+            }
+
+            strncpy(pidx[npidx].name, ps.name, sizeof(pidx[npidx].name) - 1);
+            pidx[npidx].name[sizeof(pidx[npidx].name) - 1] = '\0';
+            pidx[npidx].type = ps.type;
+            pidx[npidx].max_values = ps.max_values;
+            npidx++;
         }
     }
-
-    #undef FIELD_TYPE_IS
-    #undef FIELD_TYPE_PREFIX_IS
-    #undef FIELD_TYPE_TOKEN
 
     /* All validation passed — invalidate caches (in case object is being recreated) */
     {
@@ -1526,20 +1484,9 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
        opens use the same count (stream_id is on-disk in the keyfile entry). */
     int streams = slotcask_streams_for_nproc();
 
-    /* Parse + validate auto_key_spec. Refuses cross-version invariants
-       (uuid needs max_key>=16, seq needs max_key>=8). On AK_SEQ,
-       pre-initialise the sequence file so the first `next` returns 1. */
-    char auto_seq_name[128] = {0};
-    int auto_key_kind = parse_auto_key_spec(auto_key_spec, auto_seq_name, sizeof(auto_seq_name));
-    if (auto_key_kind < 0) return 1;  /* error already emitted */
-    if (auto_key_kind == 1 && max_key < 16) {
-        OUT("{\"error\":\"auto_key=uuid requires max_key>=16 (got %d)\"}\n", max_key);
-        return 1;
-    }
-    if (auto_key_kind == 2 && max_key < 8) {
-        OUT("{\"error\":\"auto_key=seq(...) requires max_key>=8 (got %d)\"}\n", max_key);
-        return 1;
-    }
+    /* auto_key was parsed and validated before anything was written (see
+       above). On AK_SEQ, pre-initialise the sequence file so the first `next`
+       returns 1. */
     if (auto_key_kind == 2) {
         /* Pre-initialise the sequence file at 0 — first `next` returns 1.
            Use O_CREAT|O_EXCL so create-if-absent is one atomic syscall —
