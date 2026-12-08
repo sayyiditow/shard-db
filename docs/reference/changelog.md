@@ -6,6 +6,17 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**Schema mutations (audit slice 5).**
+- **Field names are validated.** New names in `create-object`, `add-field` and the `rename-field` target must be ASCII `[A-Za-z0-9_.-]`, start with a letter, digit or `_`, be at most 127 bytes, not `index.conf*`, and not equal an active field ignoring case (**breaking** for new names outside the rule; existing objects keep loading). A field named `../../x` with an index created `<db>/d/x/000.idx` outside the object (tenant escape), and a `#` name was written to `fields.conf` as a comment line the loader then dropped (a `rename-field` to `#z` made every record unreadable). Case-only renames are refused.
+- **`remove-field` and `rename-field` handle typed index specs.** `remove-field` of a field with `tag:bitmap` / `name:trigram` / `bitmap(N)` left the spec and directory behind (the object then refused `add-field`); `rename-field` kept the old line so the renamed field lost its bitmap/trigram index. Both now match by parsed spec name, publish `fields.conf` and `index.conf` with the checked durable path in a forward-only order (every crash prefix leaves a correct, at worst unindexed, field), invalidate the bitmap/trigram caches for moved directories, and report failures with the specs to re-add. Stale specs/directories (including crashed-build `.spill_*` leftovers) naming a name are purged when the name becomes live.
+- **`remove-index <name>`** removes `name:bitmap` when it is the only line for that field; several candidates are refused (`ambiguous index`); a suffixed request matches exactly. A legacy bare line on a bool/enum field unlinks as a bitmap.
+- **Index spec contract on the wire** (`create-object`, `add-index`, `add-indexes`, text path): missing/tombstoned field, `bitmap` on a non-bool/varchar/enum field, `trigram` on a non-varchar field, empty or repeated composite parts and duplicate canonical specs are refused (**breaking** for `add-index age:bitmap` on an int). Existing `index.conf` lines are never re-validated, so legacy specs keep rebuilding. A missing field answers `index field [x] not found` instead of `Input/output error`.
+- **`create-object` hardening:** a refusal for `auto_key` (bad sequence name, `max_key` too small) left `fields.conf` behind, so retrying the name answered `object already exists`; nothing is written before validation now. `indexes` must be an array; negative `max_key` / `splits` are errors.
+- **`edit-field` answers with one JSON document** (the rebuild status line is no longer emitted before `status:edited`).
+- **`rename-field` / `remove-field` decode JSON-escaped names** and echo names escaped; the CLI and TUI escape the names they send.
+- `drop-object` / `if_not_exists` behaviour documented (backups are deleted with the object; `if_not_exists` does not compare schemas).
+
+
 **The typed-schema cache no longer caps a process at 256 objects.** It was 256 fixed slots (about 150 KB each) with no
 tombstones: the 257th loaded object could not load its schema (every request on it failed), and dropping or rewriting an
 object cleared a slot in the middle of a probe chain, so the entries behind it were re-parsed into duplicate slots until the

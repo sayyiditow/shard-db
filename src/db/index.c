@@ -1876,6 +1876,68 @@ index_build_result build_btree_streaming(const char *db_root, const char *object
                           const Schema *sch, TypedSchema *ts,
                           const char *field, int force);
 
+int index_spec_check(const TypedSchema *ts, const ParsedIndexSpec *ps,
+                     const char *raw, char *err, size_t cap) {
+    if (ps->type == IT_BITMAP && ps->max_values != 0 &&
+        (ps->max_values < 2 || ps->max_values > BM_HARD_CEILING)) {
+        snprintf(err, cap, "bitmap cap %u out of range [2, %u] in \"%s\"",
+                 ps->max_values, BM_HARD_CEILING, raw);
+        return -1;
+    }
+    if (ps->is_composite && ps->type != IT_BTREE) {
+        snprintf(err, cap, "composite indexes are btree-only (got \"%s\"); "
+                 "declare each field separately if you need bitmap/trigram", raw);
+        return -1;
+    }
+    const char *p = ps->name;
+    const char *seen_p[128];
+    size_t seen_l[128];
+    int nseen = 0;
+    for (;;) {
+        const char *sep = strchr(p, '+');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        if (len == 0 || len >= 256) {
+            snprintf(err, cap, "invalid index spec [%s]: empty or oversized field name", raw);
+            return -1;
+        }
+        char part[256];
+        memcpy(part, p, len);
+        part[len] = '\0';
+        int fi = typed_field_index(ts, part);
+        if (fi < 0) {
+            snprintf(err, cap, "index field [%s] not found", part);
+            return -1;
+        }
+        if (ps->is_composite) {
+            for (int i = 0; i < nseen; i++) {
+                if (seen_l[i] == len && memcmp(seen_p[i], p, len) == 0) {
+                    snprintf(err, cap, "composite index [%s] repeats field [%s]", raw, part);
+                    return -1;
+                }
+            }
+            if (nseen >= 128) {
+                snprintf(err, cap, "invalid index spec [%s]: too many composite parts", raw);
+                return -1;
+            }
+            seen_p[nseen] = p; seen_l[nseen] = len; nseen++;
+        } else {
+            enum FieldType ft = ts->fields[fi].type;
+            if (ps->type == IT_BITMAP &&
+                ft != FT_BOOL && ft != FT_VARCHAR && ft != FT_ENUM) {
+                snprintf(err, cap, "bitmap index requires bool, varchar or enum field (got \"%s\")", part);
+                return -1;
+            }
+            if (ps->type == IT_TRIGRAM && ft != FT_VARCHAR) {
+                snprintf(err, cap, "trigram index requires varchar field (got \"%s\")", part);
+                return -1;
+            }
+        }
+        if (!sep) break;
+        p = sep + 1;
+    }
+    return 0;
+}
+
 static void index_canonical_line(char *out, size_t out_size,
                                  const char *name, enum IndexType type,
                                  uint32_t max_values) {
@@ -1891,6 +1953,104 @@ static void index_canonical_line(char *out, size_t out_size,
     }
 }
 
+int index_spec_check_request(const char *db_root, const char *object,
+                             const char *spec, char *err, size_t cap) {
+    ParsedIndexSpec ps;
+    if (parse_index_spec(spec, &ps) != 0) {
+        snprintf(err, cap, "invalid index spec [%s]", spec);
+        return -1;
+    }
+    TypedSchema *ts = load_typed_schema(db_root, object);
+    if (!ts) {
+        snprintf(err, cap, "cannot load object schema for index build");
+        return -1;
+    }
+    if (!ps.is_composite) {
+        int fi = typed_field_index(ts, ps.name);
+        if (fi >= 0 && idx_should_auto_bitmap(ps.had_explicit_type, ts->fields[fi].type))
+            ps.type = IT_BITMAP;
+    }
+    /* An existing canonical line is never re-validated (legacy specs). */
+    char canon[300];
+    index_canonical_line(canon, sizeof(canon), ps.name, ps.type, ps.max_values);
+    char conf_path[PATH_MAX];
+    snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
+    char *conf = NULL;
+    size_t conf_len = 0;
+    if (index_conf_read(conf_path, &conf, &conf_len) == 0) {
+        int present = index_conf_has_line(conf ? conf : "", conf_len, canon);
+        free(conf);
+        if (present) return 0;
+    }
+    return index_spec_check(ts, &ps, spec, err, cap);
+}
+
+int index_specs_check_batch(const char *db_root, const char *object,
+                            const char *fields_json, char *err, size_t cap) {
+    char (*seen_c)[INDEX_CONF_LINE_MAX + 1] = NULL;
+    int nseen_c = 0, seen_cap = 0;
+    const char *p = json_skip(fields_json);
+    if (*p == '[') p++;
+    while (*p) {
+        p = json_skip(p);
+        if (*p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') { p++; continue; }
+        p++;
+        const char *start = p;
+        while (*p && *p != '"') p++;
+        size_t len = (size_t)(p - start);
+        if (*p == '"') p++;
+        char spec[300];
+        if (len > INDEX_CONF_LINE_MAX) {
+            snprintf(err, cap, "index spec too long (max %d bytes)", INDEX_CONF_LINE_MAX);
+            free(seen_c);
+            return -1;
+        }
+        if (len == 0) {
+            snprintf(err, cap, "invalid index spec (empty)");
+            free(seen_c);
+            return -1;
+        }
+        memcpy(spec, start, len);
+        spec[len] = '\0';
+        if (index_spec_check_request(db_root, object, spec, err, cap) != 0) { free(seen_c); return -1; }
+        /* One canonical index named twice in the same batch is refused. */
+        ParsedIndexSpec ps;
+        if (parse_index_spec(spec, &ps) == 0) {
+            TypedSchema *ts = load_typed_schema(db_root, object);
+            if (ts && !ps.is_composite) {
+                int fi = typed_field_index(ts, ps.name);
+                if (fi >= 0) {
+                    if (idx_should_auto_bitmap(ps.had_explicit_type, ts->fields[fi].type))
+                        ps.type = IT_BITMAP;
+                    /* same 2-byte-enum cap rule as cmd_add_indexes */
+                    if (ps.type == IT_BITMAP && ts->fields[fi].type == FT_ENUM &&
+                        ts->fields[fi].enum_width == 2 && ps.max_values == 0)
+                        ps.max_values = 65535;
+                }
+            }
+            char canon[INDEX_CONF_LINE_MAX + 1];
+            index_canonical_line(canon, sizeof(canon), ps.name, ps.type, ps.max_values);
+            if (nseen_c == seen_cap) {
+                int nc = seen_cap ? seen_cap * 2 : 16;
+                void *nm = realloc(seen_c, (size_t)nc * sizeof(*seen_c));
+                if (!nm) { free(seen_c); snprintf(err, cap, "out of memory"); return -1; }
+                seen_c = nm; seen_cap = nc;
+            }
+            for (int d = 0; d < nseen_c; d++)
+                if (strcmp(seen_c[d], canon) == 0) {
+                    snprintf(err, cap, "duplicate index spec [%s]", spec);
+                    free(seen_c);
+                    return -1;
+                }
+            snprintf(seen_c[nseen_c++], sizeof(seen_c[0]), "%s", canon);
+        }
+    }
+    free(seen_c);
+    return 0;
+}
+
 int cmd_add_index(const char *db_root, const char *object,
                          const char *field, int force) {
     uint64_t t_start = now_ms();
@@ -1900,6 +2060,16 @@ int cmd_add_index(const char *db_root, const char *object,
         OUT("{\"error\":\"index spec too long (max %d bytes)\"}\n",
             INDEX_CONF_LINE_MAX);
         return -1;
+    }
+    /* Wire contract (cmd_add_index has no internal callers): the field must
+       exist and the type contract holds, unless the canonical line is already
+       in index.conf (force-rebuild of a legacy line). */
+    {
+        char chk_err[320];
+        if (index_spec_check_request(db_root, object, field, chk_err, sizeof(chk_err)) != 0) {
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n", chk_err);
+            return -1;
+        }
     }
     /* Parse the spec via the canonical helper so `name`, `name:btree`,
        `name:bitmap[(N)]`, `name:trigram`, and composite `a+b` all funnel
@@ -3357,14 +3527,34 @@ int cmd_add_indexes(const char *db_root, const char *object,
    `indexes/<field>/NNN.{idx,bm,tg}` — same directory, different
    extension — so we also rmdir the (now-empty) field directory after
    typed unlinks. */
-static void unlink_index_by_line(const char *db_root, const char *object,
-                                 const char *conf_line, int splits) {
+/* An index directory name taken from index.conf must be a plain path
+   component (composite `a+b` allowed): no `/`, no `.`/`..`, not empty. */
+int index_dirname_safe(const char *name) {
+    if (!name || !name[0] || strchr(name, '/')) return 0;
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return 0;
+    const char *p = name;
+    for (;;) {
+        const char *sep = strchr(p, '+');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        if (len == 0 || (len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        if (!sep) return 1;
+        p = sep + 1;
+    }
+}
+
+void unlink_index_by_line(const char *db_root, const char *object,
+                          const char *conf_line, int splits) {
     ParsedIndexSpec ps;
+    if (parse_index_spec(conf_line, &ps) == 0 && !index_dirname_safe(ps.name)) {
+        LOG_WARN(LOG_SUB_INDEX, "%s/%s: refusing to unlink index [%s]: not a plain directory name",
+                 db_root, object, conf_line);
+        return;
+    }
     if (parse_index_spec(conf_line, &ps) != 0) {
         /* Malformed entry — best-effort btree unlink so a botched
            pre-fix line like `username:trigram` (treated as a bare
            field) at least frees any stray btree leftovers. */
-        btree_idx_unlink_all(db_root, object, conf_line, splits);
+        if (index_dirname_safe(conf_line)) btree_idx_unlink_all(db_root, object, conf_line, splits);
         return;
     }
     int idx_n = index_splits_for(splits);
@@ -3393,6 +3583,382 @@ static void unlink_index_by_line(const char *db_root, const char *object,
     } else {
         btree_idx_unlink_all(db_root, object, ps.name, splits);
     }
+}
+
+/* ===== schema-mutation index helpers (remove-field, rename-field,
+   remove-index, purge-on-revive) ===== */
+
+#ifdef TEST_BUILD
+static struct { int err, skip, n; } g_sch_seam[4];
+void schema_test_set_publish_fail(int which, int err, int skip, int n) {
+    if (which < 1 || which > 3) return;
+    g_sch_seam[which].err = err;
+    g_sch_seam[which].skip = skip;
+    g_sch_seam[which].n = n;
+}
+int schema_test_publish_hook(int which) {
+    if (which < 1 || which > 3 || g_sch_seam[which].n <= 0) return 0;
+    if (g_sch_seam[which].skip > 0) { g_sch_seam[which].skip--; return 0; }
+    g_sch_seam[which].n--;
+    return which == 3 ? 1 : (g_sch_seam[which].err ? g_sch_seam[which].err : EIO);
+}
+#endif
+
+int index_conf_publish_text(const char *conf_path, const char *text, size_t len) {
+#ifdef TEST_BUILD
+    int h = schema_test_publish_hook(2);
+    if (h > 0) { errno = h; return -1; }
+#endif
+    index_build_result r = publish_index_conf(conf_path, text, len);
+    if (r.status == INDEX_BUILD_FAILED) {
+        errno = r.error_errno ? r.error_errno : EIO;
+        return -1;
+    }
+    int rc = r.status == INDEX_BUILD_DURABILITY_UNCONFIRMED ? 1 : 0;
+#ifdef TEST_BUILD
+    if (rc == 0 && schema_test_publish_hook(3)) rc = 1;
+#endif
+    return rc;
+}
+
+void index_dir_cache_invalidate(const char *db_root, const char *object,
+                                const char *dir, int splits) {
+    int idx_n = index_splits_for(splits);
+    for (int sh = 0; sh < idx_n; sh++) {
+        char p[PATH_MAX];
+        build_idx_path(p, sizeof(p), db_root, object, dir, sh);
+        btree_cache_invalidate(p);
+        tg_build_path(p, sizeof(p), db_root, object, dir, sh);
+        btree_cache_invalidate(p);
+    }
+    for (int sh = 0; sh < splits; sh++) {
+        char p[PATH_MAX];
+        bm_build_path(p, sizeof(p), db_root, object, dir, sh);
+        bm_cache_invalidate(p);
+    }
+}
+
+/* unlinkat every regular file of an open directory; with allow_spill, also
+   remove `.spill_*` subdirectories (they hold regular files only). Anything
+   else fails with ENOTEMPTY (never recurses further, never follows links). */
+static int index_dir_clear_fd(int dfd, int allow_spill) {
+    int fd2 = dup(dfd);
+    if (fd2 < 0) return -1;
+    DIR *d = fdopendir(fd2);
+    if (!d) { int e = errno; close(fd2); errno = e; return -1; }
+    int rc = 0, saved = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        struct stat st;
+        if (fstatat(dfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            rc = -1; saved = errno; break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (!allow_spill || strncmp(e->d_name, ".spill_", 7) != 0) {
+                rc = -1; saved = ENOTEMPTY; break;
+            }
+            int sub = openat(dfd, e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (sub < 0) { rc = -1; saved = errno; break; }
+            int src = index_dir_clear_fd(sub, 0);
+            saved = errno;
+            close(sub);
+            if (src != 0) { rc = -1; break; }
+            if (unlinkat(dfd, e->d_name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+                rc = -1; saved = errno; break;
+            }
+        } else if (unlinkat(dfd, e->d_name, 0) != 0 && errno != ENOENT) {
+            rc = -1; saved = errno; break;
+        }
+    }
+    closedir(d);
+    if (rc != 0) errno = saved;
+    return rc;
+}
+
+int index_dir_remove_tree(const char *path) {
+    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dfd < 0) return errno == ENOENT ? 0 : -1;
+    int rc = index_dir_clear_fd(dfd, 1);
+    int saved = errno;
+    close(dfd);
+    if (rc != 0) { errno = saved; return -1; }
+    if (rmdir(path) != 0 && errno != ENOENT) return -1;
+    return 0;
+}
+
+int index_dir_move(const char *db_root, const char *object,
+                   const char *old_dir, const char *new_dir, int splits) {
+    char from[PATH_MAX], to[PATH_MAX], parent[PATH_MAX];
+    if (!index_dirname_safe(old_dir) || !index_dirname_safe(new_dir)) { errno = EINVAL; return -1; }
+    snprintf(from, sizeof(from), "%s/%s/indexes/%s", db_root, object, old_dir);
+    snprintf(to, sizeof(to), "%s/%s/indexes/%s", db_root, object, new_dir);
+    snprintf(parent, sizeof(parent), "%s/%s/indexes", db_root, object);
+    index_dir_cache_invalidate(db_root, object, old_dir, splits);
+    index_dir_cache_invalidate(db_root, object, new_dir, splits);
+    if (strcmp(old_dir, new_dir) == 0) return 0;
+    /* The target is spec-less here (purge + the dropped old specs), so a
+       leftover tree is an orphan. */
+    if (index_dir_remove_tree(to) != 0) return -1;
+    if (rename(from, to) != 0) return errno == ENOENT ? 0 : -1;   /* created lazily */
+    (void)fsync_dir(parent);
+    return 0;
+}
+
+/* Canonical (typed) form of one index.conf line, with the RUNTIME's typing:
+   a bare line is a btree (create-object stores `flag:btree` as the bare line
+   `flag`, and the write path maintains a bare line as a btree), `name:bitmap`
+   / `name:trigram` are exact. A legacy bare line that an old reindex promoted
+   to a bitmap only leaves its .bm files behind (disk), never takes a live
+   bitmap's files. */
+static void index_line_canonical_for(const TypedSchema *ts, const char *line,
+                                     char *out, size_t cap) {
+    (void)ts;
+    ParsedIndexSpec ps;
+    if (parse_index_spec(line, &ps) != 0) { snprintf(out, cap, "%s", line); return; }
+    index_canonical_line(out, cap, ps.name, ps.type, ps.max_values);
+}
+
+void index_resolve_free(IndexResolve *r) {
+    if (!r) return;
+    free(r->lines); free(r->new_lines); free(r->drop_text); free(r->rename_text);
+    free(r->dir_pairs); free(r->orig_text);
+    memset(r, 0, sizeof(*r));
+}
+
+/* Does composite/plain name `name` have a part equal to names[i]? Returns the
+   index of the first matching names[] entry, or -1. */
+static int index_name_part_match(const char *name, const char (*names)[256], int n) {
+    const char *p = name;
+    for (;;) {
+        const char *sep = strchr(p, '+');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        for (int i = 0; i < n; i++)
+            if (strlen(names[i]) == len && memcmp(names[i], p, len) == 0) return i;
+        if (!sep) return -1;
+        p = sep + 1;
+    }
+}
+
+/* Replace every part of `name` that equals names[i] with new_names[i].
+   0 ok, -1 when the result would not fit `cap` (never a garbled spec). */
+static int index_name_rename_parts(const char *name, const char (*names)[256],
+                                   const char (*new_names)[256], int n,
+                                   char *out, size_t cap) {
+    out[0] = '\0';
+    size_t cur = 0;
+    const char *p = name;
+    for (;;) {
+        const char *sep = strchr(p, '+');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        const char *use = p;
+        size_t ulen = len;
+        for (int i = 0; i < n; i++)
+            if (strlen(names[i]) == len && memcmp(names[i], p, len) == 0) {
+                use = new_names[i]; ulen = strlen(new_names[i]); break;
+            }
+        if (cur + ulen + (sep ? 1 : 0) + 1 > cap) return -1;
+        memcpy(out + cur, use, ulen);
+        cur += ulen;
+        if (sep) out[cur++] = '+';
+        out[cur] = '\0';
+        if (!sep) return 0;
+        p = sep + 1;
+    }
+}
+
+int index_conf_resolve_fields(const char *db_root, const char *object,
+                              const char (*names)[256], int n,
+                              const char (*new_names)[256], IndexResolve *out) {
+    memset(out, 0, sizeof(*out));
+    char conf_path[PATH_MAX];
+    snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
+    char *raw = NULL;
+    size_t rawlen = 0;
+    if (index_conf_read(conf_path, &raw, &rawlen) != 0) return -1;
+    struct stat st;
+    out->orig_exists = stat(conf_path, &st) == 0;
+    out->orig_text = raw;
+    out->orig_len = rawlen;
+    if (!raw) return 0;
+    size_t nlines_max = 1;
+    for (size_t i = 0; i < rawlen; i++) if (raw[i] == '\n') nlines_max++;
+    TypedSchema *ts = load_typed_schema(db_root, object);
+    size_t grow = (size_t)(new_names ? 260 : 0);
+    out->drop_text = malloc(rawlen + 2);
+    out->rename_text = new_names ? malloc(rawlen + nlines_max * grow + 2) : NULL;
+    out->lines = calloc(nlines_max, sizeof(*out->lines));
+    out->new_lines = new_names ? calloc(nlines_max, sizeof(*out->new_lines)) : NULL;
+    out->dir_pairs = new_names ? calloc(nlines_max, sizeof(*out->dir_pairs)) : NULL;
+    if (!out->drop_text || (new_names && (!out->rename_text || !out->new_lines || !out->dir_pairs)) || !out->lines) {
+        index_resolve_free(out);
+        errno = ENOMEM;
+        return -1;
+    }
+    const char *p = raw, *end = raw + rawlen;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        size_t len = (size_t)(le - p);
+        p = nl ? nl + 1 : end;
+        char line[INDEX_CONF_LINE_MAX + 1];
+        int plain = len > 0 && len <= INDEX_CONF_LINE_MAX && p && memchr(le - len, '\0', len) == NULL &&
+                    *(le - len) != '#';
+        int matched = 0;
+        char renamed[INDEX_CONF_LINE_MAX + 300] = "";
+        if (plain) {
+            memcpy(line, le - len, len);
+            line[len] = '\0';
+            ParsedIndexSpec ps;
+            if (parse_index_spec(line, &ps) == 0) {
+                /* rename mode never moves an unsafe name; remove mode drops the line and
+                   unlink_index_by_line skips the files */
+                int which = (!new_names || index_dirname_safe(ps.name)) ? index_name_part_match(ps.name, names, n) : -1;
+                if (which >= 0) {
+                    matched = 1;
+                    index_line_canonical_for(ts, line, out->lines[out->n_lines], sizeof(out->lines[0]));
+                    if (new_names) {
+                        char newname[INDEX_CONF_LINE_MAX + 2];
+                        if (index_name_rename_parts(ps.name, names, new_names, n, newname, sizeof(newname)) != 0 ||
+                            strlen(newname) + strlen(line + strlen(ps.name)) > INDEX_CONF_LINE_MAX) {
+                            index_resolve_free(out);
+                            errno = ENAMETOOLONG;   /* the renamed spec would not fit an index.conf line */
+                            return -1;
+                        }
+                        snprintf(renamed, sizeof(renamed), "%s%s", newname, line + strlen(ps.name));
+                        char canon_new[INDEX_CONF_LINE_MAX + 1];
+                        index_line_canonical_for(ts, renamed, canon_new, sizeof(canon_new));
+                        snprintf(out->new_lines[out->n_lines], sizeof(out->new_lines[0]), "%s", canon_new);
+                        int dup = 0;
+                        for (int d = 0; d < out->n_pairs; d++)
+                            if (strcmp(out->dir_pairs[d][0], ps.name) == 0) { dup = 1; break; }
+                        if (!dup) {
+                            snprintf(out->dir_pairs[out->n_pairs][0], sizeof(out->dir_pairs[0][0]), "%s", ps.name);
+                            snprintf(out->dir_pairs[out->n_pairs][1], sizeof(out->dir_pairs[0][1]), "%s", newname);
+                            out->n_pairs++;
+                        }
+                    }
+                    out->n_lines++;
+                }
+            } else if (!new_names) {
+                /* legacy raw-token match for a line the grammar rejects */
+                const char *tp = line;
+                for (;;) {
+                    const char *sep = strchr(tp, '+');
+                    size_t tl = sep ? (size_t)(sep - tp) : strlen(tp);
+                    for (int i = 0; i < n && !matched; i++)
+                        if (strlen(names[i]) == tl && memcmp(names[i], tp, tl) == 0) matched = 1;
+                    if (matched || !sep) break;
+                    tp = sep + 1;
+                }
+                if (matched) snprintf(out->lines[out->n_lines++], sizeof(out->lines[0]), "%s", line);
+            } else {
+                LOG_WARN(LOG_SUB_INDEX, "%s/%s: index.conf line [%s] does not parse; left untouched by rename",
+                         db_root, object, line);
+            }
+        }
+        /* drop text: every line except the matched ones, byte-exact */
+        if (!matched) {
+            memcpy(out->drop_text + out->drop_len, le - len, len);
+            out->drop_len += len;
+            out->drop_text[out->drop_len++] = '\n';
+        }
+        if (new_names) {
+            const char *src = matched ? renamed : le - len;
+            size_t sl = matched ? strlen(renamed) : len;
+            memcpy(out->rename_text + out->rename_len, src, sl);
+            out->rename_len += sl;
+            out->rename_text[out->rename_len++] = '\n';
+        }
+    }
+    return 0;
+}
+
+int index_purge_name(const char *db_root, const char *object, const char *name) {
+    char conf_path[PATH_MAX];
+    snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
+    Schema sch = load_schema(db_root, object);
+    char *raw = NULL;
+    size_t rawlen = 0;
+    if (index_conf_read(conf_path, &raw, &rawlen) != 0) return -1;
+    int rc = 0;
+    char (*dirs)[INDEX_CONF_LINE_MAX + 1] = NULL;
+    int ndirs = 0, dirs_cap = 0;
+    if (raw) {
+        char *keep = malloc(rawlen + 2);
+        if (!keep) { free(raw); errno = ENOMEM; return -1; }
+        size_t keeplen = 0;
+        int dropped = 0;
+        const char *p = raw, *end = raw + rawlen;
+        while (p < end) {
+            const char *nl = memchr(p, '\n', (size_t)(end - p));
+            const char *le = nl ? nl : end;
+            size_t len = (size_t)(le - p);
+            const char *start = p;
+            p = nl ? nl + 1 : end;
+            int drop = 0;
+            if (len > 0 && len <= INDEX_CONF_LINE_MAX && start[0] != '#' && !memchr(start, '\0', len)) {
+                char line[INDEX_CONF_LINE_MAX + 1];
+                memcpy(line, start, len);
+                line[len] = '\0';
+                ParsedIndexSpec ps;
+                if (parse_index_spec(line, &ps) == 0) {
+                    const char *q = ps.name;
+                    for (;;) {
+                        const char *sep = strchr(q, '+');
+                        size_t pl = sep ? (size_t)(sep - q) : strlen(q);
+                        if (pl == strlen(name) && strncasecmp(q, name, pl) == 0) { drop = 1; break; }
+                        if (!sep) break;
+                        q = sep + 1;
+                    }
+                    if (drop && index_dirname_safe(ps.name)) {
+                        int dup = 0;
+                        for (int d = 0; d < ndirs; d++) if (strcmp(dirs[d], ps.name) == 0) dup = 1;
+                        if (!dup) {
+                            if (ndirs == dirs_cap) {
+                                int nc = dirs_cap ? dirs_cap * 2 : 8;
+                                void *nd = realloc(dirs, (size_t)nc * sizeof(*dirs));
+                                if (!nd) { free(dirs); free(keep); free(raw); errno = ENOMEM; return -1; }
+                                dirs = nd; dirs_cap = nc;
+                            }
+                            snprintf(dirs[ndirs++], sizeof(dirs[0]), "%s", ps.name);
+                        }
+                    }
+                }
+            }
+            if (drop) { dropped++; continue; }
+            memcpy(keep + keeplen, start, len);
+            keeplen += len;
+            keep[keeplen++] = '\n';
+        }
+        if (dropped) {
+            int prc = index_conf_publish_text(conf_path, keep, keeplen);
+            if (prc < 0) { int e = errno; free(keep); free(raw); free(dirs); errno = e; return -1; }
+            if (prc > 0) rc = 1;
+            invalidate_idx_cache(db_root, object);
+        }
+        free(keep);
+        free(raw);
+    }
+    {
+        /* and the plain directory of `name` itself (orphan without a line) */
+        if (ndirs == dirs_cap) {
+            int nc = dirs_cap ? dirs_cap * 2 : 8;
+            void *nd = realloc(dirs, (size_t)nc * sizeof(*dirs));
+            if (!nd) { free(dirs); errno = ENOMEM; return -1; }
+            dirs = nd; dirs_cap = nc;
+        }
+        snprintf(dirs[ndirs++], sizeof(dirs[0]), "%s", name);
+    }
+    for (int d = 0; d < ndirs; d++) {
+        char path[PATH_MAX];
+        index_dir_cache_invalidate(db_root, object, dirs[d], sch.splits);
+        snprintf(path, sizeof(path), "%s/%s/indexes/%s", db_root, object, dirs[d]);
+        if (index_dir_remove_tree(path) != 0) { int e = errno; free(dirs); errno = e; return -1; }
+    }
+    free(dirs);
+    return rc;
 }
 
 /* Rewrite index.conf without every line equal to `spec` (whole-line
@@ -3460,6 +4026,50 @@ static int index_conf_remove_line(const char *conf_path, const char *spec,
     return 0;
 }
 
+/* D3: resolve a remove-index request against the index.conf text.
+   1 = found (line copied), 0 = not indexed, -1 = ambiguous (err lists them).
+   Exact whole-line match first; a request WITHOUT a type suffix then matches
+   the single line whose parsed name equals it; a suffixed request matches
+   exactly only. */
+static int index_resolve_request(const char *conf, size_t conf_len, const char *req,
+                                 char *line_out, size_t line_cap,
+                                 char *err, size_t err_cap) {
+    if (conf && index_conf_has_line(conf, conf_len, req)) {
+        /* An over-long line (D15) does not fit line_out: leave it empty and
+           the caller removes the line by its exact request text. */
+        if (strlen(req) < line_cap) snprintf(line_out, line_cap, "%s", req);
+        else line_out[0] = '\0';
+        return 1;
+    }
+    ParsedIndexSpec rp;
+    if (!conf || parse_index_spec(req, &rp) != 0 || rp.had_explicit_type) return 0;
+    char first[INDEX_CONF_LINE_MAX + 1] = "";
+    char list[INDEX_CONF_LINE_MAX * 2 + 8] = "";
+    int nmatch = 0;
+    const char *p = conf, *end = conf + conf_len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        size_t len = (size_t)(le - p);
+        const char *start = p;
+        p = nl ? nl + 1 : end;
+        if (len == 0 || len > INDEX_CONF_LINE_MAX || start[0] == '#' || memchr(start, '\0', len)) continue;
+        char line[INDEX_CONF_LINE_MAX + 1];
+        memcpy(line, start, len);
+        line[len] = '\0';
+        ParsedIndexSpec lp;
+        if (parse_index_spec(line, &lp) != 0 || strcmp(lp.name, rp.name) != 0) continue;
+        if (nmatch == 0) snprintf(first, sizeof(first), "%s", line);
+        size_t cur = strlen(list);
+        snprintf(list + cur, sizeof(list) - cur, "%s%s", nmatch ? ", " : "", line);
+        nmatch++;
+    }
+    if (nmatch == 0) return 0;
+    if (nmatch == 1) { snprintf(line_out, line_cap, "%s", first); return 1; }
+    snprintf(err, err_cap, "ambiguous index [%s]: matches %s; name one of them exactly", req, list);
+    return -1;
+}
+
 int cmd_remove_index(const char *db_root, const char *object, const char *field) {
     if (!field || !field[0]) {
         OUT("{\"error\":\"field is required\"}\n");
@@ -3470,12 +4080,31 @@ int cmd_remove_index(const char *db_root, const char *object, const char *field)
     char conf_path[PATH_MAX];
     snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
 
+    /* D3: resolve the request to ONE index.conf line (exact first, else the
+       single line with that spec name); several candidates are refused. */
+    char *conf = NULL;
+    size_t conf_len = 0;
+    if (index_conf_read(conf_path, &conf, &conf_len) != 0) {
+        OUT("{\"error\":\"Failed to read index.conf: %s\"}\n", strerror(errno));
+        return 1;
+    }
+    char resolved[INDEX_CONF_LINE_MAX + 1] = "";
+    char amb[2 * INDEX_CONF_LINE_MAX + 64];
+    int rr = index_resolve_request(conf, conf_len, field, resolved, sizeof(resolved),
+                                   amb, sizeof(amb));
+    free(conf);
+    if (rr < 0) {
+        OUT_ERR_ESC("{\"error\":\"%s\"}\n", amb);
+        return 1;
+    }
+    const char *target = (rr > 0 && resolved[0]) ? resolved : field;
+
     /* Rewrite index.conf without the target line; capture the matched
        line so the typed unlink below sees the canonical form (and can
        distinguish btree / bitmap / trigram). */
     int found = 0, overlong = 0;
     char matched_line[INDEX_CONF_LINE_MAX + 1] = {0};
-    if (index_conf_remove_line(conf_path, field, &found, matched_line,
+    if (index_conf_remove_line(conf_path, target, &found, matched_line,
                                sizeof(matched_line), &overlong) != 0) {
         OUT("{\"error\":\"Failed to rewrite index.conf: %s\"}\n", strerror(errno));
         return 1;
@@ -3495,7 +4124,12 @@ int cmd_remove_index(const char *db_root, const char *object, const char *field)
                  "(%zu bytes); no index files were touched",
                  db_root, object, strlen(field));
     } else {
-        unlink_index_by_line(db_root, object, matched_line, sch.splits);
+        /* Unlink by the line's own type (a bare line is a btree, as the
+           runtime maintains it). */
+        char canon[INDEX_CONF_LINE_MAX + 1];
+        index_line_canonical_for(load_typed_schema(db_root, object), matched_line,
+                                 canon, sizeof(canon));
+        unlink_index_by_line(db_root, object, canon, sch.splits);
     }
     invalidate_idx_cache(db_root, object);
 
@@ -3539,28 +4173,86 @@ int cmd_remove_indexes(const char *db_root, const char *object, const char *fiel
     }
 
     Schema sch = load_schema(db_root, object);
+    char conf_path[PATH_MAX];
+    snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
+    char *conf = NULL;
+    size_t conf_len = 0;
+    if (index_conf_read(conf_path, &conf, &conf_len) != 0) {
+        OUT("{\"error\":\"Failed to read index.conf: %s\"}\n", strerror(errno));
+        return 1;
+    }
+    /* D3: resolve EVERY item before changing anything; one ambiguous item
+       refuses the whole batch. */
+    char (*lines)[INDEX_CONF_LINE_MAX + 1] = calloc((size_t)nfields, sizeof(*lines));
+    if (!lines) { free(conf); OUT("{\"error\":\"out of memory\"}\n"); return 1; }
     int removed = 0, missing = 0;
+    int over_idx[MAX_FIELDS], n_over = 0;
     for (int i = 0; i < nfields; i++) {
-        char conf_path[PATH_MAX];
-        snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
-
-        int found = 0, overlong = 0;
-        char matched_line[INDEX_CONF_LINE_MAX + 1] = {0};
-        if (index_conf_remove_line(conf_path, fields[i], &found, matched_line,
-                                   sizeof(matched_line), &overlong) != 0) {
-            LOG_ERROR(LOG_SUB_INDEX,
-                      "REMOVE-INDEX %s/%s: rewrite of index.conf failed for %s: %s",
-                      db_root, object, fields[i], strerror(errno));
+        char amb[2 * INDEX_CONF_LINE_MAX + 64];
+        int rr = index_resolve_request(conf, conf_len, fields[i], lines[removed],
+                                       sizeof(lines[0]), amb, sizeof(amb));
+        if (rr < 0) {
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n", amb);
+            free(lines); free(conf);
+            return 1;
+        }
+        if (rr == 0) { missing++; continue; }
+        if (lines[removed][0] == '\0') {
+            /* exact over-long line (D15): removed by its request text below */
+            if (n_over < MAX_FIELDS) over_idx[n_over++] = i;
             continue;
         }
-
-        if (found) {
-            unlink_index_by_line(db_root, object, matched_line, sch.splits);
-            removed++;
-        } else {
-            missing++;
+        int dup = 0;
+        for (int d = 0; d < removed; d++) if (strcmp(lines[d], lines[removed]) == 0) dup = 1;
+        if (!dup) removed++;
+    }
+    int nres = removed;   /* resolved (typed) lines; over-long ones are separate */
+    /* ONE index.conf publish for all matched lines, then the unlinks. */
+    if (nres > 0 && conf) {
+        char *keep = malloc(conf_len + 2);
+        if (!keep) { free(lines); free(conf); OUT("{\"error\":\"out of memory\"}\n"); return 1; }
+        size_t keeplen = 0;
+        const char *p2 = conf, *end = conf + conf_len;
+        while (p2 < end) {
+            const char *nl = memchr(p2, '\n', (size_t)(end - p2));
+            const char *le = nl ? nl : end;
+            size_t len = (size_t)(le - p2);
+            int drop = 0;
+            for (int d = 0; d < nres && !drop; d++)
+                if (strlen(lines[d]) == len && memcmp(lines[d], p2, len) == 0) drop = 1;
+            if (!drop) {
+                memcpy(keep + keeplen, p2, len);
+                keeplen += len;
+                keep[keeplen++] = '\n';
+            }
+            p2 = nl ? nl + 1 : end;
+        }
+        int prc = index_conf_publish_text(conf_path, keep, keeplen);
+        free(keep);
+        if (prc < 0) {
+            OUT("{\"error\":\"Failed to rewrite index.conf: %s\"}\n", strerror(errno));
+            free(lines); free(conf);
+            return 1;
         }
     }
+    free(conf);
+    for (int o = 0; o < n_over; o++) {
+        int found = 0, overlong = 0;
+        char matched_line[INDEX_CONF_LINE_MAX + 1] = {0};
+        if (index_conf_remove_line(conf_path, fields[over_idx[o]], &found, matched_line,
+                                   sizeof(matched_line), &overlong) == 0 && found) {
+            LOG_WARN(LOG_SUB_INDEX,
+                     "REMOVE-INDEX %s/%s: removed an over-long index.conf line; no index files were touched",
+                     db_root, object);
+            removed++;
+        }
+    }
+    for (int i = 0; i < nres; i++) {
+        char canon[INDEX_CONF_LINE_MAX + 1];
+        index_line_canonical_for(load_typed_schema(db_root, object), lines[i], canon, sizeof(canon));
+        unlink_index_by_line(db_root, object, canon, sch.splits);
+    }
+    free(lines);
 
     invalidate_idx_cache(db_root, object);
     LOG_AUDIT(LOG_SUB_INDEX, "REMOVE-INDEX %s/%s: %d removed, %d not_indexed", db_root, object, removed, missing);

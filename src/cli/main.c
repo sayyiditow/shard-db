@@ -1420,9 +1420,12 @@ static void schema_remove_field(CliConn *c) {
     if (!tui_confirm(prompt)) return;
 
     char req[1024];
+    char *efld = cli_json_escape_alloc(fld);
+    if (!efld) return;
     snprintf(req, sizeof(req),
         "{\"mode\":\"remove-field\",\"dir\":\"%s\",\"object\":\"%s\",\"fields\":[\"%s\"]}",
-        oi.dir, oi.object, fld);
+        oi.dir, oi.object, efld);
+    free(efld);
     char *resp = NULL; size_t rlen = 0;
     if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "remove-field failed");
     else { show_response("remove-field", resp); free(resp); }
@@ -1441,9 +1444,12 @@ static void schema_rename_field(CliConn *c) {
     if (!fs[0].value[0]) return;
 
     char req[1024];
+    char *eold = cli_json_escape_alloc(old_copy), *enew = cli_json_escape_alloc(fs[0].value);
+    if (!eold || !enew) { free(eold); free(enew); return; }
     snprintf(req, sizeof(req),
         "{\"mode\":\"rename-field\",\"dir\":\"%s\",\"object\":\"%s\",\"old\":\"%s\",\"new\":\"%s\"}",
-        oi.dir, oi.object, old_copy, fs[0].value);
+        oi.dir, oi.object, eold, enew);
+    free(eold); free(enew);
     char *resp = NULL; size_t rlen = 0;
     if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "rename-field failed");
     else { show_response("rename-field", resp); free(resp); }

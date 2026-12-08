@@ -2415,9 +2415,13 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         char *field = json_obj_strdup(&req, "field");
         char *fields_arr = json_obj_strdup_raw(&req, "fields");
         int f = json_obj_is_true(&req, "force");
-        if (fields_arr)
-            cmd_add_indexes(db_root, object, fields_arr, f);
-        else if (field)
+        if (fields_arr) {
+            char chk_err[320];
+            if (index_specs_check_batch(db_root, object, fields_arr, chk_err, sizeof(chk_err)) != 0)
+                OUT_ERR_ESC("{\"error\":\"%s\"}\n", chk_err);
+            else
+                cmd_add_indexes(db_root, object, fields_arr, f);
+        } else if (field)
             cmd_add_index(db_root, object, field, f);
         else
             OUT("{\"error\":\"Missing field or fields\"}\n");
@@ -2558,8 +2562,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             vacuum_parse_compact(&req, &compact) == 0)
             cmd_vacuum(db_root, object, compact, new_splits);
     } else if (strcmp(mode, "rename-field") == 0) {
-        char *oldn = json_obj_strdup(&req, "old");
-        char *newn = json_obj_strdup(&req, "new");
+        char *oldn = json_obj_strdup_unescaped(&req, "old", NULL);
+        char *newn = json_obj_strdup_unescaped(&req, "new", NULL);
         if (oldn && newn) cmd_rename_field(db_root, object, oldn, newn);
         else OUT("{\"error\":\"Missing 'old' or 'new' field name\"}\n");
         free(oldn); free(newn);
@@ -2590,14 +2594,19 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 if (*p == '"') {
                     p++;
                     const char *start = p;
-                    while (*p && *p != '"') p++;
-                    size_t l = p - start;
-                    if (l > 0 && l < 256) {
-                        memcpy(names[nnames], start, l);
-                        names[nnames][l] = '\0';
-                        nnames++;
+                    /* honour \" inside a name; decode JSON escapes */
+                    const char *end = json_raw_string_end(start);
+                    char *txt = NULL;
+                    size_t tl = 0;
+                    if (*end == '"' && json_unescape_cstring(start, (size_t)(end - start), &txt, &tl) == 0) {
+                        if (tl > 0 && tl < 256) {
+                            memcpy(names[nnames], txt, tl);
+                            names[nnames][tl] = '\0';
+                            nnames++;
+                        }
+                        free(txt);
                     }
-                    if (*p == '"') p++;
+                    p = *end == '"' ? end + 1 : end;
                 } else p++;
             }
             if (nnames == 0) OUT("{\"error\":\"No fields in 'fields' array\"}\n");

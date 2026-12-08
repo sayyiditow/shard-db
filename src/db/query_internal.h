@@ -279,6 +279,8 @@ typedef struct {
     int (*rebuild_indexes)(void *ctx, int *out_rebuilt);
     void *ctx;
     int indexes_may_change;
+    int quiet_status;   /* 1: the caller sends its own reply; skip the
+                           {"status":"rebuilt"...} line (edit-field) */
 } RebuildFinalizeOps;
 
 int rebuild_object_v2(const char *db_root, const char *object,

@@ -445,6 +445,19 @@ int load_db_root(char *out, size_t outlen) {
             /* Test-only knob: disables the per-command fields.conf preflights
                so tests reach the rebuild_txn_begin backstop. */
             rebuild_test_skip_fields_preflight(atoi(p + 35));
+        } else if (strncmp(p, "SCHEMA_TEST_FAIL_PUBLISH=", 25) == 0) {
+            /* Test-only knob; not a documented production setting.
+               <which>:<errno>:<skip>:<n>, which in fields|index|sync (each
+               kind has its own call counter): fail the next n fields.conf /
+               index.conf publishes after skipping `skip` of them, or (sync)
+               make index.conf publishes report "parent sync unconfirmed". */
+            char which[16];
+            int ferr = 0, fskip = 0, fn = 0;
+            if (sscanf(p + 25, "%15[a-z]:%d:%d:%d", which, &ferr, &fskip, &fn) == 4) {
+                int w = !strcmp(which, "fields") ? 1 : !strcmp(which, "index") ? 2 :
+                        !strcmp(which, "sync") ? 3 : 0;
+                if (w) schema_test_set_publish_fail(w, ferr, fskip, fn);
+            }
         } else if (strncmp(p, "RESHARD_TEST_COUNT_SCALE=", 25) == 0) {
             /* Test-only knob; not a documented production setting. The live
                count is multiplied by this before the reshard sizing table
@@ -5038,137 +5051,40 @@ static int token_matches(const char *tok, size_t toklen, const char *target) {
     return toklen == tlen && memcmp(tok, target, tlen) == 0;
 }
 
-/* Rewrite an index name/conf line by replacing old tokens with new. Tokens
-   are split on '+'. Writes up to outcap bytes. Returns 1 if any replacement
-   happened, 0 if the name was unchanged. */
-static int replace_tokens(const char *in, const char *old_name, const char *new_name,
-                          char *out, size_t outcap) {
-    int changed = 0;
-    size_t pos = 0;
-    const char *p = in;
-    while (*p) {
-        const char *sep = strchr(p, '+');
-        size_t toklen = sep ? (size_t)(sep - p) : strlen(p);
-        const char *src; size_t srclen;
-        if (token_matches(p, toklen, old_name)) {
-            src = new_name; srclen = strlen(new_name); changed = 1;
-        } else {
-            src = p; srclen = toklen;
-        }
-        if (pos + srclen + 2 >= outcap) {
-            LOG_WARN(LOG_SUB_CONFIG, "replace_tokens: output would overflow (in=[%s], old=[%s], new=[%s], outcap=%zu)", in, old_name, new_name, outcap);
-            return -1; /* overflow */
-        }
-        memcpy(out + pos, src, srclen); pos += srclen;
-        if (sep) { out[pos++] = '+'; p = sep + 1; }
-        else break;
+
+/* Validate a field name: non-empty, no colon/plus/slash/newline, reasonable length. */
+int field_name_valid(const char *name) {
+    if (!name || !name[0]) return 0;
+    size_t n = strlen(name);
+    if (n > 127) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        int alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9');
+        if (!(alnum || c == '_' || (i > 0 && (c == '-' || c == '.')))) return 0;
     }
-    out[pos] = '\0';
-    return changed;
+    if (strncasecmp(name, "index.conf", 10) == 0 &&
+        (name[10] == '\0' || name[10] == '.'))
+        return 0;   /* index.conf / index.conf.new live in indexes/ */
+    return 1;
 }
 
-static int rename_indexes_for_field(const char *db_root, const char *object,
-                                    const char *old_name, const char *new_name) {
-    char idx_dir[PATH_MAX];
-    snprintf(idx_dir, sizeof(idx_dir), "%s/%s/indexes", db_root, object);
+void field_name_invalid_reply(const char *name) {
+    OUT_ERR_ESC("{\"error\":\"invalid field name [%s]: ASCII letters, digits, '_', '-', '.'; "
+                "must start with a letter, digit or '_'; at most 127 bytes\"}\n", name);
+}
 
-    /* Each indexed field lives in its own sub-directory (per-shard layout):
-       indexes/<field>/<NNN>.idx. Rename the directory and invalidate every
-       shard's cache entry so the next acquirer reopens at the new path. */
-    Schema sch = load_schema(db_root, object);
-    int idx_n = index_splits_for(sch.splits);
-
-    DIR *d = opendir(idx_dir);
-    if (!d) return 0;
-    int dfd = dirfd(d);
-
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
-        if (strcmp(e->d_name, "index.conf") == 0) continue;
-
-        struct stat st;
-        /* fstatat against the open dirfd: TOCTOU-safe — the rename below
-           uses the same dirfd so the entry we measured is the entry we
-           rename. */
-        if (fstatat(dfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
-            !S_ISDIR(st.st_mode)) continue;
-
-        char newbase[512];
-        int chg = replace_tokens(e->d_name, old_name, new_name, newbase, sizeof(newbase));
-        if (chg != 1) continue;
-
-        /* Drop cached fd/mappings for every shard before the rename so the
-           next acquirer picks up the new path. */
-        for (int s = 0; s < idx_n; s++) {
-            char p[PATH_MAX];
-            build_idx_path(p, sizeof(p), db_root, object, e->d_name, s);
-            btree_cache_invalidate(p);
-        }
-
-        if (renameat(dfd, e->d_name, dfd, newbase) != 0) {
-            LOG_ERROR(LOG_SUB_CONFIG, "rename-field: failed to rename %s/%s -> %s: %s",
-                    idx_dir, e->d_name, newbase, strerror(errno));
-        }
-    }
-    closedir(d);
-
-    /* Rewrite index.conf: token-replace each line */
-    char conf_path[PATH_MAX];
-    snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
-    FILE *f = fopen(conf_path, "r");
-    if (!f) return 0;
-
-    char newconf_path[PATH_MAX];
-    snprintf(newconf_path, sizeof(newconf_path), "%s.new", conf_path);
-    FILE *nf = fopen(newconf_path, "w");
-    if (!nf) {
-        LOG_ERROR(LOG_SUB_CONFIG, "rename_indexes_for_field: fopen(%s, \"w\"): %s", newconf_path, strerror(errno));
-        fclose(f); return -1;
-    }
-
-    /* Rewriter (D15): every line is read whole and byte-exact
-       (conf_read_line_n, up to 64 KiB); an over-long (> INDEX_CONF_LINE_MAX)
-       line or one holding an embedded NUL is copied through unchanged —
-       never split, merged or dropped. A read/write error aborts the rewrite
-       and leaves the original index.conf untouched. */
-    char newline[512];
-    int werr = 0;
-    for (;;) {
-        int rerr = 0;
-        size_t llen = 0;
-        char *line = conf_read_line_n(f, 65536, &rerr, &llen);
-        if (!line) {
-            if (rerr != 0 || ferror(f)) werr = rerr ? rerr : EIO;
-            break;
-        }
-        int chg = 0;
-        if (line[0] != '\0' && line[0] != '#' && strlen(line) == llen &&
-            llen <= INDEX_CONF_LINE_MAX)
-            chg = replace_tokens(line, old_name, new_name, newline, sizeof(newline));
-        if (chg == 1 ? fprintf(nf, "%s\n", newline) < 0
-                     : (fwrite(line, 1, llen, nf) != llen || fputc('\n', nf) == EOF))
-            werr = errno ? errno : EIO;
-        free(line);
-        if (werr) break;
-    }
-    fclose(f);
-    if (fflush(nf) != 0 && !werr) werr = errno ? errno : EIO;
-    if (fclose(nf) != 0 && !werr) werr = errno ? errno : EIO;
-    if (werr) {
-        LOG_ERROR(LOG_SUB_CONFIG, "rename_field: rewrite of %s aborted: %s; "
-                  "index.conf left unchanged", conf_path, strerror(werr));
-        unlink(newconf_path);
-        return -1;
-    }
-    if (rename(newconf_path, conf_path) != 0) {  /* atomic swap */
-        LOG_ERROR(LOG_SUB_CONFIG, "rename_field: rename(%s → %s): %s", newconf_path, conf_path, strerror(errno));
-        unlink(newconf_path);
+int field_name_case_collides(const TypedSchema *ts, const char *name) {
+    if (!ts || !name) return 0;
+    for (int i = 0; i < ts->nfields; i++) {
+        if (ts->fields[i].removed) continue;
+        if (strcasecmp(ts->fields[i].name, name) == 0) return 1;
     }
     return 0;
 }
 
-/* Validate a field name: non-empty, no colon/plus/slash/newline, reasonable length. */
+/* Loose lookup-only check for EXISTING names (remove-field, rename `old`):
+   keeps objects whose names predate field_name_valid manageable. */
 static int valid_field_name(const char *name) {
     if (!name || !name[0]) return 0;
     size_t n = strlen(name);
@@ -5186,6 +5102,39 @@ static int valid_field_name(const char *name) {
    a pointer to the row pointer and the heap block is *lines — free(that),
    never the variable itself. */
 static void free_spec_lines(char (**lines)[MAX_FIELD_DEF]) { free(*lines); }
+
+/* Durable fields.conf publish: checked write of <path>.new, then
+   durability_publish_replace (fsync tmp, rename, fsync parent).
+   -1 (errno set, fields.conf untouched), 0 published, 1 published but the
+   parent-directory sync is unconfirmed (the new content is visible). */
+static int fields_conf_publish(const char *path, const char *text, size_t len) {
+#ifdef TEST_BUILD
+    int hook = schema_test_publish_hook(1);
+    if (hook > 0) { errno = hook; return -1; }
+#endif
+    char tmp[PATH_MAX];
+    if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    int ok = fwrite(text, 1, len, f) == len && fflush(f) == 0 && ferror(f) == 0;
+    int e = ok ? 0 : (errno ? errno : EIO);
+    if (fclose(f) != 0 && ok) { ok = 0; e = errno ? errno : EIO; }
+    if (!ok) { unlink(tmp); errno = e; return -1; }
+    int prc = durability_publish_replace(path, tmp, NULL, NULL);
+    if (prc < 0) { int e2 = errno ? errno : EIO; unlink(tmp); errno = e2; return -1; }
+    return prc > 0 ? 1 : 0;
+}
+
+/* Put the original index.conf back (remove-field / rename-field rollback
+   when the fields.conf publish fails; no index file was touched yet).
+   0 ok, -1 failed. */
+static int index_conf_restore(const char *conf_path, const IndexResolve *ir) {
+    if (!ir->orig_exists) { unlink(conf_path); return 0; }
+    return index_conf_publish_text(conf_path, ir->orig_text ? ir->orig_text : "", ir->orig_len) < 0 ? -1 : 0;
+}
 
 /* ========== add-field ==========
    Appends one or more new fields to the end of fields.conf and triggers
@@ -5221,8 +5170,8 @@ int cmd_add_fields(const char *db_root, const char *object,
         if (nlen >= 128) { OUT("{\"error\":\"Field name too long\"}\n"); return 1; }
         char name[128];
         memcpy(name, lines[a], nlen); name[nlen] = '\0';
-        if (!valid_field_name(name)) {
-            OUT_ERR_ESC("{\"error\":\"Invalid field name: %s\"}\n", name);
+        if (!field_name_valid(name)) {
+            field_name_invalid_reply(name);
             return 1;
         }
         if (fields_line_is_removed(lines[a])) {
@@ -5237,15 +5186,22 @@ int cmd_add_fields(const char *db_root, const char *object,
         /* Duplicate-name check against existing fields (including tombstoned) */
         for (int i = 0; i < ts->nfields; i++) {
             if (strcmp(ts->fields[i].name, name) == 0) {
-                OUT("{\"error\":\"Field [%s] already exists\"}\n", name);
+                OUT_ERR_ESC("{\"error\":\"Field [%s] already exists\"}\n", name);
                 return 1;
             }
         }
-        /* Duplicate-name check against other entries in this same call */
+        /* Case-insensitive collision with an active field: `Name` and `name`
+           share one index directory on macOS/APFS. */
+        if (field_name_case_collides(ts, name)) {
+            OUT_ERR_ESC("{\"error\":\"Field [%s] already exists (names are compared ignoring case)\"}\n", name);
+            return 1;
+        }
+        /* Duplicate-name check against other entries in this same call
+           (ignoring ASCII case, same directory-sharing reason) */
         for (int b = 0; b < a; b++) {
             char *c2 = strchr(lines[b], ':');
             size_t bl = c2 ? (size_t)(c2 - lines[b]) : strlen(lines[b]);
-            if (bl == nlen && memcmp(lines[b], name, nlen) == 0) {
+            if (bl == nlen && strncasecmp(lines[b], name, nlen) == 0) {
                 OUT("{\"error\":\"Duplicate field [%s] in request\"}\n", name);
                 return 1;
             }
@@ -5278,11 +5234,36 @@ int cmd_add_fields(const char *db_root, const char *object,
         }
     }
 
+    /* Purge-on-revive: a stale index.conf line or index directory still
+       naming one of these new names must not come back to life. Runs after
+       every validation and before the first mutation; a failure aborts. */
+    for (int a = 0; a < nlines; a++) {
+        char *colon = strchr(lines[a], ':');
+        char pname[128];
+        size_t pl = (size_t)(colon - lines[a]);
+        memcpy(pname, lines[a], pl); pname[pl] = '\0';
+        if (index_purge_name(db_root, object, pname) < 0) {
+            OUT_ERR_ESC("{\"error\":\"cannot clear stale index entries for the new field: %s\"}\n",
+                        strerror(errno));
+            return 1;
+        }
+    }
+
     /* rebuild_object appends lines to fields.conf and rewrites shards atomically. */
     int rc = rebuild_object(db_root, object, 0, 0, lines, nlines, 0);
     if (rc == 0)
         LOG_AUDIT(LOG_SUB_CONFIG, "ADD-FIELD %s/%s: %d field(s) added", db_root, object, nlines);
     return rc;
+}
+
+/* Append a + b + "\n" to buf (never past cap; callers size buf exactly). */
+static void ftext_put(char *buf, size_t cap, size_t *len, const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (*len + la + lb + 1 >= cap) return;
+    memcpy(buf + *len, a, la); *len += la;
+    memcpy(buf + *len, b, lb); *len += lb;
+    buf[(*len)++] = '\n';
+    buf[*len] = '\0';
 }
 
 int fields_line_is_removed(const char *line) {
@@ -5298,107 +5279,6 @@ int fields_line_is_removed(const char *line) {
 
    Caller must hold objlock_wrlock on the object. */
 
-static int drop_indexes_for_fields(const char *db_root, const char *object,
-                                   char removed_names[][256], int n_removed) {
-    char idx_dir[PATH_MAX];
-    snprintf(idx_dir, sizeof(idx_dir), "%s/%s/indexes", db_root, object);
-
-    DIR *d = opendir(idx_dir);
-    if (!d) return 0;
-
-    Schema sch = load_schema(db_root, object);
-    int dropped = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
-        if (strcmp(e->d_name, "index.conf") == 0) continue;
-
-        /* Per-shard layout: indexes/<field>/<NNN>.idx — each indexed field
-           lives in its own sub-directory. */
-        char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/%s", idx_dir, e->d_name);
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-
-        /* Split field name on '+', drop if any token is in removed_names. */
-        int affected = 0;
-        const char *p = e->d_name;
-        while (*p) {
-            const char *sep = strchr(p, '+');
-            size_t toklen = sep ? (size_t)(sep - p) : strlen(p);
-            for (int r = 0; r < n_removed; r++) {
-                if (token_matches(p, toklen, removed_names[r])) { affected = 1; break; }
-            }
-            if (affected || !sep) break;
-            p = sep + 1;
-        }
-        if (!affected) continue;
-
-        btree_idx_unlink_all(db_root, object, e->d_name, sch.splits);
-        dropped++;
-    }
-    closedir(d);
-
-    /* Rewrite index.conf without lines referencing removed fields. */
-    char conf_path[PATH_MAX];
-    snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
-    FILE *f = fopen(conf_path, "r");
-    if (!f) return dropped;
-
-    char tmp_path[PATH_MAX];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.new", conf_path);
-    FILE *nf = fopen(tmp_path, "w");
-    if (!nf) { fclose(f); return dropped; }
-
-    /* Rewriter (D15): every line is read whole and byte-exact
-       (conf_read_line_n, up to 64 KiB); an over-long (> INDEX_CONF_LINE_MAX)
-       line or one holding an embedded NUL is copied through unchanged —
-       never split, merged or dropped. A read/write error aborts the rewrite
-       and leaves the original index.conf untouched. */
-    int werr = 0;
-    for (;;) {
-        int rerr = 0;
-        size_t slen = 0;
-        char *stripped = conf_read_line_n(f, 65536, &rerr, &slen);
-        if (!stripped) {
-            if (rerr != 0 || ferror(f)) werr = rerr ? rerr : EIO;
-            break;
-        }
-        int affected = 0;
-        if (stripped[0] != '\0' && stripped[0] != '#' &&
-            strlen(stripped) == slen && slen <= INDEX_CONF_LINE_MAX) {
-            const char *p = stripped;
-            while (*p) {
-                const char *sep = strchr(p, '+');
-                size_t toklen = sep ? (size_t)(sep - p) : strlen(p);
-                for (int r = 0; r < n_removed; r++) {
-                    if (token_matches(p, toklen, removed_names[r])) { affected = 1; break; }
-                }
-                if (affected || !sep) break;
-                p = sep + 1;
-            }
-        }
-        if (!affected && (fwrite(stripped, 1, slen, nf) != slen ||
-                          fputc('\n', nf) == EOF))
-            werr = errno ? errno : EIO;
-        free(stripped);
-        if (werr) break;
-    }
-    fclose(f);
-    if (fflush(nf) != 0 && !werr) werr = errno ? errno : EIO;
-    if (fclose(nf) != 0 && !werr) werr = errno ? errno : EIO;
-    if (werr) {
-        LOG_ERROR(LOG_SUB_CONFIG, "remove_field: rewrite of %s aborted: %s; "
-                  "index.conf left unchanged", conf_path, strerror(werr));
-        unlink(tmp_path);
-        return dropped;
-    }
-    if (rename(tmp_path, conf_path) != 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "remove_field: rename(%s → %s): %s", tmp_path, conf_path, strerror(errno));
-        unlink(tmp_path);
-    }
-    return dropped;
-}
 
 int cmd_remove_fields(const char *db_root, const char *object,
                       char names[][256], int nnames) {
@@ -5460,7 +5340,7 @@ int cmd_remove_fields(const char *db_root, const char *object,
             size_t nlen = colon ? (size_t)(colon - ln) : strlen(ln);
             if (token_matches(ln, nlen, names[r])) {
                 if (fields_line_is_removed(ln)) {
-                    OUT("{\"error\":\"Field [%s] is already removed\"}\n", names[r]);
+                    OUT_ERR_ESC("{\"error\":\"Field [%s] is already removed\"}\n", names[r]);
                     return 1;
                 }
                 found[r] = 1;
@@ -5468,54 +5348,96 @@ int cmd_remove_fields(const char *db_root, const char *object,
             }
         }
         if (!found[r]) {
-            OUT("{\"error\":\"Field [%s] not found\"}\n", names[r]);
+            OUT_ERR_ESC("{\"error\":\"Field [%s] not found\"}\n", names[r]);
             return 1;
         }
     }
 
-    /* Rewrite fields.conf with :removed suffix on matching active lines */
-    char tmppath[PATH_MAX];
-    snprintf(tmppath, sizeof(tmppath), "%s.new", fpath);
-    FILE *nf = fopen(tmppath, "w");
-    if (!nf) { OUT("{\"error\":\"Cannot write fields.conf.new\"}\n"); return 1; }
-
+    /* Build the tombstoned fields.conf in memory. */
+    size_t cap = 16;
+    for (int i = 0; i < nlines; i++) cap += strlen(lines[i]) + 10;   /* ":removed\n" */
+    char *ftext = malloc(cap);
+    if (!ftext) { OUT("{\"error\":\"out of memory\"}\n"); return 1; }
+    size_t flen = 0;
     for (int i = 0; i < nlines; i++) {
         const char *ln = lines[i];
-        if (ln[0] == '\0' || ln[0] == '#') { fprintf(nf, "%s\n", ln); continue; }
-        const char *colon = strchr(ln, ':');
-        size_t nlen = colon ? (size_t)(colon - ln) : strlen(ln);
         int tombstone_this = 0;
-        for (int r = 0; r < nnames; r++) {
-            if (token_matches(ln, nlen, names[r])) { tombstone_this = 1; break; }
+        if (ln[0] != '\0' && ln[0] != '#') {
+            const char *colon = strchr(ln, ':');
+            size_t nlen = colon ? (size_t)(colon - ln) : strlen(ln);
+            for (int r = 0; r < nnames; r++) {
+                if (token_matches(ln, nlen, names[r])) { tombstone_this = 1; break; }
+            }
         }
-        if (tombstone_this && !fields_line_is_removed(ln))
-            fprintf(nf, "%s:removed\n", ln);
-        else
-            fprintf(nf, "%s\n", ln);
+        ftext_put(ftext, cap, &flen, ln,
+                  tombstone_this && !fields_line_is_removed(ln) ? ":removed" : "");
     }
-    fclose(nf);
 
-    if (rename(tmppath, fpath) != 0) {
-        unlink(tmppath);
-        OUT("{\"error\":\"Failed to rename fields.conf\"}\n");
+    /* Forward-only order (every crash prefix is inert): (a) index specs off,
+       (b) fields.conf tombstoned, (c) index files unlinked (each matched line
+       by its own type). */
+    Schema sch = load_schema(db_root, object);
+    char conf_path[PATH_MAX];
+    snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
+    IndexResolve ir;
+    if (index_conf_resolve_fields(db_root, object, (const char (*)[256])names, nnames, NULL, &ir) != 0) {
+        OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(errno));
+        free(ftext);
         return 1;
     }
-
-    int dropped = drop_indexes_for_fields(db_root, object, names, nnames);
-
+    int warn_sync = 0, rc = 1;
+    int idx_off = 0;
+    if (ir.n_lines > 0) {
+        int prc = index_conf_publish_text(conf_path, ir.drop_text, ir.drop_len);
+        if (prc < 0) {
+            OUT_ERR_ESC("{\"error\":\"cannot update index.conf: %s\"}\n", strerror(errno));
+            goto rm_out;   /* nothing changed */
+        }
+        if (prc > 0) warn_sync = 1;
+        idx_off = 1;
+    }
+    int frc = fields_conf_publish(fpath, ftext, flen);
+    if (frc < 0) {
+        int saved = errno;
+        if (idx_off && index_conf_restore(conf_path, &ir) != 0) {
+            LOG_ERROR(LOG_SUB_CONFIG, "REMOVE-FIELD %s/%s: index.conf could not be restored", db_root, object);
+            invalidate_schema_caches(db_root, object);
+            invalidate_idx_cache(db_root, object);
+            OUT_ERR_ESC("{\"error\":\"cannot write fields.conf: %s; index specs could not be restored: run add-index\"}\n",
+                        strerror(saved));
+            goto rm_out;
+        }
+        invalidate_schema_caches(db_root, object);
+        invalidate_idx_cache(db_root, object);
+        OUT_ERR_ESC("{\"error\":\"cannot write fields.conf: %s\"}\n", strerror(saved));
+        goto rm_out;
+    }
+    if (frc > 0) warn_sync = 1;
     invalidate_schema_caches(db_root, object);
+    invalidate_idx_cache(db_root, object);
+    for (int i = 0; i < ir.n_lines; i++)
+        unlink_index_by_line(db_root, object, ir.lines[i], sch.splits);
     invalidate_idx_cache(db_root, object);
 
     LOG_AUDIT(LOG_SUB_CONFIG, "REMOVE-FIELD %s/%s: %d fields tombstoned, %d indexes dropped",
-            db_root, object, nnames, dropped);
-    OUT("{\"status\":\"removed\",\"fields\":%d,\"indexes_dropped\":%d}\n", nnames, dropped);
-    return 0;
+            db_root, object, nnames, ir.n_lines);
+    OUT("{\"status\":\"removed\",\"fields\":%d,\"indexes_dropped\":%d%s}\n", nnames, ir.n_lines,
+        warn_sync ? ",\"warning\":\"directory sync unconfirmed\"" : "");
+    rc = 0;
+rm_out:
+    index_resolve_free(&ir);
+    free(ftext);
+    return rc;
 }
 
 int cmd_rename_field(const char *db_root, const char *object,
                      const char *old_name, const char *new_name) {
-    if (!valid_field_name(old_name) || !valid_field_name(new_name)) {
+    if (!valid_field_name(old_name)) {
         OUT("{\"error\":\"Invalid field name (no :, +, /, spaces)\"}\n");
+        return 1;
+    }
+    if (!field_name_valid(new_name)) {
+        field_name_invalid_reply(new_name);
         return 1;
     }
     if (strcmp(old_name, new_name) == 0) {
@@ -5555,8 +5477,10 @@ int cmd_rename_field(const char *db_root, const char *object,
             const char *colon = strchr(ln, ':');
             size_t nlen = colon ? (size_t)(colon - ln) : strlen(ln);
             if (token_matches(ln, nlen, old_name)) found_old = 1;
-            if (token_matches(ln, nlen, new_name)) {
-                /* tombstoned entry ending with :removed is not a conflict */
+            /* Ignoring ASCII case, and including the field being renamed: a
+               case-only rename shares one index directory on macOS/APFS.
+               A tombstoned entry ending with :removed is not a conflict. */
+            if (nlen == strlen(new_name) && strncasecmp(ln, new_name, nlen) == 0) {
                 if (!fields_line_is_removed(ln)) new_conflict = 1;
             }
         }
@@ -5575,49 +5499,165 @@ int cmd_rename_field(const char *db_root, const char *object,
     }
 
     if (!found_old) {
-        OUT("{\"error\":\"Field [%s] not found in fields.conf\"}\n", old_name);
+        OUT_ERR_ESC("{\"error\":\"Field [%s] not found in fields.conf\"}\n", old_name);
         return 1;
     }
     if (new_conflict) {
-        OUT("{\"error\":\"Field [%s] already exists\"}\n", new_name);
+        OUT_ERR_ESC("{\"error\":\"Field [%s] already exists\"}\n", new_name);
         return 1;
     }
 
     /* Write fields.conf.new with the old token replaced */
-    char tmppath[PATH_MAX];
-    snprintf(tmppath, sizeof(tmppath), "%s.new", fpath);
-    FILE *nf = fopen(tmppath, "w");
-    if (!nf) { OUT("{\"error\":\"Cannot write fields.conf.new\"}\n"); return 1; }
+    /* A rename whose composite spec would not fit an index.conf line is
+       refused BEFORE any mutation (it used to drop a part and could collide
+       with a live composite). */
+    {
+        char pre_old[1][256], pre_new[1][256];
+        snprintf(pre_old[0], sizeof(pre_old[0]), "%s", old_name);
+        snprintf(pre_new[0], sizeof(pre_new[0]), "%s", new_name);
+        IndexResolve pre;
+        if (index_conf_resolve_fields(db_root, object, (const char (*)[256])pre_old, 1,
+                                      (const char (*)[256])pre_new, &pre) != 0) {
+            char emsg[512];
+            if (errno == ENAMETOOLONG)
+                snprintf(emsg, sizeof(emsg), "rename would make an index spec longer than %d bytes; refusing "
+                         "(remove or shorten the index first)", INDEX_CONF_LINE_MAX);
+            else
+                snprintf(emsg, sizeof(emsg), "cannot read index.conf: %s", strerror(errno));
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n", emsg);
+            return 1;
+        }
+        index_resolve_free(&pre);
+    }
 
+    /* Purge-on-revive: stale index entries still naming the NEW name must not
+       come back to life. After all validation, before the first mutation. */
+    int warn_sync = 0;
+    {
+        int prc = index_purge_name(db_root, object, new_name);
+        if (prc < 0) {
+            char pmsg[512];
+            snprintf(pmsg, sizeof(pmsg), "cannot clear stale index entries for [%s]: %s",
+                     new_name, strerror(errno));
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n", pmsg);
+            return 1;
+        }
+        if (prc > 0) warn_sync = 1;
+    }
+
+    /* Build the renamed fields.conf in memory. */
+    size_t cap = 16;
+    for (int i = 0; i < nlines; i++) cap += strlen(lines[i]) + strlen(new_name) + 2;
+    char *ftext = malloc(cap);
+    if (!ftext) { OUT("{\"error\":\"out of memory\"}\n"); return 1; }
+    size_t flen = 0;
     for (int i = 0; i < nlines; i++) {
         const char *ln = lines[i];
-        if (ln[0] == '\0' || ln[0] == '#') { fprintf(nf, "%s\n", ln); continue; }
+        int hit = 0;
         const char *colon = strchr(ln, ':');
-        size_t nlen = colon ? (size_t)(colon - ln) : strlen(ln);
-        if (token_matches(ln, nlen, old_name))
-            fprintf(nf, "%s%s\n", new_name, colon ? colon : "");
-        else
-            fprintf(nf, "%s\n", ln);
+        if (ln[0] != '\0' && ln[0] != '#') {
+            size_t nlen = colon ? (size_t)(colon - ln) : strlen(ln);
+            hit = token_matches(ln, nlen, old_name);
+        }
+        if (hit) ftext_put(ftext, cap, &flen, new_name, colon ? colon : "");
+        else ftext_put(ftext, cap, &flen, ln, "");
     }
-    fclose(nf);
 
-    /* Atomic rename: fields.conf.new → fields.conf */
-    if (rename(tmppath, fpath) != 0) {
-        unlink(tmppath);
-        OUT("{\"error\":\"Failed to rename fields.conf\"}\n");
+    /* Forward-only order (every crash prefix is inert, no rename-back):
+       (a) index specs of the old name off, (b) fields.conf renamed,
+       (c) index directories moved, (d) the new-name specs published. */
+    Schema sch = load_schema(db_root, object);
+    char conf_path[PATH_MAX];
+    snprintf(conf_path, sizeof(conf_path), "%s/%s/indexes/index.conf", db_root, object);
+    char onames[1][256], nnames_[1][256];
+    snprintf(onames[0], sizeof(onames[0]), "%s", old_name);
+    snprintf(nnames_[0], sizeof(nnames_[0]), "%s", new_name);
+    IndexResolve ir;
+    int rc = 1;
+    if (index_conf_resolve_fields(db_root, object, (const char (*)[256])onames, 1,
+                                  (const char (*)[256])nnames_, &ir) != 0) {
+        OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(errno));
+        free(ftext);
         return 1;
     }
-
-    /* Rename index files + update index.conf */
-    rename_indexes_for_field(db_root, object, old_name, new_name);
-
-    /* Invalidate all caches (including idx cache) */
+    int idx_off = 0;
+    if (ir.n_lines > 0) {
+        int prc = index_conf_publish_text(conf_path, ir.drop_text, ir.drop_len);
+        if (prc < 0) {
+            OUT_ERR_ESC("{\"error\":\"cannot update index.conf: %s\"}\n", strerror(errno));
+            goto rn_out;   /* nothing changed */
+        }
+        if (prc > 0) warn_sync = 1;
+        idx_off = 1;
+    }
+    int frc = fields_conf_publish(fpath, ftext, flen);
+    if (frc < 0) {
+        int saved = errno;
+        int restored = !idx_off || index_conf_restore(conf_path, &ir) == 0;
+        invalidate_schema_caches(db_root, object);
+        invalidate_idx_cache(db_root, object);
+        if (!restored) {
+            LOG_ERROR(LOG_SUB_CONFIG, "RENAME-FIELD %s/%s: index.conf could not be restored", db_root, object);
+            OUT_ERR_ESC("{\"error\":\"cannot write fields.conf: %s; index specs could not be restored: run add-index\"}\n",
+                        strerror(saved));
+        } else {
+            OUT_ERR_ESC("{\"error\":\"cannot write fields.conf: %s\"}\n", strerror(saved));
+        }
+        goto rn_out;
+    }
+    if (frc > 0) warn_sync = 1;
     invalidate_schema_caches(db_root, object);
     invalidate_idx_cache(db_root, object);
 
+    /* (c) move the index directories; a failure stops here with NO rename
+       back and no specs published (the field is renamed but unindexed). */
+    for (int d = 0; d < ir.n_pairs; d++) {
+        if (index_dir_move(db_root, object, ir.dir_pairs[d][0], ir.dir_pairs[d][1], sch.splits) != 0) {
+            int saved = errno;
+            char lost[1024] = "";
+            for (int i = 0; i < ir.n_lines; i++) {
+                size_t cur = strlen(lost);
+                snprintf(lost + cur, sizeof(lost) - cur, "%s%s", i ? ", " : "", ir.new_lines[i]);
+            }
+            invalidate_idx_cache(db_root, object);
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n",
+                        (snprintf(onames[0], sizeof(onames[0]), "renamed field; index [%s] could not be moved (%s); run add-index for: %s",
+                                  ir.dir_pairs[d][0], strerror(saved), lost), onames[0]));
+            goto rn_out;
+        }
+    }
+    /* (d) publish the new-name specs only after every move succeeded. */
+    if (ir.n_lines > 0) {
+        int prc = index_conf_publish_text(conf_path, ir.rename_text, ir.rename_len);
+        if (prc < 0) {
+            int saved = errno;
+            char lost[1024] = "";
+            for (int i = 0; i < ir.n_lines; i++) {
+                size_t cur = strlen(lost);
+                snprintf(lost + cur, sizeof(lost) - cur, "%s%s", i ? ", " : "", ir.new_lines[i]);
+            }
+            invalidate_idx_cache(db_root, object);
+            snprintf(onames[0], sizeof(onames[0]), "renamed; index specs not restored (%s): run add-index for: %s",
+                     strerror(saved), lost);
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n", onames[0]);
+            goto rn_out;
+        }
+        if (prc > 0) warn_sync = 1;
+    }
+    invalidate_idx_cache(db_root, object);
+
     LOG_AUDIT(LOG_SUB_CONFIG, "RENAME-FIELD %s/%s: %s -> %s", db_root, object, old_name, new_name);
-    OUT("{\"status\":\"renamed\",\"old\":\"%s\",\"new\":\"%s\"}\n", old_name, new_name);
-    return 0;
+    {
+        char *eo = json_escape_const(old_name);
+        OUT("{\"status\":\"renamed\",\"old\":\"%s\",\"new\":\"%s\"%s}\n", eo ? eo : "", new_name,
+            warn_sync ? ",\"warning\":\"directory sync unconfirmed\"" : "");
+        free(eo);
+    }
+    rc = 0;
+rn_out:
+    index_resolve_free(&ir);
+    free(ftext);
+    return rc;
 }
 
 

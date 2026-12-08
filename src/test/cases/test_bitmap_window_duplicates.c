@@ -24,6 +24,7 @@
 #include "fixtures.h"
 #include <glob.h>
 #include <stdarg.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,13 +161,23 @@ static int test_bitmap_window_duplicates_run(void) {
     if (!b->tc) { test_env_stop(&b->env); free(b); return 1; }
     char *r = bwd_q(b, "{\"mode\":\"add-dir\",\"dir\":\"bwd\"}");
     free(r);
-    /* flag:bitmap declared TWICE (also after kind) — the server accepts the
-       duplicate, so preopen sees two entries for the same (field, shard). */
+    /* flag:bitmap declared TWICE (also after kind) so preopen sees two
+       entries for the same (field, shard). create-object now refuses a
+       duplicate spec (audit slice 5), but index.conf files written by older
+       releases can still hold one, so the duplicate is written to index.conf
+       on disk before the first write loads the spec list. */
     r = bwd_q(b,
         "{\"mode\":\"create-object\",\"dir\":\"bwd\",\"object\":\"t\",\"splits\":8,\"max_key\":16,"
         "\"fields\":[\"flag:bool\",\"kind:enum(a,b,c)\",\"n:int\"],"
-        "\"indexes\":[\"flag:bitmap\",\"kind:bitmap\",\"flag:bitmap\"]}");
+        "\"indexes\":[\"flag:bitmap\",\"kind:bitmap\"]}");
     ASSERT_CONTAINS(r, "\"status\":\"created\"", "create object with duplicate bitmap index");
+    {
+        char conf[PATH_MAX];
+        snprintf(conf, sizeof(conf), "%s/bwd/t/indexes/index.conf", b->env.db_root);
+        FILE *cf = fopen(conf, "a");
+        ASSERT_NOT_NULL(cf, "open index.conf to append the legacy duplicate line");
+        if (cf) { fputs("flag:bitmap\n", cf); fclose(cf); }
+    }
     free(r);
 
     ASSERT_EQ_INT(test_env_ctl_set_bmlock_log(&b->env, 1), 0, "arm BMLOCK-ORDER trace");

@@ -1805,9 +1805,10 @@ int rebuild_object_v2(const char *db_root, const char *object,
             db_root, object, (unsigned long long)live_count, old_sch->splits, new_sch->splits,
             old_sch->streams, new_sch->streams,
             old_sch->slot_size, new_sch->slot_size, drop_tombstoned, idx_rebuilt);
-    OUT("{\"status\":\"rebuilt\",\"live\":%llu,\"splits\":%d,\"streams\":%d,\"slot_size\":%d,\"compact\":%s,\"indexes_rebuilt\":%d}\n",
-        (unsigned long long)live_count, new_sch->splits, new_sch->streams, new_sch->slot_size,
-        drop_tombstoned ? "true" : "false", idx_rebuilt);
+    if (!(finalize && finalize->quiet_status))
+        OUT("{\"status\":\"rebuilt\",\"live\":%llu,\"splits\":%d,\"streams\":%d,\"slot_size\":%d,\"compact\":%s,\"indexes_rebuilt\":%d}\n",
+            (unsigned long long)live_count, new_sch->splits, new_sch->streams, new_sch->slot_size,
+            drop_tombstoned ? "true" : "false", idx_rebuilt);
     return 0;
 
 txn_fail:
