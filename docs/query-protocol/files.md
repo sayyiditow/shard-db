@@ -39,9 +39,9 @@ Stored files are included in `backup` / `restore`: `backup` copies the `files/` 
 }
 ```
 
-- `filename` — plain basename. No `/`, `\`, `..`, control chars, ≤255 bytes. Path-traversal attempts return `{"error":"invalid filename"}`.
-- `data` — standard RFC 4648 base64 (with `+/=`). Whitespace inside the string is tolerated.
-- `if_not_exists` (optional) — CAS. Fails with `{"error":"file exists",...}` if a file with this name already exists in the same `(dir, obj)`.
+- `filename` — plain basename. No `/`, `\`, `..`, control chars, ≤255 bytes. The reserved upload-temp shape `.upload-tmp.<digits>.<digits>` is refused. Path-traversal attempts return `{"error":"invalid filename"}`.
+- `data` — a JSON **string** holding standard RFC 4648 base64 with `+/=`. Strict: the encoded length must be a multiple of 4, `=` may appear only as the final one or two characters, and whitespace is invalid. A non-string value (`null`, a number, a boolean, an array or an object) answers `{"error":"data must be a base64 string"}` and stores nothing. JSON escapes are decoded first, so `\/` is accepted.
+- `if_not_exists` (optional) — CAS. Published with `link(2)` so exactly one concurrent caller can create the name: the losers get `{"error":"file exists",...}`. The filesystem must support hard links (otherwise `{"error":"atomic create not supported on this filesystem"}`).
 
 ### Response
 
@@ -56,7 +56,7 @@ On CAS conflict:
 
 ### Atomicity
 
-Writes go to a unique exclusive temp sibling of the destination (`<dest>.tmp.<pid>.<nonce>`, created `O_EXCL` so concurrent uploads of the same filename never share a temp file), `fsync`ed, then `rename`d onto `<dest>`, and the parent directory is fsynced — a mid-upload crash leaves no partial file, and a durability failure surfaces as an error instead of silent success. Default is silent overwrite; add `if_not_exists:true` to refuse.
+Writes go to a unique exclusive temp in the destination directory named `.upload-tmp.<pid>.<nonce>` (created `O_EXCL`, so concurrent uploads never share a temp and the name length is independent of the target filename), `fsync`ed, then published, and the parent directory is fsynced — a mid-upload crash leaves no partial file, and a durability failure surfaces as an error instead of silent success. Without `if_not_exists` the publish is `rename` (silent overwrite); with it the publish is `link` (`EEXIST` = another caller won). The reserved temp shape is rejected by `valid_filename`, hidden from `list-files`, and swept from `<obj>/files/` at startup (the sweep logs each name it removes on stderr); an interrupted upload's temp therefore never becomes a listed or fetchable file. Any other name beginning `.upload-tmp.` (for example `.upload-tmp.report`) is an ordinary user file.
 
 ### Size cap
 
@@ -80,13 +80,14 @@ The CLI reads the file, base64-encodes, sends the JSON. Works from any host with
 {"mode":"put-file","dir":"<dir>","object":"<obj>","path":"/srv/incoming/invoice.pdf"}
 ```
 
-- `path` is read **on the server's filesystem** — not the client's. The server opens the path and copies it into `<obj>/files/<filename>` (filename = basename of the path).
+- `path` is read **on the server's filesystem** — not the client's. The server opens the path and copies it into `<obj>/files/<filename>` (filename = basename of the path, validated by the same filename rules).
 - No base64 overhead. Good for batch ingestion from a shared volume.
 - **Only useful for same-host callers** — a remote client has no way to place a file on the server's filesystem without a separate transport (scp, rsync, shared FS).
+- The source must be a regular file; a directory, FIFO or device answers `{"error":"not a regular file: <src>"}` (the open is non-blocking, so a FIFO never wedges a worker). A missing source answers `{"error":"source file not found: <src>"}`. All failures are JSON replies, never an empty response.
 
 Response: `{"status":"stored","path":"<dest-path>"}`.
 
-No CAS (`if_not_exists`) on this variant. Silent overwrite.
+No CAS on this variant: `if_not_exists:true` is **refused** with `{"error":"if_not_exists is not supported with path"}` (before any file work), never silently ignored. Silent overwrite otherwise.
 
 ## get-file — bytes in JSON (remote-safe)
 
@@ -107,13 +108,25 @@ Not found:
 {"error":"file not found","filename":"invoice.pdf"}
 ```
 
+### Size cap
+
+`get-file` refuses a file whose base64 reply would exceed `MAX_REQUEST_SIZE` (or `MAX_LINE`, 64 KiB, when unset) — **on every transport**, TCP/TLS and embedded/npm alike:
+
+```json
+{"error":"file too large for get-file (300000000 file bytes, max 33554432 base64 bytes); use get-file-path","filename":"big.bin"}
+```
+
+At the default 32 MB request cap that is about 24 MB of file bytes. Files over the cap stay readable through `get-file-path`. This bounds the daemon's memory: the reply holds the file and its base64 at once.
+
+Only regular files are served. A directory, FIFO or device in `files/` answers `{"error":"not a regular file"}`, and a symlink is **not followed** (`O_NOFOLLOW`; the same error).
+
 ### CLI
 
 ```bash
 ./shard-db get-file <dir> <obj> <filename> [<out-path>]
 ```
 
-- With `<out-path>`: decodes base64 and writes raw bytes to the file.
+- With `<out-path>`: decodes base64 and writes raw bytes to the file. An absent destination, or a single-link regular file you own and can write, is replaced atomically (temp + rename, preserving its mode and group); a hard-linked, symlinked, device, read-only or foreign-owned destination is written through in place; a symlink, FIFO, device or hard-linked destination is written through directly.
 - Without: writes raw bytes to stdout.
 
 ## get-file-path — server path (admin fast path)
@@ -135,6 +148,8 @@ No bytes on the wire. The caller is expected to read the returned path directly 
 - Admin/debug: "where is this file?"
 - Colocated services with shared-FS access.
 - Large files where you want to stream via `cat` / `sendfile` instead of base64 over the socket.
+
+**It discloses `DB_ROOT`**: the reply is the absolute server path, and it is available to any caller allowed to read the object (including `r` tokens). Do not expose it to untrusted clients.
 
 ## delete-file
 
@@ -181,10 +196,11 @@ Paginated, alphabetical inventory of stored files for one object. Optional patte
 }
 ```
 
-- `pattern` — optional. Pattern to match filenames against (byte-exact for prefix/suffix/contains, glob syntax for `glob`). Missing or empty = match all.
+- `pattern` — optional. JSON escapes are decoded server-side; an undecodable escape or `\u0000` answers `{"error":"invalid pattern"}`. Pattern to match filenames against (byte-exact for prefix/suffix/contains, glob syntax for `glob`). Missing or empty = match all.
 - `match` — optional, one of `prefix` (default), `suffix`, `contains`, `glob`. `glob` uses `fnmatch(3)` — supports `*`, `?`, `[abc]` character classes.
 - `prefix` — legacy field, still accepted; equivalent to `pattern:"..."` + `match:"prefix"`. Use `pattern` + `match` for new code.
-- `offset` / `limit` — standard pagination. `limit` defaults to `GLOBAL_LIMIT` when absent or 0.
+- `offset` / `limit` — standard pagination. Each must be a JSON integer or a digit-only string in `[0, INT_MAX]`; anything else (negative, fractional, non-numeric, `null`, > `INT_MAX`) answers `{"error":"invalid offset"}` / `{"error":"invalid limit"}`. Absent keeps the historical meaning, and `limit:0` means `GLOBAL_LIMIT`.
+- Only regular files are listed. Dot-led user files (`.hidden`) **are** listed; the reserved upload-temp shape `.upload-tmp.<digits>.<digits>` is hidden, and symlinks/subdirectories in `files/` are hidden.
 
 ### Examples
 
@@ -223,8 +239,11 @@ Enforced by `valid_filename()`:
 - No `/` or `\` (plain basename only).
 - No literal `..` as the whole name.
 - No control characters (bytes `< 0x20` or `0x7F`).
+- Not the reserved upload-temp shape `.upload-tmp.<digits>.<digits>` (rejected on put/get/delete; any other `.upload-tmp.*` name is ordinary).
 
 Invalid filenames get `{"error":"invalid filename"}`.
+
+On macOS (case-insensitive HFS+/APFS) `A.TXT` and `a.txt` are the same file: they share one stored name, so a `put-file` of one overwrites the other and `list-files` shows whichever name created the inode.
 
 ## Choosing a variant
 
@@ -233,7 +252,7 @@ Invalid filenames get `{"error":"invalid filename"}`.
 | Remote client (Python, JS, Java, anywhere over TCP) | `put-file` with `data`, `get-file`. |
 | Same-host admin script, batch ingestion | `put-file` with `path` — no base64 overhead. |
 | Need to stream a large existing server-side file to another process | `get-file-path`, then `sendfile()`/`cat` the path. |
-| Very large files (> 24 MB at default config) | Raise `MAX_REQUEST_SIZE` **or** use server-local path. |
+| Very large files (> 24 MB at default config) | Raise `MAX_REQUEST_SIZE` **or** use server-local path / `get-file-path`. |
 
 ## CLI examples
 

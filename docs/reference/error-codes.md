@@ -98,17 +98,30 @@ clean-open evidence.
 
 | `error` | Cause | Recovery |
 |---|---|---|
-| `invalid filename` | Filename contained `/`, `\`, `..`, control chars, or was empty / too long. | Use a plain basename ≤ 255 bytes. |
+| `invalid filename` | Filename contained `/`, `\`, `..`, control chars, the reserved upload-temp shape `.upload-tmp.<digits>.<digits>`, or was empty / too long. | Use a plain basename ≤ 255 bytes. |
 | `missing data` | `put-file` without `data` or `path`. | Provide one. |
 | `filename is required when uploading via data` | base64 put-file with no `filename`. | Add it. |
 | `filename is required` | `get-file` without filename. | Add it. |
-| `file not found` | `get-file` on non-existent file. | Check filename (case-sensitive). |
-| `file exists` | `put-file` with `if_not_exists:true` hit an existing file. | Pick a new name or omit `if_not_exists`. |
-| `invalid base64` | Malformed `data` payload. | Validate encoder; whitespace is tolerated but invalid chars aren't. |
-| `cannot create <path>` | Server-side I/O error writing tmp file. | Check disk space, permissions. |
+| `file not found` | `get-file` on non-existent file (or an unopenable one). | Check filename (case-sensitive). |
+| `file exists` | `put-file` with `if_not_exists:true` hit an existing file (atomic `link` publish). | Pick a new name or omit `if_not_exists`. |
+| `data must be a base64 string` | `put-file` `data` was `null`, a number, a boolean, an array or an object. | Send a JSON string of padded base64. |
+| `invalid base64` | `data` is not canonical base64 (length not a multiple of 4, `=` outside the final 0–2 positions, whitespace, or any non-alphabet byte). | Re-encode with standard padded base64. |
+| `if_not_exists is not supported with path` | `put-file` combined the server-local `path` form with `if_not_exists:true`. | Drop the flag; the path form has no CAS. |
+| `atomic create not supported on this filesystem` | `if_not_exists` publish via `link(2)` returned `EPERM`/`ENOTSUP`/`EOPNOTSUPP`/`EMLINK` (no hard-link support). | Omit `if_not_exists` (overwrite), or move the object to a filesystem with hard links. |
+| `link failed: <strerror>` | `if_not_exists` publish failed for another reason (`ENOSPC`, `EIO`, …). | Fix the filesystem error and retry. |
+| `not a regular file: <src>` | `put-file` `path` source is a directory, FIFO, device or other non-regular file. | Point at a regular file. |
+| `not a regular file` | `get-file` target in `files/` is a directory, FIFO, device, or a symlink (not followed). | Use `get-file-path` / repair `files/`. |
+| `file too large for get-file (<n> file bytes, max <m> base64 bytes); use get-file-path` | The base64 reply would exceed `MAX_REQUEST_SIZE` (or `MAX_LINE` when unset) — enforced on every transport, including embedded/npm. | Read it with `get-file-path`, or raise `MAX_REQUEST_SIZE`. |
+| `invalid offset` / `invalid limit` | `list-files` `offset`/`limit` is not a JSON integer or digit-only string in `[0, INT_MAX]`. | Fix or drop the value (`limit:0` = `GLOBAL_LIMIT`). |
+| `cannot create upload temp: <strerror>` | Server-side I/O error creating the upload temp file in `files/`. | Check disk space, permissions. |
+| `cannot open source file: <src> (<strerror>)` | `put-file` `path` source exists but cannot be opened or stat'ed (permissions, too many open files, ...). | Fix the cause named in the parentheses. |
+| `invalid pattern` | `list-files` `pattern`/`prefix` has an undecodable JSON escape or decodes to an embedded NUL. | Send a valid string. |
+| `data and path are mutually exclusive` | `put-file` request carries both `data` and `path`. | Send one of them. |
 | `write failed` | Short write to file descriptor. | Usually disk-full. |
+| `close failed` | The path-variant upload's temp file could not be closed. | Check the filesystem. |
 | `rename failed` | Atomic rename step failed. | Check filesystem consistency. |
-| `read failed` | Short read from stored file. | Indicates corruption — restore from backup. |
+| `read failed` | Short read from a source or stored file. | Indicates corruption — restore from backup. |
+| `path too long` | `<db_root>/<dir>/<obj>/files/<filename>` would truncate `PATH_MAX`. | Shorten the directory, object or filename. |
 
 ### Conditional writes / CAS
 
@@ -284,6 +297,7 @@ Raised before a mode runs.
 | `json build failed` | The CLI could not assemble a JSON request or response (allocation failure). | Retry; check memory. |
 | `cannot connect to port <N>` | The CLI could not reach the daemon. | Check `./shard-db status` and `PORT`. |
 | `cannot open output <path>` | The CLI `get-file` could not create its output file. | Check the path and permissions. |
+| `cannot set output mode <path>` | The CLI `get-file` could not copy the existing destination file's mode onto its temp file. | Check ownership/permissions. |
 | `source file not found: <path>` | The CLI `put-file` source path does not exist. | Fix the path. |
 | `server-local file paths require a trusted address or a global admin token; send the data inline` | `path`/`file` (server-local file) was supplied by an untrusted caller. | Send the data inline, or use a trusted address or global admin token. |
 | `out of memory` | An allocation failed while serving the request (also used by many query and schema paths). | Reduce the request size; check server memory. |

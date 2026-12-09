@@ -1,0 +1,53 @@
+import sys,os,json,base64,threading,time
+sys.path.insert(0,os.path.dirname(__file__))
+import importlib.util
+spec=importlib.util.spec_from_file_location("h",os.path.join(os.path.dirname(__file__),"AUD_P5_harness.py")); h=importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
+h.ROOT="/tmp/claude-1000/s6/run"; h.PORT=48412
+p=h.start()
+c=h.C()
+def q(o): 
+    r=c.q(o); print(json.dumps(o)[:150],"=>",r[:300].replace("\n"," ")); return r
+b=lambda s: base64.b64encode(s if isinstance(s,bytes) else s.encode()).decode()
+q({"mode":"create-object","dir":"d","object":"f","splits":8,"max_key":16,"fields":["a:int"]})
+print("== basic")
+q({"mode":"put-file","dir":"d","object":"f","filename":"a.txt","data":b("hi")})
+q({"mode":"get-file","dir":"d","object":"f","filename":"a.txt"})
+q({"mode":"put-file","dir":"d","object":"f","filename":"a.txt","data":b("v2"),"if_not_exists":True})
+q({"mode":"put-file","dir":"d","object":"f","filename":"e.txt","data":""})
+q({"mode":"get-file","dir":"d","object":"f","filename":"e.txt"})
+print("== nonexistent object / dir")
+q({"mode":"put-file","dir":"d","object":"nope","filename":"a.txt","data":b("x")})
+q({"mode":"put-file","dir":"zz","object":"f","filename":"a.txt","data":b("x")})
+print("db tree:",[x for x in os.listdir(h.ROOT+"/db")], os.path.exists(h.ROOT+"/db/nope"))
+q({"mode":"list-files","dir":"d","object":"nope"})
+q({"mode":"get-file","dir":"d","object":"nope","filename":"a.txt"})
+print("== filenames")
+for fn in ["..","../x",".hidden","a b","a:b","é.txt","x"*255,"x"*240,"a\u0000b","\\u002e\\u002e","CON","a\tb","-rf","~a"]:
+    r=q({"mode":"put-file","dir":"d","object":"f","filename":fn,"data":b("z")})
+# raw escapes
+c.s.sendall(b'{"mode":"put-file","dir":"d","object":"f","filename":"a\\u0000b","data":"eg=="}\n'); print("nul:",c.q('{"mode":"list-files","dir":"d","object":"f"}')[:400])
+c.s.sendall(b'{"mode":"put-file","dir":"d","object":"f","filename":"\\u002e\\u002e","data":"eg=="}\n')
+import time; time.sleep(.3); print("raw:",c.s.recv(500))
+print("== base64")
+for d in ["!!!","aGk","aGk=","aGk==","a G k =","aGk=\n","====",None,123,True]:
+    q({"mode":"put-file","dir":"d","object":"f","filename":"b64.txt","data":d})
+print("== path variant")
+open("/tmp/claude-1000/s6/src.txt","w").write("srcdata")
+q({"mode":"put-file","dir":"d","object":"f","path":"/tmp/claude-1000/s6/src.txt"})
+q({"mode":"put-file","dir":"d","object":"f","path":"/tmp/claude-1000/s6/missing.txt"})
+q({"mode":"put-file","dir":"d","object":"f","path":"/tmp/claude-1000/s6"})
+q({"mode":"put-file","dir":"d","object":"f","path":"/dev/zero"})
+q({"mode":"put-file","dir":"d","object":"f","path":"/tmp/claude-1000/s6/src.txt","if_not_exists":True})
+open('/tmp/claude-1000/s6/we"ird.txt',"w").write("x")
+q({"mode":"put-file","dir":"d","object":"f","path":'/tmp/claude-1000/s6/we"ird.txt'})
+os.symlink("/etc/passwd","/tmp/claude-1000/s6/lnk.txt") if not os.path.exists("/tmp/claude-1000/s6/lnk.txt") else 0
+q({"mode":"put-file","dir":"d","object":"f","path":"/tmp/claude-1000/s6/lnk.txt"})
+print("== get-file-path / delete")
+q({"mode":"get-file-path","dir":"d","object":"f","filename":"a.txt"})
+q({"mode":"get-file-path","dir":"d","object":"f","filename":"nonexistent"})
+q({"mode":"delete-file","dir":"d","object":"f","filename":"nonexistent"})
+q({"mode":"delete-file","dir":"d","object":"f","filename":"a.txt"})
+q({"mode":"delete-file","dir":"d","object":"f","filename":""})
+q({"mode":"delete-file","dir":"d","object":"f"})
+print("files on disk:",sorted(os.listdir(h.ROOT+"/db/d/f/files")) if os.path.isdir(h.ROOT+"/db/d/f/files") else None)
+h.stop(p)

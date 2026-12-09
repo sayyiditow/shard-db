@@ -2670,10 +2670,18 @@ static void files_delete(CliConn *c) {
         snprintf(prompt, sizeof(prompt), "delete '%s' from %s/%s?",
                  fs[0].value, oi.dir, oi.object);
         if (!tui_confirm(prompt)) continue;
+        char *edir = cli_json_escape_alloc(oi.dir);
+        char *eobj = cli_json_escape_alloc(oi.object);
+        char *efn  = cli_json_escape_alloc(fs[0].value);
         char req[1024];
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"delete-file\",\"dir\":\"%s\",\"object\":\"%s\",\"filename\":\"%s\"}",
-            oi.dir, oi.object, fs[0].value);
+        int rn = -1;
+        if (edir && eobj && efn) {
+            rn = snprintf(req, sizeof(req),
+                "{\"mode\":\"delete-file\",\"dir\":\"%s\",\"object\":\"%s\",\"filename\":\"%s\"}",
+                edir, eobj, efn);
+        }
+        free(edir); free(eobj); free(efn);
+        if (rn < 0 || (size_t)rn >= sizeof(req)) { tui_alert("error", rn < 0 ? "out of memory" : "name too long"); continue; }
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "delete-file failed");
         else { show_response("delete-file", resp); free(resp); }
@@ -2691,20 +2699,30 @@ static void files_list(CliConn *c) {
     snprintf(fs[2].value, sizeof(fs[2].value), "0");
     for (;;) {
         if (tui_form("list-files", fs, 3) != 0) return;
-        int off = atoi(fs[1].value);
-        int lim = atoi(fs[2].value);
+        long offl = strtol(fs[1].value, NULL, 10);
+        long liml = strtol(fs[2].value, NULL, 10);
+        int off = offl < 0 ? 0 : offl > INT_MAX ? INT_MAX : (int)offl;
+        int lim = liml < 0 ? 0 : liml > INT_MAX ? INT_MAX : (int)liml;
+        char *edir = cli_json_escape_alloc(oi.dir);
+        char *eobj = cli_json_escape_alloc(oi.object);
+        char *epat = cli_json_escape_alloc(fs[0].value);
         char req[1024];
-        if (fs[0].value[0]) {
-            snprintf(req, sizeof(req),
-                "{\"mode\":\"list-files\",\"dir\":\"%s\",\"object\":\"%s\","
-                "\"prefix\":\"%s\",\"offset\":%d,\"limit\":%d}",
-                oi.dir, oi.object, fs[0].value, off, lim);
-        } else {
-            snprintf(req, sizeof(req),
-                "{\"mode\":\"list-files\",\"dir\":\"%s\",\"object\":\"%s\","
-                "\"offset\":%d,\"limit\":%d}",
-                oi.dir, oi.object, off, lim);
+        int rn = -1;
+        if (edir && eobj && epat) {
+            if (fs[0].value[0]) {
+                rn = snprintf(req, sizeof(req),
+                    "{\"mode\":\"list-files\",\"dir\":\"%s\",\"object\":\"%s\","
+                    "\"prefix\":\"%s\",\"offset\":%d,\"limit\":%d}",
+                    edir, eobj, epat, off, lim);
+            } else {
+                rn = snprintf(req, sizeof(req),
+                    "{\"mode\":\"list-files\",\"dir\":\"%s\",\"object\":\"%s\","
+                    "\"offset\":%d,\"limit\":%d}",
+                    edir, eobj, off, lim);
+            }
         }
+        free(edir); free(eobj); free(epat);
+        if (rn < 0 || (size_t)rn >= sizeof(req)) { tui_alert("error", rn < 0 ? "out of memory" : "pattern too long"); continue; }
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) {
             tui_alert("error", "list-files failed"); continue;

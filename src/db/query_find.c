@@ -2326,20 +2326,30 @@ void free_excluded(ExcludedKeys *ex) {
    concurrent request in this process; see open_upload_tmp). */
 static uint64_t g_upload_tmp_seq;
 
-/* Open a unique, exclusive temp sibling of dest for a streaming upload.
-   A predictable temp name like <dest>.tmp.<pid> is shared by every
-   concurrent upload of the same filename: two requests would
-   truncate/interleave the same file and one could rename a torn mix into
-   place. Mirrors marker_make_unique_paths' pid+nonce O_EXCL pattern,
-   retrying on the rare nonce collision. Returns the fd, with *tmp_out
-   filled; -1 on failure. */
+/* Open a unique, exclusive temp in dest's directory for a streaming upload.
+   The name uses the reserved `.upload-tmp.<pid>.<nonce>` shape, so it is
+   independent of the target filename (long target names fit), rejected by
+   valid_filename, hidden by list-files, and swept at startup. A predictable
+   temp name like <dest>.tmp.<pid> is shared by every concurrent upload of
+   the same filename: two requests would truncate/interleave the same file
+   and one could rename a torn mix into place. Mirrors
+   marker_make_unique_paths' pid+nonce O_EXCL pattern, retrying on the rare
+   nonce collision. Returns the fd, with *tmp_out filled; -1 on failure. */
 static int open_upload_tmp(const char *dest, char *tmp_out, size_t tmp_cap) {
+    const char *slash = strrchr(dest, '/');
+    size_t dirlen = slash ? (size_t)(slash - dest) : 0;
     for (int attempt = 0; attempt < 8; attempt++) {
         uint64_t seq = __atomic_add_fetch(&g_upload_tmp_seq, 1,
                                           __ATOMIC_RELAXED);
         uint64_t nonce = now_us() ^ (seq << 32);
-        int n = snprintf(tmp_out, tmp_cap, "%s.tmp.%d.%llu",
-                         dest, (int)getpid(), (unsigned long long)nonce);
+        int n;
+        if (dirlen)
+            n = snprintf(tmp_out, tmp_cap, "%.*s/.upload-tmp.%d.%llu",
+                         (int)dirlen, dest, (int)getpid(),
+                         (unsigned long long)nonce);
+        else
+            n = snprintf(tmp_out, tmp_cap, ".upload-tmp.%d.%llu",
+                         (int)getpid(), (unsigned long long)nonce);
         if (n < 0 || (size_t)n >= tmp_cap) { errno = ENAMETOOLONG; return -1; }
         int fd = open(tmp_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
         if (fd >= 0) return fd;
@@ -2354,25 +2364,53 @@ int cmd_put_file(const char *db_root, const char *object, const char *src) {
        stat()-then-open() as a TOCTOU race: an attacker controlling the
        directory containing `src` could swap the file between the two
        syscalls. The fd binds us to a specific inode for the rest of the
-       function. */
-    int sfd = open(src, O_RDONLY);
+       function. O_NONBLOCK keeps a FIFO source from wedging the worker; it
+       is cleared once fstat has confirmed a regular file. */
+    int sfd = open(src, O_RDONLY | O_NONBLOCK);
     if (sfd < 0) {
-        fprintf(stderr, "Error: Source file %s not found\n", src);
+        if (errno == ENOENT)
+            OUT_ERR_ESC("{\"error\":\"source file not found: %s\"}\n", src);
+        else {
+            char msg[PATH_MAX + 128];
+            snprintf(msg, sizeof(msg), "cannot open source file: %s (%s)", src, strerror(errno));
+            OUT_ERR_ESC("{\"error\":\"%s\"}\n", msg);
+        }
         return 1;
     }
     struct stat st;
-    if (fstat(sfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(sfd, &st) != 0) {
+        int fe = errno;
         close(sfd);
-        fprintf(stderr, "Error: %s is not a regular file\n", src);
+        char msg[PATH_MAX + 128];
+        snprintf(msg, sizeof(msg), "cannot open source file: %s (%s)", src, strerror(fe));
+        OUT_ERR_ESC("{\"error\":\"%s\"}\n", msg);
         return 1;
     }
+    if (!S_ISREG(st.st_mode)) {
+        close(sfd);
+        OUT_ERR_ESC("{\"error\":\"not a regular file: %s\"}\n", src);
+        return 1;
+    }
+    int fl = fcntl(sfd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(sfd, F_SETFL, fl & ~O_NONBLOCK);
 
     const char *filename = strrchr(src, '/');
     filename = filename ? filename + 1 : src;
+    if (!valid_filename(filename)) {
+        close(sfd);
+        OUT("{\"error\":\"invalid filename\"}\n");
+        return 1;
+    }
 
     char dest_dir[PATH_MAX], dest[PATH_MAX];
-    snprintf(dest_dir, sizeof(dest_dir), "%s/%s/files", db_root, object);
-    snprintf(dest, sizeof(dest), "%s/%s", dest_dir, filename);
+    int nd = snprintf(dest_dir, sizeof(dest_dir), "%s/%s/files", db_root, object);
+    int np = snprintf(dest, sizeof(dest), "%s/%s", dest_dir, filename);
+    if (nd < 0 || (size_t)nd >= sizeof(dest_dir) ||
+        np < 0 || (size_t)np >= sizeof(dest)) {
+        close(sfd);
+        OUT("{\"error\":\"path too long\"}\n");
+        return 1;
+    }
     mkdirp(dest_dir);
 
     /* Write to a unique exclusive temp sibling, fsync, rename, fsync the
@@ -2383,8 +2421,9 @@ int cmd_put_file(const char *db_root, const char *object, const char *src) {
     char tmp[PATH_MAX];
     int dfd = open_upload_tmp(dest, tmp, sizeof(tmp));
     if (dfd < 0) {
+        int ce = errno;
         close(sfd);
-        fprintf(stderr, "Error: Cannot create %s: %s\n", tmp, strerror(errno));
+        OUT_ERR_ESC("{\"error\":\"cannot create upload temp: %s\"}\n", strerror(ce));
         return 1;
     }
     char buf[65536]; ssize_t n;
@@ -2395,8 +2434,7 @@ int cmd_put_file(const char *db_root, const char *object, const char *src) {
             if (w < 0) {
                 if (errno == EINTR) continue;
                 close(sfd); close(dfd); unlink(tmp);
-                fprintf(stderr, "Error: write to %s failed: %s\n",
-                        tmp, strerror(errno));
+                OUT("{\"error\":\"write failed\"}\n");
                 return 1;
             }
             off += (size_t)w;
@@ -2404,35 +2442,34 @@ int cmd_put_file(const char *db_root, const char *object, const char *src) {
     }
     if (n < 0) {
         close(sfd); close(dfd); unlink(tmp);
-        fprintf(stderr, "Error: read from %s failed\n", src);
+        OUT("{\"error\":\"read failed\"}\n");
         return 1;
     }
     close(sfd);
     if (fsync(dfd) != 0) {
         close(dfd); unlink(tmp);
-        fprintf(stderr, "Error: fsync(%s) failed: %s\n", tmp, strerror(errno));
+        OUT("{\"error\":\"fsync failed\"}\n");
         return 1;
     }
     if (close(dfd) != 0) {
         unlink(tmp);
-        fprintf(stderr, "Error: close(%s) failed\n", tmp);
+        OUT("{\"error\":\"close failed\"}\n");
         return 1;
     }
     if (rename(tmp, dest) != 0) {
         unlink(tmp);
-        fprintf(stderr, "Error: rename %s -> %s failed: %s\n",
-                tmp, dest, strerror(errno));
+        OUT("{\"error\":\"rename failed\"}\n");
         return 1;
     }
     if (fsync_parent_dir(dest) != 0) {
         /* Same fail-closed rule as cmd_put_file_b64 / cmd_delete_file: this
            path variant is wire-reachable (server.c put-file), so a failed
            directory sync must not surface as success. */
-        OUT("{\"error\":\"stored but durability unconfirmed\",\"path\":\"%s\"}\n",
-            dest);
+        OUT_ERR_ESC("{\"error\":\"stored but durability unconfirmed\",\"path\":\"%s\"}\n",
+                    dest);
         return 1;
     }
-    OUT("{\"status\":\"stored\",\"path\":\"%s\"}\n", dest);
+    OUT_ERR_ESC("{\"status\":\"stored\",\"path\":\"%s\"}\n", dest);
     return 0;
 }
 
@@ -2447,13 +2484,16 @@ int cmd_get_file_path(const char *db_root, const char *object, const char *filen
 
 /* Compute the on-disk destination path for a filename. Caller supplies buffers.
    Files live flat under <object>/files/ — basename is the lookup key, no
-   hashing or sub-bucketing. (Pre-2026.05.2 used XX/XX hash buckets; the
-   Historical pre-2026.05.2 installs required a separate file-layout
-   migration; current supported installs use the flat layout. */
-static void file_dest_path(const char *db_root, const char *object, const char *filename,
-                           char *dest_dir, size_t dd_sz, char *dest, size_t d_sz) {
-    snprintf(dest_dir, dd_sz, "%s/%s/files", db_root, object);
-    snprintf(dest, d_sz, "%s/%s", dest_dir, filename);
+   hashing or sub-bucketing. (Pre-2026.05.2 used XX/XX hash buckets;
+   historical pre-2026.05.2 installs required a separate file-layout
+   migration; current supported installs use the flat layout.
+   Returns 0, or -1 when either snprintf would truncate. */
+static int file_dest_path(const char *db_root, const char *object, const char *filename,
+                          char *dest_dir, size_t dd_sz, char *dest, size_t d_sz) {
+    int nd = snprintf(dest_dir, dd_sz, "%s/%s/files", db_root, object);
+    int np = snprintf(dest, d_sz, "%s/%s", dest_dir, filename);
+    if (nd < 0 || (size_t)nd >= dd_sz || np < 0 || (size_t)np >= d_sz) return -1;
+    return 0;
 }
 
 /* Streaming upload (base64-in-JSON). Atomic: writes to .tmp.<pid>, fsyncs, renames.
@@ -2471,7 +2511,11 @@ int cmd_put_file_b64(const char *db_root, const char *object,
     }
 
     char dest_dir[PATH_MAX], dest[PATH_MAX];
-    file_dest_path(db_root, object, filename, dest_dir, sizeof(dest_dir), dest, sizeof(dest));
+    if (file_dest_path(db_root, object, filename, dest_dir, sizeof(dest_dir),
+                       dest, sizeof(dest)) != 0) {
+        OUT("{\"error\":\"path too long\"}\n");
+        return 1;
+    }
 
     if (if_not_exists) {
         struct stat st;
@@ -2485,7 +2529,7 @@ int cmd_put_file_b64(const char *db_root, const char *object,
     uint8_t *raw = malloc(cap);
     if (!raw) { OUT("{\"error\":\"out of memory\"}\n"); return 1; }
     size_t raw_len = 0;
-    if (b64_decode(b64_data, b64_len, raw, &raw_len) != 0) {
+    if (b64_decode_strict(b64_data, b64_len, raw, &raw_len) != 0) {
         free(raw);
         OUT("{\"error\":\"invalid base64\"}\n");
         return 1;
@@ -2495,7 +2539,7 @@ int cmd_put_file_b64(const char *db_root, const char *object,
 
     char tmp[PATH_MAX];
     int fd = open_upload_tmp(dest, tmp, sizeof(tmp));
-    if (fd < 0) { free(raw); OUT("{\"error\":\"cannot create %s\"}\n", tmp); return 1; }
+    if (fd < 0) { int ce = errno; free(raw); OUT_ERR_ESC("{\"error\":\"cannot create upload temp: %s\"}\n", strerror(ce)); return 1; }
 
     size_t w = 0;
     while (w < raw_len) {
@@ -2511,7 +2555,25 @@ int cmd_put_file_b64(const char *db_root, const char *object,
     close(fd);
     free(raw);
 
-    if (rename(tmp, dest) != 0) {
+    if (if_not_exists) {
+        /* Atomic create-once: link(2) fails with EEXIST if the destination
+           already exists, on every POSIX filesystem (rename would silently
+           replace it and let every racing caller believe it won). */
+        if (link(tmp, dest) != 0) {
+            int e = errno;
+            unlink(tmp);
+            if (e == EEXIST)
+                OUT("{\"error\":\"file exists\",\"filename\":\"%s\"}\n", filename);
+            else if (e == EPERM || e == ENOTSUP || e == EOPNOTSUPP || e == EMLINK)
+                OUT("{\"error\":\"atomic create not supported on this filesystem\"}\n");
+            else
+                OUT("{\"error\":\"link failed: %s\"}\n", strerror(e));
+            return 1;
+        }
+        /* The upload temp has the reserved shape (hidden from list-files and
+           swept at startup), so a failed unlink here is not fatal. */
+        (void)unlink(tmp);
+    } else if (rename(tmp, dest) != 0) {
         unlink(tmp);
         OUT("{\"error\":\"rename failed\"}\n");
         return 1;
@@ -2533,16 +2595,44 @@ int cmd_get_file_b64(const char *db_root, const char *object, const char *filena
     }
 
     char dest_dir[PATH_MAX], dest[PATH_MAX];
-    file_dest_path(db_root, object, filename, dest_dir, sizeof(dest_dir), dest, sizeof(dest));
+    if (file_dest_path(db_root, object, filename, dest_dir, sizeof(dest_dir),
+                       dest, sizeof(dest)) != 0) {
+        OUT("{\"error\":\"path too long\"}\n");
+        return 1;
+    }
 
-    int fd = open(dest, O_RDONLY);
+    int fd = open(dest, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) {
-        OUT("{\"error\":\"file not found\",\"filename\":\"%s\"}\n", filename);
+        /* O_NOFOLLOW: a symlink placed in files/ is not followed. ELOOP is
+           reported as a non-regular file; anything else keeps the historical
+           not-found answer. */
+        if (errno == ELOOP)
+            OUT("{\"error\":\"not a regular file\"}\n");
+        else
+            OUT("{\"error\":\"file not found\",\"filename\":\"%s\"}\n", filename);
         return 1;
     }
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); OUT("{\"error\":\"stat failed\"}\n"); return 1; }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        OUT("{\"error\":\"not a regular file\"}\n");
+        return 1;
+    }
     size_t sz = (size_t)st.st_size;
+
+    /* Bound the reply on every transport (TCP/TLS and embedded): a get-file
+       reply carries the file plus its base64, and this used to malloc both
+       with no ceiling (a multi-GB file could OOM the daemon). Files over the
+       cap stay readable through get-file-path. */
+    size_t cap = g_max_request_size > 0 ? (size_t)g_max_request_size : (size_t)MAX_LINE;
+    size_t enc_sz = sz > SIZE_MAX / 2 ? SIZE_MAX : b64_encoded_size(sz);
+    if (enc_sz > cap) {
+        close(fd);
+        OUT("{\"error\":\"file too large for get-file (%zu file bytes, max %zu base64 bytes); use get-file-path\",\"filename\":\"%s\"}\n",
+            sz, cap, filename);
+        return 1;
+    }
 
     uint8_t *raw = malloc(sz ? sz : 1);
     if (!raw) { close(fd); OUT("{\"error\":\"out of memory\"}\n"); return 1; }
@@ -2555,7 +2645,6 @@ int cmd_get_file_b64(const char *db_root, const char *object, const char *filena
     close(fd);
     if (r != sz) { free(raw); OUT("{\"error\":\"read failed\"}\n"); return 1; }
 
-    size_t enc_sz = b64_encoded_size(sz);
     char *enc = malloc(enc_sz + 1);
     if (!enc) { free(raw); OUT("{\"error\":\"out of memory\"}\n"); return 1; }
     b64_encode(raw, sz, enc);
@@ -2576,7 +2665,11 @@ int cmd_delete_file(const char *db_root, const char *object, const char *filenam
     }
 
     char dest_dir[PATH_MAX], dest[PATH_MAX];
-    file_dest_path(db_root, object, filename, dest_dir, sizeof(dest_dir), dest, sizeof(dest));
+    if (file_dest_path(db_root, object, filename, dest_dir, sizeof(dest_dir),
+                       dest, sizeof(dest)) != 0) {
+        OUT("{\"error\":\"path too long\"}\n");
+        return 1;
+    }
 
     if (unlink(dest) != 0) {
         if (errno == ENOENT)
@@ -2609,6 +2702,29 @@ int cmd_delete_file(const char *db_root, const char *object, const char *filenam
 static int cmp_str(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
+
+/* 1 = list this directory entry, 0 = skip. `d_type` is the readdir value;
+   DT_UNKNOWN is resolved with fstatat(AT_SYMLINK_NOFOLLOW) so a filesystem
+   that does not fill d_type behaves like one that does. Only regular files
+   are ever listed — symlinks in files/ are not followed or listed. */
+static int list_files_include(int dirfd, const char *name, unsigned char d_type) {
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return 0;
+    if (is_upload_tmp_name(name)) return 0;
+    if (d_type == DT_UNKNOWN) {
+        struct stat st;
+        if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return 0;
+        return S_ISREG(st.st_mode) ? 1 : 0;
+    }
+    return d_type == DT_REG;
+}
+
+#ifdef TEST_BUILD
+/* Unit-test seam for the skip logic (the suite cannot force DT_UNKNOWN from
+   a real filesystem on every platform). */
+int test_list_files_include(int dirfd, const char *name, int d_type) {
+    return list_files_include(dirfd, name, (unsigned char)d_type);
+}
+#endif
 
 /* Match modes for cmd_list_files. PREFIX preserves pre-2026.05 semantics
    (the legacy `prefix` request field maps to this). */
@@ -2674,12 +2790,11 @@ int cmd_list_files(const char *db_root, const char *object,
     if (!names) { closedir(d1); OUT("{\"error\":\"oom\"}\n"); return 1; }
 
     struct dirent *e;
+    int dfd = dirfd(d1);
     while ((e = readdir(d1))) {
-        if (e->d_name[0] == '.') continue;
-        /* d_type == DT_DIR skips any leftover XX bucket dirs from a
-           pre-migration filestore so list-files behaves sanely even if the
-           startup sweep hasn't run (e.g. filesystem was switched mid-life). */
-        if (e->d_type == DT_DIR) continue;
+        /* Only regular files are listed; the reserved upload-temp shape is
+           hidden (`.` / `..` are skipped explicitly). */
+        if (!list_files_include(dfd, e->d_name, e->d_type)) continue;
         if (!filename_matches(e->d_name, pattern, pattern_len, mmode)) continue;
 
         /* Per-query memory cap. Models pointer + strdup'd string; ignores

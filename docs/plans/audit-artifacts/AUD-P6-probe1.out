@@ -1,0 +1,58 @@
+{"mode": "create-object", "dir": "d", "object": "f", "splits": 8, "max_key": 16, "fields": ["a:int"]} => {"status":"created","object":"f","dir":"d","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8} 
+== basic
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "a.txt", "data": "aGk="} => {"status":"stored","filename":"a.txt","bytes":2} 
+{"mode": "get-file", "dir": "d", "object": "f", "filename": "a.txt"} => {"status":"ok","filename":"a.txt","bytes":2,"data":"aGk="} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "a.txt", "data": "djI=", "if_not_exists": true} => {"error":"file exists","filename":"a.txt"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "e.txt", "data": ""} => {"status":"stored","filename":"e.txt","bytes":0} 
+{"mode": "get-file", "dir": "d", "object": "f", "filename": "e.txt"} => {"status":"ok","filename":"e.txt","bytes":0,"data":""} 
+== nonexistent object / dir
+{"mode": "put-file", "dir": "d", "object": "nope", "filename": "a.txt", "data": "eA=="} => {"error":"Object [nope] not found. Use create-object first."} 
+{"mode": "put-file", "dir": "zz", "object": "f", "filename": "a.txt", "data": "eA=="} => {"error":"Unknown dir: zz"} 
+db tree: ['dirs.conf', 'schema.conf', 'schema.conf.lock', 'd', '.shard-db.lock'] False
+{"mode": "list-files", "dir": "d", "object": "nope"} => {"error":"Object [nope] not found. Use create-object first."} 
+{"mode": "get-file", "dir": "d", "object": "nope", "filename": "a.txt"} => {"error":"Object [nope] not found. Use create-object first."} 
+== filenames
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "..", "data": "eg=="} => {"error":"invalid filename"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "../x", "data": "eg=="} => {"error":"invalid filename"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": ".hidden", "data": "eg=="} => {"status":"stored","filename":".hidden","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "a b", "data": "eg=="} => {"status":"stored","filename":"a b","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "a:b", "data": "eg=="} => {"status":"stored","filename":"a:b","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "\u00e9.txt", "data": "eg=="} => {"error":"invalid filename"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx => {"error":"cannot create /tmp/claude-1000/s6/run/db/d/f/files/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx => {"error":"cannot create /tmp/claude-1000/s6/run/db/d/f/files/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "a\u0000b", "data": "eg=="} => {"error":"invalid filename"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "\\u002e\\u002e", "data": "eg=="} => {"error":"invalid filename"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "CON", "data": "eg=="} => {"status":"stored","filename":"CON","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "a\tb", "data": "eg=="} => {"error":"invalid filename"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "-rf", "data": "eg=="} => {"status":"stored","filename":"-rf","bytes":1} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "~a", "data": "eg=="} => {"status":"stored","filename":"~a","bytes":1} 
+nul: {"error":"invalid filename"}
+
+raw: b'{"files":["-rf","CON","a b","a.txt","a:b","e.txt","~a"],"total":7,"offset":0,"limit":100000}\n\x00\n{"error":"invalid filename"}\n\x00\n'
+== base64
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": "!!!"} => {"error":"invalid base64"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": "aGk"} => {"status":"stored","filename":"b64.txt","bytes":2} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": "aGk="} => {"status":"stored","filename":"b64.txt","bytes":2} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": "aGk=="} => {"status":"stored","filename":"b64.txt","bytes":2} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": "a G k ="} => {"status":"stored","filename":"b64.txt","bytes":2} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": "aGk=\n"} => {"error":"invalid base64"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": "===="} => {"error":"invalid base64"} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": null} => {"status":"stored","filename":"b64.txt","bytes":3} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": 123} => {"status":"stored","filename":"b64.txt","bytes":2} 
+{"mode": "put-file", "dir": "d", "object": "f", "filename": "b64.txt", "data": true} => {"status":"stored","filename":"b64.txt","bytes":3} 
+== path variant
+{"mode": "put-file", "dir": "d", "object": "f", "path": "/tmp/claude-1000/s6/src.txt"} => {"status":"stored","path":"/tmp/claude-1000/s6/run/db/d/f/files/src.txt"} 
+{"mode": "put-file", "dir": "d", "object": "f", "path": "/tmp/claude-1000/s6/missing.txt"} => 
+{"mode": "put-file", "dir": "d", "object": "f", "path": "/tmp/claude-1000/s6"} => 
+{"mode": "put-file", "dir": "d", "object": "f", "path": "/dev/zero"} => 
+{"mode": "put-file", "dir": "d", "object": "f", "path": "/tmp/claude-1000/s6/src.txt", "if_not_exists": true} => {"status":"stored","path":"/tmp/claude-1000/s6/run/db/d/f/files/src.txt"} 
+{"mode": "put-file", "dir": "d", "object": "f", "path": "/tmp/claude-1000/s6/we\"ird.txt"} => 
+{"mode": "put-file", "dir": "d", "object": "f", "path": "/tmp/claude-1000/s6/lnk.txt"} => {"status":"stored","path":"/tmp/claude-1000/s6/run/db/d/f/files/lnk.txt"} 
+== get-file-path / delete
+{"mode": "get-file-path", "dir": "d", "object": "f", "filename": "a.txt"} => {"path":"/tmp/claude-1000/s6/run/db/d/f/files/a.txt"} 
+{"mode": "get-file-path", "dir": "d", "object": "f", "filename": "nonexistent"} => {"path":"/tmp/claude-1000/s6/run/db/d/f/files/nonexistent"} 
+{"mode": "delete-file", "dir": "d", "object": "f", "filename": "nonexistent"} => {"error":"file not found","filename":"nonexistent"} 
+{"mode": "delete-file", "dir": "d", "object": "f", "filename": "a.txt"} => {"status":"deleted","filename":"a.txt"} 
+{"mode": "delete-file", "dir": "d", "object": "f", "filename": ""} => {"error":"invalid filename"} 
+{"mode": "delete-file", "dir": "d", "object": "f"} => {"error":"filename is required"} 
+files on disk: ['-rf', '.hidden', 'CON', 'a b', 'a:b', 'b64.txt', 'e.txt', 'lnk.txt', 'src.txt', '~a']

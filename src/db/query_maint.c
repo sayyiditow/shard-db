@@ -1348,6 +1348,7 @@ int cmd_restore(const char *db_root, const char *object,
                 if (e->d_name[0] == '.' &&
                     (e->d_name[1] == '\0' ||
                      (e->d_name[1] == '.' && e->d_name[2] == '\0'))) continue;
+                if (is_upload_tmp_name(e->d_name)) continue;   /* swept at start; not a user file */
                 empty = 0; break;
             }
             closedir(d);

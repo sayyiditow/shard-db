@@ -517,14 +517,41 @@ int main(int argc, char *argv[]) {
             if (strncmp(argv[i], "--match=", 8) == 0) match = argv[i] + 8;
             else if (npos < 3) pos[npos++] = argv[i];
         }
-        size_t cap = strlen(argv[2]) + strlen(argv[3]) + strlen(pos[0])
-                   + strlen(match) + strlen(pos[1]) + strlen(pos[2]) + 192;
+        /* offset/limit must be digit-only (or omitted); never paste raw argv
+           text into the JSON. */
+        for (int i = 1; i <= 2; i++) {
+            if (!pos[i][0]) { pos[i] = "0"; continue; }
+            int ok = strlen(pos[i]) <= 10;
+            for (const char *p = pos[i]; ok && *p; p++)
+                if (*p < '0' || *p > '9') ok = 0;
+            if (!ok) {
+                fprintf(stderr, "Error: %s must be a non-negative integer\n",
+                        i == 1 ? "offset" : "limit");
+                return 1;
+            }
+        }
+        char *edir = json_escape_const(argv[2]);
+        char *eobj = json_escape_const(argv[3]);
+        char *epat = json_escape_const(pos[0]);
+        char *emat = json_escape_const(match);
+        if (!edir || !eobj || !epat || !emat) {
+            free(edir); free(eobj); free(epat); free(emat);
+            fprintf(stderr, "Error: out of memory\n");
+            return 1;
+        }
+        size_t cap = strlen(edir) + strlen(eobj) + strlen(epat)
+                   + strlen(emat) + strlen(pos[1]) + strlen(pos[2]) + 192;
         char *json = malloc(cap);
-        if (!json) { fprintf(stderr, "Error: out of memory\n"); return 1; }
+        if (!json) {
+            free(edir); free(eobj); free(epat); free(emat);
+            fprintf(stderr, "Error: out of memory\n");
+            return 1;
+        }
         snprintf(json, cap,
             "{\"mode\":\"list-files\",\"dir\":\"%s\",\"object\":\"%s\","
             "\"pattern\":\"%s\",\"match\":\"%s\",\"offset\":%s,\"limit\":%s}",
-            argv[2], argv[3], pos[0], match, pos[1], pos[2]);
+            edir, eobj, epat, emat, pos[1], pos[2]);
+        free(edir); free(eobj); free(epat); free(emat);
         int rc = cmd_query_json(port, json);
         free(json);
         return rc;

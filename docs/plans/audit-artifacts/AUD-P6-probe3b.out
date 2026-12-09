@@ -1,0 +1,26 @@
+adm {"mode": "create-object", "dir": "d", "object": "f", "splits": 8, "max_key": 16, "fields": ["a:int"]} => {"status":"created","object":"f","dir":"d","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8} 
+== perms
+rtok {"mode": "put-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"error":"auth failed"} 
+rtok {"mode": "get-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"error":"file not found","filename":"p.txt"} 
+rtok {"mode": "get-file-path", "dir": "d", "object": "f", "filename": "p.txt"} => {"path":"/tmp/claude-1000/s6/run3/db/d/f/files/p.txt"} 
+rtok {"mode": "list-files", "dir": "d", "object": "f"} => {"files":[],"total":0,"offset":0,"limit":100000} 
+rtok {"mode": "delete-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"error":"auth failed"} 
+rtok {"mode": "put-file", "dir": "d", "object": "f", "path": "/etc/hostname"} => {"error":"auth failed"} 
+wtok {"mode": "put-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"status":"stored","filename":"p.txt","bytes":1} 
+wtok {"mode": "get-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"status":"ok","filename":"p.txt","bytes":1,"data":"eA=="} 
+wtok {"mode": "get-file-path", "dir": "d", "object": "f", "filename": "p.txt"} => {"path":"/tmp/claude-1000/s6/run3/db/d/f/files/p.txt"} 
+wtok {"mode": "list-files", "dir": "d", "object": "f"} => {"files":["p.txt"],"total":1,"offset":0,"limit":100000} 
+wtok {"mode": "delete-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"status":"deleted","filename":"p.txt"} 
+wtok {"mode": "put-file", "dir": "d", "object": "f", "path": "/etc/hostname"} => {"error":"server-local file paths require a trusted address or a global admin token; send the data inline"} 
+adm {"mode": "put-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"status":"stored","filename":"p.txt","bytes":1} 
+adm {"mode": "get-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"status":"ok","filename":"p.txt","bytes":1,"data":"eA=="} 
+adm {"mode": "get-file-path", "dir": "d", "object": "f", "filename": "p.txt"} => {"path":"/tmp/claude-1000/s6/run3/db/d/f/files/p.txt"} 
+adm {"mode": "list-files", "dir": "d", "object": "f"} => {"files":["p.txt"],"total":1,"offset":0,"limit":100000} 
+adm {"mode": "delete-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"status":"deleted","filename":"p.txt"} 
+adm {"mode": "put-file", "dir": "d", "object": "f", "path": "/etc/hostname"} => {"status":"stored","path":"/tmp/claude-1000/s6/run3/db/d/f/files/hostname"} 
+bad {"mode": "put-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"error":"auth failed"} 
+bad {"mode": "get-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"error":"auth failed"} 
+bad {"mode": "get-file-path", "dir": "d", "object": "f", "filename": "p.txt"} => {"error":"auth failed"} 
+bad {"mode": "list-files", "dir": "d", "object": "f"} => {"error":"auth failed"} 
+bad {"mode": "delete-file", "dir": "d", "object": "f", "filename": "p.txt"} => {"error":"auth failed"} 
+bad {"mode": "put-file", "dir": "d", "object": "f", "path": "/etc/hostname"} => {"error":"auth failed"} 

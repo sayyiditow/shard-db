@@ -1802,6 +1802,49 @@ static int index_sweep_generated_files(int dirfd, const char *prefix,
     return 0;
 }
 
+/* Remove leftover `.upload-tmp.<pid>.<nonce>` upload temps under
+   <obj>/files/. Exact reserved shape only — a user file with any other
+   .upload-tmp.* name is untouched. An absent files/ is not an error, and
+   every other failure here is non-fatal: it prints one line (the log writer
+   is not running yet) and never changes the caller's result, so one
+   unremovable temp can never refuse startup. */
+static void index_sweep_upload_temps(int objectfd) {
+    int filesfd = openat(objectfd, "files", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (filesfd < 0) {
+        if (errno != ENOENT)
+            fprintf(stderr, "shard-db: cannot open files directory for the upload-temp sweep: %s\n",
+                    strerror(errno));
+        return;
+    }
+    DIR *dir = fdopendir(filesfd);
+    if (!dir) {
+        int saved = errno;
+        close(filesfd);
+        fprintf(stderr, "shard-db: cannot scan files directory for upload temps: %s\n",
+                strerror(saved));
+        return;
+    }
+    int dfd = dirfd(dir);
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno != 0)
+                fprintf(stderr, "shard-db: upload-temp sweep readdir failed: %s\n",
+                        strerror(errno));
+            break;
+        }
+        if (!is_upload_tmp_name(entry->d_name)) continue;
+        if (unlinkat(dfd, entry->d_name, 0) != 0) {
+            fprintf(stderr, "shard-db: cannot remove leftover upload temp %s: %s\n",
+                    entry->d_name, strerror(errno));
+            continue;
+        }
+        fprintf(stderr, "shard-db: removed leftover upload temp %s\n", entry->d_name);
+    }
+    closedir(dir);
+}
+
 /* Sweep only paths described by schema.conf. All directory operations are
    anchored beneath db_root, and fstatat(..., AT_SYMLINK_NOFOLLOW) ensures a
    crash leftover can never turn startup cleanup into link traversal. */
@@ -1840,6 +1883,9 @@ int index_rebuild_temp_sweep(const char *db_root) {
         }
         if (objectfd < 0) errno = open_errno;
         if (objectfd < 0) { if (errno != ENOENT && !result) result = errno; continue; }
+        /* Before the indexes openat below: its ENOENT `continue` would
+           otherwise skip this sweep (and leak objectfd). */
+        index_sweep_upload_temps(objectfd);
         int indexesfd = openat(objectfd, "indexes", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         open_errno = errno;
         if (close(objectfd) != 0 && indexesfd >= 0) {
