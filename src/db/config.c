@@ -866,11 +866,125 @@ int dir_name_ok(const char *dir) {
     return 1;
 }
 
-/* Add a new tenant dir. Returns 0 on success, 1 if already exists,
-   negative on validation error. Persists to dirs.conf and creates the
-   on-disk subdirectory. */
-int dirs_add(const char *db_root, const char *dir) {
+/* Stricter rules for NEW tenants only (docs/plans/2026-12-15-audit-slice7-fixes.md
+   D4/D5). dir_name_ok also validates names read back from schema lines at
+   startup, so it stays a pure path-safety check; this adds what the startup
+   loaders treat specially: leading/trailing whitespace (the parsers strip
+   it), a leading '#' (comment), and names that collide with files the
+   daemon keeps at the DB root (the root scan would opendir() a file and
+   refuse to start). Returns NULL when fine, else a static reason. */
+static const char *dir_name_new_reason(const char *db_root, const char *dir) {
+    size_t L = strlen(dir);
+    if (dir[0] == ' ' || dir[0] == '\t' || dir[L - 1] == ' ' || dir[L - 1] == '\t')
+        return "leading or trailing whitespace";
+    if (dir[0] == '#') return "leading '#'";
+    static const char *const reserved[] = {
+        "tokens.conf", "schema.conf", "schema.conf.lock", "dirs.conf",
+        "dirs.conf.new", "allowed_ips.conf", "db.env", "shard-db.pid", "logs",
+    };
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+        size_t rl = strlen(reserved[i]);
+        if (strcasecmp(dir, reserved[i]) == 0) return "reserved name";
+        if (strncasecmp(dir, reserved[i], rl) == 0 && strncmp(dir + rl, ".tmp.", 5) == 0)
+            return "reserved name";
+    }
+    /* A log directory directly under the root is a root entry too. */
+    char lbuf[PATH_MAX];
+    snprintf(lbuf, sizeof(lbuf), "%s", g_log_dir);
+    size_t ll = strlen(lbuf);
+    while (ll > 1 && lbuf[ll - 1] == '/') lbuf[--ll] = '\0';
+    char *slash = strrchr(lbuf, '/');
+    if (slash && slash[1]) {
+        *slash = '\0';
+        char rbuf[PATH_MAX];
+        snprintf(rbuf, sizeof(rbuf), "%s", db_root);
+        size_t rl = strlen(rbuf);
+        while (rl > 1 && rbuf[rl - 1] == '/') rbuf[--rl] = '\0';
+        if (strcmp(lbuf, rbuf) == 0 && strcasecmp(dir, slash + 1) == 0)
+            return "reserved name";
+    }
+    return NULL;
+}
+
+/* Add a new tenant dir. Returns 0 on success, 1 if already exists, negative
+   on refusal (see the types.h contract). Persists to dirs.conf and creates
+   the on-disk subdirectory. Everything that touches the filesystem runs
+   before the name is registered or appended, because startup refuses the
+   whole instance when a registered tenant is not an openable directory or
+   holds objects with no schema.conf entry. */
+int dirs_add(const char *db_root, const char *dir, char *why, size_t whysz) {
+    if (why && whysz) why[0] = '\0';
     if (!dir_name_ok(dir)) return -2;
+    if (is_valid_dir(dir)) return 1;   /* already registered */
+
+    const char *reason = dir_name_new_reason(db_root, dir);
+    if (reason) {
+        if (why && whysz) snprintf(why, whysz, "%s", reason);
+        return -2;
+    }
+
+    char dir_path[PATH_MAX];
+    snprintf(dir_path, sizeof(dir_path), "%s/%s", db_root, dir);
+    /* EEXIST is benign — admin re-add of an existing tenant. */
+    int created = 0;
+    if (mkdir(dir_path, 0755) == 0) created = 1;
+    else if (errno != EEXIST) {
+        if (why && whysz) snprintf(why, whysz, "cannot create tenant directory: %s", strerror(errno));
+        return -3;
+    }
+    struct stat tst;
+    if (stat(dir_path, &tst) != 0 || !S_ISDIR(tst.st_mode)) {
+        if (why && whysz) snprintf(why, whysz, "%s is not a directory", dir);
+        if (created) (void)rmdir(dir_path);
+        return -3;
+    }
+
+    /* Objects already on disk need schema.conf entries (startup's exact rule:
+       a non-dot entry with a data/ directory and no entry in schema.conf). */
+    StartupSchemaEntry *ents = NULL;
+    size_t nents = 0;
+    if (startup_read_schema(db_root, &ents, &nents) != 0) {
+        if (why && whysz) snprintf(why, whysz, "cannot read schema.conf");
+        if (created) (void)rmdir(dir_path);
+        return -3;
+    }
+    DIR *td = opendir(dir_path);
+    if (!td) {
+        if (why && whysz) snprintf(why, whysz, "cannot open tenant directory: %s", strerror(errno));
+        free(ents);
+        if (created) (void)rmdir(dir_path);
+        return -3;
+    }
+    char missing[512];
+    missing[0] = '\0';
+    size_t mlen = 0;
+    int nmissing = 0;
+    struct dirent *oe;
+    for (errno = 0; (oe = readdir(td)); errno = 0) {
+        if (oe->d_name[0] == '.') continue;
+        char data_dir[PATH_MAX];
+        snprintf(data_dir, sizeof(data_dir), "%s/%s/data", dir_path, oe->d_name);
+        struct stat dst;
+        if (stat(data_dir, &dst) == 0 && S_ISDIR(dst.st_mode) &&
+            !startup_find_schema(ents, nents, dir, oe->d_name)) {
+            nmissing++;
+            int w = snprintf(missing + mlen, sizeof(missing) - mlen, "%s%s",
+                             mlen ? ", " : "", oe->d_name);
+            if (w > 0 && mlen + (size_t)w < sizeof(missing)) mlen += (size_t)w;
+        }
+    }
+    int walk_errno = errno;
+    closedir(td);
+    free(ents);
+    if (walk_errno != 0) {
+        if (why && whysz) snprintf(why, whysz, "cannot read tenant directory: %s", strerror(walk_errno));
+        return -3;
+    }
+    if (nmissing) {
+        if (why && whysz)
+            snprintf(why, whysz, "objects without schema.conf entries: %s", missing);
+        return -4;
+    }
 
     pthread_mutex_lock(&g_dirs_lock);
     uint32_t idx = str_hash(dir) % DIRS_BUCKETS;
@@ -880,7 +994,7 @@ int dirs_add(const char *db_root, const char *dir) {
         if (!g_dirs_used[slot]) { if (free_slot < 0) free_slot = slot; break; }
         if (strcmp(g_dirs[slot], dir) == 0) {
             pthread_mutex_unlock(&g_dirs_lock);
-            return 1;  /* already exists */
+            return 1;  /* registered concurrently */
         }
     }
     if (free_slot < 0) {
@@ -892,18 +1006,38 @@ int dirs_add(const char *db_root, const char *dir) {
     g_dirs_used[free_slot] = 1;
     g_dirs_count++;
 
-    /* Append to dirs.conf. Atomic enough for single-writer admin ops. */
+    /* Append to dirs.conf. A failed append unregisters the name: the slot
+       just filled is the empty end of its probe chain, so clearing it
+       restores the previous state (the lock is still held). A failed fsync
+       after a complete write leaves the line on disk with the name
+       unregistered in memory; a restart registers it. */
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/dirs.conf", db_root);
+    int ok = 0, wrote = 0;
+    off_t pre_size = -1;
     FILE *f = fopen(path, "a");
-    if (f) { fprintf(f, "%s\n", dir); fclose(f); }
-
-    /* Create on-disk tenant dir so create-object has a place to land.
-       EEXIST is benign — admin re-add of an existing tenant. */
-    char dir_path[PATH_MAX];
-    snprintf(dir_path, sizeof(dir_path), "%s/%s", db_root, dir);
-    if (mkdir(dir_path, 0755) != 0 && errno != EEXIST)
-        LOG_ERROR(LOG_SUB_CONFIG, "add_dir: mkdir(%s): %s", dir_path, strerror(errno));
+    if (f) {
+        struct stat pst;
+        if (fstat(fileno(f), &pst) == 0) pre_size = pst.st_size;
+        wrote = fprintf(f, "%s\n", dir) > 0 && fflush(f) == 0;
+        ok = wrote && fsync(fileno(f)) == 0;
+        if (fclose(f) != 0) ok = 0;
+    }
+    if (!ok) {
+        int e = errno;
+        /* A write that failed part-way must not leave a torn line that the
+           next append would merge into a garbage name. An fsync failure after
+           a complete write keeps the line (a restart registers it). */
+        if (!wrote && pre_size >= 0 && truncate(path, pre_size) != 0)
+            LOG_ERROR(LOG_SUB_CONFIG, "dirs_add: cannot trim torn dirs.conf append: %s", strerror(errno));
+        g_dirs_used[free_slot] = 0;
+        g_dirs[free_slot][0] = '\0';
+        g_dirs_count--;
+        pthread_mutex_unlock(&g_dirs_lock);
+        LOG_ERROR(LOG_SUB_CONFIG, "dirs_add: cannot append [%s] to dirs.conf: %s", dir, strerror(e));
+        if (why && whysz) snprintf(why, whysz, "cannot persist dirs.conf: %s", strerror(e));
+        return -1;
+    }
 
     pthread_mutex_unlock(&g_dirs_lock);
     return 0;
@@ -4135,30 +4269,34 @@ static int seq_state_write(const char *seq_dir, const char *seq_path,
         ssize_t w = write(fd, p, left);
         if (w < 0) {
             if (errno == EINTR) continue;
-            close(fd); unlink(tmp); return -1;
+            { int e = errno; close(fd); unlink(tmp); errno = e; } return -1;
         }
         p += w; left -= (size_t)w;
     }
     if (fdatasync(fd) != 0) {
-        close(fd); unlink(tmp); return -1;
+        int e = errno; close(fd); unlink(tmp); errno = e; return -1;
     }
     /* close() releases the fd even when it reports failure — closing again
        here could hit a number another thread has already opened (the
        fd = -1 idiom in marker_publish_atomic exists for the same reason),
        and a stray EBADF would clobber the real error errno. */
     if (close(fd) != 0) {
-        unlink(tmp); return -1;
+        int e = errno; unlink(tmp); errno = e; return -1;
     }
-    if (rename(tmp, seq_path) != 0) { unlink(tmp); return -1; }
+    if (rename(tmp, seq_path) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
     if (fsync_parent_dir(seq_path) != 0) return -1;
     return 0;
 }
 
-/* Durable reset of one sequence to 0. Takes the same per-sequence flock the
+/* Durable set of one sequence to `value` (reset is set 0). Like PostgreSQL's
+   setval it may move the counter backwards; on an auto_key=seq object that
+   reissues keys (an insert of an existing key is an upsert).
+   Durable reset of one sequence to 0. Takes the same per-sequence flock the
    allocation paths hold, so reset can no longer race a concurrent
    seq_next_val / seq_next_val_batch. Returns 0 or -1. */
-int seq_state_reset(const char *db_root, const char *object,
-                    const char *seq_name) {
+int seq_state_set(const char *db_root, const char *object,
+                  const char *seq_name, long long value) {
+    if (!seq_name_path_safe(seq_name)) { errno = EINVAL; return -1; }
     char seq_dir[PATH_MAX], seq_path[PATH_MAX], lock_path[PATH_MAX];
     snprintf(seq_dir, sizeof(seq_dir), "%s/%s/metadata/sequences", db_root, object);
     mkdirp(seq_dir);
@@ -4167,17 +4305,72 @@ int seq_state_reset(const char *db_root, const char *object,
     int lockfd = open(lock_path, O_RDWR | O_CREAT, 0644);
     if (lockfd < 0) return -1;
     flock(lockfd, LOCK_EX);
-    int rc = seq_state_write(seq_dir, seq_path, 0);
+    int rc = seq_state_write(seq_dir, seq_path, value);
+    int e = errno;
     flock(lockfd, LOCK_UN);
     close(lockfd);
+    errno = e;
     return rc;
 }
 
-/* Sequence next — returns next value without printing. Used by
-   DK_SEQ field defaults and by the auto_key=seq(<name>) insert path.
-   Promoted from static to public in 2026.05.5 so storage.c can call it
-   from cmd_insert. */
-long long seq_next_val(const char *db_root, const char *object, const char *seq_name) {
+int seq_state_reset(const char *db_root, const char *object,
+                    const char *seq_name) {
+    return seq_state_set(db_root, object, seq_name, 0);
+}
+
+/* Strict counter-state read (docs/plans/2026-12-15-audit-slice7-fixes.md D10).
+   A missing file is 0. Otherwise the file must be 1-19 decimal digits
+   optionally followed by exactly one '\n'; an empty file, garbage, a sign,
+   trailing bytes or overflow are corrupt: returns -1 with errno = EOVERFLOW.
+   Other open/read errors return -1 with their own errno. */
+static int seq_state_read(const char *seq_path, long long *out) {
+    FILE *f = fopen(seq_path, "r");
+    if (!f) {
+        if (errno == ENOENT) { *out = 0; return 0; }
+        return -1;
+    }
+    char buf[40];
+    errno = 0;
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    int rerr = ferror(f);
+    int rd_errno = errno ? errno : EIO;
+    fclose(f);
+    if (rerr) { errno = rd_errno; return -1; }
+    if (n > 0 && buf[n - 1] == '\n') n--;
+    if (n == 0 || n > 19) { errno = EOVERFLOW; return -1; }
+    long long v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] < '0' || buf[i] > '9') { errno = EOVERFLOW; return -1; }
+        int d = buf[i] - '0';
+        if (v > (LLONG_MAX - d) / 10) { errno = EOVERFLOW; return -1; }
+        v = v * 10 + d;
+    }
+    *out = v;
+    return 0;
+}
+
+/* Read-only current value for the `sequence current` action. Lock-free:
+   the state file is only ever replaced by rename, so a reader sees the old
+   or the new value, never a torn one. Creates nothing. Returns 0, or -1
+   with errno (EINVAL bad name, EOVERFLOW corrupt state, or the open errno). */
+int seq_current(const char *db_root, const char *object,
+                const char *seq_name, long long *out) {
+    if (!seq_name_path_safe(seq_name)) { errno = EINVAL; return -1; }
+    char seq_path[PATH_MAX];
+    snprintf(seq_path, sizeof(seq_path), "%s/%s/metadata/sequences/%s",
+             db_root, object, seq_name);
+    return seq_state_read(seq_path, out);
+}
+
+/* Allocate `n` consecutive values under the per-sequence flock and persist
+   the new counter durably. Returns the new counter value (the last
+   allocated), with *start_out = that - n + 1; or -1 with errno: EINVAL (bad
+   name, n < 1), EOVERFLOW (state corrupt/negative/exhausted), or the errno
+   of the failing open/write. Shared by seq_next_val, seq_next_val_batch
+   and `sequence next`. */
+long long seq_apply(const char *db_root, const char *object,
+                    const char *seq_name, int n, long long *start_out) {
+    if (n <= 0 || !seq_name_path_safe(seq_name)) { errno = EINVAL; return -1; }
     char seq_dir[PATH_MAX], seq_path[PATH_MAX], lock_path[PATH_MAX];
     snprintf(seq_dir, sizeof(seq_dir), "%s/%s/metadata/sequences", db_root, object);
     mkdirp(seq_dir);
@@ -4186,25 +4379,51 @@ long long seq_next_val(const char *db_root, const char *object, const char *seq_
 
     int lockfd = open(lock_path, O_RDWR | O_CREAT, 0644);
     if (lockfd < 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "seq_next_val: open(%s): %s", lock_path, strerror(errno));
+        int e = errno;
+        LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: open(%s): %s", lock_path, strerror(e));
+        errno = e;
         return -1;
     }
     flock(lockfd, LOCK_EX);
 
     long long val = 0;
-    FILE *f = fopen(seq_path, "r");
-    if (f) { if (fscanf(f, "%lld", &val) != 1) val = 0; fclose(f); }
-    val++;
-    if (seq_state_write(seq_dir, seq_path, val) != 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "seq_next_val: durable write failed for [%s]", seq_name);
-        flock(lockfd, LOCK_UN);
-        close(lockfd);
-        return -1;
+    long long rc;
+    int saved;
+    if (seq_state_read(seq_path, &val) != 0) {
+        saved = errno;
+        LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: sequence [%s] state unreadable or corrupt: %s",
+                  seq_name, strerror(saved));
+        rc = -1;
+    } else if (val < 0 || (long long)n > LLONG_MAX - val - 1) {
+        saved = EOVERFLOW;
+        LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: sequence [%s] exhausted (val=%lld, n=%d)", seq_name, val, n);
+        rc = -1;
+    } else {
+        long long end = val + n;
+        if (seq_state_write(seq_dir, seq_path, end) != 0) {
+            saved = errno;
+            LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: durable write failed for [%s]: %s",
+                      seq_name, strerror(saved));
+            rc = -1;
+        } else {
+            saved = 0;
+            if (start_out) *start_out = val + 1;
+            rc = end;
+        }
     }
-
     flock(lockfd, LOCK_UN);
     close(lockfd);
-    return val;
+    if (rc < 0) errno = saved;
+    return rc;
+}
+
+/* Sequence next — returns next value without printing. Used by
+   DK_SEQ field defaults and by the auto_key=seq(<name>) insert path.
+   Promoted from static to public in 2026.05.5 so storage.c can call it
+   from cmd_insert. Returns -1 on a bad name, corrupt state or write failure. */
+long long seq_next_val(const char *db_root, const char *object, const char *seq_name) {
+    long long start = 0;
+    return seq_apply(db_root, object, seq_name, 1, &start);
 }
 
 /* Fetch `n` next sequence values atomically — returns the starting
@@ -4213,40 +4432,8 @@ long long seq_next_val(const char *db_root, const char *object, const char *seq_
    take one flock per request rather than per record. */
 long long seq_next_val_batch(const char *db_root, const char *object,
                               const char *seq_name, int n) {
-    if (n <= 0) return -1;
-    char seq_dir[PATH_MAX], seq_path[PATH_MAX], lock_path[PATH_MAX];
-    snprintf(seq_dir, sizeof(seq_dir), "%s/%s/metadata/sequences", db_root, object);
-    mkdirp(seq_dir);
-    snprintf(seq_path, sizeof(seq_path), "%s/%s", seq_dir, seq_name);
-    snprintf(lock_path, sizeof(lock_path), "%s/%s.lock", seq_dir, seq_name);
-
-    int lockfd = open(lock_path, O_RDWR | O_CREAT, 0644);
-    if (lockfd < 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "seq_next_val_batch: open(%s): %s", lock_path, strerror(errno));
-        return -1;
-    }
-    flock(lockfd, LOCK_EX);
-
-    long long val = 0;
-    FILE *f = fopen(seq_path, "r");
-    if (f) { if (fscanf(f, "%lld", &val) != 1) val = 0; fclose(f); }
-    if (val < 0 || (long long)n > LLONG_MAX - val - 1) {
-        LOG_ERROR(LOG_SUB_CONFIG, "seq_next_val_batch: sequence [%s] corrupt or exhausted (val=%lld, n=%d)", seq_name, val, n);
-        flock(lockfd, LOCK_UN);
-        close(lockfd);
-        return -1;
-    }
-    long long start = val + 1;
-    val += n;
-    if (seq_state_write(seq_dir, seq_path, val) != 0) {
-        LOG_ERROR(LOG_SUB_CONFIG, "seq_next_val_batch: durable write failed for [%s]", seq_name);
-        flock(lockfd, LOCK_UN);
-        close(lockfd);
-        return -1;
-    }
-
-    flock(lockfd, LOCK_UN);
-    close(lockfd);
+    long long start = 0;
+    if (seq_apply(db_root, object, seq_name, n, &start) < 0) return -1;
     return start;
 }
 
@@ -5228,6 +5415,11 @@ int cmd_add_fields(const char *db_root, const char *object,
                         n_bytes, n_bytes * 2, name, ppf.payload_max);
                     return 1;
                 }
+            }
+            if (ptf.default_kind == DK_SEQ && !valid_seq_name(ptf.default_val)) {
+                free_enum_values(&ptf);
+                OUT_ERR_ESC("{\"error\":\"invalid sequence name in default=seq(...): %s\"}\n", lines[a]);
+                return 1;
             }
             free_enum_values(&ptf);
             continue;   /* storability of every default is probed in rebuild_object */

@@ -1,0 +1,126 @@
+add-dir a                                                  => {"status":"dir_added","dir":"a"}\n
+add-dir b                                                  => {"status":"dir_added","dir":"b"}\n
+create a/victim                                            => {"status":"created","object":"victim","dir":"a","splits":8,"max_key":16,"value_size":46,"fields":2,"storage_version":2,"streams":8}\n
+create b/other                                             => {"status":"created","object":"other","dir":"b","splits":8,"max_key":16,"value_size":46,"fields":2,"storage_version":2,"streams":8}\n
+create a/ak (auto_key seq)                                 => {"status":"created","object":"ak","dir":"a","splits":8,"max_key":8,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+insert b/other o1                                          => {"status":"inserted","key":"o1"}\n
+insert b/other o2                                          => {"status":"inserted","key":"o2"}\n
+insert a/victim k1                                         => {"status":"inserted","key":"k1"}\n
+insert a/victim k2                                         => {"status":"inserted","key":"k2"}\n
+b/other sequence inv next                                  => {"sequence":"inv","value":1}\n
+b/other sequence inv next                                  => {"sequence":"inv","value":2}\n
+add-token ta_rw (tenant a, rw)                             => {"status":"token_added","scope":"a","perm":"rw"}\n
+add-token ta_r (tenant a, r)                               => {"status":"token_added","scope":"a","perm":"r"}\n
+add-token ob_rw (object a/victim, rw)                      => {"status":"token_added","scope":"a/victim","perm":"rw"}\n
+add-token adm (global rwx)                                 => {"status":"token_added","scope":"global","perm":"rwx"}\n
+strict mode: no token      => {"error":"auth failed"}
+
+
+== SQ-1 path traversal in sequence `name`, caller = tenant-scoped rw token `ta_rw` on dir a
+   caller ta_rw cannot read tenant b directly: {"error":"auth failed"}
+
+   <obj>/metadata/sequences = /tmp/claude-1000/s7/p1/run/db/a/victim/metadata/sequences (4 x '..' reaches DB_ROOT)
+read b/other counter (current)                             => {"sequence":"../../../../b/other/metadata/sequences/inv","value":2}\n
+advance b/other counter (next)                             => {"sequence":"../../../../b/other/metadata/sequences/inv","value":3}\n
+adm sees b/other counter                                   => {"sequence":"inv","value":3}\n
+read file outside DB_ROOT                                  => {"sequence":"../../../../../../../../../../tmp/claude-1000/s7/p1/run/outside/secret_number.txt","value":424242}\n
+read host file /proc/sys/kernel/pid_max                    => {"sequence":"../../../../../../../../../../proc/sys/kernel/pid_max","value":4194304}\n
+reset b/other fields.conf                                  => {"sequence":"../../../../b/other/fields.conf","value":0}\n
+   b/other/fields.conf is now: '0\n'
+adm get b/other o1                                         => {"n":1,"s":"tenant-b-secret"}\n
+adm count b/other                                          => 2\n
+next on b/other/planted (creates .lock)                    => {"sequence":"../../../../b/other/planted","value":1}\n
+   b/other dir listing: ['data', 'fields.conf', 'fields.conf.lock', 'files', 'indexes', 'metadata', 'planted', 'planted.lock']
+r token ta_r tries traversal                               => {"error":"auth failed"}\n
+
+== SQ-1 consequences after a restart (each file overwritten by `sequence next` from ta_rw)
+next on <DB>/tokens.conf                                   => {"sequence":"../../../../tokens.conf","value":1}\n
+   tokens.conf is now: '1\n' | ta_rw still works in memory: {"sequence":"s","value":0}
+
+AFTER RESTART list-tokens with auth=1                      => [{"token":"****","scope":"a/victim","perm":"rw"},{"token":"****","scope":"a","perm":"r"},{"token":"****","scope":"global","perm":"rwx"},{"token":"****","scope":"a","perm":"rw"}]\n
+AFTER RESTART get b/other as auth=1                        => {"error":"invalid read request"}\n
+AFTER RESTART add-token as auth=1                          => {"status":"token_added","scope":"global","perm":"rwx"}\n
+AFTER RESTART old admin token                              => {"error":"unauthorized"}\n
+next on <DB>/dirs.conf                                     => {"sequence":"../../../../dirs.conf","value":1}\n
+   dirs.conf is now: '1\n' | reply to the same caller in memory: {"sequence":"s","value":0}
+
+AFTER RESTART db-dirs                                      => ["1"]\n
+AFTER RESTART get a/victim                                 => {"error":"Unknown dir: a"}\n
+next on <DB>/schema.conf                                   => {"sequence":"../../../../schema.conf","value":1}\n
+   schema.conf is now: '1\n'
+   restart with that schema.conf: daemon up = False, exit=1
+   daemon stderr tail:
+shard-db listening on port 48415 (pid=136067, workers=16, timeout=0s, tls=off)
+slotcask_registry: open failed for /tmp/claude-1000/s7/p1/run/db/b/other: Structure needs cleaning
+shard-db stopped (pid=136067)
+shard-db: refusing to start: schema.conf is unreadable or malformed; fix or restore it
+warm b/other (adm get o1)                                  => {"error":"invalid read request"}\n
+next on b/other data/kf/000.kf (ta_rw)                     => {"sequence":"../../../../b/other/data/kf/000.kf","value":1}\n
+   daemon alive after in-place truncate of a mapped kf shard? poll=None (None = alive; -7 = SIGBUS)
+   kf/000.kf size now: 2
+   log tail:
+shard-db: refusing to start: schema.conf is unreadable or malformed; fix or restore it
+shard-db listening on port 48415 (pid=136168, workers=16, timeout=0s, tls=off)
+slotcask_registry: open failed for /tmp/claude-1000/s7/p1/run/db/b/other: Structure needs cleaning
+slotcask_registry: open failed for /tmp/claude-1000/s7/p1/run/db/b/other: Structure needs cleaning
+AFTER RESTART adm count b/other                            => 0\n
+AFTER RESTART adm get b/other o2                           => {"error":"invalid read request"}\n
+drop b/other                                               => {"status":"dropped","dir":"b","object":"other"}\n
+recreate b/other                                           => {"status":"created","object":"other","dir":"b","splits":8,"max_key":16,"value_size":46,"fields":2,"storage_version":2,"streams":8}\n
+
+== SQ-3 `current` takes no lock while `next` rewrites the file in place (8 next + 8 current writers, 4 s)
+   final counter: 52087 | anomalous `current` replies: 409 | examples: [('zero', 0), ('zero', 0), ('zero', 0), ('zero', 0), ('zero', 0), ('zero', 0), ('zero', 0), ('zero', 0)] | errors: []
+
+== SQ-4 `batch` goes through atoi; counter state is not validated
+next-batch batch='abc'                                     => {"sequence":"b1","value":1}\n
+next-batch batch=-5                                        => {"sequence":"b1","value":2}\n
+next-batch batch=0                                         => {"sequence":"b1","value":3}\n
+next-batch batch=99999999999                               => {"sequence":"b1","start":4,"end":1215752194,"count":1215752191}\n
+next-batch batch=2147483648                                => {"sequence":"b1","value":1215752195}\n
+next-batch batch='7'                                       => {"sequence":"b1","start":1215752196,"end":1215752202,"count":7}\n
+next-batch batch=2147483647                                => {"sequence":"b1","start":1215752203,"end":3363235849,"count":2147483647}\n
+next-batch batch='5abc'                                    => {"sequence":"b1","start":3363235850,"end":3363235854,"count":5}\n
+current b1                                                 => {"sequence":"b1","value":3363235854}\n
+sequence next -> creates 's2'                              => {"sequence":"s2","value":1}\n
+file edited to -5: current                                 => {"sequence":"s2","value":-5}\n
+file edited to -5: next                                    => {"sequence":"s2","value":-4}\n
+file edited to LLONG_MAX: next                             => {"sequence":"s2","value":-9223372036854775808}\n
+file edited to garbage: current                            => {"sequence":"s2","value":0}\n
+insert into a/ak (auto_key seq k) #1                       => {"status":"inserted","key":"1"}\n
+k edited to -5: single insert                              => {"error":"sequence_next failed for [k]"}\n
+k is -5: bulk-insert 2 records                             => {"error":"invalid packed bulk input"}\n
+
+== SQ-2 consequence of a lost counter write: empty state file reads as 0
+a/ak key 1 before                                          => {"n":1}\n
+AFTER RESTART sequence k current                           => {"sequence":"k","value":0}\n
+insert after lost counter                                  => {"error":"condition_not_met","current":{"n":1}}\n
+a/ak key 1 after                                           => {"n":1}\n
+
+== SQ-5 reply escaping, path leak, wrong-type params
+name with a quote                                          => {"sequence":"a\"b","value":0}\n
+name with a slash (no dir)                                 => {"error":"sequence: open(/tmp/claude-1000/s7/p1/run/db/a/victim/metadata/sequences/nope/x.lock) failed: No such file or directory"}\n
+name null, action next                                     => {"sequence":"null","value":1}\n
+name 123, action 'null'                                    => {"error":"Unknown sequence action: null"}\n
+   sequence files now: ['b1', 'b1.lock', 'null', 'null.lock', 's', 's.lock', 's2', 's2.lock']
+action NEXT (case)                                         => {"error":"Unknown sequence action: NEXT"}\n
+mode Sequence (case), r token                              => {"error":"Unknown mode: Sequence"}\n
+
+== text protocol (needs a trusted address)
+   strict, text sequence next     => {"error":"auth failed"}
+
+   strict, text restore           => {"error":"auth failed"}
+
+   trusted addr, text sequence    => {"error":"Unknown dir: victim"}
+
+   trusted addr, text traversal   => {"error":"Unknown dir: victim"}
+
+text traversal landed in tenant b                          => {"sequence":"tx","value":0}\n
+trusted addr, text restore (no token, no object rwx)       => {"error":"backup not found: nope"}\n
+
+daemon stderr tail:
+shard-db stopped (pid=136269)
+shard-db listening on port 48415 (pid=136386, workers=16, timeout=0s, tls=off)
+shard-db stopped (pid=136386)
+shard-db listening on port 48415 (pid=136486, workers=16, timeout=0s, tls=off)
+shard-db stopped (pid=136486)
+leftover sequence dir: ['b1', 'b1.lock', 'null', 'null.lock', 's', 's.lock', 's2', 's2.lock']

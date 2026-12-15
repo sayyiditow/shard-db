@@ -334,19 +334,75 @@ int reshard_target_for_count(long long live) {
 }
 /* ========== SEQUENCES ========== */
 
-/* Atomic counter per object, stored in $DB_ROOT/<object>/metadata/sequences/<name> */
+/* Strict batch parse: absent = 1; otherwise 1..2^31-1 decimal digits only
+   (JSON null, empty, signs, wraps are refused). */
+static int seq_parse_batch(const char *s, int *out) {
+    if (!s) { *out = 1; return 0; }
+    if (!*s) return -1;
+    long long v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        v = v * 10 + (*p - '0');
+        if (v > 2147483647LL) return -1;
+    }
+    if (v < 1) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+/* Strict value parse for `set`: digits only, 0..LLONG_MAX-1 (LLONG_MAX is
+   the exhausted marker). */
+static int seq_parse_value(const char *s, long long *out) {
+    if (!s || !*s) return -1;
+    long long v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        int d = *p - '0';
+        if (v > (LLONG_MAX - 1 - d) / 10) return -1;
+        v = v * 10 + d;
+    }
+    *out = v;
+    return 0;
+}
+
+/* Atomic counter per object, stored in $DB_ROOT/<object>/metadata/sequences/<name>.
+   Every refusal (bad name, bad batch) happens before anything is created. */
 int cmd_sequence(const char *db_root, const char *object,
-                        const char *seq_name, const char *action, int batch_size) {
-    char seq_dir[PATH_MAX], seq_path[PATH_MAX], lock_path[PATH_MAX];
-    snprintf(seq_dir, sizeof(seq_dir), "%s/%s/metadata/sequences", db_root, object);
-    mkdirp(seq_dir);
-    snprintf(seq_path, sizeof(seq_path), "%s/%s", seq_dir, seq_name);
-    snprintf(lock_path, sizeof(lock_path), "%s/%s.lock", seq_dir, seq_name);
+                        const char *seq_name, const char *action, const char *batch_s,
+                        const char *value_s) {
+    if (!valid_seq_name(seq_name)) {
+        OUT("{\"error\":\"invalid sequence name\"}\n");
+        return 1;
+    }
+    int batch_size = 1;
+    int uses_batch = strcmp(action, "next") == 0 || strcmp(action, "next-batch") == 0;
+    if (uses_batch && seq_parse_batch(batch_s, &batch_size) != 0) {
+        OUT("{\"error\":\"invalid batch size\"}\n");
+        return 1;
+    }
+    if (strcmp(action, "set") == 0) {
+        long long v = 0;
+        if (seq_parse_value(value_s, &v) != 0) {
+            OUT("{\"error\":\"invalid value (digits only, 0 to 9223372036854775806)\"}\n");
+            return 1;
+        }
+        if (seq_state_set(db_root, object, seq_name, v) != 0) {
+            OUT("{\"error\":\"sequence set failed: %s\"}\n", strerror(errno));
+            return 1;
+        }
+        OUT("{\"sequence\":\"%s\",\"value\":%lld}\n", seq_name, v);
+        return 0;
+    }
 
     if (strcmp(action, "current") == 0) {
         long long val = 0;
-        FILE *f = fopen(seq_path, "r");
-        if (f) { if (fscanf(f, "%lld", &val) != 1) val = 0; fclose(f); }
+        if (seq_current(db_root, object, seq_name, &val) != 0) {
+            if (errno == EOVERFLOW)
+                OUT("{\"error\":\"sequence state corrupt or exhausted\"}\n");
+            else
+                OUT("{\"error\":\"sequence: read failed: %s\"}\n", strerror(errno));
+            return 1;
+        }
         OUT("{\"sequence\":\"%s\",\"value\":%lld}\n", seq_name, val);
         return 0;
     }
@@ -361,46 +417,20 @@ int cmd_sequence(const char *db_root, const char *object,
     }
 
     if (strcmp(action, "next") == 0 || strcmp(action, "next-batch") == 0) {
-        int lockfd = open(lock_path, O_RDWR | O_CREAT, 0644);
-        if (lockfd < 0) {
-            OUT("{\"error\":\"sequence: open(%s) failed: %s\"}\n", lock_path, strerror(errno));
+        long long start = 0;
+        long long end = seq_apply(db_root, object, seq_name, batch_size, &start);
+        if (end < 0) {
+            if (errno == EOVERFLOW)
+                OUT("{\"error\":\"sequence state corrupt or exhausted\"}\n");
+            else
+                OUT("{\"error\":\"sequence: %s\"}\n", strerror(errno));
             return 1;
         }
-        flock(lockfd, LOCK_EX);
-
-        long long val = 0;
-        FILE *f = fopen(seq_path, "r");
-        if (f) { if (fscanf(f, "%lld", &val) != 1) val = 0; fclose(f); }
-
-        if (batch_size <= 1) {
-            val++;
-            f = fopen(seq_path, "w");
-            if (!f) {
-                flock(lockfd, LOCK_UN); close(lockfd);
-                OUT("{\"error\":\"sequence: fopen(%s) failed: %s\"}\n", seq_path, strerror(errno));
-                return 1;
-            }
-            fprintf(f, "%lld\n", val);
-            fclose(f);
-            flock(lockfd, LOCK_UN);
-            close(lockfd);
-            OUT("{\"sequence\":\"%s\",\"value\":%lld}\n", seq_name, val);
-        } else {
-            long long start = val + 1;
-            val += batch_size;
-            f = fopen(seq_path, "w");
-            if (!f) {
-                flock(lockfd, LOCK_UN); close(lockfd);
-                OUT("{\"error\":\"sequence: fopen(%s) failed: %s\"}\n", seq_path, strerror(errno));
-                return 1;
-            }
-            fprintf(f, "%lld\n", val);
-            fclose(f);
-            flock(lockfd, LOCK_UN);
-            close(lockfd);
+        if (batch_size <= 1)
+            OUT("{\"sequence\":\"%s\",\"value\":%lld}\n", seq_name, end);
+        else
             OUT("{\"sequence\":\"%s\",\"start\":%lld,\"end\":%lld,\"count\":%d}\n",
-                   seq_name, start, val, batch_size);
-        }
+                   seq_name, start, end, batch_size);
         return 0;
     }
 
@@ -545,8 +575,8 @@ static int copy_file_sparse(int sfd, int dfd, const char *src, off_t size) {
     return 0;
 }
 
-static int copy_file_raw(const char *src, const char *dst, mode_t mode) {
-    int sfd = open(src, O_RDONLY);
+static int copy_file_raw(const char *src, const char *dst, mode_t mode, int src_xflags) {
+    int sfd = open(src, O_RDONLY | src_xflags);
     if (sfd < 0) {
         LOG_ERROR(LOG_SUB_CONFIG, "copy_file: open(%s) failed: %s", src, strerror(errno));
         return -1;
@@ -614,7 +644,17 @@ done:
 /* Copy one file and make the copy durable: a "backed up" / "restored"
    answer must survive power loss (AUD-BACKUP-SILENT). */
 static int copy_file(const char *src, const char *dst, mode_t mode) {
-    if (copy_file_raw(src, dst, mode) != 0) return -1;
+    if (copy_file_raw(src, dst, mode, 0) != 0) return -1;
+    return fsync_file_path(dst);
+}
+
+/* Same, but the source is opened O_NOFOLLOW (restore staging: a symlink
+   swapped in after the type check must not be followed). */
+static int copy_file_nofollow(const char *src, const char *dst, mode_t mode) {
+    /* O_NONBLOCK: a FIFO swapped in after cprf_strict's type check fails the
+       copy (read EAGAIN) instead of blocking the restore under the object
+       lock; regular files ignore the flag. */
+    if (copy_file_raw(src, dst, mode, O_NOFOLLOW | O_NONBLOCK) != 0) return -1;
     return fsync_file_path(dst);
 }
 
@@ -678,6 +718,74 @@ static int cprf(const char *src, const char *dst) {
     /* Symlinks, fifos, devices etc. are ignored — backup targets are
        always shard-db's own regular files / directories. */
     return rc;
+}
+
+/* Strict variant of cprf for staging a restore (docs/plans/2026-12-15-
+   audit-slice7-fixes.md Task 5). cprf silently skips symlinks and special
+   files, which is right for backing up shard-db's own trees but made a
+   restore of a symlink-preserving backup copy "succeed" with an empty
+   object after `force` had committed to replacing the live data. Here any
+   entry that is not a regular file or directory fails the copy.
+   Returns 0; -1 with errno on an I/O error; -2 for an unsupported entry,
+   with its path relative to the backup root (`rel`) copied into `bad`.
+   Every ENOENT is an error: callers lstat-gate absent top-level names.
+   Entries are typed with lstat and opened O_NOFOLLOW|O_NONBLOCK so a FIFO
+   or device node can neither block nor trigger side effects, and the type
+   is re-checked on the open fd so a swap after the lstat is caught. */
+static int cprf_strict(const char *src, const char *dst, const char *rel,
+                       char *bad, size_t badsz) {
+    struct stat lst;
+    if (lstat(src, &lst) != 0) return -1;
+    if (!S_ISDIR(lst.st_mode) && !S_ISREG(lst.st_mode)) goto unsupported;
+    int fd = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ELOOP || errno == ENXIO) goto unsupported;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return -1; }
+    if ((st.st_mode & S_IFMT) != (lst.st_mode & S_IFMT)) { close(fd); goto unsupported; }
+
+    int rc = 0;
+    if (S_ISDIR(st.st_mode)) {
+        mkdirp(dst);
+        struct stat ds;
+        if (stat(dst, &ds) != 0 || !S_ISDIR(ds.st_mode)) { close(fd); return -1; }
+        DIR *d = fdopendir(fd);          /* takes ownership of fd */
+        if (!d) { int e = errno; close(fd); errno = e; return -1; }
+        struct dirent *e;
+        errno = 0;
+        while (rc == 0 && (e = readdir(d))) {
+            if (e->d_name[0] == '.' &&
+                (e->d_name[1] == '\0' ||
+                 (e->d_name[1] == '.' && e->d_name[2] == '\0')))
+                continue;
+            if (strncmp(e->d_name, ".sdprobe-", 9) == 0) continue;
+            char child_src[PATH_MAX], child_dst[PATH_MAX], child_rel[PATH_MAX];
+            if (snprintf(child_src, sizeof(child_src), "%s/%s", src, e->d_name) >= (int)sizeof(child_src) ||
+                snprintf(child_dst, sizeof(child_dst), "%s/%s", dst, e->d_name) >= (int)sizeof(child_dst) ||
+                snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, e->d_name) >= (int)sizeof(child_rel)) {
+                errno = ENAMETOOLONG;
+                rc = -1;
+                break;
+            }
+            int crc = cprf_strict(child_src, child_dst, child_rel, bad, badsz);
+            if (crc != 0) rc = crc;
+            else errno = 0;   /* reset before the next readdir */
+        }
+        if (rc == 0 && errno != 0) rc = -1;   /* readdir failed: incomplete stage */
+        int saved = errno;
+        if (closedir(d) != 0 && rc == 0) rc = -1;
+        else errno = saved;
+        if (rc == 0 && fsync_dir(dst) != 0) rc = -1;
+        return rc;
+    }
+    close(fd);
+    return copy_file_nofollow(src, dst, st.st_mode) == 0 ? 0 : -1;
+
+unsupported:
+    if (bad && badsz) snprintf(bad, badsz, "%s", rel);
+    return -2;
 }
 
 int cmd_backup(const char *db_root, const char *object) {
@@ -1573,6 +1681,8 @@ int cmd_restore(const char *db_root, const char *object,
        hold an empty SWAP marker with no names in old/, table rows 3-4). */
     const char *pfail = NULL;
     int perrno = 0;
+    char unsupported[PATH_MAX];
+    unsupported[0] = '\0';
     unsigned made_mask = 0;
     int stage_made = mkdir(stage, 0755) == 0;
     if (!stage_made) {
@@ -1588,8 +1698,19 @@ int cmd_restore(const char *db_root, const char *object,
         char sdst[PATH_MAX];
         snprintf(src_sub, sizeof(src_sub), "%s/%s", src_dir, names[i]);
         snprintf(sdst, sizeof(sdst), "%s/%s", stage_new, names[i]);
-        if (stat(src_sub, &st) == 0 && cprf(src_sub, sdst) != 0) {
-            pfail = names[i]; perrno = errno;
+        /* lstat, not stat: a dangling or live symlink at the top level of
+           the backup must refuse, not be skipped (a skipped name leaves the
+           swap with nothing to install over the live entry). Absent names
+           are skipped as before. */
+        if (lstat(src_sub, &st) != 0) {
+            if (errno != ENOENT) { pfail = names[i]; perrno = errno; }
+        } else if (!S_ISDIR(st.st_mode)) {
+            snprintf(unsupported, sizeof(unsupported), "%s", names[i]);
+            pfail = "unsupported entry"; perrno = 0;
+        } else {
+            int crc = cprf_strict(src_sub, sdst, names[i], unsupported, sizeof(unsupported));
+            if (crc == -2) { pfail = "unsupported entry"; perrno = 0; }
+            else if (crc != 0) { pfail = names[i]; perrno = errno; }
         }
     }
     if (!pfail && fields_mode != FIELDS_NONE) {
@@ -1639,8 +1760,12 @@ int cmd_restore(const char *db_root, const char *object,
         }
         if (stage_made) restore_uncommit_and_remove(stage);
         objlock_wrunlock(db_root, object);
-        OUT("{\"error\":\"restore failed at %s: %s; the live object was not changed\"}\n",
-            pfail, strerror(perrno ? perrno : EIO));
+        if (unsupported[0])
+            OUT_ERR_ESC("{\"error\":\"restore refused: backup contains an unsupported entry (symlink, fifo or device): %s; the live object was not changed\"}\n",
+                unsupported);
+        else
+            OUT("{\"error\":\"restore failed at %s: %s; the live object was not changed\"}\n",
+                pfail, strerror(perrno ? perrno : EIO));
         return 1;
     }
 

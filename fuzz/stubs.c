@@ -28,3 +28,21 @@ static void fuzz_stubs_init(void) {
 /* durability.c's sync thread checks server_running; set to 0 so the
    thread function exits immediately if the linker ever pulls it in. */
 _Atomic int server_running = 0;
+
+/* config.c's dirs_add (slice 7) applies startup's object-registration rule
+   via embedded.c's startup_read_schema / startup_find_schema. embedded.c is
+   not linked into the fuzzers and the parser harnesses never reach dirs_add,
+   so these resolve the link only. */
+int startup_read_schema(const char *db_root, StartupSchemaEntry **out_entries,
+                        size_t *out_count) {
+    (void)db_root;
+    if (out_entries) *out_entries = (StartupSchemaEntry *)0;
+    if (out_count) *out_count = 0;
+    return -1;
+}
+
+int startup_find_schema(const StartupSchemaEntry *entries, size_t count,
+                        const char *dir, const char *object) {
+    (void)entries; (void)count; (void)dir; (void)object;
+    return 0;
+}

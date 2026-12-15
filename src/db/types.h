@@ -982,6 +982,9 @@ int valid_filename(const char *name);
    `.upload-tmp.<digits>.<digits>` (open_upload_tmp's output). */
 int is_upload_tmp_name(const char *name);
 int is_valid_object(const char *name);
+int seq_name_path_safe(const char *name);
+int valid_seq_name(const char *name);
+int field_spec_seq_default_ok(const char *spec);
 
 /* CalVer version helpers (util.c) — parse yyyy.mm.N, compare numerically. */
 int shard_db_version_compare(const char *a, const char *b);
@@ -1886,7 +1889,10 @@ int cmd_backup(const char *db_root, const char *object);
    (object.json) is validated and must match a live line's auto_key. */
 int cmd_restore(const char *db_root, const char *object,
                 const char *from, int force);
-int cmd_sequence(const char *db_root, const char *object, const char *seq_name, const char *action, int batch_size);
+int cmd_sequence(const char *db_root, const char *object, const char *seq_name, const char *action, const char *batch_s, const char *value_s);
+int seq_state_set(const char *db_root, const char *object, const char *seq_name, long long value);
+long long seq_apply(const char *db_root, const char *object, const char *seq_name, int n, long long *start_out);
+int seq_current(const char *db_root, const char *object, const char *seq_name, long long *out);
 /* Aggregate spec for NQL direct path — no JSON intermediate */
 typedef struct {
     char fn[16];     /* "count" "sum" "avg" "min" "max" */
@@ -1956,7 +1962,25 @@ int cmd_describe_object(const char *db_root, const char *dir, const char *object
 
 /* Tenant directory lifecycle (writes dirs.conf, mutates g_dirs). Server-admin
    operations — exposed as add-dir / remove-dir JSON modes. */
-int dirs_add(const char *db_root, const char *dir);
+/* dirs_add: 0 added, 1 already registered, -2 invalid/reserved name,
+   -3 tenant dir not creatable/not a directory/unreadable, -4 the dir already
+   holds objects with no schema.conf entry (startup would refuse), -1 slot
+   exhaustion or dirs.conf append failure. `why` (may be NULL) receives the
+   reason / offending names. */
+int dirs_add(const char *db_root, const char *dir, char *why, size_t whysz);
+
+/* One schema.conf entry as startup reads it (embedded.c). dirs_add uses the
+   same reader/lookup so add-dir refuses exactly what startup would refuse. */
+typedef struct {
+    char dir[PATH_MAX];
+    char object[PATH_MAX];
+    int streams;
+    int layout_packed;   /* the line carries exactly layout=packed */
+} StartupSchemaEntry;
+int startup_read_schema(const char *db_root, StartupSchemaEntry **out_entries,
+                        size_t *out_count);
+int startup_find_schema(const StartupSchemaEntry *entries, size_t count,
+                        const char *dir, const char *object);
 int dirs_remove(const char *db_root, const char *dir, int check_empty);
 
 /* Schema mutations */

@@ -1,0 +1,166 @@
+count a/u                                          => 5\n
+backup a/u                                         => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/a/u/backup/20261210_181559"}\n
+   backup dir: 20261210_181559 | contents: ['data', 'fields.conf', 'files', 'indexes', 'metadata', 'object.json']
+
+== R1 happy path: mutate, refuse without force, restore with force
+insert r9                                          => {"status":"inserted","key":"r9"}\n
+delete r1                                          => {"status":"deleted","key":"r1"}\n
+count after mutation                               => 5\n
+restore (no force)                                 => {"error":"data/ is not empty (use force=true to overwrite)"}\n
+restore force                                      => {"status":"restored","object":"u","from":"20261210_181559"}\n
+   after restore: r9 (post-backup row) still readable: {"error":"Not found"}
+ | r1 back: {"n":1,"s":"row1"}
+
+count after restore                                => 5\n
+get r1 after restore                               => {"n":1,"s":"row1"}\n
+
+== R2 restore after truncate (force)
+truncate a/u                                       => {"status":"truncated","object":"u"}\n
+restore (no force, post-truncate)                  => {"error":"data/ is not empty (use force=true to overwrite)"}\n
+restore force (post-truncate)                      => {"status":"restored","object":"u","from":"20261210_181559"}\n
+count after that                                   => 5\n
+
+== R3 `from` parameter: traversal, odd values, wrong types
+from='../u'                                        => {"error":"invalid from (no slashes or '..' allowed)"}\n
+      reply is valid JSON: True
+from='a/b'                                         => {"error":"invalid from (no slashes or '..' allowed)"}\n
+      reply is valid JSON: True
+from='..'                                          => {"error":"invalid from (no slashes or '..' allowed)"}\n
+      reply is valid JSON: True
+from='.'                                           => {"error":"backup has no layout metadata (object.json); restore refused"}\n
+      reply is valid JSON: True
+from=''                                            => {"error":"from is required"}\n
+      reply is valid JSON: True
+from='x"y'                                         => {"error":"backup not found: x\"y"}\n
+      reply is valid JSON: True
+from='a\tb'                                        => {"error":"backup not found: a\tb"}\n
+      reply is valid JSON: True
+from='20261210_181559'                             => {"status":"restored","object":"u","from":"20261210_181559"}\n
+      reply is valid JSON: True
+from=123                                           => {"error":"backup not found: 123"}\n
+      reply is valid JSON: True
+from=True                                          => {"error":"backup not found: true"}\n
+      reply is valid JSON: True
+from=['x']                                         => {"error":"backup not found: ["x"]"}\n
+      reply is valid JSON: False
+from=None                                          => {"error":"backup not found: null"}\n
+      reply is valid JSON: True
+from='backup'                                      => {"error":"backup not found: backup"}\n
+      reply is valid JSON: True
+   from with a raw \q escape (invalid JSON sent)      => {"error":"backup not found: x\qy"}
+   [valid JSON: False]
+   any directory planted outside backup/ by those: []
+
+== R4 geometry / auto_key mismatch refusals
+backup b/w (splits=16)                             => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181559"}\n
+restore bwgeo (splits 16 vs live 8)                => {"error":"schema mismatch: live splits=8 max_key=16 streams=8, backup splits=16 max_key=16 streams=8; restore refused — copy the backup directory out of the object tree first (drop-object deletes it), drop the object, recreate it with the backup's ge
+a/u count after the refusal                        => 5\n
+backup b/uk                                        => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/uk/backup/20261210_181559"}\n
+restore bukseq (auto_key seq + max_key 8 vs live none/16) => {"error":"schema mismatch: auto_key live=none backup=seq(k); restore refused"}\n
+   a/u count after: 5
+
+
+== R5 hostile manifests
+
+== R5a object.json with splits=0 restored into an object whose schema.conf line is gone
+backup b/w                                         => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600"}\n
+insert b/w one row                                 => {"status":"inserted","key":"z1"}\n
+backup b/w again                                   => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600_1"}\n
+   tampered manifest: {"splits":0,"max_key":16,"storage_version":2,"streams":8,"layout":"packed","files":1,"auto_key":"none"}
+   line removed on disk while running; b:w lines now: []
+restore b/w (no live line, tampered splits=0)      => {"error":"schema mismatch: live splits=8 max_key=16 streams=8, backup splits=0 max_key=16 streams=8; restore refused — copy the backup directory out of the object tree first (drop-object deletes it), drop the object, recreate it with the backup's geo
+   schema.conf b:w line now: []
+   restart with that line: up=False
+      stderr: ['shard-db: refusing to start: metadata validation failed']
+count b/w after restart                            => <<CONN FAIL [Errno 111] Connection refused>>
+get b/w z1 after restart                           => <<CONN FAIL [Errno 111] Connection refused>>
+
+== R5b manifest with splits=-1 / garbage
+backup b/w                                         => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600"}\n
+manifest={"splits":-1,"max_key":16,"storage_version":2,"s => restore => {"error":"backup has no layout metadata (object.json); restore refused"}\n
+backup b/w                                         => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600"}\n
+manifest={"splits":8,"max_key":16,"storage_version":2,"st => restore => {"status":"restored","object":"w","from":"20261210_181600"}\n
+backup b/w                                         => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600"}\n
+manifest=not json at all => restore                => {"error":"backup has no layout metadata (object.json); restore refused"}\n
+backup b/w                                         => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600"}\n
+manifest={"splits":8,"max_key":16,"storage_version":1,"st => restore => {"error":"backup is not a packed v2 object; restore with shard-db 2026.11.2 first"}\n
+
+== R6 backup/<from> is a symlink to outside the DB root (hand-planted; stat follows it)
+backup b/w                                         => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600"}\n
+tamper the hijacked manifest                       => 0\n
+restore through the symlink                        => {"status":"restored","object":"w","from":"20261210_181600"}\n
+b/w count after (outside data now live?)           => 0\n
+
+== R7 entry-level symlinks inside the backup: silently skipped by the copy
+backup b/w (40 keys, all shards)                   => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600"}\n
+   data/kf entries now (all symlinks): ['000.kf', '001.kf', '002.kf', '003.kf'] ...
+restore (force) from the gutted backup             => {"status":"restored","object":"w","from":"20261210_181600"}\n
+b/w count after                                    => 0\n
+   keys unreadable after the restore: 40 of 40 (backup entries were symlinks the copier skipped silently)
+
+== R8 backup without fields.conf while the live schema has moved on
+backup b/w (1-field era)                           => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181600"}\n
+add-field t:long (rebuild, 3 fields now)           => {"status":"rebuilt","live":1,"splits":8,"streams":8,"slot_size":96,"compact":false,"indexes_rebuilt":0}\n
+insert z2 (3-field record)                         => {"status":"inserted","key":"z2"}\n
+restore old data with fields.conf deleted from the backup => {"status":"restored","object":"w","from":"20261210_181600"}\n
+   live fields.conf now: ['n:int', 's:varchar:32', 't:long:default=7']
+get z1 (old-layout record under new schema)        => {"error":"corrupt record or storage read failed"}\n
+count b/w                                          => 1\n
+fetch 2 rows                                       => {"error":"corrupt record or storage read failed"}\n
+
+== R9 restore_tokens
+backup b/w                                         => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181601"}\n
+remove-token... create object token btok           => {"status":"token_added","scope":"b/w","perm":"rw"}\n
+backup again (tokens included)                     => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/w/backup/20261210_181601_1"}\n
+   backup tokens.conf now: ['btok:rw', 'sneaky', 'longsneakyXXXX:rwx']
+restore WITHOUT restore_tokens (force, into the live object) => {"status":"restored","object":"w","from":"20261210_181601_1"}\n
+sneaky still dead (write)                          => {"error":"auth failed"}\n
+restore WITH restore_tokens:true                   => {"status":"restored","object":"w","from":"20261210_181601_1"}\n
+sneaky now writes (rw)                             => {"status":"inserted","key":"k"}\n
+longsneakyXXXX (rwx) truncates                     => {"status":"truncated","object":"w"}\n
+longsneakyXXXX on another object of b              => {"error":"auth failed"}\n
+   b/w/tokens.conf on disk after the merge: ['btok:rw', 'sneaky', 'longsneakyXXXX']
+remove-token sneaky                                => {"status":"token_removed"}\n
+remove-token longsneakyXXXX                        => {"status":"token_removed"}\n
+
+== R10 crash mid-restore (SIGKILL, 6 rounds): restart must roll back or commit cleanly
+   seeded 60000 rows, failed inserts: 0 | count now: 60000
+
+backup b/big                                       => {"status":"backed_up","path":"/tmp/claude-1000/s7/p4/run/db/b/big/backup/20261210_181607"}\n
+count before backup                                => 60000\n
+   backup size: 1216.0 MB
+mutate b/big round 0 (insert + delete)             => {"status":"inserted","key":"m0"}\n
+   round 0: restore reply before kill: {"status":"restored","object":"big","from":"20261210_181607" | stages before restart: 0 | restart up=True | count=60000
+ | deleted-row state: {"n":0,"s":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | mutated-row: {"error":"Not found"}  | stages after restart: 0
+mutate b/big round 1 (insert + delete)             => {"status":"inserted","key":"m1"}\n
+   round 1: restore reply before kill: {"status":"restored","object":"big","from":"20261210_181607" | stages before restart: 0 | restart up=True | count=60000
+ | deleted-row state: {"n":7,"s":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | mutated-row: {"error":"Not found"}  | stages after restart: 0
+mutate b/big round 2 (insert + delete)             => {"status":"inserted","key":"m2"}\n
+   round 2: restore reply before kill: {"status":"restored","object":"big","from":"20261210_181607" | stages before restart: 0 | restart up=True | count=60000
+ | deleted-row state: {"n":14,"s":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | mutated-row: {"error":"Not found"}  | stages after restart: 0
+mutate b/big round 3 (insert + delete)             => {"status":"inserted","key":"m3"}\n
+   round 3: restore reply before kill: {"status":"restored","object":"big","from":"20261210_181607" | stages before restart: 0 | restart up=True | count=60000
+ | deleted-row state: {"n":21,"s":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | mutated-row: {"error":"Not found"}  | stages after restart: 0
+mutate b/big round 4 (insert + delete)             => {"status":"inserted","key":"m4"}\n
+   round 4: restore reply before kill: {"status":"restored","object":"big","from":"20261210_181607" | stages before restart: 0 | restart up=True | count=60000
+ | deleted-row state: {"n":28,"s":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | mutated-row: {"error":"Not found"}  | stages after restart: 0
+mutate b/big round 5 (insert + delete)             => {"status":"inserted","key":"m5"}\n
+   round 5: restore reply before kill:  | stages before restart: 1 | restart up=True | count=60000
+ | deleted-row state: {"error":"Not found"}  | mutated-row: {"n":1,"s":"m"}  | stages after restart: 0
+final clean restore after the crash rounds         => {"status":"restored","object":"big","from":"20261210_181607"}\n
+count after the final restore (expect 15000)       => 60000\n
+
+== R11 add-ip validation extras (same daemon, admin via token)
+add-ip not-an-ip                                   => {"status":"ip_added"}\n
+add-ip 300-char junk                               => {"status":"ip_added"}\n
+   stored form: '["not-an-ip","ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"]\n'
+add-ip duplicate 10.1.1.1                          => {"status":"ip_added"}\n
+add-ip 10.1.1.1 again                              => {"status":"ip_added"}\n
+remove-ip 10.1.1.1                                 => {"status":"ip_removed"}\n
+remove-ip 10.1.1.1 again                           => {"status":"ip_not_found"}\n
+add-ip ip=null                                     => {"status":"ip_added"}\n
+add-ip ip=[]                                       => {"status":"ip_added"}\n
+   list-ips: ["null","not-an-ip","[]","ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"]
+
+
+leftover restore stages anywhere: []

@@ -127,7 +127,14 @@ Nothing automatic. **Joins** (`find` with `join`) are same-dir only — a driver
 
 ## Moving tenants
 
-A tenant's directory is self-contained — copy `<dir>/` to a new root and register the dir in the destination's `dirs.conf`. Schemas, indexes, stored files, and per-tenant tokens all travel together.
+A tenant's directory is self-contained: schemas, indexes, stored files, and per-tenant tokens travel with it. To move one:
+
+1. Stop the destination daemon (preferred: `schema.conf` is rewritten by `create-object`/`drop-object`, which can drop a line you append while they run).
+2. Copy `<dir>/` into the destination root.
+3. Copy the tenant's lines from the source `schema.conf` verbatim (they start with `<dir>:`, and must keep `layout=packed`) into the destination `schema.conf`.
+4. Start the daemon and `{"mode":"add-dir","dir":"<dir>"}`, or add the name to `dirs.conf` before starting.
+
+`add-dir` refuses a directory that already holds objects with no `schema.conf` entry and names them: starting the daemon in that state would refuse the whole instance.
 
 ## Deleting a tenant
 
@@ -140,5 +147,7 @@ To retire a tenant cleanly:
 `remove-dir` with `check_empty:false` will also blow away non-empty trees if you really mean it.
 
 ## Naming
+
+`add-dir` also refuses names that would stop the next start: leading or trailing whitespace, a leading `#`, names equal to files the daemon keeps at the DB root (`tokens.conf`, `schema.conf`, `schema.conf.lock`, `dirs.conf`, `dirs.conf.new`, `allowed_ips.conf`, `db.env`, `shard-db.pid`, the log directory's name), and paths that are not directories.
 
 Tenant names must be valid filesystem directory names — no `/`, no `..`, no control chars, ≤64 bytes. Short alphanumerics + hyphens + underscores recommended. `add-dir` enforces these rules and rejects invalid names with `{"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}`.

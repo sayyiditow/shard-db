@@ -1,0 +1,48 @@
+
+== A. in-place truncate (sequence next) of a keyfile shard on a HEALTHY object, caller ta_rw (tenant a rw)
+warm b/other (adm get k1)                            => {"n":1,"s":"v"}\n   [daemon: alive]
+adm count b/other                                    => 5\n   [daemon: alive]
+   kf shards: ['000.kf', '001.kf', '002.kf', '003.kf'] size before: 25165848
+ta_rw: next on b/other data/kf/000.kf                => {"sequence":"../../../../b/other/data/kf/000.kf","value":1}\n   [daemon: alive]
+   after the truncate: daemon alive | kf/000.kf size now: 2
+adm get b/other k2                                   => {"n":2,"s":"v"}\n   [daemon: alive]
+adm count b/other                                    => 0\n   [daemon: alive]
+   daemon: alive
+   daemon stderr tail:
+shard-db listening on port 48416 (pid=137640, workers=16, timeout=0s, tls=off)
+shard-db stopped (pid=137640)
+shard-db listening on port 48416 (pid=137750, workers=16, timeout=0s, tls=off)
+   restart with the truncated shard: up=True
+AFTER RESTART adm count b/other                      => 0\n   [daemon: alive]
+AFTER RESTART adm get b/other k3                     => {"error":"invalid read request"}\n   [daemon: alive]
+   log tail:
+shard-db listening on port 48416 (pid=137850, workers=16, timeout=0s, tls=off)
+slotcask_registry: open failed for /tmp/claude-1000/s7/p1b/run/db/b/other: Invalid or incomplete multibyte or wide character
+slotcask_registry: open failed for /tmp/claude-1000/s7/p1b/run/db/b/other: Invalid or incomplete multibyte or wide character
+slotcask_registry: open failed for /tmp/claude-1000/s7/p1b/run/db/b/other: Invalid or incomplete multibyte or wide character
+
+== B. durable-replace variant (sequence reset -> temp + rename) on a healthy mapped object
+warm c/ok (adm get k1)                               => {"n":1,"s":"v"}\n   [daemon: alive]
+ta_rw: reset on c/ok data/kf/000.kf                  => {"sequence":"../../../../c/ok/data/kf/000.kf","value":0}\n   [daemon: alive]
+adm get c/ok k2                                      => {"n":2,"s":"v"}\n   [daemon: alive]
+adm insert c/ok kx                                   => {"status":"inserted","key":"kx"}\n   [daemon: alive]
+   daemon: alive
+   restart: up=True
+AFTER RESTART adm count c/ok                         => 0\n   [daemon: alive]
+AFTER RESTART adm get c/ok k2                        => {"error":"invalid read request"}\n   [daemon: alive]
+
+== C. text protocol from a trusted address (cmd,dir,object,name,action)
+   text sequence next            => {"sequence":"s","value":1}
+
+   text sequence, name traverses => {"sequence":"../../../../b/other/planted2","value":1}
+
+   no token, trusted address: /tmp/claude-1000/s7/p1b/run/db/b/other/planted2 exists=True content='1\n'
+
+== D. exact counts: 8 threads x 400 `next` (no lost updates?), then torn-read rate
+   next calls: 3200 | final value: {"sequence":"x","value":3200}
+
+   4 s, 8 next + 8 current on one counter: next=52328, current=51688, current answered 0: 392 (0.8%), went backwards vs an earlier reply on the same connection: 0
+
+== E. clean restart persistence
+AFTER RESTART p current                              => {"sequence":"p","value":3}\n   [daemon: alive]
+AFTER RESTART pb current                             => {"sequence":"pb","value":10}\n   [daemon: alive]

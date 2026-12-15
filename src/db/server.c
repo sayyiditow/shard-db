@@ -313,6 +313,23 @@ static int parse_token_line(const char *line, char *token_out, size_t tok_sz,
     return 0;  /* bad perm suffix */
 }
 
+/* An add-token value must survive a tokens.conf round trip
+   (docs/plans/2026-12-15-audit-slice7-fixes.md D3): parse_token_line splits
+   at ':' and the loader skips '#' lines and strips leading whitespace; the
+   loader's token buffer holds 255 bytes. Applies to add-token only; the
+   loader itself is unchanged so existing files keep loading. */
+static int valid_token_value(const char *t) {
+    size_t n = strlen(t);
+    if (n == 0 || n > 255) return 0;
+    if (t[0] == '#' || t[0] == ' ' || t[0] == '\t') return 0;
+    if (t[n - 1] == ' ' || t[n - 1] == '\t') return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)t[i];
+        if (c == ':' || c < 0x20 || c == 0x7F) return 0;
+    }
+    return 1;
+}
+
 static int token_compare(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);
     volatile int diff = la ^ lb;
@@ -1095,6 +1112,13 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             char *obj_scope = json_obj_strdup(&req, "object");  /* optional, needs dir */
             char *perm_str  = json_obj_strdup(&req, "perm");    /* r | rw | rwx (default rw) */
 
+            /* The value must survive a tokens.conf round trip. */
+            if (token && !valid_token_value(token)) {
+                OUT("{\"error\":\"invalid token value (no ':', no leading '#', no leading/trailing whitespace or control characters, 1-255 bytes)\"}\n");
+                free(token); free(dir_scope); free(obj_scope); free(perm_str); free(mode);
+                return;
+            }
+
             /* Validate dir if present */
             if (dir_scope && dir_scope[0] && !is_valid_dir(dir_scope)) {
                 OUT("{\"error\":\"Unknown dir: %s\"}\n", dir_scope);
@@ -1372,13 +1396,22 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             if (!dir || !dir[0]) {
                 OUT("{\"error\":\"Missing dir\"}\n");
             } else {
-                int rc = dirs_add(raw_db_root, dir);
+                char why[600];
+                int rc = dirs_add(raw_db_root, dir, why, sizeof(why));
                 if (rc == 0)
                     OUT("{\"status\":\"dir_added\",\"dir\":\"%s\"}\n", dir);
                 else if (rc == 1)
                     OUT("{\"status\":\"dir_exists\",\"dir\":\"%s\"}\n", dir);
+                else if (rc == -2 && why[0])
+                    OUT_ERR_ESC("{\"error\":\"invalid dir name: %s\"}\n", why);
                 else if (rc == -2)
                     OUT("{\"error\":\"invalid dir name (no /,\\\\,..,control chars; max 64 bytes)\"}\n");
+                else if (rc == -4)
+                    OUT_ERR_ESC("{\"error\":\"add-dir refused: %s\"}\n", why);
+                else if (rc == -3)
+                    OUT_ERR_ESC("{\"error\":\"add-dir refused: %s\"}\n", why);
+                else if (why[0])
+                    OUT_ERR_ESC("{\"error\":\"add-dir failed: %s\"}\n", why);
                 else
                     OUT("{\"error\":\"add-dir failed\"}\n");
             }
@@ -2756,11 +2789,12 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         char *name = json_obj_strdup(&req, "name");
         char *action = json_obj_strdup(&req, "action");
         char *batch_s = json_obj_strdup(&req, "batch");
+        char *value_s = json_obj_strdup(&req, "value");
         if (name && action)
-            cmd_sequence(db_root, object, name, action, batch_s ? atoi(batch_s) : 1);
+            cmd_sequence(db_root, object, name, action, batch_s, value_s);
         else
             OUT("{\"error\":\"Missing name or action\"}\n");
-        free(name); free(action); free(batch_s);
+        free(name); free(action); free(batch_s); free(value_s);
     } else {
         OUT("{\"error\":\"Unknown mode: %s\"}\n", mode);
     }
@@ -3135,7 +3169,7 @@ void server_process_fast(const char *db_root, const char *line, const char *clie
         cmd_get_file_path(eff_root, object, arg1);
     } else if (strcasecmp(cmd, "sequence") == 0) {
         /* sequence\tobj\tname\taction[\tbatch] */
-        cmd_sequence(eff_root, object, arg1, arg2, arg3[0] ? atoi(arg3) : 1);
+        cmd_sequence(eff_root, object, arg1, arg2, arg3[0] ? arg3 : NULL, arg3[0] ? arg3 : NULL);
     } else {
         OUT("Error: Unknown command: %s\n", cmd);
     }

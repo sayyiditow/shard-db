@@ -679,6 +679,15 @@ int cmd_edit_fields(const char *db_root, const char *object,
                range check).
              - float → double widen. */
         const TypedField *oldf = &old_ts->fields[found];
+        /* Creation-time sequence-name check; an unchanged legacy default is
+           left alone so unrelated edits of such a field keep working. */
+        if (parsed[e].default_kind == DK_SEQ && !valid_seq_name(parsed[e].default_val) &&
+            !(oldf->default_kind == DK_SEQ &&
+              strcmp(oldf->default_val, parsed[e].default_val) == 0)) {
+            OUT_ERR_ESC("{\"error\":\"invalid sequence name in default=seq(...): %s\"}\n", lines[e]);
+            for (int _i = 0; _i <= e; _i++) free_enum_values(&parsed[_i]);
+            return 1;
+        }
         int same_type = (oldf->type == parsed[e].type);
         int int_family_old = (oldf->type == FT_SHORT || oldf->type == FT_INT ||
                                oldf->type == FT_LONG);
@@ -1095,6 +1104,12 @@ int auto_key_spec_check(const char *spec, char *out_seq_name, size_t seq_cap,
 static int parse_auto_key_spec(const char *spec, char *out_seq_name, size_t seq_cap) {
     char why[256];
     int rc = auto_key_spec_check(spec, out_seq_name, seq_cap, why, sizeof(why));
+    /* Creation-time check only: auto_key_spec_check is also the restore
+       manifest check and must keep accepting legacy names. */
+    if (rc == 2 && !valid_seq_name(out_seq_name)) {
+        snprintf(why, sizeof(why), "Invalid sequence name in auto_key=seq(...)");
+        rc = -1;
+    }
     if (rc < 0) OUT_ERR_ESC("{\"error\":\"%s\"}\n", why);
     return rc;
 }
@@ -1206,6 +1221,10 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
                     return 1;
                 }
             }
+        }
+        if (!field_spec_seq_default_ok(field_specs[nfields])) {
+            OUT_ERR_ESC("{\"error\":\"invalid sequence name in default=seq(...): %s\"}\n", field_specs[nfields]);
+            return 1;
         }
         int field_size = validate_packed_field_type(field_specs[nfields]);
         if (field_size <= 0) {
