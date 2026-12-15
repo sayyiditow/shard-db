@@ -1,0 +1,139 @@
+strict mode (DISABLE_LOCALHOST_TRUST=1): list-tokens with no token => {"error":"unauthorized"}
+
+
+== T1 add-token accepts values the tokens.conf loader cannot read back (all global scope)
+   add-token 'plain_ok'  perm=rwx => {"status":"token_added","scope":"global","perm":"rwx"}
+   add-token 'ab:cd'     perm=rwx => {"status":"token_added","scope":"global","perm":"rwx"}
+   add-token 'ef:gh'     perm=r   => {"status":"token_added","scope":"global","perm":"r"}
+   add-token '#hash'     perm=rwx => {"status":"token_added","scope":"global","perm":"rwx"}
+   add-token ' lead'     perm=rwx => {"status":"token_added","scope":"global","perm":"rwx"}
+   add-token 'trail '    perm=rwx => {"status":"token_added","scope":"global","perm":"rwx"}
+   add-token 'T'*300     perm=rwx => {"status":"token_added","scope":"global","perm":"rwx"}
+   token valid before a restart: 'plain_ok'=True, 'ab:cd'=True, 'ef:gh'=True, '#hash'=True, ' lead'=True, 'trail '=True, 'T'*300=False
+   the 300-char token valid with only its first 255 chars: False
+   tokens.conf lines: ['plain_ok', 'trail ', 'adm', '#hash', 'ab:cd', 'ef:gh:r', ' lead', 'TTTTTTTTTT...(len 255)']
+   daemon stderr produced by the reload:
+      load_tokens_conf: skipping malformed line 'ab:cd' in /tmp/claude-1000/s7/p3/run/db/tokens.conf
+      load_tokens_conf: skipping malformed line 'ef:gh:r' in /tmp/claude-1000/s7/p3/run/db/tokens.conf
+   token valid AFTER RESTART:      'plain_ok'=True, 'ab:cd'=False, 'ef:gh'=False, '#hash'=False, ' lead'=False, 'trail '=True, 'T'*300=False
+   'lead' (leading space stripped by the loader) valid after restart: True | 'T'*255 valid: True
+   list-tokens: ['global rwx ****', 'global rwx ****', 'global rwx ****', 'global rwx ****', 'global rwx TTTT...TTTT']
+   tokens.conf lines (unchanged): ['plain_ok', 'trail ', 'adm', '#hash', 'ab:cd', 'ef:gh:r', ' lead', 'TTTTTTTTTT...(len 255)']
+remove-token with the 300-char token as sent     => {"status":"token_not_found"}\n
+remove-token with its 255-char prefix            => {"status":"token_removed"}\n
+remove-token 'ab' (what the loader would make of ab:cd) => {"status":"token_not_found"}\n
+
+== T2 wrong-type JSON values are taken as their literal text
+add-token token=null (no perm: default)          => {"status":"token_added","scope":"global","perm":"rw"}\n
+add-token token=123                              => {"status":"token_added","scope":"global","perm":"rw"}\n
+add-token token=true                             => {"status":"token_added","scope":"global","perm":"rw"}\n
+add-token token=[]                               => {"status":"token_added","scope":"global","perm":"rw"}\n
+add-token perm=null                              => {"error":"invalid perm: must be r, rw, or rwx"}\n
+add-token perm=1                                 => {"error":"invalid perm: must be r, rw, or rwx"}\n
+auth="null" inserts (write)                      => {"status":"inserted","key":"k9"}\n
+auth="null" list-tokens (admin)                  => {"error":"unauthorized"}\n
+auth="123" inserts (write)                       => {"status":"inserted","key":"k8"}\n
+   tokens.conf lines: ['adm', 'null:rw', '123:rw', '[]:rw', 'true:rw']
+add-token dir=["a"] (array value)                => {"error":"Unknown dir: ["a"]"}\n
+   tokens.conf now: ['adm']
+
+== T3 fingerprints: every token of <= 16 bytes prints as ****
+   list-tokens: ['global r ****', 'global r ****', 'global r long...xyzw', 'global r long...xyzw', 'global rwx ****']
+remove-token fingerprint ****                    => {"error":"ambiguous fingerprint — multiple tokens match"}\n
+remove-token fingerprint long...xyzw             => {"error":"ambiguous fingerprint — multiple tokens match"}\n
+remove-token fingerprint long...abcd (no match)  => {"status":"token_not_found"}\n
+remove-token token=short1 + fingerprint=long...xyzw => {"status":"token_removed"}\n
+remove-token (neither given)                     => {"error":"Missing token or fingerprint"}\n
+remove-token unknown token                       => {"status":"token_not_found"}\n
+   tokens.conf now: ['adm', 'longtoken_...(len 22)', 'longtoken_...(len 22)', 'short2:r']
+
+== T4 add-token validation
+unknown dir                                      => {"error":"Unknown dir: nope"}\n
+object without dir                               => {"error":"object scope requires dir"}\n
+object that does not exist                       => {"error":"object not found: a/nope"}\n
+object=null                                      => {"error":"object not found: a/null"}\n
+bad perm                                         => {"error":"invalid perm: must be r, rw, or rwx"}\n
+perm="" (default)                                => {"status":"token_added","scope":"global","perm":"rw"}\n
+same token, another scope (global -> tenant)     => {"error":"token exists in another scope; remove it first"}\n
+same token, tenant -> object                     => {"error":"token exists in another scope; remove it first"}\n
+same scope, new perm (global rw -> r)            => {"error":"token exists in another scope; remove it first"}\n
+same scope, new perm (global rw -> r), real      => {"status":"token_added","scope":"global","perm":"r"}\n
+   v7 now: ['global r long...xyzw']
+tenant token, same tenant, other object? (tenant -> object is another scope) => {"status":"token_added","scope":"a","perm":"rwx"}\n
+  then v8 with object                            => {"error":"token exists in another scope; remove it first"}\n
+   list-tokens: ['a rwx ****', 'global r ****', 'global r ****', 'global r long...xyzw', 'global r long...xyzw', 'global rwx ****']
+   a/tokens.conf: ['v8']
+
+== T5 object-scoped tokens after drop-object
+drop-object a/o                                  => {"status":"dropped","dir":"a","object":"o"}\n
+   a/o directory exists: False | a/o/tokens.conf exists: False
+   list-tokens entries with scope a/o: ['a/o rw ****', 'a/o rwx ****']
+remove-token ov                                  => {"error":"token not removed (could not persist): No such file or directory"}\n
+remove-token ow                                  => {"error":"token not removed (could not persist): No such file or directory"}\n
+add-token ov, same scope, perm r                 => {"error":"object not found: a/o"}\n
+   still in the store: ov=False ow=False
+recreate a/o                                     => {"status":"created","object":"o","dir":"a","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+ov inserts into the NEW a/o                      => {"status":"inserted","key":"n1"}\n
+ow (rw) inserts too                              => {"status":"inserted","key":"n2"}\n
+ov (rwx) truncates the NEW a/o                   => {"status":"truncated","object":"o"}\n
+ov on another object of the same tenant          => {"error":"auth failed"}\n
+remove-token ov (object exists again)            => {"status":"token_removed"}\n
+   AFTER RESTART: scope a/o entries: ['a/o rw ****'] | ov valid: False | ow valid: False
+
+== T5b tenant token after the operator removes the tenant directory by hand
+remove-token gt                                  => {"error":"token not removed (could not persist): No such file or directory"}\n
+   still listed with scope g: ['g rwx ****']
+
+== T6 admin gate: who may call the eight auth/tenant modes
+   g_r    add-tok:denied  remove-tok:denied  Ltoks:denied  add-ip:denied  remove-ip:denied  Lips:denied  add-dir:denied  remove-dir:denied
+   g_rw   add-tok:denied  remove-tok:denied  Ltoks:denied  add-ip:denied  remove-ip:denied  Lips:denied  add-dir:denied  remove-dir:denied
+   a_rwx  add-tok:denied  remove-tok:denied  Ltoks:denied  add-ip:denied  remove-ip:denied  Lips:denied  add-dir:denied  remove-dir:denied
+   a_rw   add-tok:denied  remove-tok:denied  Ltoks:denied  add-ip:denied  remove-ip:denied  Lips:denied  add-dir:denied  remove-dir:denied
+   o_rwx  add-tok:denied  remove-tok:denied  Ltoks:denied  add-ip:denied  remove-ip:denied  Lips:denied  add-dir:denied  remove-dir:denied
+   bogus  add-tok:denied  remove-tok:denied  Ltoks:denied  add-ip:denied  remove-ip:denied  Lips:denied  add-dir:denied  remove-dir:denied
+   g_rwx  add-tok:ok  remove-tok:ok  Ltoks:ok  add-ip:ok  remove-ip:ok  Lips:ok  add-dir:ok  remove-dir:ok
+   (last row: global rwx is meant to pass) newd registered=True | b registered=True | g_r still listed=False
+g_rwx minting a tenant-admin token for b         => {"status":"token_added","scope":"b","perm":"rwx"}\n
+o_rwx add-token for its own object               => {"error":"unauthorized"}\n
+global rw calling restore                        => {"error":"auth failed"}\n
+object rwx calling restore on its object         => {"error":"backup not found: nope"}\n
+object rwx calling drop-object on its object     => {"status":"dropped","dir":"a","object":"p"}\n
+object rwx calling backup on its object          => {"error":"Object [p] not found. Use create-object first."}\n
+tenant rw calling create-object                  => {"error":"auth failed"}\n
+tenant rwx calling create-object                 => {"status":"created","object":"new1","dir":"a","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+tenant rwx calling drop-object                   => {"status":"dropped","dir":"a","object":"new1"}\n
+mode ADD-TOKEN (case) with g_r                   => {"error":"auth failed"}\n
+   'casey' valid (would mean a bypass): False
+trusted address + wrong token (IP wins)          => [{"token":"****","scope":"global","perm":"rwx"},{"token":"****","scope":"global","perm":"rwx"},{"token":"****","scope":"a/o","perm":"rw"},{"token":"long...xyzw","scope":"global","perm":"r"},{"token":"long...xyzw","scope":"global","perm":"r"},{"token"
+
+== T7 TOKEN_CAP (set to its minimum, 64)
+   tokens present before: 10
+   54 calls -> {"status":"token_added","scope":"global","perm":"r"}   (indices 0..53)
+   36 calls -> {"error":"token store full (raise TOKEN_CAP)"}   (indices 54..89)
+   in memory: 64 | tokens.conf lines: 61
+   restart, same cap: in memory 64
+   tokens in tokens.conf: 61 | of those, refused with 'auth failed' although on disk: []
+   what the restart printed on stderr about them: []
+   what went to the daemon log (LOG_DIR) about them: []
+   cleanup: 36 of 90 removals failed; listed now 10
+
+== T7b restart with far more tokens on disk than TOKEN_CAP (written by hand)
+   300 lines on disk, cap=64: listed=1 | stderr 'token store full' lines: 239
+
+== T8 8 threads x 50 add-token, then 8 threads x remove-token
+   after adds: listed=1 (expected 401) | all 400 tokens authenticate: False | lines in all tokens.conf files=4 | errors []
+   after removes: listed=1 (expected 1) | tokens still authenticating: 0 | lines in all tokens.conf files=4
+
+== T9 SIGKILL during heavy add-token traffic (6 rounds), then restart
+   round 0: acked=3000 (sample failures []) | lines for this round=3000, torn=0, acked-but-missing=0 | restart up=True, listed=3004, sample not authenticating=0 | leftover *.tmp.* before/after restart: 0/0 []
+   round 1: acked=3000 (sample failures []) | lines for this round=3000, torn=0, acked-but-missing=0 | restart up=True, listed=3004, sample not authenticating=0 | leftover *.tmp.* before/after restart: 0/0 []
+   round 2: acked=1563 (sample failures ['', '']) | lines for this round=1563, torn=0, acked-but-missing=0 | restart up=True, listed=1567, sample not authenticating=0 | leftover *.tmp.* before/after restart: 0/0 []
+   round 3: acked=3000 (sample failures []) | lines for this round=3000, torn=0, acked-but-missing=0 | restart up=True, listed=3004, sample not authenticating=0 | leftover *.tmp.* before/after restart: 0/0 []
+   round 4: acked=3000 (sample failures []) | lines for this round=3000, torn=0, acked-but-missing=0 | restart up=True, listed=3004, sample not authenticating=0 | leftover *.tmp.* before/after restart: 0/0 []
+   round 5: acked=3000 (sample failures []) | lines for this round=3000, torn=0, acked-but-missing=0 | restart up=True, listed=3004, sample not authenticating=0 | leftover *.tmp.* before/after restart: 0/0 []
+
+== T10 same token added and removed concurrently (200 rounds)
+   rounds where the store and tokens.conf disagreed right after the pair: 0 of 200 []
+   replies seen: ['{"status":"token_added","scope":"global","perm":"r"}\n', '{"status":"token_not_found"}\n', '{"status":"token_removed"}\n']
+
+final token files: {'tokens.conf': 1, 'b/tokens.conf': 0, 'a/tokens.conf': 2, 'a/o/tokens.conf': 1} | leftover tmp files: []

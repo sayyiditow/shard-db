@@ -391,12 +391,7 @@ int shard_db_version_stamp(const char *db_root) {
     return rc;
 }
 
-typedef struct {
-    char dir[PATH_MAX];
-    char object[PATH_MAX];
-    int streams;
-    int layout_packed;   /* the line carries exactly layout=packed */
-} StartupSchemaEntry;
+/* StartupSchemaEntry: declared in types.h (shared with dirs_add). */
 
 static int startup_schema_line(char *line, StartupSchemaEntry *out) {
     if (!line || !out) return -1;
@@ -450,7 +445,7 @@ static int startup_schema_line(char *line, StartupSchemaEntry *out) {
     return 0;
 }
 
-static int startup_read_schema(const char *db_root,
+int startup_read_schema(const char *db_root,
                                StartupSchemaEntry **out_entries,
                                size_t *out_count) {
     if (!out_entries || !out_count) return -1;
@@ -606,7 +601,7 @@ int shard_db_layout_gate(const char *db_root, char *err, size_t errsz) {
     return rc;
 }
 
-static int startup_find_schema(const StartupSchemaEntry *entries, size_t count,
+int startup_find_schema(const StartupSchemaEntry *entries, size_t count,
                                const char *dir, const char *object) {
     for (size_t i = 0; i < count; i++)
         if (strcmp(entries[i].dir, dir) == 0 &&

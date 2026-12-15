@@ -1,0 +1,198 @@
+create default/u                                   => {"status":"created","object":"u","dir":"default","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+insert default/u k1                                => {"status":"inserted","key":"k1"}\n
+
+== A1 tenant name starting with '#': a comment for the dirs.conf loader and for schema.conf
+add-dir #x                                         => {"status":"dir_added","dir":"#x"}\n
+create-object in #x                                => {"status":"created","object":"o","dir":"#x","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+insert #x/o k1                                     => {"error":"Unknown dir: #x"}\n
+get #x/o k1                                        => {"error":"Unknown dir: #x"}\n
+add-token tenant #x                                => {"error":"Unknown dir: #x"}\n
+   dirs.conf: ['default', '#x'] | schema.conf: ['default:u:8:16:2:8:layout=packed', '#x:o:8:16:2:8:layout=packed']
+   restart after that: up=True
+   AFTER RESTART db-dirs: ['default']
+add-dir #x (again)                                 => {"status":"dir_added","dir":"#x"}\n
+get #x/o k1                                        => {"error":"invalid read request"}\n
+list-objects #x                                    => {"dir":"#x","objects":[]}\n
+   dirs.conf now: ['default', '#x', '#x']
+
+== A2 tenant name with a LEADING SPACE: works at runtime, next start refuses the whole instance
+add-dir ' lead'                                    => {"status":"dir_added","dir":" lead"}\n
+create-object in ' lead'                           => {"status":"created","object":"o","dir":" lead","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+insert ' lead'/o k1                                => {"status":"inserted","key":"k1"}\n
+get ' lead'/o k1                                   => {"n":1}\n
+   schema.conf: [' lead:o:8:16:2:8:layout=packed'] | db-dirs has it: True
+   stop + start again: up=False exit=1 | stderr: shard-db: refusing to start: metadata validation failed
+   another tenant in the same root, right now: <<CONN FAIL [Errno 111] Connection refused>>
+   after a hand fix (drop the tenant from dirs.conf + schema.conf): up=True
+
+== A2b same name WITHOUT an object, plus a tenant token: the token file is looked up under the stripped name
+add-dir ' lead'                                    => {"status":"dir_added","dir":" lead"}\n
+add-token tenant ' lead' (rwx)                     => {"status":"token_added","scope":" lead","perm":"rwx"}\n
+   on disk: 'spacetok\n'
+   restart (no object there): up=True
+AFTER RESTART list-tokens                          => {"error":"unauthorized"}\n
+   AFTER RESTART list-tokens (trusted addr): []
+
+
+== A2c trailing space and embedded space are fine at runtime and after a restart
+add-dir 'trail '                                   => {"status":"dir_added","dir":"trail "}\n
+create-object in 'trail '                          => {"status":"created","object":"o","dir":"trail ","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+insert 'trail '/o k1                               => {"status":"inserted","key":"k1"}\n
+add-dir 'mid dle'                                  => {"status":"dir_added","dir":"mid dle"}\n
+create-object in 'mid dle'                         => {"status":"created","object":"o","dir":"mid dle","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+insert 'mid dle'/o k1                              => {"status":"inserted","key":"k1"}\n
+   restart: up=True
+AFTER RESTART get 'trail '/o k1                    => {"n":1}\n
+AFTER RESTART get 'mid dle'/o k1                   => {"n":1}\n
+
+== A3 rejected names
+add-dir 'a"b'                                      => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir 'a/b'                                      => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir 'a\\b'                                     => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir '..'                                       => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir '.hidden'                                  => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir 'a..b'                                     => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir 'a:b'                                      => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir 'a\tb'                                     => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir 'a\x01b'                                   => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+add-dir ''                                         => {"error":"Missing dir"}\n
+add-dir 64-char name                               => {"status":"dir_added","dir":"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}\n
+remove-dir 64-char name                            => {"status":"dir_removed","dir":"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}\n
+
+== A4 tenant named like one of the root's own files: add-dir answers dir_added, the next start is refused
+add-dir tokens.conf (a file with that name exists) => {"status":"dir_added","dir":"tokens.conf"}\n
+   tokens.conf is a regular file
+   stop + start: up=False exit=1 | stderr: shard-db: refusing to start: metadata validation failed
+   after removing the line from dirs.conf: up=True
+add-dir schema.conf (a file with that name exists) => {"status":"dir_added","dir":"schema.conf"}\n
+   schema.conf is a regular file
+   stop + start: up=False exit=1 | stderr: shard-db: refusing to start: metadata validation failed
+   after removing the line from dirs.conf: up=True
+add-dir dirs.conf (a file with that name exists)   => {"status":"dir_added","dir":"dirs.conf"}\n
+   dirs.conf is a regular file
+   stop + start: up=False exit=1 | stderr: shard-db: refusing to start: metadata validation failed
+   after removing the line from dirs.conf: up=True
+add-dir allowed_ips.conf (a file with that name exists) => {"status":"dir_added","dir":"allowed_ips.conf"}\n
+   allowed_ips.conf is a regular file
+   stop + start: up=False exit=1 | stderr: shard-db: refusing to start: metadata validation failed
+   after removing the line from dirs.conf: up=True
+add-dir allowed_ips.conf when no such file exists yet => {"status":"dir_added","dir":"allowed_ips.conf"}\n
+   allowed_ips.conf is a: file
+add-ip 10.9.9.9                                    => {"status":"ip_added"}\n
+list-ips                                           => ["seed","10.9.9.9"]\n
+
+== A5 a tenant directory that holds an object tree but no schema.conf line (the 'Moving tenants' doc flow: copy <dir>/ over, register it)
+add-dir moved (object tree copied in)              => {"status":"dir_added","dir":"moved"}\n
+get moved/u k1                                     => {"error":"invalid read request"}\n
+count moved/u                                      => 0\n
+   stop + start: up=False exit=1 | stderr: shard-db: refusing to start: metadata validation failed
+
+== B1 check_empty (default)
+add-dir t1                                         => {"status":"dir_added","dir":"t1"}\n
+remove-dir t1 (has an object)                      => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"t1"}\n
+add-dir t2                                         => {"status":"dir_added","dir":"t2"}\n
+remove-dir t2 (only tokens.conf)                   => {"status":"dir_removed","dir":"t2"}\n
+add-dir t3                                         => {"status":"dir_added","dir":"t3"}\n
+remove-dir t3 (no object, one stray file)          => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"t3"}\n
+list-objects t3 (shows no object)                  => {"dir":"t3","objects":[]}\n
+remove-dir t3 (stray file removed)                 => {"status":"dir_removed","dir":"t3"}\n
+
+== B2 check_empty values, each on a dir that still holds an object
+object present, check_empty=0                      => {"status":"dir_removed","dir":"c0"}\n
+                            object tree on disk: True | tenant still registered: False
+object present, check_empty='0'                    => {"status":"dir_removed","dir":"c1"}\n
+                            object tree on disk: True | tenant still registered: False
+object present, check_empty=False                  => {"status":"dir_removed","dir":"c2"}\n
+                            object tree on disk: True | tenant still registered: False
+object present, check_empty='false'                => {"status":"dir_removed","dir":"c3"}\n
+                            object tree on disk: True | tenant still registered: False
+object present, check_empty=None                   => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"c4"}\n
+                            object tree on disk: True | tenant still registered: True
+object present, check_empty=''                     => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"c5"}\n
+                            object tree on disk: True | tenant still registered: True
+object present, check_empty='FALSE'                => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"c6"}\n
+                            object tree on disk: True | tenant still registered: True
+object present, check_empty=[]                     => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"c7"}\n
+                            object tree on disk: True | tenant still registered: True
+object present, check_empty={}                     => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"c8"}\n
+                            object tree on disk: True | tenant still registered: True
+object present, check_empty=1                      => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"c9"}\n
+                            object tree on disk: True | tenant still registered: True
+object present, check_empty='true'                 => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"c10"}\n
+                            object tree on disk: True | tenant still registered: True
+
+== B3 check_empty:false on a dir with data: is the tree removed?
+remove-dir fd check_empty:false                    => {"status":"dir_removed","dir":"fd"}\n
+   <db>/fd/o/fields.conf still on disk: True | schema.conf still names fd: True
+get fd/o k1                                        => {"error":"Unknown dir: fd"}\n
+   restart: up=True | db-dirs: ['t1', 'default']
+AFTER RESTART get fd/o k1                          => {"error":"Unknown dir: fd"}\n
+add-dir fd again                                   => {"status":"dir_added","dir":"fd"}\n
+then get fd/o k1                                   => {"n":7}\n
+
+== B4 remove-dir does not validate the name: directory-emptiness oracle for arbitrary paths (server admin)
+remove-dir ../outside_nonempty                     => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"../outside_nonempty"}\n
+remove-dir ../outside_empty                        => {"status":"dir_not_found","dir":"../outside_empty"}\n
+remove-dir ../does_not_exist                       => {"status":"dir_not_found","dir":"../does_not_exist"}\n
+   db-dirs still: ['t1', 'default', 'fd']
+
+== B5 wrong-type / odd parameters
+remove-dir dir=["a"]                               => {"status":"dir_not_found","dir":"["a"]"}\n
+remove-dir dir={"a":1}                             => {"status":"dir_not_found","dir":"{"a": 1}"}\n
+add-dir dir=null                                   => {"status":"dir_added","dir":"null"}\n
+add-dir dir=123                                    => {"status":"dir_added","dir":"123"}\n
+add-dir dir=["arr"]                                => {"error":"invalid dir name (no /,\\,..,control chars; max 64 bytes)"}\n
+   db-dirs: ['null', 't1', '123', 'default', 'fd'] | on disk: ['123', 'null'] | is 'arr' a dir: False
+remove-dir (no dir)                                => {"error":"Missing dir"}\n
+remove-dir default                                 => {"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"default"}\n
+then get default/u k1                              => {"n":1}\n
+db-dirs                                            => ["t1","default","fd"]\n
+   restart with the auto-registered 'default' tenant removed: up=True | db-dirs=['t1', 'default', 'fd']
+create-object re-registers default?                => {"status":"created","object":"v","dir":"default","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+db-dirs                                            => ["t1","default","fd"]\n
+
+== C. read-only DB_ROOT directory (chmod 555): what the daemon reports vs what is on disk
+add-dir ro1 (root is read-only)                    => {"status":"dir_added","dir":"ro1"}\n
+   ro1 registered in memory: True | on disk: dir=False, line in dirs.conf=True
+create-object in ro1                               => {"error":"cannot write fields.conf"}\n
+add-dir rw2 (root writable again)                  => {"status":"dir_added","dir":"rw2"}\n
+remove-dir rw2 (root is read-only)                 => {"status":"dir_removed","dir":"rw2"}\n
+   rw2 still registered after the reply: True | still a line in dirs.conf: True
+   daemon log lines about the failed write: []
+   AFTER RESTART: ro1 registered=True | rw2 registered=True | db-dirs=['t1', 'default', 'ro1', 'rw2', 'fd']
+
+== D. SIGKILL during bursts of add-dir, then restart (5 rounds)
+   round 0: acked=400 | lines for this round=400, torn=0, duplicated=0, acked-but-not-on-disk=0 | restart up=True, registered=405, schema/default lines kept=True
+   round 1: acked=400 | lines for this round=400, torn=0, duplicated=0, acked-but-not-on-disk=0 | restart up=True, registered=405, schema/default lines kept=True
+   round 2: acked=400 | lines for this round=400, torn=0, duplicated=0, acked-but-not-on-disk=0 | restart up=True, registered=405, schema/default lines kept=True
+   round 3: acked=400 | lines for this round=400, torn=0, duplicated=0, acked-but-not-on-disk=0 | restart up=True, registered=405, schema/default lines kept=True
+   round 4: acked=400 | lines for this round=400, torn=0, duplicated=0, acked-but-not-on-disk=0 | restart up=True, registered=405, schema/default lines kept=True
+
+== E1 8 threads x 60 add-dir, then 8 threads x remove-dir
+   in memory: 485 (expected 481) | lines in dirs.conf: 485 | names missing from memory: 0 | missing from file: 0 | duplicate lines: 0 | errors: []
+   after removal: db-dirs=['t1', 'default', 'ro1', 'rw2', 'fd'] file=['default', 't1', 'fd', 'ro1', 'rw2']
+
+== E2 check_empty TOCTOU: thread A creates/drops tX/o while thread B calls remove-dir tX (default check_empty)
+   remove-dir calls: 150 | answered dir_removed: 2 | of those, an object tree existed on disk right after: 0
+
+== F. more tenants than DIRS_BUCKETS (2048)
+   add-dir calls: 2100 | dir_added: 2043 | first refusal: (2043, '{"error":"add-dir failed"}\n')
+   in memory now: 2048 | lines in dirs.conf: 2048
+   AFTER RESTART: in memory: 2048 | lines in dirs.conf: 2048 | silently not loaded: 0 | e.g. []
+   anything logged about them: []
+get in a tenant that was not loaded                => {"error":"Object [u] not found. Use create-object first."}\n
+
+== G. hand-edited dirs.conf: CRLF, indented comment, duplicated line
+   db-dirs: <<daemon down>>
+get default/u k1                                   => {"error":"Unknown dir: default"}\n
+add-dir acme (on disk as 'acme\r')                 => {"status":"dir_added","dir":"acme"}\n
+   dirs.conf bytes: b'default\r\nacme\r\n # a comment the operator indented\r\nacme\n'
+   db-dirs with one name on two lines: ['dup', 'dup', 'default']
+remove-dir dup                                     => {"status":"dir_removed","dir":"dup"}\n
+   then db-dirs: ['default']
+
+log tail:
+shard-db stopped (pid=142523)
+shard-db listening on port 48417 (pid=142622, workers=16, timeout=0s, tls=off)
+shard-db stopped (pid=142622)

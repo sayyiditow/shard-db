@@ -1,0 +1,8 @@
+== T8redo: 8 threads x 50 add-token then remove-token, strict auth, sane table
+   after adds: listed=402 (base 2 + 400 = 402) | all 400 authenticate: True | lines in all tokens.conf files=402 | sample failures [] | errors []
+   memory set == file set (global scope): False
+   after removes: listed=2 | tokens still authenticating: 0 | lines=2
+== T7bredo: restart with 301 lines on disk (adm first), TOKEN_CAP=64
+   listed=64 | adm authenticates: True | ovf000..: True
+   stderr 'token store full' lines: 237 (300 of 301 could not fit 64 slots minus adm... expect 301-64=237)
+   scopes of listed: ['global']

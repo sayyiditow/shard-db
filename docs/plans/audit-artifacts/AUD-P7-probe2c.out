@@ -1,0 +1,8 @@
+up: True
+lines in dirs.conf: 2101 | tenants loaded: 2048 | loaded-but-first: ['t0052', 't0053', 't0054']
+on disk but NOT loaded: 53, e.g. ['t2047', 't2048', 't2049', 't2050', 't2051', 't2052']
+anything logged about the skipped ones: []
+get in a not-loaded tenant: {"error":"Unknown dir: t2100"}
+
+get in a loaded tenant: {"error":"Object [x] not found. Use create-object first."}
+

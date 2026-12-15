@@ -1,0 +1,28 @@
+== C1 add-token usage text vs the server's actual default perm
+    rc=1 out='' err='Usage: shard-db add-token <token> [--dir <d>] [--object <o>] [--perm r|rw|rwx]\n       --dir omitted = global token; --object requires --dir\n       --perm default rwx\n'
+   add-token with no --perm: rc=0 out='{"status":"token_added","scope":"global","perm":"rw"}\n' err=''
+   list-tokens: [{"token":"****","scope":"global","perm":"rwx"},{"token":"****","scope":"global","perm":"rw"},{"token":"****","scope":"global","perm":"rw"}]
+
+== C2 list-tokens --dir filter (CLI sends dir; does the server apply it?)
+   CLI: list-tokens --dir a:
+    rc=0 out='[{"token":"****","scope":"global","perm":"rwx"},{"token":"****","scope":"global","perm":"rw"},{"token":"****","scope":"global","perm":"rw"},{"token":"****","scope":"a","perm":"rwx"}]\n' err=''
+   wire list-tokens: [{"token":"****","scope":"global","perm":"rwx"},{"token":"****","scope":"global","perm":"rw"},{"token":"****","scope":"global","perm":"rw"},{"token":"****","scope":"a","perm":"rwx"}]
+
+== C3 unescaped names in the CLI's hand-built JSON
+   add-token 'we"ird': rc=0 out='{"status":"token_added","scope":"global","perm":"rw"}\n' err=''
+   add-dir 'x"y': rc=0 out='{"status":"dir_added","dir":"x"}\n' err=''
+   remove-dir 'x"y' --force: rc=0 out='{"status":"dir_removed","dir":"x"}\n' err=''
+   wire db-dirs: ["a"]
+
+   wire list-tokens: [{"token":"****","scope":"global","perm":"rwx"},{"token":"****","scope":"global","perm":"rw"},{"token":"****","scope":"global","perm":"rw"},{"token":"****","scope":"global","perm":"rw"},{"token":"****","scope":"a","perm":"rwx"}]
+
+== C4 remove-dir --force mapping (check_empty:false)
+   add-dir full: rc=0 out='{"status":"dir_added","dir":"full"}\n' err=''
+   remove-dir full (no flag): rc=0 out='{"error":"dir is not empty — drop objects first or pass check_empty:false","dir":"full"}\n' err=''
+   remove-dir full --force: rc=0 out='{"status":"dir_removed","dir":"full"}\n' err=''
+   wire db-dirs: ["a"]
+
+== C5 add-ip with a quote
+   add-ip '10"1': rc=0 out='{"status":"ip_added"}\n' err=''
+   wire list-ips: ["10"]
+

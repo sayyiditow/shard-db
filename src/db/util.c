@@ -461,6 +461,59 @@ int valid_filename(const char *name) {
     return 1;
 }
 
+/* Sequence-name checks (docs/plans/2026-12-15-audit-slice7-fixes.md D1/D2).
+   A sequence name becomes a file name under <obj>/metadata/sequences/, next
+   to its own "<name>.lock" and "<name>.tmp.<pid>" helper files.
+
+   seq_name_path_safe: the minimal path-safety check used by the seq_*
+   helpers, which also run on names read from existing disk state
+   (schema.conf auto_key, fields.conf defaults). Deliberately nothing beyond
+   "cannot leave the sequences directory", so every name an older build
+   accepted at load time keeps working. */
+int seq_name_path_safe(const char *name) {
+    if (!name || !name[0]) return 0;
+    size_t n = strlen(name);
+    if (n > 250) return 0;
+    if (name[0] == '.' && (n == 1 || (n == 2 && name[1] == '.'))) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (name[i] == '/') return 0;
+    return 1;
+}
+
+/* valid_seq_name: the full creation-time check (sequence mode, create-object
+   auto_key, create/add-field defaults). Adds the names that collide with the
+   helper files or are otherwise hazardous. */
+int valid_seq_name(const char *name) {
+    if (!seq_name_path_safe(name)) return 0;
+    size_t n = strlen(name);
+    if (n > 128) return 0;
+    if (name[0] == '.') return 0;
+    if (n >= 5 && strcmp(name + n - 5, ".lock") == 0) return 0;
+    if (strstr(name, ".tmp.")) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '\\' || c == ':' || c == '+' || c == '"' || c < 0x20 || c == 0x7F)
+            return 0;
+    }
+    return 1;
+}
+
+/* create-object field specs: refuse a ":default=seq(<name>)" whose name fails
+   valid_seq_name. Returns 1 when the spec has no seq default or the name is
+   fine. Creation sites only; the load-time parsers stay lenient. */
+int field_spec_seq_default_ok(const char *spec) {
+    const char *d = spec ? strstr(spec, ":default=seq(") : NULL;
+    if (!d) return 1;
+    const char *ns = d + 13;
+    const char *ne = strchr(ns, ')');
+    if (!ne) return 1;   /* malformed: the field parser reports it */
+    size_t nl = (size_t)(ne - ns);
+    char nm[256];
+    if (nl >= sizeof(nm)) return 0;
+    memcpy(nm, ns, nl); nm[nl] = '\0';
+    return valid_seq_name(nm);
+}
+
 /* Validate an object name arriving from a request. Object names are a single
    path component under $DB_ROOT/<dir>/; they are interpolated directly into
    filesystem paths, so they must never contain a separator or traversal.

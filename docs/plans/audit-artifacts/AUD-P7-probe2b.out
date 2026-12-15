@@ -1,0 +1,23 @@
+add-dir a                                      => {"status":"dir_added","dir":"a"}\n
+add-dir b                                      => {"status":"dir_added","dir":"b"}\n
+create-object a/o                              => {"status":"created","object":"o","dir":"a","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+insert a/o k1                                  => {"status":"inserted","key":"k1"}\n
+== 1. dirs.conf file made read-only (chmod 444): the append fails
+add-dir ro2 (file is read-only)                => {"status":"dir_added","dir":"ro2"}\n
+   reply above | registered in memory: True | line in dirs.conf: False | directory created: True | logged: []
+create-object in ro2 (no tenant directory)     => {"status":"created","object":"o","dir":"ro2","splits":8,"max_key":16,"value_size":6,"fields":1,"storage_version":2,"streams":8}\n
+   AFTER RESTART: ro2 registered=False | db-dirs=["a","b"]
+
+add-dir ro2 again, then create + insert        => {"status":"dir_added","dir":"ro2"}\n
+  create-object ro2/o                          => {"error":"object already exists","dir":"ro2","object":"o","hint":"pass \"if_not_exists\":true for idempotent create, or drop the object first"}\n
+  insert ro2/o k1                              => {"status":"inserted","key":"k1"}\n
+== 2. dirs.conf with more lines than DIRS_BUCKETS (2048), written by hand
+   daemon up=True | lines in dirs.conf: 2060 | tenants loaded: 16386 | not loaded: ['t0000', 't0001', 't0002', 't0003', 't0004', 't0005']
+   logged about the ones not loaded: []
+get in t2059 (on disk in dirs.conf, not loaded) => {"error":"Unknown dir: t2059"}\n
+add-dir t2059 (already on disk, table full)    => {"error":"add-dir failed"}\n
+   dirs.conf lines now: 2060
+== 3. same file after the extra lines are removed again
+   lines: 2048 | loaded: 16386
+add-dir one_more (table exactly full)          => {"error":"add-dir failed"}\n
+   daemon stderr for that call: []

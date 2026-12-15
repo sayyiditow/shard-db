@@ -485,3 +485,21 @@ Backup holds the object's exclusive lock for the whole copy — every request on
 Held only for the rebuild duration. For multi-second rebuilds, clients see temporarily-blocked queries; consider running these in a maintenance window.
 
 See [Concepts → Concurrency](../concepts/concurrency.md) for the full locking story.
+
+## sequence
+
+Named counters per object, stored under `<obj>/metadata/sequences/<name>`. Also the engine behind `auto_key=seq(<name>)` and `:default=seq(<name>)`.
+
+```json
+{"mode":"sequence","dir":"acme","object":"invoices","name":"invoice_no","action":"next"}
+{"mode":"sequence","dir":"acme","object":"invoices","name":"invoice_no","action":"next-batch","batch":100}
+{"mode":"sequence","dir":"acme","object":"invoices","name":"invoice_no","action":"current"}
+{"mode":"sequence","dir":"acme","object":"invoices","name":"invoice_no","action":"reset"}
+{"mode":"sequence","dir":"acme","object":"invoices","name":"invoice_no","action":"set","value":5000}
+```
+
+- `next` → `{"sequence":"invoice_no","value":N}`. `next-batch` with `batch` > 1 → `{"sequence":...,"start":S,"end":E,"count":B}`; absent or `1` keeps the single `value` shape. `batch` must be digits in 1..2147483647 (`invalid batch size` otherwise).
+- `name`: 1-128 bytes; no `/ \ : + "`, no control characters, no leading `.`, no `.lock` suffix, no `.tmp.` (`invalid sequence name`). The same rule applies to `auto_key=seq(...)` and `default=seq(...)` when an object or field is created or edited; existing objects with older names keep working.
+- Allocation is durable (temp file, fdatasync, rename) and serialized per sequence. `current` is a lock-free atomic read and creates nothing (a never-used sequence reports 0).
+- A counter file that is empty, non-numeric, negative or at the maximum makes `next`, auto-key inserts and `default=seq()` inserts fail with `sequence state corrupt or exhausted`. Repair it with `set` to the highest value already handed out. `reset` is `set` to 0 and is only safe for a sequence nothing has used, otherwise later inserts reissue existing keys.
+- `set` takes `value` (digits only, 0 to 9223372036854775806; `invalid value` otherwise) and, like PostgreSQL's `setval`, may move the counter backwards. On an `auto_key=seq` object an insert of an existing key is an upsert, so a backwards `set` overwrites those records: check the highest key in use first. `sequence` is a data-write mode, so any `rw` token for the object can `set`, exactly as it can `reset`.
