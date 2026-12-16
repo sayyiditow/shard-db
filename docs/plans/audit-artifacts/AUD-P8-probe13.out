@@ -1,0 +1,7 @@
+ops: {'write': 69549, 'count': 233, 'orcount': 248, 'order': 213, 'find': 224, 'cursor': 204, 'cursordup': 1}
+distinct problems: 2
+  11990 x {"error":"Not found"}
+
+      1 x cursor walk duplicates 5972 of 29395
+daemon alive: True
+quiesced: total=24267 sum over n=24267 bad=0

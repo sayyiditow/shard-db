@@ -31,16 +31,21 @@ Required: `mode`, `dir`, `object`, `criteria`.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `criteria` | array | required | AND-combined criterion objects (see [Operators](#operators)). Can be empty `[]` — returns all records. |
-| `offset` | int | 0 | Skip the first N matches. |
-| `limit` | int | `GLOBAL_LIMIT` | Max records to return. |
-| `fields` | string OR array | all | Projection. `"name,email"` or `["name","email"]`. |
-| `excludedKeys` | string OR array | none | Skip these keys from results. Comma-separated string or array. Each piece is JSON-decoded like any key (a comma inside a key is written `\u002c` in the string form); an undecodable piece (bad escape, NUL) answers `{"error":"invalid key"}`. |
-| `order_by` | string (CSV) or array of strings | — | Sort by one or more fields (`"a,b"` or `["a","b"]`, max 4, shared direction). Each part may carry its own `:asc`/`:desc` suffix. Without `cursor`, matches are buffered and sorted before pagination. Multi-field cursor pagination requires the exact composite index (see [Cursor rules](#cursor-rules)). |
-| `order` | `"asc"` or `"desc"` | `"asc"` | Shared sort direction when `order_by` is set; per-field suffixes override it per part. |
-| `total` | bool | false | When `cursor` pagination is active, also return the total match count in a single round-trip. Adds O(1) metadata cost. |
-| `format` | `"rows"` / `"csv"` / `"dict"` | JSON array | See response shapes below. Ignored when `join` is present (always tabular). |
+| `offset` | non-negative integer (JSON number or decimal string) | 0 | Skip the first N matches. Invalid/negative values answer `offset must be a non-negative integer`; values above `INT_MAX` answer `offset out of range`. |
+| `limit` | non-negative integer (JSON number or decimal string) | `GLOBAL_LIMIT` | Max records to return; `0` means the default. Invalid values answer `limit must be a non-negative integer` / `limit out of range`. |
+| `fields` | string OR array | all | Projection. `"name,email"` or `["name","email"]`; `""` or `[]` means all fields. |
+| `excludedKeys` | string OR array of strings | none | Skip these keys from results. Comma-separated string or array. Each piece is JSON-decoded like any key (a comma inside a key is written `\u002c` in the string form); a non-string/array value answers `excludedKeys must be a string or array of strings`, and an undecodable piece (bad escape, NUL) answers `{"error":"invalid key"}`. |
+| `order_by` | string (CSV) or array of strings | — | Sort by one or more fields (`"a,b"` or `["a","b"]`, max 4, shared direction). Each part may carry its own `:asc`/`:desc` suffix. No empty part and no duplicate field (answers `order_by must not contain duplicate or empty fields`). Without `cursor`, matches are buffered and sorted before pagination. Multi-field cursor pagination requires the exact composite index (see [Cursor rules](#cursor-rules)). |
+| `order` | `"asc"` or `"desc"` (any case) | `"asc"` | Shared sort direction when `order_by` is set; per-field suffixes override it per part. Anything else answers `order must be asc or desc`. |
+| `total` | bool | false | With `cursor` pagination, also return the total match count in a single round-trip; in non-cursor finds it requests a total field (`rows`/dict envelope) where the plan can compute one. |
+| `format` | `"rows"` / `"csv"` / `"dict"` or absent | JSON array | See response shapes below. Ignored when `join` is present (always tabular). Unknown values answer `format must be rows, csv, or dict`. |
+| `delimiter` | one byte after JSON decoding (`\t` also accepts the two-character text `\t`) | `,` | CSV separator. `"` / CR / LF / empty / multi-byte values answer `delimiter must be a single character`. |
 | `join` | array | none | See [joins](joins.md). |
 | `explain` | bool | false | Return the query plan without executing. See [explain](explain.md). |
+
+Parameters are validated strictly: `limit:"5"` and `offset:"2"` are accepted
+decimal spellings, while garbage, fractional values, booleans, `null`, arrays,
+and negative numbers are rejected with an error naming the parameter.
 
 ## Explain mode
 
@@ -100,7 +105,20 @@ u1,Alice,a@x.com,30
 u2,Bob,b@x.com,22
 ```
 
-Plain text body — no JSON wrapping. Optional `"delimiter":"|"` picks a single-char separator (`\t` literal for tab; defaults to `,`). Values containing the delimiter or `"` are RFC-4180-quoted with internal `"` doubled; newlines inside values are replaced with a space so one physical line equals one logical row. Errors still come as JSON `{"error":"..."}`. Combines with `join` (2026.05.1+) — emits the same column-prefixed tabular table as the JSON shape, just CSV-encoded. Same shape works on [`fetch`](#fetch) and [`aggregate`](aggregate.md).
+Plain text body — no JSON wrapping. Optional `"delimiter":"|"` picks a single-char separator (a TAB byte or the two-character JSON text `\t` for tab; defaults to `,`). Values containing the delimiter or `"` are RFC-4180-quoted with internal `"` doubled; newlines inside values are replaced with a space so one physical line equals one logical row. Errors still come as JSON `{"error":"..."}`. Combines with `join` (2026.05.1+) — emits the same column-prefixed tabular table as the JSON shape, just CSV-encoded. Same shape works on [`fetch`](#fetch) and [`aggregate`](aggregate.md).
+
+**Error and timeout framing (2026.12).** The response envelope (array `[`,
+`{"rows":[`, dict `{`, the table `{"columns":...,"rows":[`, and the CSV
+header) is opened lazily with the first row. Any error before the first row
+is exactly one `{"error":"..."}` JSON document and nothing else; a successful
+zero-row find still returns the empty shape (`[]`, `{"rows":[]}`, `{}` or a
+header-only CSV). After the first row an error leaves an envelope format
+unterminated (unclosed JSON, usually followed by a server error object not
+part of a closed value), never a valid-looking short array. A timeout before
+the first row returns `{"error":"query_timeout"}` alone. A timeout after rows
+leave envelope formats unclosed (the `\0\n` frame separator is still written
+so the connection remains usable) and for CSV closes the connection without
+the separator so the client sees an incomplete frame.
 
 ## Criteria shape
 
@@ -184,16 +202,25 @@ pagination crosses the NULL boundary cleanly. See
 
 | Operator | Description | Notes |
 |---|---|---|
-| `like` | Wildcard — `%` or `*` | Indexed shortcut: `"foo"` (no `%`) → point lookup; `"foo%"` → prefix range; `"%foo"` / `"%foo%"` → leaf scan |
-| `nlike` / `not_like` | Wildcard negated | Leaf scan |
+| `like` | SQL-style LIKE — `%` any run (including empty), `_` one UTF-8 character, `\` escapes the next character (trailing lone `\` is a literal backslash); `*` is a JSON-only alias for `%` (`\*` is a literal `*`). Indexed shortcut uses the unescaped literal prefix before the first unescaped wildcard (`"foo"` → point lookup; `"foo%"` → prefix range; a leading wildcard → leaf scan); every entry is re-checked by the matcher. |
+| `nlike` / `not_like` | LIKE negated | Same grammar (`*` alias also applies in JSON); always a leaf scan (no prefix shortcut). `_` over invalid UTF-8 is unspecified (an invalid lead byte consumes its declared length). |
 | `contains` | Substring match | Leaf scan with per-entry filter |
 | `ncontains` / `not_contains` | Not substring | Leaf scan |
 | `starts` / `starts_with` | Prefix match | Indexed prefix range scan |
 | `ends` / `ends_with` | Suffix match | Leaf scan |
 
+**Breaking for existing `like` queries:** `_`, `\` and a middle `%` are no
+longer literal — they now act as wildcard/escape operators. NQL does not gain
+the `*` alias (`*` is a literal there). An empty-string operand is accepted
+where well defined (e.g. `eq ""`, `like ""`, `contains ""`, `in ""`,
+`regex ""`); `len_*` and numeric/date fields still require a parseable value.
+Criterion parse errors are distinct: `criterion needs field and op`,
+`criterion value missing`, `criterion value must not be null`, and
+`unknown operator '<x>'`.
+
 ### Varchar matching — case-insensitive (ASCII tolower)
 
-`ilike`, `not_ilike`, `icontains`, `not_icontains`, `istarts`, `iends` — same semantics as their case-sensitive counterparts but `tolower` per byte before compare. Always leaf scan (no prefix shortcut).
+`ilike`, `not_ilike`, `icontains`, `not_icontains`, `istarts`, `iends` — same semantics as their case-sensitive counterparts but `tolower` per byte before compare. The full LIKE grammar (`%`, `_`, `\` escapes) applies to `ilike`/`not_ilike`; `*` is literal in the i-variants. Always leaf scan (no prefix shortcut).
 
 ### Length filters (varchar only — answered from btree leaf entry's vlen, no record fetch)
 
@@ -241,7 +268,14 @@ Types are enforced: passing a non-numeric string to `gt` on an `int` field retur
 - Numeric types (`int`, `long`, `short`, `double`, `numeric`, `date`, `datetime`, `bool`, `byte`) sort numerically.
 - `varchar` sorts lexicographically.
 - `order: "asc"` is the default; `"desc"` flips.
+- Equal sort keys are tie-broken deterministically on the record's key hash (16-byte hash order) and then the primary key bytes, following the sort direction; mixed-direction multi-field sorts tie-break ascending.
 - Not compatible with `join` — tabular join output doesn't sort.
+
+**Without `order_by` (or `cursor`), find order is unspecified** and can differ
+between requests (parallel scans emit in arrival order). Offset paging is
+therefore only repeatable when it is ordered: use `order_by` on an indexed
+unique-ish field, or use `cursor` pagination for deep paging. Unordered finds
+with `offset`/`limit` still stop early once enough rows are emitted.
 
 For streaming through large results in an arbitrary order, use `fetch` with keyset `cursor` pagination instead.
 
@@ -300,14 +334,16 @@ direction across all fields.
 
 ### Cursor rules
 
-- `order_by` field(s) **must be indexed** — single-field cursor requires that field's index; multi-field cursor requires the exact composite index `f1+f2+…+fN` and rejects `varchar` in any non-final part (fixed-width parts keep byte order equal to tuple order). Errors name the index to add.
+- `order_by` field(s) **must be btree-indexed** — single-field cursor requires a btree index on that field (a bitmap-only field answers `cursor requires a btree index on the order_by field (this field has a bitmap index)`); multi-field cursor requires the exact composite index `f1+f2+…+fN` and rejects `varchar` in any non-final part (fixed-width parts keep byte order equal to tuple order). Errors name the index to add.
+- A cursor order-field value that is not parseable as that field's type is rejected (`invalid cursor value for order_by field '<name>'`).
+- Concurrent updates of the order_by field can re-serve or skip a row during a cursor walk (inherent keyset behaviour: a row updated to sort after the cursor is seen again; one updated before the cursor is skipped).
 - Per-field directions (`"a:asc","b:desc"` or `["a:asc","b:desc"]`) are allowed; parts without a suffix inherit the shared `order`. Cursor pagination requires all fields to share one direction (the composite btree is a single byte order); mixed-direction queries fall back to the buffered sort (no cursor). More than 4 fields is rejected.
 - Cursor tie-breaks on `hash16(primary_key)` when multiple rows share the same `order_by` value, so pagination is stable across ties.
 - `cursor:null` or `cursor:{}` in the request opts into cursor mode (page 1, walks from start/end).
 - Omitting `cursor` entirely keeps backward-compat behaviour (unwrapped array, buffer-sort for `order_by`).
 - `format:"csv"` and `join` are not supported with cursor — use the non-cursor `find` path for those.
 - ASC + DESC both supported; the server-side k-way merge across per-shard btree iterators reconstructs global order.
-- `total` is only meaningful with active cursor pagination; it is ignored in non-cursor mode.
+- `total` adds a total field to cursor pages; for non-cursor finds it requests a computed total where the plan can provide one (rows/dict envelope, `null` when unavailable).
 
 ## Projection
 
@@ -352,7 +388,11 @@ requested total reads its bitmap sources before the envelope too, validating
 every candidate against the full criteria (a hard
 total error is an error response, not `"total":null`). This is a
 pre-emission boundary, not full output atomicity: record or serialization
-errors after rows have been emitted keep their existing behavior.
+errors after rows have been emitted keep their existing behavior. The bitmap
+deferred collector's per-query candidate budget is a hard error
+(`query memory buffer exceeded`), not a truncated success; it may emit rows
+from another worker before the budget trips, in which case the response is
+left unterminated.
 
 Bitmap candidate collections prefer at least 8,192 actual hash slots when the
 remaining request budget permits; otherwise they try ordinary estimate-based

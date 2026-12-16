@@ -296,7 +296,7 @@ static int v2_record_capture_cb(const uint8_t hash[16],
     RecordRef *r = (RecordRef *)ctx;
     size_t total = klen + vlen + 1;
     r->v2_buf = (total <= sizeof(r->inline_buf)) ? r->inline_buf : malloc(total);
-    if (!r->v2_buf) return 1;
+    if (!r->v2_buf) { errno = ENOMEM; return 1; }
     memcpy(r->v2_buf, key, klen);
     if (vlen) memcpy(r->v2_buf + klen, value, vlen);
     r->v2_buf[klen + vlen] = 0;
@@ -308,9 +308,12 @@ static int v2_record_capture_cb(const uint8_t hash[16],
     return 1;  /* found; stop */
 }
 
-int read_record_ref(const char *db_root, const char *object,
-                    const Schema *sch, const uint8_t hash[16],
-                    RecordRef *out) {
+/* Three-way lookup: 0 = found, 1 = not found, -1 = error (errno set: registry
+   or keyfile open failure, or ENOMEM copying the record). read_record_ref
+   below folds 1 and -1 together for callers that only need "got a record". */
+int read_record_ref_status(const char *db_root, const char *object,
+                          const Schema *sch, const uint8_t hash[16],
+                          RecordRef *out) {
     memset(out, 0, sizeof(*out));
     SlotcaskSchemaInfo info = {
         .splits = sch->splits, .slot_size = sch->slot_size,
@@ -319,10 +322,25 @@ int read_record_ref(const char *db_root, const char *object,
     SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
     if (!sdb) {
         LOG_WARN(LOG_SUB_SLOTCASK, "read_record_ref: slotcask_registry_get failed for %s/%s", db_root, object);
+        errno = EIO;
         return -1;
     }
-    slotcask_lookup_by_hash(sdb, hash, v2_record_capture_cb, out);
-    return out->v2_buf ? 0 : -1;
+    errno = 0;
+    if (slotcask_lookup_by_hash(sdb, hash, v2_record_capture_cb, out) != 0) {
+        if (!errno) errno = EIO;
+        return -1;
+    }
+    if (out->v2_buf) return 0;
+    /* The capture callback stops the scan after allocating; a miss leaves
+       v2_buf NULL. An allocation failure also leaves it NULL but sets ENOMEM. */
+    if (errno == ENOMEM) return -1;
+    return 1;
+}
+
+int read_record_ref(const char *db_root, const char *object,
+                    const Schema *sch, const uint8_t hash[16],
+                    RecordRef *out) {
+    return read_record_ref_status(db_root, object, sch, hash, out) == 0 ? 0 : -1;
 }
 
 /* Non-blocking counterpart. Returns 0 (found), 1 (not found / registry
@@ -2318,6 +2336,130 @@ void free_excluded(ExcludedKeys *ex) {
     for (int i = 0; i < ex->count; i++) free(ex->keys[i]);
     free(ex->keys);
     ex->keys = NULL; ex->count = 0;
+}
+
+/* Pure (non-replying) wire-key -> stored-key normaliser. Returns 0 with
+   *out_buf malloc'd, or -1 with errno EINVAL (malformed/missing) or
+   ENOMEM. Mirrors server.c auto_key_normalize's parsing rules without any
+   user-visible reply. */
+int auto_key_normalize_pure(const Schema *sc, const char *key,
+                            char **out_buf, size_t *out_len) {
+    if (!out_buf || !out_len) { errno = EINVAL; return -1; }
+    *out_buf = NULL; *out_len = 0;
+    if (sc->auto_key == AK_UUID) {
+        if (!key || !key[0]) { errno = EINVAL; return -1; }
+        uint8_t bin[16];
+        if (parse_uuid_string(key, bin) < 0) { errno = EINVAL; return -1; }
+        char *buf = malloc(16);
+        if (!buf) { errno = ENOMEM; return -1; }
+        memcpy(buf, bin, 16);
+        *out_buf = buf; *out_len = 16;
+        return 0;
+    }
+    if (sc->auto_key == AK_SEQ) {
+        if (!key || !key[0]) { errno = EINVAL; return -1; }
+        int64_t v;
+        if (parse_seq_key(key, &v) < 0) { errno = EINVAL; return -1; }
+        char *buf = malloc(8);
+        if (!buf) { errno = ENOMEM; return -1; }
+        for (int i = 7; i >= 0; i--) {
+            buf[i] = (char)(v & 0xFF);
+            v >>= 8;
+        }
+        *out_buf = buf; *out_len = 8;
+        return 0;
+    }
+    if (!key) { errno = EINVAL; return -1; }
+    char *buf = strdup(key);
+    if (!buf) { errno = ENOMEM; return -1; }
+    *out_buf = buf; *out_len = strlen(key);
+    return 0;
+}
+
+/* Subtract the distinct excluded keys that exist and satisfy `tree` from
+   `base`, matching find's is_excluded wire-string comparison exactly.
+   Returns 0 and writes *out; returns -1 with *err_out set on a record match
+   failure. Keys that do not parse, exceed max_key, or do not exist count as
+   not present. */
+static int excl_key_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+int count_excluded_adjust(const char *db_root, const char *object,
+                          const Schema *sch, CriteriaNode *tree,
+                          FieldSchema *fs, const ExcludedKeys *excluded,
+                          size_t base, size_t *out, int *err_out) {
+    if (err_out) *err_out = 0;
+    if (!out) { if (err_out) *err_out = EINVAL; return -1; }
+    *out = base;
+    if (!excluded || excluded->count <= 0) return 0;
+    size_t sub = 0;
+    /* Distinct keys: sort an index array by wire string, skip neighbours. */
+    const char **sorted = malloc((size_t)excluded->count * sizeof(*sorted));
+    if (!sorted) { if (err_out) *err_out = ENOMEM; return -1; }
+    for (int i = 0; i < excluded->count; i++) sorted[i] = excluded->keys[i];
+    qsort(sorted, (size_t)excluded->count, sizeof(*sorted), excl_key_cmp);
+    QueryDeadline dl = { now_ms_coarse(), resolve_timeout_ms(), 0 };
+    for (int i = 0; i < excluded->count; i++) {
+        const char *wkey = sorted[i];
+        if (i > 0 && strcmp(sorted[i - 1], wkey) == 0) continue;
+        if (candidate_deadline_expired(&dl)) {
+            free(sorted);
+            if (err_out) *err_out = ETIMEDOUT;
+            return -1;
+        }
+        char *bin = NULL; size_t blen = 0;
+        if (auto_key_normalize_pure(sch, wkey, &bin, &blen) != 0) {
+            if (errno == ENOMEM) {      /* a real failure, not a bad key */
+                free(sorted);
+                if (err_out) *err_out = ENOMEM;
+                return -1;
+            }
+            continue;
+        }
+        if (blen > (size_t)sch->max_key) { free(bin); continue; }
+        uint8_t hash[16];
+        compute_hash_raw(bin, blen, hash);
+        RecordRef rr;
+        int rrc = read_record_ref_status(db_root, object, sch, hash, &rr);
+        if (rrc < 0) {              /* a real read failure is not "absent" */
+            int e = errno ? errno : EIO;
+            free(bin); free(sorted);
+            if (err_out) *err_out = e;
+            return -1;
+        }
+        if (rrc > 0) {
+            free(bin);
+            continue;
+        }
+        int ok = (rr.klen == blen && memcmp(rr.key, bin, blen) == 0);
+        if (ok) {
+            char wire[1100];
+            if (format_wire_key(sch, (const char *)rr.key, rr.klen,
+                                wire, sizeof(wire)) < 0 ||
+                strcmp(wire, wkey) != 0)
+                ok = 0;
+        }
+        if (ok && tree) {
+            int matched = 0;
+            if (criteria_match_tree_checked(rr.val, rr.vlen, tree, fs,
+                                            rr.hdr2, &matched)) {
+                int e = errno ? errno : EILSEQ;
+                release_record_ref(&rr);
+                free(bin);
+                free(sorted);
+                if (err_out) *err_out = e;
+                return -1;
+            }
+            if (!matched) ok = 0;
+        }
+        release_record_ref(&rr);
+        free(bin);
+        if (ok) sub++;
+    }
+    free(sorted);
+    *out = sub > base ? 0 : base - sub;
+    return 0;
 }
 
 /* ========== PUT-FILE / GET-FILE-PATH ========== */

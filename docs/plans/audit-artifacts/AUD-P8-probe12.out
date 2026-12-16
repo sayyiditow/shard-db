@@ -1,0 +1,15 @@
+reindex big: {"status":"reindexed","objects":1,"skipped":0,"indexes":2,"duration_ms":447}
+
+n in 5000 values                           ix=0                                  scan=600000   <<< DIFF
+n lt 900                                   ix=0                                  scan=540160   <<< DIFF
+n lt 900 (find)                            ix=[]\n{"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream v scan=rows=540160   <<< DIFF
+or: n<400 or n>600                         ix={"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via f scan=479417   <<< DIFF
+or find: n<400 or n>600                    ix=[]\n{"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream v scan=rows=479417   <<< DIFF
+and: n<900 and n>=100 (intersect)          ix=0                                  scan=480283   <<< DIFF
+and find: n<900 and n>=100                 ix=[]\n{"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream v scan=rows=480283   <<< DIFF
+trigram contains k                         ix=162516                             scan=162516
+trigram contains kaka (count)              ix=11380                              scan=11380
+trigram contains kaka (find)               ix=rows=11380                         scan=rows=11380
+n eq 5 find                                ix=rows=650                           scan=rows=650
+order_by t unindexed limit 5               ix=[]\n{"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream v scan=[]\n{"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream v
+cursor n total                             ix=rows=3                             scan=rows=2   <<< DIFF

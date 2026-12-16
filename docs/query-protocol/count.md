@@ -10,6 +10,13 @@ Returns the number of records matching the criteria, without materializing any r
 {"mode":"count","dir":"<dir>","object":"<obj>","criteria":[...]}
 ```
 
+## Parameters
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `criteria` | array/object | all records | Same criteria shape as [`find`](find.md). |
+| `excludedKeys` | string OR array of strings | none | Subtract the distinct excluded keys whose record exists and matches the criteria. Invalid types answer `excludedKeys must be a string or array of strings`; undecodable pieces answer `invalid key`; malformed/over-long keys are treated as not present (matching `find`'s exact wire-string comparison). |
+
 ## Response
 
 A bare integer (no JSON wrapper):
@@ -101,5 +108,8 @@ Bitmap candidate collections prefer 8,192 actual slots within the existing
 request budget, falling back to ordinary estimate-based sizing if only the
 floor does not fit. If concurrent growth exhausts the admitted collection,
 partial candidates are discarded and the complete original criteria run once
-through the full-record scan with the original deadline. Allocation-budget failures and real bitmap read
-errors retain their separate existing policies; they are not insertion overflow.
+through the full-record scan with the original deadline. A btree-driven
+single-leaf count whose candidate set exceeds `QUERY_BUFFER_MB` falls back to
+a full-record count and returns the true number (never `0`). Allocation-budget
+failures and real bitmap read errors retain their separate existing policies;
+they are not insertion overflow.

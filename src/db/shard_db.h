@@ -19,7 +19,10 @@ ShardDb *shard_db_open(const char *db_root);
 /* Execute a JSON query string and return the JSON response in *out.
    The caller must free *out with shard_db_free_result().
    Thread-safe: multiple threads may call concurrently on the same handle.
-   Returns 0 on success, -1 on allocation failure. */
+   Returns 0 on success, or -1 on failure: an allocation failure (errno may
+   be ENOMEM) or a find that timed out after emitting at least one row
+   (errno == ETIMEDOUT; the partial buffer is discarded, *out is NULL and
+   *out_len is 0, so a caller never mistakes a truncated body for complete). */
 int shard_db_query(ShardDb *db, const char *json, char **out, size_t *out_len);
 
 /* Free a result buffer returned by shard_db_query. */

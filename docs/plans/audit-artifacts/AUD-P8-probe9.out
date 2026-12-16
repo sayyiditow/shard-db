@@ -1,0 +1,46 @@
+trigram contains kaka: ix 10027 scan 11380 missing from ix 1353 extra in ix 0
+   missing k0000027 kakalo
+   missing k0000320 zikaka
+   missing k0000567 lokaka
+   missing k0000655 sukaka
+   missing k0000721 ankaka
+   missing k0000982 pekaka
+   missing k0002015 rokaka
+   missing k0002513 kakasu
+   first-index of 'kaka' in missing: {0: 697, 2: 656}
+   first-index of 'kaka' in found:   {0: 5274, 2: 4753}
+contains 'kaka'    ix 10027   scan 11380   DIFF
+contains 'akak'    ix 514     scan 570     DIFF
+contains 'karo'    ix 11831   scan 11831   OK
+contains 'roka'    ix 11990   scan 11990   OK
+contains 'kamikami' ix 0       scan 0       OK
+contains 'mi'      ix 162675  scan 162675  OK
+contains 'ka'      ix 162516  scan 162516  OK
+contains 'kakaka'  ix 514     scan 570     DIFF
+contains 'kak'     ix 11380   scan 11380   OK
+contains 'aka'     ix 10027   scan 11380   DIFF
+count contains kaka 10027 like %x% 11380 scan 11380
+count contains akak 514 like %x% 570 scan 570
+in     1 values (1 in-range): indexed 406      scan 583     
+in    10 values (10 in-range): indexed 3050     scan 6099    
+in   100 values (100 in-range): indexed 56657    scan 59877   
+in  1000 values (1000 in-range): indexed 595609   scan 600000  
+in  2000 values (1000 in-range): indexed 595609   scan 600000  
+in  4000 values (1000 in-range): indexed 595609   scan 600000  
+in  4096 values (1000 in-range): indexed 595609   scan 600000  
+in  4097 values (1000 in-range): indexed 595609   scan 600000  
+in  5000 values (1000 in-range): indexed 595609   scan 600000  
+in 10000 values (1000 in-range): indexed 595609   scan 600000  
+regex full find rows 5873
+find timeout_ms=1 -> rows 8 of 5873 (valid JSON array, no timeout marker)
+   csv rows 13
+   ordered -> [{"key":"k0078540","value":{"s":"kazi","n":23,"t":"rororo"}},{"key":"k0042805","value":{"s
+find timeout_ms=3 -> rows 7 of 5873 (valid JSON array, no timeout marker)
+   csv rows 15
+   ordered -> [{"key":"k0033516","value":{"s":"kazi","n":236,"t":"anzipe"}},{"key":"k0059533","value":{"
+find timeout_ms=10 -> rows 13 of 5873 (valid JSON array, no timeout marker)
+   csv rows 5
+   ordered -> [{"key":"k0067252","value":{"s":"kazi","n":217,"t":"zivelo"}},{"key":"k0033516","value":{"
+find timeout_ms=30 -> rows 905 of 5873 (valid JSON array, no timeout marker)
+   csv rows 808
+   ordered -> [{"key":"k0385532","value":{"s":"kazi","n":0,"t":"vepeka"}},{"key":"k0008533","value":{"s"

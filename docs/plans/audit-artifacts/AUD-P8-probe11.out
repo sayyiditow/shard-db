@@ -1,0 +1,22 @@
+config splits=16 chunk=50000 nchunks=2 valrange=1000
+eq 0: ix 94 scan 94
+eq 1: ix 110 scan 110
+eq 2: ix 111 scan 111
+eq 3: ix 111 scan 111
+eq 4: ix 105 scan 105
+eq 5: ix 99 scan 99
+eq 6: ix 111 scan 111
+eq 7: ix 110 scan 110
+eq 8: ix 108 scan 108
+eq 9: ix 87 scan 109
+eq 10: ix 82 scan 103
+eq 11: ix 121 scan 121
+lt 10        count ix 1046    scan 1068    find ix 1046    <<< MISMATCH
+lte 9        count ix 1046    scan 1068    find ix 1046    <<< MISMATCH
+between 0 9  count ix 1046    scan 1068    find ix 1046    <<< MISMATCH
+between 2 5  count ix 426     scan 426     find ix 426     
+gt 990       count ix 853     scan 853     find ix 853     
+gte 500      count ix 49856   scan 49856   find ix 49856   
+in 1,2,3     count ix 332     scan 332     find ix 332     
+lt 500       count ix 50144   scan 50144   find ix 50144   
+after reindex lt 10: ix 1068 scan 1068

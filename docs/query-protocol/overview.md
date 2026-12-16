@@ -89,6 +89,17 @@ Any query can override the global `TIMEOUT` (db.env) for itself:
 
 Applies to `find`, `count`, `aggregate`, `bulk-delete`, `bulk-update`, and object-scope guard evaluation on guarded writes. `0` or absent → falls back to the global. Use it to give specific callers tighter deadlines without reconfiguring the server.
 
+**Buffer and timeout error contract (2026.12).** For `find`/`fetch`, any
+failure before the first row — including a query-buffer budget error or a
+timeout — returns exactly one `{"error":"..."}` document and no response
+envelope/header (a client branches on JSON type once; there is no trailing
+error document after `[]`). A successful zero-row find still returns its
+normal empty shape. Failures or timeouts after the first row leave JSON
+formats unterminated (never a closed short array); a CSV timeout after rows
+closes the connection without the frame separator. The embedded API reports
+an after-rows timeout as `-1` with `errno = ETIMEDOUT` and discards the
+partial buffer (see [embedded mode](../getting-started/embedded-mode.md)).
+
 ## Per-request return_record
 
 `insert`, `update`, and `delete` accept `"return_record": true` — the success response then carries the committed record (insert/update; defaults and computed values already applied) or the removed record (delete) as a `"record":{...}` member. Default responses are unchanged. Details: [CAS → Returning records](cas.md#returning-records-return_record).

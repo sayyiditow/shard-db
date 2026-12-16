@@ -1,5 +1,6 @@
 /* npm/src/binding.c — N-API wrapper around shard_db_open/query/close */
 #include <node_api.h>
+#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -41,6 +42,7 @@ typedef struct {
     char           *out;        /* result buffer — written by execute */
     size_t          out_len;
     int             rc;         /* return value of shard_db_query */
+    int             rc_errno;   /* errno captured on the worker thread */
     napi_deferred   deferred;   /* resolves / rejects the returned Promise */
     napi_async_work work;
 } QueryWork;
@@ -49,6 +51,7 @@ static void execute_query(napi_env env, void *data) {
     (void)env;
     QueryWork *w = (QueryWork *)data;
     w->rc = shard_db_query(w->h->db, w->json, &w->out, &w->out_len);
+    w->rc_errno = w->rc != 0 ? errno : 0;
 }
 
 static void complete_query(napi_env env, napi_status status, void *data) {
@@ -65,10 +68,15 @@ static void complete_query(napi_env env, napi_status status, void *data) {
 
     if (w->rc != 0) {
         napi_value msg;
-        napi_create_string_utf8(env, "shard_db_query allocation failure",
+        napi_create_string_utf8(env,
+                                w->rc_errno == ETIMEDOUT
+                                    ? "shard_db_query timed out"
+                                    : "shard_db_query allocation failure",
                                 NAPI_AUTO_LENGTH, &msg);
         napi_value err;
         napi_create_error(env, NULL, msg, &err);
+        shard_db_free_result(w->out);
+        w->out = NULL;
         napi_reject_deferred(env, w->deferred, err);
         goto cleanup;
     }

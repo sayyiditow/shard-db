@@ -150,6 +150,20 @@ gcc $MODE_CFLAGS -o build/bin/reservation_harness \
     src/test/reservation_harness.c build/bin/libshard-db.a \
     -Isrc/db $OSSL_CFLAGS $OSSL_LDFLAGS $MODE_LDFLAGS \
     -lpthread -lssl -lcrypto
+# Embedded timeout harness: a TEST_BUILD query.o overrides the archive's
+# production query.o so the in-process timeout-after-row seam is available.
+gcc $MODE_CFLAGS -DTEST_BUILD -c src/db/query.c -Isrc/db $OSSL_CFLAGS \
+    -o build/obj/query_embedded_test.o
+gcc $MODE_CFLAGS -DTEST_BUILD -c src/db/slotcask.c -Isrc/db $OSSL_CFLAGS \
+    -o build/obj/slotcask_embedded_test.o
+gcc $MODE_CFLAGS -DTEST_BUILD -c src/db/bitmap.c -Isrc/db $OSSL_CFLAGS \
+    -o build/obj/bitmap_embedded_test.o
+gcc $MODE_CFLAGS -o build/bin/embedded_timeout_harness \
+    src/test/embedded_timeout_harness.c build/obj/query_embedded_test.o \
+    build/obj/slotcask_embedded_test.o build/obj/bitmap_embedded_test.o \
+    build/bin/libshard-db.a \
+    -Isrc/db $OSSL_CFLAGS $OSSL_LDFLAGS $MODE_LDFLAGS \
+    -lpthread -lssl -lcrypto
 echo "  -> build/bin/libshard-db.a + build/bin/shard_db.h"
 
 # shard-cli — separate ncurses TUI client. Links the same OpenSSL but no
@@ -186,6 +200,17 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/test_runner.c \
     src/test/fixtures.c \
     src/test/cases/test_bool_literal_update_roundtrip.c \
+    src/test/cases/test_like_full_grammar.c \
+    src/test/cases/test_offset_paging_ties.c \
+    src/test/cases/test_count_excluded_keys.c \
+    src/test/cases/test_query_error_contracts.c \
+    src/test/cases/test_find_timeout_after_rows.c \
+    src/test/cases/test_criteria_empty_value.c \
+    src/test/cases/test_find_param_validation.c \
+    src/test/cases/test_btree_all_tombstone_leaf.c \
+    src/test/cases/test_btree_page_size.c \
+    src/test/cases/test_btree_oversize_batch.c \
+    src/test/cases/test_btree_subtree_min_key.c \
     src/test/cases/test_btree_bulk_merge_completeness.c \
     src/test/cases/test_sequence_name_validation.c \
     src/test/cases/test_sequence_state_validation.c \

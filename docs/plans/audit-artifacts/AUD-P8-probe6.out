@@ -1,0 +1,43 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+{"status":"created","object":"nx","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+bulk ix {"inserted":300}
+
+bulk nx {"inserted":300}
+
+counts 300
+ 300
+
+MULTI order_by ['e:asc', 'n:desc'] rows 300 order violations 0
+MULTI order_by ['n', 's'] rows 300 order violations 0
+MULTI order_by ['s:desc', 'n:desc'] rows 300 order violations 0
+count excludedKeys: 300
+ find: 298
+count crit+excludedKeys: 179
+ find: 174 no-excl: 179
+
+excludedKeys bad: [{'key': 'k009', 'value': {'s': 'ALPHA', 'n': None, 'd': -1.5, 'b': True, 'e': 'blue', 'dt': '202001 [{'key': 'k124', 'value': {'s': 'alphabet', 'n': 1, 'd': 0.5, 'b': False, 'e': 'blue', 'dt': None, ' {'error': 'invalid key'}
+unknown object: {"error":"Object [zz] not found. Use create-object first."}
+ {"error":"Unknown dir: zz"}
+
+empty object find/count/ordered/cursor: []
+ 0
+ []
+ {"error":"cursor requires order_by field to be indexed","field":"n"}
+
+criteria object form: 26
+ criteria string: {"error":"bad criteria: criteria must be array or object"}
+ criteria null: {"error":"bad criteria: criteria must be array or object"}
+
+op aliases: ['26', '26', '{"error":"bad criteria: invalid criterion: missing field, op or value"}', '{"error":"bad criteria: invalid criterion: missing field, op or value"}', '{"error":"bad criteria: invalid criterion: missing field, op or value"}', '{"error":"bad criteria: invalid criterion: missing field, op or value"}', '246', '246', '67', '205', '{"error":"bad criteria: invalid criterion: missing field, op or value"}']
+field case: {"error":"unknown field 'N' in criteria"} {"error":"unknown field 'key' in criteria"} {"error":"unknown field 'key' in criteria"}
+between missing value2: {"error":"bad criteria: invalid criterion: missing field, op or value"}
+in set sizes: 173
+in w/ spaces: 61 14 39
+in comma-in-value impossible? 0
+deep nest 17: {"error":"bad criteria: nesting too deep (max 16)"}
+deep nest 16: {"error":"bad criteria: nesting too deep (max 16)"}
+many leaves 400: 272
+timeout_ms=1 on find: []
+

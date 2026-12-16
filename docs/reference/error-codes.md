@@ -367,14 +367,25 @@ Complements the table above for bulk modes.
 | `oom: bulk_delete_criteria` | Allocation failed while planning a criteria delete. | Narrow the criteria; retry. |
 | `oom: bulk_delete_criteria buckets` | Same, in the bucket table. | Same. |
 | `oom: bulk_delete_criteria workers` | Same, in the worker contexts. | Same. |
-| `bad criteria: <detail>` | The `criteria` tree failed to parse (shared by find, count, aggregate, bulk modes). | Fix the criteria. |
+| `bad criteria: <detail>` | The `criteria` tree failed to parse (shared by find, count, aggregate, bulk modes). Distinct detail messages: `criterion needs field and op` (missing field or op), `criterion value missing` (required value/value2 absent), `criterion value must not be null` (raw JSON `null` operand), `unknown operator '<x>'`, `invalid criterion: missing field, op or value` (other malformed criterion). | Fix the criteria. |
 
 ### Find, count, fetch and cursor
 
 | `error` | Cause | Recovery |
 |---|---|---|
+| `offset must be a non-negative integer` / `offset out of range` | `offset` is not a non-negative JSON integer or decimal string, or exceeds `INT_MAX`. | Pass a valid offset. |
+| `limit must be a non-negative integer` / `limit out of range` | `limit` is not a non-negative JSON integer or decimal string, or exceeds `INT_MAX`. `limit:0` still means the default. | Pass a valid limit. |
+| `order must be asc or desc` | `order` is not `asc`/`desc` (case-insensitive). | Use `asc` or `desc`. |
+| `format must be rows, csv, or dict` | Find/fetch `format` is not one of those values. | Use a supported format or omit it. |
+| `delimiter must be a single character` | Find/fetch `delimiter` does not decode to one byte other than `"`/CR/LF (two-character `\t` text and a real TAB both mean TAB). | Use one delimiter character. |
+| `excludedKeys must be a string or array of strings` | `excludedKeys` is a number/boolean/null/object, or an array with a non-string element. | Send a key string or an array of key strings. |
+| `order_by must not contain duplicate or empty fields` | `order_by` is empty, has an empty part, or repeats a field (ignoring per-part `:asc`/`:desc`). | Remove the empty/duplicate field. |
+| `invalid cursor value for order_by field '<name>'` | A cursor component is not parseable as that order_by field's type. | Use the cursor exactly as returned. |
+| `query_timeout` | Statement deadline expired. Before the first find row it is the only response document; after rows envelope formats stay unterminated and CSV closes. | Raise `TIMEOUT`/`timeout_ms` or narrow the query. |
+| `internal error` | A find failure with no specific error document before the first row. | Retry; report if persistent. |
 | `cursor requires order_by` | `cursor` set without `order_by`. | Add an indexed `order_by`. |
 | `cursor requires order_by field to be indexed` | `order_by` is not an indexed field. | Add the index. |
+| `cursor requires a btree index on the order_by field (this field has a bitmap index)` | Cursor `order_by` has only a bitmap index (no ordered walk). | Add a btree index on the field. |
 | `cursor with format=csv is not supported` | Cursor pagination cannot stream CSV. | Drop `format` or the cursor. |
 | `cursor with join is not supported` | Cursor pagination does not combine with `join`. | Drop one. |
 | `cursor pagination requires one shared order direction across all order_by fields` | Mixed `:asc`/`:desc` in a cursor request. | Use one direction. |

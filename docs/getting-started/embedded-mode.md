@@ -52,9 +52,12 @@ if (rc == 0) {
 ```
 
 `shard_db_query` is **thread-safe** — multiple threads may call it concurrently
-on the same handle.  Returns 0 on success, -1 on allocation failure.  The
-response is the same JSON string the daemon would return over TCP; parse it
-with any JSON library.
+on the same handle.  Returns 0 on success, -1 on failure: an allocation
+failure, or a `find` that timed out after emitting at least one row
+(`errno == ETIMEDOUT`; the partial buffer is discarded, `*out == NULL`,
+`*out_len == 0`, with no leak). A timeout before the first row is a normal
+`{"error":"query_timeout"}` response. The response is otherwise the same JSON
+string the daemon would return over TCP; parse it with any JSON library.
 
 Always free the result with `shard_db_free_result(out)`.
 

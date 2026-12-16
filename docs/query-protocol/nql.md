@@ -131,7 +131,14 @@ field-op   = "eq_field" | "neq_field" | "lt_field" | "lte_field"
            | "gt_field" | "gte_field"
 ```
 
-`not <op>` (two tokens) normalises to `not_<op>` before reaching the engine.
+`not <op>` (two tokens, after the field: `s not like 'a%'`) normalises to
+`not_<op>` before reaching the engine. There is no leading `not <expr>`
+operator and no `is null`; use `nexists` (or `not_exists`) for NULL checks.
+
+`like` / `not_like` / `ilike` / `not_ilike` use the full SQL-style LIKE
+grammar: `%` matches any run (including empty), `_` matches one UTF-8
+character, and `\` escapes the next character. Unlike JSON `like`, NQL treats
+`*` literally (no alias for `%`).
 Symbolic aliases (`=`, `!=`, `>`, `<`, `>=`, `<=`) are valid inside quoted strings because shell
 metacharacter expansion does not apply inside single or double quotes.
 

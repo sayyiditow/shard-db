@@ -1,0 +1,96 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+{"status":"created","object":"nx","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+bulk ix {"inserted":300}
+
+bulk nx {"inserted":300}
+
+counts 300
+ 300
+
+CURSOR ix n  asc  rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix n  desc rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix s  asc  rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix s  desc rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix d  asc  rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix d  desc rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix dt asc  rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix dt desc rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix m  asc  rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix m  desc rows=300 unique=300 total=300 env=['cursor', 'rows', 'total']
+CURSOR ix e asc ERR:cursor requires order_by field to be indexed
+CURSOR ix e desc ERR:cursor requires order_by field to be indexed
+CURSOR ix b asc ERR:cursor requires order_by field to be indexed
+CURSOR ix b desc ERR:cursor requires order_by field to be indexed
+CURSOR crit rows=179 unique=179 expected=179 total=179
+CURSOR format rows -> 300
+CURSOR format dict -> 300
+CURSOR format csv -> ERR:cursor with format=csv is not supported
+order/cursor nx {"order_by": "n", "cursor": null} -> {'error': 'cursor requires order_by field to be indexed', 'field': 'n'}
+order/cursor ix {"order_by": "nosuch", "cursor": null} -> {'error': "unknown field 'nosuch' in order_by"}
+order/cursor ix {"cursor": null} -> {'error': 'cursor requires order_by'}
+order/cursor ix {"order_by": "n", "cursor": "garbage"} -> {'error': 'cursor must be a JSON object'}
+order/cursor ix {"order_by": "n", "cursor": {"n": "abc", "key": "zz"}} -> {'rows': [{'key': 'k135', 'value': {'s': 'delta', 'n': -2147483648, 'd': 10000000000, 'b': False, 'e': 'red', 
+order/cursor ix {"order_by": "n", "cursor": {"n": "5"}} -> {'error': "cursor missing 'key' field"}
+order/cursor ix {"order_by": "n", "cursor": {"s": "x", "key": "k1"}} -> {'error': 'cursor missing order_by field value'}
+order/cursor ix {"order_by": "n", "cursor": [1]} -> {'error': 'cursor must be a JSON object'}
+order/cursor ix {"order_by": "n", "order": "sideways"} -> list(3)
+order/cursor ix {"order_by": "n:sideways"} -> {'error': 'invalid per-field order direction; use asc or desc'}
+order/cursor ix {"order_by": "n,n"} -> list(3)
+order/cursor ix {"order_by": ["n", "s", "d", "b", "e"]} -> {'error': 'order_by supports at most 4 fields'}
+order/cursor ix {"order_by": ""} -> list(3)
+order/cursor ix {"order_by": ["n"], "order": "DESC"} -> list(3)
+cursor walk with mid-walk update+delete: rows 301 unique 300
+EXPLAIN find [] -> {"plan":"scan","order":"none","total_cheap":false,"table_rows":299,"source":[],"postfilter":[],"hints":[]} 
+EXPLAIN count [] -> {"plan":"scan","order":"none","total_cheap":false,"table_rows":299,"source":[],"postfilter":[],"hints":[]} 
+EXPLAIN find [{"field": "n", "op": "eq", "value": "0"}] -> {"plan":"leaf","order":"none","total_cheap":true,"table_rows":299,"source":[{"field":"n","op":"eq","index":"btree","role":"seed","estimated_rows":26}],"postfilter":[],"hints":[]} 
+EXPLAIN count [{"field": "n", "op": "eq", "value": "0"}] -> {"plan":"leaf","order":"none","total_cheap":true,"table_rows":299,"source":[{"field":"n","op":"eq","index":"btree","role":"seed","estimated_rows":26}],"postfilter":[],"hints":[]} 
+EXPLAIN find [{"field": "n", "op": "eq", "value": "0"}, {"field": "s", "op": "eq",  -> {"plan":"leaf","order":"none","total_cheap":true,"table_rows":299,"source":[{"field":"s","op":"eq","index":"btree","role":"seed","estimated_rows":25}],"postfilter":[{"field":"n","op":"eq","index":"btree","role":"postfilter","estim
+EXPLAIN count [{"field": "n", "op": "eq", "value": "0"}, {"field": "s", "op": "eq",  -> {"plan":"intersect","order":"none","total_cheap":true,"table_rows":299,"source":[{"field":"n","op":"eq","index":"btree","role":"seed","estimated_rows":26},{"field":"s","op":"eq","index":"btree","role":"seed","estimated_rows":25}],
+EXPLAIN find [{"or": [{"field": "n", "op": "eq", "value": "0"}, {"field": "s", "op" -> {"plan":"union","order":"none","total_cheap":true,"table_rows":299,"source":[],"postfilter":[],"hints":[]} 
+EXPLAIN count [{"or": [{"field": "n", "op": "eq", "value": "0"}, {"field": "s", "op" -> {"plan":"union","order":"none","total_cheap":true,"table_rows":299,"source":[],"postfilter":[],"hints":[]} 
+EXPLAIN find [{"field": "b", "op": "eq", "value": "true"}] -> {"plan":"bitmap","order":"none","total_cheap":true,"table_rows":299,"source":[{"field":"b","op":"eq","index":"bitmap","role":"seed","estimated_rows":136}],"postfilter":[],"hints":[]} 
+EXPLAIN count [{"field": "b", "op": "eq", "value": "true"}] -> {"plan":"bitmap","order":"none","total_cheap":true,"table_rows":299,"source":[{"field":"b","op":"eq","index":"bitmap","role":"seed","estimated_rows":136}],"postfilter":[],"hints":[]} 
+explain bad crit: {"error":"unknown field 'zz' in criteria"}
+
+explain + format csv: {"plan":"scan","order":"none","total_cheap":false,"table_rows":299,"source":[],"postfilter":[],"hint
+explain string: {"plan":"scan","order":"none","total_cheap":false,"table_rows":299,"source":[],"
+CSV: 'key,s,n\nc1,"a,b",1\nc3,line1\\u000aline2,1\nc6,tab\\u0009here,1\nc5,=SUM(A1),1\nc7, lead,1\nc2,"q""uote",1\nc4,,1\nc8,\\u000d,1\nc9,,2\n'
+CSV tab: 'key,s\nc5,=SUM(A1)\nc1,"a,b"\nc2,"q""uote"\n'
+CSV quote delim: 'key,s,n\nc5,=SUM(A1),1\nc9,,2\n'
+CSV newline delim: 'key,s,n\nc5,=SUM(A1),1\nc9,,2\n'
+NQL find 'n > 0 and s = alpha' -> Error: Server not running. Start with: shard-db start
+NQL count 'n > 0 and s = alpha' -> Error: Server not running. Start with: shard-db start
+NQL find 'n > 0 or s = beta' -> Error: Server not running. Start with: shard-db start
+NQL count 'n > 0 or s = beta' -> Error: Server not running. Start with: shard-db start
+NQL find "s like 'al%'" -> Error: Server not running. Start with: shard-db start
+NQL count "s like 'al%'" -> Error: Server not running. Start with: shard-db start
+NQL find "s = ''" -> Error: Server not running. Start with: shard-db start
+NQL count "s = ''" -> Error: Server not running. Start with: shard-db start
+NQL find 'not n = 0' -> Error: Server not running. Start with: shard-db start
+NQL count 'not n = 0' -> Error: Server not running. Start with: shard-db start
+NQL find 'n in (1,2)' -> Error: Server not running. Start with: shard-db start
+NQL count 'n in (1,2)' -> Error: Server not running. Start with: shard-db start
+NQL find '(n > 0 and s = alpha) or e = red' -> Error: Server not running. Start with: shard-db start
+NQL count '(n > 0 and s = alpha) or e = red' -> Error: Server not running. Start with: shard-db start
+NQL find 's = alpha and and' -> Error: Server not running. Start with: shard-db start
+NQL count 's = alpha and and' -> Error: Server not running. Start with: shard-db start
+NQL find 'n >' -> Error: Server not running. Start with: shard-db start
+NQL count 'n >' -> Error: Server not running. Start with: shard-db start
+NQL find 'bogus = 1' -> Error: Server not running. Start with: shard-db start
+NQL count 'bogus = 1' -> Error: Server not running. Start with: shard-db start
+NQL find "s = 'it''s'" -> Error: Server not running. Start with: shard-db start
+NQL count "s = 'it''s'" -> Error: Server not running. Start with: shard-db start
+NQL find 'n between 1 and 5' -> Error: Server not running. Start with: shard-db start
+NQL count 'n between 1 and 5' -> Error: Server not running. Start with: shard-db start
+NQL find "s ilike 'ALPHA'" -> Error: Server not running. Start with: shard-db start
+NQL count "s ilike 'ALPHA'" -> Error: Server not running. Start with: shard-db start
+NQL find 's is null' -> Error: Server not running. Start with: shard-db start
+NQL count 's is null' -> Error: Server not running. Start with: shard-db start
+NQL find 's is not null' -> Error: Server not running. Start with: shard-db start
+NQL count 's is not null' -> Error: Server not running. Start with: shard-db start
+NQL find 'n = 0 order by n' -> Error: Server not running. Start with: shard-db start
+NQL count 'n = 0 order by n' -> Error: Server not running. Start with: shard-db start
+NQL find 'n > 0 limit 2' -> Error: Server not running. Start with: shard-db start
+NQL count 'n > 0 limit 2' -> Error: Server not running. Start with: shard-db start

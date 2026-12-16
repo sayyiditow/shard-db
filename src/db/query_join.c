@@ -113,13 +113,13 @@ int resolve_joins(JoinSpec *joins, int n, const char *db_root,
                          const char *driver_object, FieldSchema *driver_fs) {
     for (int i = 0; i < n; i++) {
         if (strcmp(joins[i].as_name, driver_object) == 0) {
-            OUT("{\"error\":\"join 'as' [%s] collides with driver object name\"}\n",
+            find_write_error("{\"error\":\"join 'as' [%s] collides with driver object name\"}\n",
                 joins[i].as_name);
             return -1;
         }
         for (int k = 0; k < i; k++) {
             if (strcmp(joins[i].as_name, joins[k].as_name) == 0) {
-                OUT("{\"error\":\"duplicate join 'as' [%s]\"}\n", joins[i].as_name);
+                find_write_error("{\"error\":\"duplicate join 'as' [%s]\"}\n", joins[i].as_name);
                 return -1;
             }
         }
@@ -130,7 +130,7 @@ int resolve_joins(JoinSpec *joins, int n, const char *db_root,
 
         j->remote_sch = load_schema(db_root, j->object);
         if (j->remote_sch.splits <= 0) {
-            OUT("{\"error\":\"join remote object [%s] not found\"}\n", j->object);
+            find_write_error("{\"error\":\"join remote object [%s] not found\"}\n", j->object);
             return -1;
         }
         init_field_schema(&j->remote_fs, db_root, j->object);
@@ -146,7 +146,7 @@ int resolve_joins(JoinSpec *joins, int n, const char *db_root,
         } else {
             j->remote_is_key = 0;
             if (!btree_idx_exists(db_root, j->object, j->remote_field, j->remote_sch.splits)) {
-                OUT("{\"error\":\"join remote field [%s.%s] must be 'key' or indexed\"}\n",
+                find_write_error("{\"error\":\"join remote field [%s.%s] must be 'key' or indexed\"}\n",
                     j->object, j->remote_field);
                 return -1;
             }
@@ -172,7 +172,7 @@ int resolve_joins(JoinSpec *joins, int n, const char *db_root,
             for (int k = 0; k < j->proj_count; k++) j->proj_fields[k][255] = '\0';
             for (int k = 0; k < j->proj_count; k++) {
                 if (strchr(j->proj_fields[k], '+')) {
-                    OUT("{\"error\":\"composite projection field [%s] not supported\"}\n",
+                    find_write_error("{\"error\":\"composite projection field [%s] not supported\"}\n",
                         j->proj_fields[k]);
                     return -1;
                 }
@@ -181,7 +181,7 @@ int resolve_joins(JoinSpec *joins, int n, const char *db_root,
                     if (idx >= 0) {
                         j->proj_tfs[k] = &j->remote_fs.ts->fields[idx];
                     } else {
-                        OUT("{\"error\":\"join field [%s.%s] not found\"}\n",
+                        find_write_error("{\"error\":\"join field [%s.%s] not found\"}\n",
                             j->object, j->proj_fields[k]);
                         return -1;
                     }
@@ -408,11 +408,12 @@ int adv_search_cb(const SlotHeader *hdr,const uint8_t *block,void *ctx){
             sc->count++;
             if(sc->count>sc->offset){
                 size_t charge=(size_t)sc->njoins*sizeof(*refs);
+                find_envelope_open_once(sc->env);
                 if(typed_query_emit_row(g_out?g_out:stdout,key,strlen(key),raw,hdr->value_len,
                     flags,sc->fs,sc->proj_fields,sc->proj_count,sc->rows_fmt,sc->dict_fmt,
                     sc->csv_delim,sc->printed>0,sc->joins,sc->njoins,refs,
                     g_query_buffer_max_bytes-charge))error=errno?errno:EILSEQ;
-                else sc->printed++;
+                else { sc->printed++; find_test_note_row(sc->deadline, sc->printed); }
             }
         }
         if(error)sc->predicate_error=error;
