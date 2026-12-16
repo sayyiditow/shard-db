@@ -186,6 +186,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/test_runner.c \
     src/test/fixtures.c \
     src/test/cases/test_bool_literal_update_roundtrip.c \
+    src/test/cases/test_btree_bulk_merge_completeness.c \
     src/test/cases/test_sequence_name_validation.c \
     src/test/cases/test_sequence_state_validation.c \
     src/test/cases/test_add_dir_reserved_names.c \

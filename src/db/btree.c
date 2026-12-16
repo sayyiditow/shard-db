@@ -1961,7 +1961,24 @@ static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
         recs[live].value = p; recs[live].vlen = it.key_len; recs[live].hash = h;
         p += it.key_len; h += BT_HASH_SIZE; live++;
     }
+    /* Split by bytes, not entry count: values range from a few bytes to
+       BT_MAX_VAL_LEN, so a count-based middle can leave one half nearly full
+       and unable to take the entry whose insert triggered this split (it
+       used to be dropped silently). Uniform-size leaves still split at
+       live / 2. */
     int split_at = live / 2;
+    if (live >= 2) {
+        size_t total = 0, acc = 0;
+        for (int i = 0; i < live; i++) total += recs[i].vlen + BT_HASH_SIZE + 2;
+        split_at = live - 1;
+        for (int i = 0; i < live; i++) {
+            size_t sz = recs[i].vlen + BT_HASH_SIZE + 2;
+            if (acc + sz > total / 2) { split_at = i; break; }
+            acc += sz;
+        }
+        if (split_at < 1) split_at = 1;
+        if (split_at > live - 1) split_at = live - 1;
+    }
 
     /* Promote first (value, hash) of new page (recs[split_at]). */
     *promote_vlen = recs[split_at].vlen;
@@ -1979,7 +1996,13 @@ static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
 #undef BT_SPLIT_MAX_ENTRIES
 }
 
-/* Split an internal page. Similar to leaf split. */
+/* Split an internal page. Similar to leaf split, but the split point is
+   chosen by BYTES, not entry count: separators vary in length (up to ~568 B
+   against ~29 B), so a count-based middle can leave one half nearly full and
+   unable to take the separator being inserted after the split. Each half ends
+   up with at most about half the page's used bytes. noinline keeps the 64 KiB
+   scratch buffer out of the recursive caller's frame. */
+__attribute__((noinline))
 static uint32_t bt_split_internal(BtFile *bt, uint32_t page_id,
                                   char *promote_val, size_t *promote_vlen,
                                   uint8_t promote_hash[BT_HASH_SIZE]) {
@@ -1989,6 +2012,19 @@ static uint32_t bt_split_internal(BtFile *bt, uint32_t page_id,
 
     BtPageHeader *old_h = (BtPageHeader *)old_pg;
     int mid = old_h->count / 2;
+    if (old_h->count >= 3) {
+        size_t total = 0, acc = 0;
+        for (int i = 0; i < (int)old_h->count; i++)
+            total += int_entry_vlen(page_entry(old_pg, i)) + BT_HASH_SIZE + 4 + 4;
+        mid = (int)old_h->count - 2;
+        for (int i = 0; i < (int)old_h->count - 1; i++) {
+            size_t sz = int_entry_vlen(page_entry(old_pg, i)) + BT_HASH_SIZE + 4 + 4;
+            if (acc + sz > total / 2) { mid = i; break; }
+            acc += sz;
+        }
+        if (mid < 1) mid = 1;
+        if (mid > (int)old_h->count - 2) mid = (int)old_h->count - 2;
+    }
 
     BtPageHeader *new_h = (BtPageHeader *)new_pg;
     new_h->page_type = 0;
@@ -2014,8 +2050,24 @@ static uint32_t bt_split_internal(BtFile *bt, uint32_t page_id,
                                 int_entry_hash(e), child);
     }
 
-    old_h = (BtPageHeader *)bt_page(bt, page_id);
-    old_h->count = mid;
+    /* Compact the old half: dropping the slots alone would leave the moved
+       entries' bytes allocated, so the page would still report itself full
+       and the next separator insert into it would fail. Re-insert the kept
+       entries into a reset page so the freed space is really free. */
+    old_pg = bt_page(bt, page_id);
+    old_h = (BtPageHeader *)old_pg;
+    /* Stack scratch (page size is clamped to <= 65536 at config load): the
+       split must not have a failure path, because the caller has already
+       split the child below and must link this page's new sibling. */
+    uint8_t tmp[65536];
+    memcpy(tmp, old_pg, bt_page_size);
+    old_h->count = 0;
+    old_h->data_end = bt_page_size;
+    for (int i = 0; i < mid; i++) {
+        uint8_t *e = page_entry(tmp, i);
+        page_insert_at_internal(old_pg, i, int_entry_value(e), int_entry_vlen(e),
+                                int_entry_hash(e), entry_child(e));
+    }
 
     return new_id;
 }
@@ -2029,7 +2081,7 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
                          const char *value, size_t vlen, const uint8_t *hash,
                          char *promote_val, size_t *promote_vlen,
                          uint8_t promote_hash[BT_HASH_SIZE],
-                         uint32_t *new_child) {
+                         uint32_t *new_child, int *failed) {
     uint8_t *page = bt_page(bt, page_id);
     BtPageHeader *ph = (BtPageHeader *)page;
 
@@ -2068,12 +2120,25 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
         if (val_hash_cmp(value, vlen, hash,
                           promote_val, *promote_vlen, promote_hash) >= 0) {
             pos = page_bsearch_leaf_vh(new_pg, value, vlen, hash);
-            page_insert_at_leaf(new_pg, pos, value, vlen, hash);
+            if (page_insert_at_leaf(new_pg, pos, value, vlen, hash) != 0)
+                *failed = 1;
         } else {
             pos = page_bsearch_leaf_vh(page, value, vlen, hash);
-            page_insert_at_leaf(page, pos, value, vlen, hash);
+            if (page_insert_at_leaf(page, pos, value, vlen, hash) != 0)
+                *failed = 1;
         }
 
+        /* A failed post-split insert is reported through *failed and the
+           split is still returned, so this level's new page is linked into
+           its parent. Halves are byte-balanced, which makes a failure rare
+           but not impossible: leaf inserts need gross space (the new entry
+           plus re-encoded neighbours are written before the old copies die),
+           so a long value can still fail to fit a half at 4096 and below;
+           retrying usually succeeds because that half splits again. An
+           internal half is guaranteed room for a separator from about 1160
+           byte pages up; below that, a failed separator insert returns EIO
+           and leaves the child's new page without a parent pointer (inserts
+           in its key range then misroute until reindex). */
         return BT_INSERT_SPLIT; /* split happened */
     } else {
         /* Internal page — find child via (value, hash) descent so a
@@ -2095,7 +2160,7 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
 
         int result = bt_insert_rec(bt, child_id, value, vlen, hash,
                                    sub_promote, &sub_promote_len,
-                                   sub_promote_hash, &sub_new_child);
+                                   sub_promote_hash, &sub_new_child, failed);
         if (result != BT_INSERT_SPLIT) return result; /* no split or duplicate below */
 
         /* Child split — insert promoted (value, hash, child) into this page */
@@ -2119,13 +2184,15 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
                           promote_val, *promote_vlen, promote_hash) >= 0) {
             ipos = page_bsearch_internal_vh(new_pg, sub_promote, sub_promote_len,
                                              sub_promote_hash);
-            page_insert_at_internal(new_pg, ipos, sub_promote, sub_promote_len,
-                                    sub_promote_hash, sub_new_child);
+            if (page_insert_at_internal(new_pg, ipos, sub_promote, sub_promote_len,
+                                        sub_promote_hash, sub_new_child) != 0)
+                *failed = 1;
         } else {
             ipos = page_bsearch_internal_vh(page, sub_promote, sub_promote_len,
                                              sub_promote_hash);
-            page_insert_at_internal(page, ipos, sub_promote, sub_promote_len,
-                                    sub_promote_hash, sub_new_child);
+            if (page_insert_at_internal(page, ipos, sub_promote, sub_promote_len,
+                                        sub_promote_hash, sub_new_child) != 0)
+                *failed = 1;
         }
 
         return 0; /* split propagated */
@@ -2237,10 +2304,11 @@ static int btree_insert_locked(const char *path, const char *value, size_t vlen,
     size_t  promote_vlen;
     uint8_t promote_hash[BT_HASH_SIZE];
     uint32_t new_child;
+    int failed = 0;
 
     int result = bt_insert_rec(&bt, fh->root_page, value, vlen, hash,
                                promote_val, &promote_vlen, promote_hash,
-                               &new_child);
+                               &new_child, &failed);
 
     if (result == BT_INSERT_SPLIT) {
         /* Root was split — create new root */
@@ -2263,6 +2331,12 @@ static int btree_insert_locked(const char *path, const char *value, size_t vlen,
 
         fh->root_page = new_root;
         fh->height++;
+    }
+
+    if (failed) {
+        bt_release(&bt);
+        errno = EIO;
+        return -1;
     }
 
     if (result != BT_INSERT_DUPLICATE) {
@@ -2306,10 +2380,11 @@ static int btree_insert_batch_locked(const char *path, BtEntry *entries, size_t 
         size_t  promote_vlen;
         uint8_t promote_hash[BT_HASH_SIZE];
         uint32_t new_child;
+        int failed = 0;
 
         int result = bt_insert_rec(&bt, fh->root_page, entries[i].value, entries[i].vlen,
                                    entries[i].hash, promote_val, &promote_vlen,
-                                   promote_hash, &new_child);
+                                   promote_hash, &new_child, &failed);
         if (result == BT_INSERT_SPLIT) {
             fh = (BtFileHeader *)bt.map;
             uint32_t new_root = bt_alloc_page(&bt);
@@ -2324,6 +2399,11 @@ static int btree_insert_batch_locked(const char *path, BtEntry *entries, size_t 
                                     promote_hash, new_child);
             fh->root_page = new_root;
             fh->height++;
+        }
+        if (failed) {
+            bt_release(&bt);
+            errno = EIO;
+            return -1;
         }
         if (result != BT_INSERT_DUPLICATE) {
             fh = (BtFileHeader *)bt.map;
@@ -3296,6 +3376,28 @@ static int bt_rebuild_temp_path(const char *target, char out[PATH_MAX]) {
     return 0;
 }
 
+/* Minimum (value, hash) stored under `page_id`: descend leftmost children to
+   the first leaf and read its first live entry. Returns the value length, or
+   (size_t)-1 if the subtree holds no entry; key_buf must hold BT_MAX_VAL_LEN
+   bytes. */
+static size_t bt_subtree_min_key(BtFile *bt, uint32_t page_id, char *key_buf,
+                                 uint8_t key_hash[BT_HASH_SIZE]) {
+    for (;;) {
+        uint8_t *page = bt_page(bt, page_id);
+        BtPageHeader *ph = (BtPageHeader *)page;
+        if (ph->page_type == 1) {
+            LeafIter it;
+            leaf_iter_init(&it, page);
+            if (!leaf_iter_next(&it)) return (size_t)-1;
+            size_t n = it.key_len > BT_MAX_VAL_LEN ? BT_MAX_VAL_LEN : it.key_len;
+            memcpy(key_buf, it.key_buf, n);
+            memcpy(key_hash, it.hash, BT_HASH_SIZE);
+            return n;
+        }
+        page_id = ph->next_leaf;
+    }
+}
+
 static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t count) {
     char parent[PATH_MAX];
     if (parent_dir_copy(path, parent, sizeof(parent)) != 0) return -1;
@@ -3413,11 +3515,13 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
             /* Get first key from child — need to re-fetch after any alloc */
             uint8_t *child_pg = bt_page(&bt, child_ids[i]);
             BtPageHeader *ch = (BtPageHeader *)child_pg;
-            /* Defensive: skip any empty child. page_entry(pg, 0) on a page
-               with count=0 reads slot[0] of uninitialized memory. */
-            if (ch->count == 0) continue;
-            uint8_t *first_e = page_entry(child_pg, 0);
             int child_is_leaf = (ch->page_type == 1);
+            /* An empty leaf has no first entry to read. An internal child may
+               legitimately have count 0 (a parent started for the last child
+               of a level holds only its leftmost pointer); it is still a
+               real subtree and must be linked. */
+            if (child_is_leaf && ch->count == 0) continue;
+            uint8_t *first_e = child_is_leaf ? page_entry(child_pg, 0) : NULL;
             size_t kvlen;
             char key_buf[BT_MAX_VAL_LEN];
             uint8_t key_hash[BT_HASH_SIZE];
@@ -3429,10 +3533,14 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
                 memcpy(key_buf, leaf_entry_suffix(first_e), kvlen);
                 memcpy(key_hash, leaf_entry_hash(first_e), BT_HASH_SIZE);
             } else {
-                kvlen = int_entry_vlen(first_e);
-                if (kvlen > BT_MAX_VAL_LEN) kvlen = BT_MAX_VAL_LEN;
-                memcpy(key_buf, int_entry_value(first_e), kvlen);
-                memcpy(key_hash, int_entry_hash(first_e), BT_HASH_SIZE);
+                /* An internal child's slot 0 is the separator for its SECOND
+                   subtree, not the minimum key of the child. The parent
+                   separator must be the minimum (value, hash) of everything
+                   under the child, found by following leftmost children down
+                   to a leaf; using slot 0 mis-routes the child's leftmost
+                   subtree into the previous sibling (trees of height >= 3). */
+                kvlen = bt_subtree_min_key(&bt, child_ids[i], key_buf, key_hash);
+                if (kvlen == (size_t)-1) continue; /* subtree holds no entry */
             }
 
             ppg = bt_page(&bt, cur_parent);
@@ -3474,8 +3582,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
         fh->height++;
         BtPageHeader *ph = (BtPageHeader *)bt_page(&bt, pg);
         if (ph->page_type == 1) break;
-        if (ph->count == 0) break;
-        pg = entry_child(page_entry(bt_page(&bt, pg), 0));
+        pg = ph->next_leaf; /* leftmost child */
     }
 
     if (child_ids != leaf_ids) free(child_ids);
@@ -3704,9 +3811,9 @@ bt_publish_result bt_stream_build_finish(BtStreamBuilder *b) {
         for (size_t i = 1; i < child_count; i++) {
             uint8_t *child_pg = bt_page(&b->bt, child_ids[i]);
             BtPageHeader *ch = (BtPageHeader *)child_pg;
-            if (ch->count == 0) continue;
-            uint8_t *first_e = page_entry(child_pg, 0);
             int child_is_leaf = (ch->page_type == 1);
+            if (child_is_leaf && ch->count == 0) continue; /* see btree_bulk_build_locked */
+            uint8_t *first_e = child_is_leaf ? page_entry(child_pg, 0) : NULL;
             size_t kvlen;
             char    key_buf[BT_MAX_VAL_LEN];
             uint8_t key_hash[BT_HASH_SIZE];
@@ -3716,10 +3823,14 @@ bt_publish_result bt_stream_build_finish(BtStreamBuilder *b) {
                 memcpy(key_buf, leaf_entry_suffix(first_e), kvlen);
                 memcpy(key_hash, leaf_entry_hash(first_e), BT_HASH_SIZE);
             } else {
-                kvlen = int_entry_vlen(first_e);
-                if (kvlen > BT_MAX_VAL_LEN) kvlen = BT_MAX_VAL_LEN;
-                memcpy(key_buf, int_entry_value(first_e), kvlen);
-                memcpy(key_hash, int_entry_hash(first_e), BT_HASH_SIZE);
+                /* An internal child's slot 0 is the separator for its SECOND
+                   subtree, not the minimum key of the child. The parent
+                   separator must be the minimum (value, hash) of everything
+                   under the child, found by following leftmost children down
+                   to a leaf; using slot 0 mis-routes the child's leftmost
+                   subtree into the previous sibling (trees of height >= 3). */
+                kvlen = bt_subtree_min_key(&b->bt, child_ids[i], key_buf, key_hash);
+                if (kvlen == (size_t)-1) continue; /* subtree holds no entry */
             }
 
             ppg = bt_page(&b->bt, cur_parent);
@@ -3755,8 +3866,7 @@ bt_publish_result bt_stream_build_finish(BtStreamBuilder *b) {
         fh->height++;
         BtPageHeader *ph = (BtPageHeader *)bt_page(&b->bt, pg);
         if (ph->page_type == 1) break;
-        if (ph->count == 0) break;
-        pg = entry_child(page_entry(bt_page(&b->bt, pg), 0));
+        pg = ph->next_leaf; /* leftmost child */
     }
 
     if (child_ids != b->leaf_ids) free(child_ids);
