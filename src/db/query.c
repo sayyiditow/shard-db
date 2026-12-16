@@ -2195,7 +2195,7 @@ typedef struct {
     size_t            defer_total;
     size_t            defer_budget;
     FindEnvelope     *env;
-    _Atomic int       defer_budget_exceeded;
+    int               defer_budget_exceeded; /* atomic builtins */
 } StreamFindCtx;
 
 static int stream_find_record_cb(const uint8_t hash16[16],
