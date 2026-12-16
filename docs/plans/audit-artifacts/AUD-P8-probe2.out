@@ -1,0 +1,118 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+{"status":"created","object":"nx","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+bulk ix {"inserted":300}
+
+bulk nx {"inserted":300}
+
+counts 300
+ 300
+
+MODEL-MISMATCH {"field": "s", "op": "like", "value": "a%b"} expected 46 ix 14 nx 14
+   ix-extra [] ix-missing ['k002', 'k007', 'k030', 'k031']
+MODEL-MISMATCH {"field": "s", "op": "like", "value": "%ha"} expected 31 ix 50 nx 50
+   ix-extra ['k090', 'k102', 'k123', 'k124'] ix-missing []
+MODEL-MISMATCH {"field": "s", "op": "like", "value": "a*b"} expected 46 ix 14 nx 14
+   ix-extra [] ix-missing ['k002', 'k007', 'k030', 'k031']
+MODEL-MISMATCH {"field": "s", "op": "not_like", "value": "a%b"} expected 221 ix 253 nx 253
+   ix-extra ['k002', 'k007', 'k030', 'k031'] ix-missing []
+MODEL-MISMATCH {"field": "s", "op": "not_like", "value": "%ha"} expected 236 ix 217 nx 217
+   ix-extra [] ix-missing ['k090', 'k102', 'k123', 'k124']
+MODEL-MISMATCH {"field": "s", "op": "not_like", "value": "a*b"} expected 221 ix 253 nx 253
+   ix-extra ['k002', 'k007', 'k030', 'k031'] ix-missing []
+MODEL-MISMATCH {"field": "s", "op": "ilike", "value": "a%b"} expected 46 ix 14 nx 14
+   ix-extra [] ix-missing ['k002', 'k007', 'k030', 'k031']
+MODEL-MISMATCH {"field": "s", "op": "ilike", "value": "%ha"} expected 50 ix 69 nx 69
+   ix-extra ['k090', 'k102', 'k123', 'k124'] ix-missing []
+MODEL-MISMATCH {"field": "s", "op": "ilike", "value": "a*b"} expected 46 ix 15 nx 15
+   ix-extra [] ix-missing ['k002', 'k013', 'k014', 'k030']
+MODEL-MISMATCH {"field": "s", "op": "not_ilike", "value": "a%b"} expected 221 ix 253 nx 253
+   ix-extra ['k002', 'k007', 'k030', 'k031'] ix-missing []
+MODEL-MISMATCH {"field": "s", "op": "not_ilike", "value": "%ha"} expected 217 ix 198 nx 198
+   ix-extra [] ix-missing ['k090', 'k102', 'k123', 'k124']
+MODEL-MISMATCH {"field": "s", "op": "not_ilike", "value": "a*b"} expected 221 ix 252 nx 252
+   ix-extra ['k002', 'k013', 'k014', 'k030'] ix-missing []
+model cases 245 mismatch 12
+ORDER ix n  asc  sorted=True nulls_ok=True n=300
+ORDER ix n  desc sorted=True nulls_ok=True n=300
+ORDER nx n  asc  sorted=True nulls_ok=True n=300
+ORDER nx n  desc sorted=True nulls_ok=True n=300
+ORDER ix d  asc  sorted=True nulls_ok=True n=300
+ORDER ix d  desc sorted=True nulls_ok=True n=300
+ORDER nx d  asc  sorted=True nulls_ok=True n=300
+ORDER nx d  desc sorted=True nulls_ok=True n=300
+ORDER ix s  asc  sorted=True nulls_ok=True n=300
+ORDER ix s  desc sorted=True nulls_ok=True n=300
+ORDER nx s  asc  sorted=True nulls_ok=True n=300
+ORDER nx s  desc sorted=True nulls_ok=True n=300
+ORDER ix m  asc  sorted=True nulls_ok=True n=300
+ORDER ix m  desc sorted=True nulls_ok=True n=300
+ORDER nx m  asc  sorted=True nulls_ok=True n=300
+ORDER nx m  desc sorted=True nulls_ok=True n=300
+ORDER ix dt asc  sorted=True nulls_ok=True n=300
+ORDER ix dt desc sorted=True nulls_ok=True n=300
+ORDER nx dt asc  sorted=True nulls_ok=True n=300
+ORDER nx dt desc sorted=True nulls_ok=True n=300
+ORDER ix e  asc  sorted=True nulls_ok=True n=300
+ORDER ix e  desc sorted=True nulls_ok=True n=300
+ORDER nx e  asc  sorted=True nulls_ok=True n=300
+ORDER nx e  desc sorted=True nulls_ok=True n=300
+ORDER ix b  asc  sorted=True nulls_ok=True n=300
+ORDER ix b  desc sorted=True nulls_ok=True n=300
+ORDER nx b  asc  sorted=True nulls_ok=True n=300
+ORDER nx b  desc sorted=True nulls_ok=True n=300
+order_by n total 300 unique 300
+offset=0 limit=5 -> (5,) DIFF
+offset=5 limit=5 -> (5,) DIFF
+offset=295 limit=10 -> (5,) DIFF
+offset=300 limit=5 -> (0,) match_slice
+offset=1000 limit=5 -> (0,) match_slice
+offset=0 limit=0 -> (300,) DIFF
+offset=0 limit=1 -> (1,) DIFF
+offset=299 limit=1 -> (1,) DIFF
+param {"offset": -1} -> {'error': 'offset must not be negative'}
+param {"offset": "abc"} -> 300
+param {"limit": -1} -> 300
+param {"limit": "x"} -> 300
+param {"limit": "5"} -> 5
+param {"offset": "2", "limit": "3"} -> 3
+param {"limit": 99999999999} -> 300
+param {"offset": 3000000000, "limit": 5} -> {'error': 'offset must not be negative'}
+param {"limit": 1.5} -> 1
+param {"limit": null} -> 300
+param {"offset": true} -> 300
+param {"limit": [1]} -> 300
+unordered paging: pages 300 unique 200 == all False
+ordered paging ix 300 300
+ordered paging nx 300 261
+fields "s" -> [{"key": "k025", "value": {"s": null}}, {"key": "k042", "value": {"s": "gamma"}}]
+fields "s,n" -> [{"key": "k124", "value": {"s": "alphabet", "n": 1}}, {"key": "k030", "value": {"s": "a_b", "n": 2}}]
+fields ["s", "n"] -> [{"key": "k013", "value": {"s": "a%b", "n": 100}}, {"key": "k022", "value": {"s": null, "n": 3}}]
+fields "nosuch" -> {"error": "unknown field 'nosuch' in projection"}
+fields "s,nosuch" -> {"error": "unknown field 'nosuch' in projection"}
+fields "" -> [{"key": "k071", "value": {"s": "a_b", "n": 2, "d": 1, "b": false, "e": "green", "dt": "20200101", "m": 99999999.99, "t": "dogma"}}, {"key": "k077", "value": {"
+fields [] -> [{"key": "k013", "value": {"s": "a%b", "n": 100, "d": -1.5, "b": null, "e": "green", "dt": "20261231", "m": -3.25, "t": null}}, {"key": "k022", "value": {"s": n
+fields "key" -> {"error": "unknown field 'key' in projection"}
+fields "n,n" -> [{"key": "k124", "value": {"n": 1}}, {"key": "k127", "value": {"n": 2147483647}}]
+fields "S" -> {"error": "unknown field 'S' in projection"}
+format rows -> {"columns":["key","s","n"],"rows":[["k131","gamma",0],["k068","Zed",0]]}\n
+format dict -> {"k219":{"s":"delta","n":0},"k131":{"s":"gamma","n":0}}\n
+format csv -> key,s,n\nk219,delta,0\nk261,zed,0\n
+format json -> [{"key":"k227","value":{"s":"a*b","n":0}},{"key":"k219","value":{"s":"delta","n":0}}]\n
+format xml -> [{"key":"k219","value":{"s":"delta","n":0}},{"key":"k131","value":{"s":"gamma","n":0}}]\n
+format  -> [{"key":"k045","value":{"s":null,"n":0}},{"key":"k090","value":{"s":"alphabet","n":0}}]\n
+format None -> [{"key":"k219","value":{"s":"delta","n":0}},{"key":"k261","value":{"s":"zed","n":0}}]\n
+format 5 -> [{"key":"k086","value":{"s":"delta","n":0}},{"key":"k016","value":{"s":"alp","n":0}}]\n
+csv pipe -> key|s|t\nk030|a_b|dog\nk069||cat\nk115|gamma|Cat\n
+csv delim 'ab' -> key,s,n,d,b,e,dt,m,t\nk030,a_b,2,0,false,green,,,dog\nk069,,-5,10000000000,true,red,20240229,1.50,cat\n
+excludedKeys 298 has k000 False
+excludedKeys arr 298
+count empty 300
+ count no criteria key 300
+ find no criteria key {'error': 'bad criteria: criteria must be array or object'}
+find missing criteria -> {"error":"Missing criteria"}
+
+count limit ignored? 300
+ 179
+

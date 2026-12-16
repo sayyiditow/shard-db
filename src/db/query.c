@@ -10,6 +10,7 @@
 #include "typed_row.h"
 #include <math.h>
 #include <dirent.h>
+#include <stdarg.h>
 /* Bitmap-KeySet race seam stage ids: plain identifiers in all builds; the
  * seam functions below are TEST_BUILD-only (see query_internal.h). */
 #define BMKS_RACE_EQ         1
@@ -20,11 +21,114 @@
 /* Rows a row-streaming find executor had written when it failed. The
    executor stores it on the request thread right before its -1 return
    (cmd_find_do_impl resets it to -1 before the call); the two exits that
-   may close a bare envelope read it to keep the documented mid-stream
-   contract: 0 = nothing but the envelope prefix is on the wire, so the
-   envelope can still be closed and followed by an error object; anything
-   else (rows out, or not reported) leaves the response unterminated. */
-static __thread long t_find_rows_emitted = -1;
+   report an error read it: 0 = no row is out, so an error document is
+   still possible; anything else (rows out, or not reported) leaves the
+   response unterminated. find_write_error also refuses once the lazy
+   envelope has opened. */
+__thread long t_find_rows_emitted = -1;
+static __thread int t_find_reply_written = 0;
+/* The current request's lazy envelope (set by the hosted wrapper). Once it
+   has opened, the prefix is on the wire and an error document would be a
+   second, malformed reply, so find_write_error refuses to write then. */
+static __thread FindEnvelope *t_find_env = NULL;
+
+/* Shared find error-document writer: records that a reply has been written
+   for the current request so the hosted find wrapper never double-writes. */
+void find_write_error(const char *fmt, ...) {
+    va_list ap;
+    if (t_find_env && t_find_env->opened) {
+        t_find_reply_written = 1;
+        return;
+    }
+    va_start(ap, fmt);
+    FILE *out = g_out ? g_out : stdout;
+    vfprintf(out, fmt, ap);
+    va_end(ap);
+    t_find_reply_written = 1;
+}
+
+void find_envelope_configure(FindEnvelope *env, const char *driver_object,
+                             const FieldSchema *fs,
+                             const char **proj_fields, int proj_count,
+                             int has_joins, int rows_fmt, int dict_fmt,
+                             int cursor_shape, char csv_delim, int want_total,
+                             const JoinSpec *joins, int njoins) {
+    if (!env) return;
+    env->driver_object = driver_object;
+    env->fs = fs;
+    env->proj_fields = proj_fields;
+    env->proj_count = proj_count;
+    env->has_joins = has_joins;
+    env->rows_fmt = rows_fmt;
+    env->dict_fmt = dict_fmt;
+    env->cursor_shape = cursor_shape;
+    env->csv_delim = csv_delim;
+    env->want_total = want_total;
+    env->joins = joins;
+    env->njoins = njoins;
+}
+
+#ifdef TEST_BUILD
+_Atomic int g_shard_test_find_timeout_after_row = 0;
+_Atomic size_t g_shard_test_defer_budget_override = 0;
+void find_test_set_defer_budget(size_t v) {
+    atomic_store_explicit(&g_shard_test_defer_budget_override, v,
+                          memory_order_release);
+}
+void find_test_arm_timeout_after_row(int on) {
+    atomic_store_explicit(&g_shard_test_find_timeout_after_row, on ? 1 : 0,
+                          memory_order_release);
+}
+void find_test_note_row(QueryDeadline *dl, int printed) {
+    if (printed == 1 && dl &&
+        atomic_load_explicit(&g_shard_test_find_timeout_after_row,
+                             memory_order_acquire)) {
+        atomic_store_explicit(&dl->timed_out, 1, memory_order_relaxed);
+    }
+}
+#endif
+
+static int find_timeout_finish(FindEnvelope *env, int csv_delim) {
+    if (!env || !env->opened) {
+        find_write_error("{\"error\":\"query_timeout\"}\n");
+    } else {
+        t_find_timeout_after_rows = ETIMEDOUT;
+        if (csv_delim) t_response_abort = ETIMEDOUT;
+    }
+    return -1;
+}
+
+void find_envelope_open_once(FindEnvelope *env) {
+    if (!env) return;
+    pthread_mutex_lock(&env->lock);
+    if (!env->opened) {
+        env->opened = 1;
+        if (env->csv_delim) {
+            if (env->has_joins)
+                emit_joined_csv_header(env->driver_object,
+                                       (FieldSchema *)env->fs, env->joins,
+                                       env->njoins, env->proj_fields,
+                                       env->proj_count, env->csv_delim);
+            else
+                csv_emit_header(env->proj_fields, env->proj_count,
+                                (FieldSchema *)env->fs, env->csv_delim);
+        } else if (env->cursor_shape) {
+            OUT(env->dict_fmt ? "{\"rows\":{" : "{\"rows\":[");
+        } else if (env->has_joins) {
+            emit_joined_columns(env->driver_object, (FieldSchema *)env->fs,
+                                env->joins, env->njoins, env->proj_fields,
+                                env->proj_count);
+        } else if (env->rows_fmt) {
+            emit_rows_columns(env->proj_fields, env->proj_count,
+                              (FieldSchema *)env->fs);
+        } else if (env->dict_fmt) {
+            OUT(env->want_total ? "{\"rows\":{" : "{");
+        } else {
+            OUT(env->want_total ? "{\"rows\":[" : "[");
+        }
+    }
+    pthread_mutex_unlock(&env->lock);
+}
 
 /* strerror_r is the GNU (char *) variant on glibc and the XSI (int) variant
    elsewhere; pick the matching adapter by the call's actual return type. */
@@ -48,7 +152,7 @@ const char *idx_err_text(int e) {
 
 /* Reply an indexed-path failure as a complete JSON error object. */
 static void idx_err_reply(const char *prefix, int e) {
-    OUT("{\"error\":\"%s%s\"}\n", prefix, idx_err_text(e));
+    find_write_error("{\"error\":\"%s%s\"}\n", prefix, idx_err_text(e));
 }
 
 #ifdef TEST_BUILD
@@ -331,6 +435,26 @@ int match_criterion_vlen(const char *val, size_t vlen,
         if (vlen < cl) return 1;
         return memmem(val, vlen, search_criterion_value(c), cl) == NULL;
     }
+    case OP_LIKE: {
+        int alias = c->star_alias && c->op == OP_LIKE;
+        return like_match_raw(search_criterion_value(c),
+                              search_criterion_value_len(c),
+                              val, vlen, 0, alias);
+    }
+    case OP_NOT_LIKE: {
+        int alias = c->star_alias;
+        return !like_match_raw(search_criterion_value(c),
+                               search_criterion_value_len(c),
+                               val, vlen, 0, alias);
+    }
+    case OP_ILIKE:
+        return like_match_raw(search_criterion_value(c),
+                              search_criterion_value_len(c),
+                              val, vlen, 1, 0);
+    case OP_INOT_LIKE:
+        return !like_match_raw(search_criterion_value(c),
+                               search_criterion_value_len(c),
+                               val, vlen, 1, 0);
     default:
         return match_criterion(val, c);
     }
@@ -379,25 +503,16 @@ int match_criterion(const char *val_str, const SearchCriterion *c) {
                 return lo && hi;
             }
         case OP_LIKE: {
-            /* SQL-style LIKE with `%` wildcard (no `_`). Case-sensitive —
-               use `ilike` for case-insensitive. */
-            const char *pat = search_criterion_value(c);
-            if (pat[0] == '%' && pat[strlen(pat)-1] == '%') {
-                char sub[MAX_LINE];
-                snprintf(sub, sizeof(sub), "%s", pat + 1);
-                sub[strlen(sub)-1] = '\0';
-                return strstr(val_str, sub) != NULL;
-            }
-            if (pat[0] == '%') return strstr(val_str, pat + 1) != NULL;
-            if (pat[strlen(pat)-1] == '%') {
-                return strncmp(val_str, pat, strlen(pat)-1) == 0;
-            }
-            return strcmp(val_str, pat) == 0;
+            int alias = c->star_alias && c->op == OP_LIKE;
+            return like_match_raw(search_criterion_value(c),
+                                  search_criterion_value_len(c),
+                                  val_str, strlen(val_str), 0, alias);
         }
         case OP_NOT_LIKE: {
-            SearchCriterion tmp = *c;
-            tmp.op = OP_LIKE;
-            return !match_criterion(val_str, &tmp);
+            int alias = c->star_alias;
+            return !like_match_raw(search_criterion_value(c),
+                                   search_criterion_value_len(c),
+                                   val_str, strlen(val_str), 0, alias);
         }
         case OP_CONTAINS:
             return strstr(val_str, search_criterion_value(c)) != NULL;
@@ -413,25 +528,14 @@ int match_criterion(const char *val_str, const SearchCriterion *c) {
         /* Case-insensitive variants (ASCII tolower). Indexed paths fall
            through to the default full-scan branch in btree_dispatch and
            filter per entry in the callbacks below. */
-        case OP_ILIKE: {
-            const char *pat = search_criterion_value(c);
-            if (pat[0] == '%' && pat[strlen(pat)-1] == '%') {
-                char sub[MAX_LINE];
-                snprintf(sub, sizeof(sub), "%s", pat + 1);
-                sub[strlen(sub)-1] = '\0';
-                return strcasestr(val_str, sub) != NULL;
-            }
-            if (pat[0] == '%') return strcasestr(val_str, pat + 1) != NULL;
-            if (pat[strlen(pat)-1] == '%') {
-                return strncasecmp(val_str, pat, strlen(pat)-1) == 0;
-            }
-            return strcasecmp(val_str, pat) == 0;
-        }
-        case OP_INOT_LIKE: {
-            SearchCriterion tmp = *c;
-            tmp.op = OP_ILIKE;
-            return !match_criterion(val_str, &tmp);
-        }
+        case OP_ILIKE:
+            return like_match_raw(search_criterion_value(c),
+                                  search_criterion_value_len(c),
+                                  val_str, strlen(val_str), 1, 0);
+        case OP_INOT_LIKE:
+            return !like_match_raw(search_criterion_value(c),
+                                   search_criterion_value_len(c),
+                                   val_str, strlen(val_str), 1, 0);
         case OP_ICONTAINS:
             return strcasestr(val_str, search_criterion_value(c)) != NULL;
         case OP_INOT_CONTAINS:
@@ -463,6 +567,8 @@ int match_criterion(const char *val_str, const SearchCriterion *c) {
                 static __thread regex_t  re_cached;
                 static __thread char     pat_cached[1024];
                 static __thread int      pat_compiled = 0;
+                if (search_criterion_value(c)[0] == '\0')
+                    return c->op == OP_REGEX ? 1 : 0;
                 if (!pat_compiled || strcmp(pat_cached, search_criterion_value(c)) != 0) {
                     if (pat_compiled) { regfree(&re_cached); pat_compiled = 0; }
                     if (regcomp(&re_cached, search_criterion_value(c), REG_EXTENDED | REG_NOSUB) != 0)
@@ -1040,6 +1146,16 @@ int btree_dispatch_schema_checked(const TypedSchema *literal_schema,const char *
             size_t plen;
             if (raw_prefix) {
                 plen = search_criterion_value_len(pc);
+                if (plen == 0) {
+                    /* Empty needle matches every non-NULL value: full leaf
+                       scan, never an unbounded prefix range. */
+                    if (btree_idx_full_leaf_scan_o_direct(db_root, object,
+                                                          field, splits, cb, ctx) != 0) {
+                        if (!errno) errno = EIO;
+                        return -1;
+                    }
+                    break;
+                }
                 if(plen>sizeof(buf1)||plen>sizeof(buf2)-4){errno=ENOBUFS;return -1;}
                 memcpy(buf1, search_criterion_value(pc), plen);
             } else {
@@ -1053,45 +1169,47 @@ int btree_dispatch_schema_checked(const TypedSchema *literal_schema,const char *
             break;
         }
         case OP_LIKE: {
-            /* CS LIKE: leverage the pattern's % placement to narrow the btree
-               read. Only meaningful on varchar / composite (raw-byte) keys.
-                 "foo"   (no %)  → point lookup, same as OP_EQUAL.
-                 "foo%"  (trail) → prefix range, same as OP_STARTS_WITH.
-                 "%foo"  (lead)  → suffix match — no shortcut, full leaf scan.
-                 "%foo%" (both)  → substring — no shortcut, full leaf scan.
-               compile_one already classified this into search_criterion_value(pc)'s % placement;
-               we re-derive here because btree_dispatch sees only SearchCriterion.
-               Callbacks still apply check_primary; for LK_EXACT/LK_PREFIX that's
-               a redundant per-entry confirm but cheap. */
+            /* SQL-style LIKE: use the unescaped literal prefix before the
+               first unescaped wildcard (`%`, `_`, or JSON-aliased `*`) for
+               a point lookup or prefix range; a leading wildcard (or a
+               non-varchar field) takes the full leaf scan. Every entry is
+               still re-checked by the matcher via check_primary. */
             const char *pat = search_criterion_value(pc);
-            size_t pl = strlen(pat);
-            int lead = (pl >= 1 && pat[0] == '%');
-            int trail = (pl >= 1 && pat[pl-1] == '%');
+            size_t pl = search_criterion_value_len(pc);
+            int alias = pc->star_alias && (pc->op == OP_LIKE);
             int raw_prefix = (!tf || tf->type == FT_VARCHAR);
-
-            if (!lead && !trail && raw_prefix) {
-                /* Exact byte match — point lookup. */
-                if(encode_criterion_value_checked(literal_schema,tf,pat,pl,buf1,sizeof(buf1),&len1)<0){return -1;}
-                if (btree_idx_search(db_root, object, field, splits,
-                                     (const char *)buf1, len1, cb, ctx) != 0) { errno = EIO; return -1; }
-                break;
+            if (raw_prefix) {
+                char prefix[1032];
+                size_t preflen = 0;
+                int literal_complete = 0;
+                if (like_literal_prefix(pat, pl, alias, prefix, sizeof(prefix),
+                                        &preflen, &literal_complete) == 0) {
+                    if (literal_complete) {
+                        if (encode_criterion_value_checked(literal_schema, tf,
+                                prefix, preflen, buf1, sizeof(buf1), &len1) < 0)
+                            return -1;
+                        if (btree_idx_search(db_root, object, field, splits,
+                                             (const char *)buf1, len1, cb, ctx) != 0)
+                            { errno = EIO; return -1; }
+                        break;
+                    }
+                    if (preflen > 0 && preflen <= sizeof(buf2) - 4) {
+                        memcpy(buf1, prefix, preflen);
+                        memcpy(buf2, buf1, preflen);
+                        memset(buf2 + preflen, 0xff, 4);
+                        if (btree_idx_range(db_root, object, field, splits,
+                                            (const char *)buf1, preflen,
+                                            (const char *)buf2, preflen + 4,
+                                            cb, ctx) != 0)
+                            { errno = EIO; return -1; }
+                        break;
+                    }
+                }
             }
-            if (!lead && trail && raw_prefix) {
-                /* "foo%" — strip trailing % and use prefix range scan. */
-                size_t needle_len = pl - 1;
-                if(needle_len>sizeof(buf1)||needle_len>sizeof(buf2)-4){errno=ENOBUFS;return -1;}
-                memcpy(buf1, pat, needle_len);
-                memcpy(buf2, buf1, needle_len);
-                memset(buf2 + needle_len, 0xff, 4);
-                if (btree_idx_range(db_root, object, field, splits,
-                                    (const char *)buf1, needle_len,
-                                    (const char *)buf2, needle_len + 4, cb, ctx) != 0) { errno = EIO; return -1; }
-                break;
-            }
-            /* Substring / suffix / non-varchar → full leaf scan via O_DIRECT;
+            /* Substring / suffix / leading wildcard / non-varchar (or an
+               oversized literal prefix) → full leaf scan via O_DIRECT;
                per-entry filter via check_primary in the callback handles
-               correctness.  Cache-bypassing: hot index pages for targeted
-               reads (eq/range/prefix) are not evicted. */
+               correctness. */
             if (btree_idx_full_leaf_scan_o_direct(db_root, object, field,
                                                   splits, cb, ctx) != 0) {
                 if (!errno) errno = EIO;
@@ -1587,7 +1705,8 @@ static int keyset_emit_find(const char *db_root, const char *object,
                             ExcludedKeys *excluded, int offset, int limit,
                             const char **proj_fields, int proj_count,
                             FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
-                            JoinSpec *joins, int njoins, QueryDeadline *dl);
+                            JoinSpec *joins, int njoins, QueryDeadline *dl,
+                            FindEnvelope *env);
 
 /* Orchestrate: collect hashes from B+ tree, group by shard, process */
 static int idx_find_parallel(const char *db_root, const char *object, const Schema *sch,
@@ -1596,7 +1715,8 @@ static int idx_find_parallel(const char *db_root, const char *object, const Sche
                              ExcludedKeys *excluded,
                              int offset, int limit, const char **proj_fields, int proj_count,
                              FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
-                             JoinSpec *joins, int njoins, QueryDeadline *dl) {
+                             JoinSpec *joins, int njoins, QueryDeadline *dl,
+                             FindEnvelope *env) {
     /* Index entries are candidates: record verification, exclusions and
        joins can still reject them. Apply offset/limit only after matching
        in keyset_emit_find; the collector's query-memory cap still applies. */
@@ -1632,7 +1752,7 @@ static int idx_find_parallel(const char *db_root, const char *object, const Sche
                               tree, excluded, offset, limit,
                               proj_fields, proj_count, fs,
                               rows_fmt, dict_fmt, csv_delim,
-                              joins, njoins, dl);
+                              joins, njoins, dl, env);
     keyset_free(ks);
     collect_ctx_destroy(&cc);
     return rc;
@@ -2074,6 +2194,8 @@ typedef struct {
        class. defer_total is manipulated via __atomic builtins. */
     size_t            defer_total;
     size_t            defer_budget;
+    FindEnvelope     *env;
+    int               defer_budget_exceeded; /* atomic builtins */
 } StreamFindCtx;
 
 static int stream_find_record_cb(const uint8_t hash16[16],
@@ -2108,6 +2230,7 @@ static int stream_find_record_cb(const uint8_t hash16[16],
     int will_emit = (my_seq > sc->offset &&
                      (sc->limit <= 0 || sc->printed < sc->limit));
     if(will_emit){
+        find_envelope_open_once(sc->env);
         if(typed_query_emit_row(g_out?g_out:stdout,keybuf,strlen(keybuf),value,vlen,hdr2,sc->fs,
             sc->proj_fields,sc->proj_count,sc->rows_fmt,sc->dict_fmt,sc->csv_delim,sc->printed>0,
             NULL,0,NULL,g_query_buffer_max_bytes)){
@@ -2115,6 +2238,10 @@ static int stream_find_record_cb(const uint8_t hash16[16],
             pthread_mutex_unlock(&sc->lock);return 1;
         }
         sc->printed++;
+        find_test_note_row(sc->deadline, sc->printed);
+        if (sc->deadline && atomic_load_explicit(&sc->deadline->timed_out,
+                                                  memory_order_relaxed))
+            __atomic_store_n(&sc->stop, 1, __ATOMIC_RELEASE);
     }
     int done = (sc->limit > 0 && sc->printed >= sc->limit);
     if (done) __atomic_store_n(&sc->stop, 1, __ATOMIC_RELEASE);
@@ -2171,6 +2298,7 @@ static int stream_find_defer_cb(const char *val, size_t vlen,
                                 const uint8_t *hash16, void *raw_ctx) {
     StreamFindCtx *sc = (StreamFindCtx *)raw_ctx;
     if (__atomic_load_n(&sc->stop, __ATOMIC_ACQUIRE)) return -1;
+    if (__atomic_load_n(&sc->defer_budget_exceeded, __ATOMIC_ACQUIRE)) return -1;
     g_out = sc->parent_out;
     if (!stream_primary_check(sc, val, vlen)) return 0;
 
@@ -2186,14 +2314,16 @@ static int stream_find_defer_cb(const char *val, size_t vlen,
     }
     if ((size_t)__atomic_add_fetch(&sc->defer_total, 1,
                                    __ATOMIC_RELAXED) > sc->defer_budget) {
-        /* Per-query candidate budget exhausted (QUERY_BUFFER_MB class).
-           Stop collecting walk-wide; what was collected still drains —
-           the streaming deadline's partial-result semantics, never a
-           silent drop. */
+        /* Per-query candidate budget exhausted (QUERY_BUFFER_MB class):
+           hard error, not a partial result. Never write the error from a
+           pool thread; report through predicate_error. Free and reset the
+           thread-local batch so it cannot point at a dead stack ctx. */
         LOG_WARN(LOG_SUB_QUERY,
-                 "bitmap deferred batch budget exceeded; find returns "
-                 "partial results");
-        __atomic_store_n(&sc->stop, 1, __ATOMIC_RELEASE);
+                 "bitmap deferred collector budget exceeded");
+        __atomic_store_n(&sc->predicate_error, ENOBUFS, __ATOMIC_RELAXED);
+        __atomic_store_n(&sc->defer_budget_exceeded, 1, __ATOMIC_RELEASE);
+        free(t->hashes);
+        t->hashes = NULL; t->n = 0; t->cap = 0; t->sc = NULL;
         return -1;
     }
     if (t->n == t->cap) {
@@ -2219,7 +2349,17 @@ static int stream_find_defer_cb(const char *val, size_t vlen,
    the no-resume bitmap walk). */
 static void bm_defer_drain_if_armed(bt_result_cb cb, SlotcaskDb *sdb) {
     BmDeferBatch *t = &tl_bm_defer;
-    if (cb != stream_find_defer_cb || t->n == 0 || !t->sc) return;
+    if (cb != stream_find_defer_cb) return;
+    if (!t->sc) {
+        if (t->hashes) { free(t->hashes); t->hashes = NULL; t->cap = 0; t->n = 0; }
+        return;
+    }
+    if (__atomic_load_n(&t->sc->defer_budget_exceeded, __ATOMIC_ACQUIRE)) {
+        free(t->hashes);
+        t->hashes = NULL; t->n = 0; t->cap = 0; t->sc = NULL;
+        return;
+    }
+    if (t->n == 0) return;
     StreamFindCtx *sc = t->sc;
 #ifdef TEST_BUILD
     bm_defer_gate_park();   /* parks with NO handles held on this build */
@@ -2352,26 +2492,31 @@ static int chunked_stream_dispatch(const TypedSchema *literal_schema,ChunkShared
         }
         case OP_LIKE: {
             const char *pat = search_criterion_value(pc);
-            size_t pl = strlen(pat);
-            int lead = (pl >= 1 && pat[0] == '%');
-            int trail = (pl >= 1 && pat[pl-1] == '%');
+            size_t pl = search_criterion_value_len(pc);
+            int alias = pc->star_alias && (pc->op == OP_LIKE);
             int raw_prefix = (!tf || tf->type == FT_VARCHAR);
-            if (!lead && !trail && raw_prefix) {
-                if(encode_criterion_value_checked(literal_schema,tf,pat,pl,buf1,sizeof(buf1),&len1)<0){return -1;}
-                if (len1 == 0) return 0;
-                memcpy(buf2, buf1, len1);
-                memset(buf2 + len1, 0xff, 4);
-                CHUNK_GO(buf1, len1, 0, buf2, len1 + 4, 0);
+            if (raw_prefix) {
+                char prefix[1032];
+                size_t preflen = 0;
+                int literal_complete = 0;
+                if (like_literal_prefix(pat, pl, alias, prefix, sizeof(prefix),
+                                        &preflen, &literal_complete) == 0) {
+                    if (literal_complete) {
+                        if(encode_criterion_value_checked(literal_schema,tf,prefix,preflen,buf1,sizeof(buf1),&len1)<0){return -1;}
+                        if (len1 == 0) return 0;
+                        memcpy(buf2, buf1, len1);
+                        memset(buf2 + len1, 0xff, 4);
+                        CHUNK_GO(buf1, len1, 0, buf2, len1 + 4, 0);
+                    }
+                    if (preflen > 0 && preflen <= sizeof(buf2) - 4) {
+                        memcpy(buf1, prefix, preflen);
+                        memcpy(buf2, buf1, preflen);
+                        memset(buf2 + preflen, 0xff, 4);
+                        CHUNK_GO(buf1, preflen, 0, buf2, preflen + 4, 0);
+                    }
+                }
             }
-            if (!lead && trail && raw_prefix) {
-                size_t needle_len = pl - 1;
-                if(needle_len>sizeof(buf1)||needle_len>sizeof(buf2)-4){errno=ENOBUFS;return -1;}
-                memcpy(buf1, pat, needle_len);
-                memcpy(buf2, buf1, needle_len);
-                memset(buf2 + needle_len, 0xff, 4);
-                CHUNK_GO(buf1, needle_len, 0, buf2, needle_len + 4, 0);
-            }
-            return 0;   /* substring/suffix/non-varchar → O_DIRECT route */
+            return 0;   /* substring/suffix/leading wildcard/non-varchar → O_DIRECT route */
         }
         case OP_NOT_EQUAL:
             if (tf && tf->type == FT_BOOL) {
@@ -2409,7 +2554,7 @@ static int idx_find_streaming(const char *db_root, const char *object,
                                const char **proj_fields, int proj_count,
                                FieldSchema *fs,
                                int rows_fmt, int dict_fmt, char csv_delim,
-                               QueryDeadline *dl) {
+                               QueryDeadline *dl, FindEnvelope *env) {
     SlotcaskSchemaInfo sinfo = { .splits = sch->splits,
                                  .slot_size = sch->slot_size,
                                  .streams = sch->streams };
@@ -2433,9 +2578,17 @@ static int idx_find_streaming(const char *db_root, const char *object,
     sc.limit = limit;
     sc.deadline = dl;
     sc.parent_out = g_out;
+    sc.env = env;
     sc.tf = resolve_idx_field(fs ? fs->ts : NULL, primary_crit->field);
     pthread_mutex_init(&sc.lock, NULL);
     sc.defer_budget = g_query_buffer_max_bytes / 16;
+#ifdef TEST_BUILD
+    {
+        size_t ov = atomic_load_explicit(&g_shard_test_defer_budget_override,
+                                         memory_order_acquire);
+        if (ov) sc.defer_budget = ov;
+    }
+#endif
 
     if (batch_buf_init(&sc.bfb, sdb, sch->slot_size, limit) != 0) {
         pthread_mutex_destroy(&sc.lock);
@@ -2585,7 +2738,7 @@ static int prepared_bitmap_find_stream(const char *db_root, const char *object,
                                        const char **proj_fields, int proj_count,
                                        FieldSchema *fs,
                                        int rows_fmt, int dict_fmt, char csv_delim,
-                                       QueryDeadline *dl) {
+                                       QueryDeadline *dl, FindEnvelope *env) {
     PREP_OBS_CALL();
     StreamFindCtx sc;
     memset(&sc, 0, sizeof(sc));
@@ -2604,6 +2757,7 @@ static int prepared_bitmap_find_stream(const char *db_root, const char *object,
     sc.limit = limit;
     sc.deadline = dl;
     sc.parent_out = g_out;
+    sc.env = env;
     int mrc = pthread_mutex_init(&sc.lock, NULL);
     if (mrc != 0) { errno = mrc; return -1; }
     PreparedStreamIter it = { &sc, db_root, object, sch, dl };
@@ -2658,6 +2812,7 @@ typedef struct {
     FILE          *parent_out;    /* caller's socket stream */
     pthread_mutex_t lock;          /* guards printed/skip_remaining in batch path */
     int predicate_error;
+    FindEnvelope  *env;
 } CompositePrefixCtx;
 
 #ifdef TEST_BUILD
@@ -2752,6 +2907,7 @@ static int composite_prefix_cb(const char *val, size_t vlen,
     char key_buf[1100];
     format_query_wire_key(c->fs, key_start, rr.klen, key_buf);
 
+    find_envelope_open_once(c->env);
     if(typed_query_emit_row(g_out?g_out:stdout,key_buf,strlen(key_buf),raw,value_len,rr.hdr2,c->fs,
         c->proj_fields,c->proj_count,0,c->dict_fmt,0,c->printed>0,NULL,0,NULL,g_query_buffer_max_bytes)){
         c->predicate_error=errno?errno:EILSEQ;
@@ -2760,6 +2916,7 @@ static int composite_prefix_cb(const char *val, size_t vlen,
     }
 
     c->printed++;
+    find_test_note_row(c->dl, c->printed);
     release_record_ref(&rr);
     return (c->printed >= c->limit) ? -1 : 0;
 }
@@ -2793,6 +2950,7 @@ static int composite_prefix_record_cb(const uint8_t hash16[16],
     char key_buf[1100];
     format_query_wire_key(c->fs, key, klen, key_buf);
 
+    find_envelope_open_once(c->env);
     if(typed_query_emit_row(g_out?g_out:stdout,key_buf,strlen(key_buf),value,vlen,hdr2,c->fs,
         c->proj_fields,c->proj_count,0,c->dict_fmt,0,c->printed>0,NULL,0,NULL,g_query_buffer_max_bytes)){
         c->predicate_error=errno?errno:EILSEQ;
@@ -2801,6 +2959,7 @@ static int composite_prefix_record_cb(const uint8_t hash16[16],
     }
 
     c->printed++;
+    find_test_note_row(c->dl, c->printed);
     int done = (c->limit > 0 && c->printed >= c->limit);
     pthread_mutex_unlock(&c->lock);
     return done ? -1 : 0;
@@ -2882,7 +3041,8 @@ static int composite_prefix_bounds(FieldSchema *fs,const SearchCriterion *seed,
 static int find_via_composite_prefix(const char *db_root,const char *object,
  const Schema *sch,FieldSchema *fs,SearchCriterion *seed,const char *order_by,int order_desc,
  SearchCriterion *order_range,CriteriaNode *tree,ExcludedKeys *excluded,int offset,int limit,
- const char **proj_fields,int proj_count,int dict_fmt,QueryDeadline *dl){
+ const char **proj_fields,int proj_count,int dict_fmt,QueryDeadline *dl,
+ FindEnvelope *env){
     char composite_field[256];
     int written=snprintf(composite_field,sizeof(composite_field),"%s+%s",seed->field,order_by);
     if(written<0||(size_t)written>=sizeof(composite_field)){errno=EINVAL;return -1;}
@@ -2920,7 +3080,7 @@ static int find_via_composite_prefix(const char *db_root,const char *object,
     CompositePrefixCtx ctx={0};ctx.db_root=db_root;ctx.object=object;ctx.sch=sch;ctx.fs=fs;
     ctx.tree=tree;ctx.excluded=excluded;ctx.proj_fields=proj_fields;ctx.proj_count=proj_count;
     ctx.dict_fmt=dict_fmt;ctx.skip_remaining=offset>0?offset:0;ctx.limit=limit>0?limit:INT_MAX;
-    ctx.dl=dl;ctx.parent_out=g_out;pthread_mutex_init(&ctx.lock,NULL);
+    ctx.dl=dl;ctx.parent_out=g_out;ctx.env=env;pthread_mutex_init(&ctx.lock,NULL);
     int comp_wrc;
     if(!merge_ranges)comp_wrc=btree_idx_walk_ordered(db_root,object,composite_field,sch->splits,
         (const char*)single_lo,single_ll,single_le,single_hl?(const char*)single_hi:NULL,single_hl,single_he,
@@ -3005,7 +3165,8 @@ static int find_via_composite_key(const char *db_root, const char *object,
                                   CriteriaNode *tree, ExcludedKeys *excluded,
                                   int offset, int limit,
                                   const char **proj_fields, int proj_count,
-                                  int dict_fmt, QueryDeadline *dl) {
+                                  int dict_fmt, QueryDeadline *dl,
+                                  FindEnvelope *env) {
     /* Rebuild the exact key in composite field order. eq_leaves are already in
      * that order (planner filled them by walking the composite name). */
     uint8_t key[1024]; size_t klen = 0;
@@ -3026,7 +3187,7 @@ static int find_via_composite_key(const char *db_root, const char *object,
     ctx.dict_fmt = dict_fmt;
     ctx.skip_remaining = (offset > 0) ? offset : 0;
     ctx.limit = (limit > 0) ? limit : INT_MAX;
-    ctx.dl = dl; ctx.parent_out = g_out;
+    ctx.dl = dl; ctx.parent_out = g_out; ctx.env = env;
     pthread_mutex_init(&ctx.lock, NULL);
 
     BatchFetchBuf bfb;
@@ -3114,6 +3275,7 @@ typedef struct {
     int            dl_counter;
     FILE          *parent_out;
     int predicate_error;
+    FindEnvelope *env;
 } OrderIndexWalkCtx;
 
 #ifdef TEST_BUILD
@@ -3181,6 +3343,7 @@ static int order_index_walk_cb(const char *val, size_t vlen,
     char key_buf[1100];
     format_query_wire_key(c->fs, key_start, rr.klen, key_buf);
 
+    find_envelope_open_once(c->env);
     if(typed_query_emit_row(g_out?g_out:stdout,key_buf,strlen(key_buf),raw,value_len,rr.hdr2,c->fs,
         c->proj_fields,c->proj_count,0,c->dict_fmt,0,c->printed>0,NULL,0,NULL,g_query_buffer_max_bytes)){
         c->predicate_error=errno?errno:EILSEQ;
@@ -3189,6 +3352,7 @@ static int order_index_walk_cb(const char *val, size_t vlen,
     }
 
     c->printed++;
+    find_test_note_row(c->dl, c->printed);
     release_record_ref(&rr);
     return (c->printed >= c->limit) ? -1 : 0;
 }
@@ -3205,7 +3369,7 @@ static int find_via_order_index_walk(const char *db_root, const char *object,
                                      int offset, int limit,
                                      const char **proj_fields, int proj_count,
                                      int dict_fmt,
-                                     QueryDeadline *dl)
+                                     QueryDeadline *dl, FindEnvelope *env)
 {
     /* Bound the walk by any range/eq leaf on order_by so a sparse windowed
        query stops at the window instead of scanning the whole index. The
@@ -3241,6 +3405,7 @@ static int find_via_order_index_walk(const char *db_root, const char *object,
     ctx.dl             = dl;
     ctx.dl_counter     = 0;
     ctx.parent_out     = g_out;
+    ctx.env            = env;
 
     /* Walk the order_by btree across its full range.  The k-way merge
        delivers entries in (encoded_value, hash16) order — asc or desc
@@ -4223,7 +4388,23 @@ static int ordered_criterion_fits(const TypedSchema *ts,const SearchCriterion *c
     if(c->op!=OP_EQUAL&&c->op!=OP_NOT_EQUAL&&c->op!=OP_LESS&&c->op!=OP_GREATER&&
        c->op!=OP_LESS_EQ&&c->op!=OP_GREATER_EQ&&c->op!=OP_BETWEEN&&
        c->op!=OP_IN&&c->op!=OP_STARTS_WITH&&c->op!=OP_LIKE)return 1;
-    if(c->op==OP_LIKE&&search_criterion_value_len(c)&&search_criterion_value(c)[0]=='%')return 1;
+    if(c->op==OP_LIKE){
+        size_t preflen=0;int literal_complete=0;
+        int alias=c->star_alias;
+        if(like_literal_prefix(search_criterion_value(c),
+                               search_criterion_value_len(c),alias,
+                               NULL,0,&preflen,&literal_complete)!=0)return 0;
+        /* Leading wildcard: no literal bound, so there is no ordered-bound
+           cap to apply (the leaf scan producer handles any length). */
+        if(preflen==0&&!literal_complete)return 1;
+        char prefix[1024];
+        if(preflen>600)return 0;
+        if(like_literal_prefix(search_criterion_value(c),
+                               search_criterion_value_len(c),alias,
+                               prefix,sizeof(prefix),&preflen,&literal_complete)!=0)return 0;
+        if(typed_index_text_key_into(ts,(size_t)field,prefix,preflen,NULL,0,&len)!=1||len>543)return 0;
+        return 1;
+    }
     if(c->op==OP_IN||c->op==OP_NOT_IN){
         for(int i=0;i<c->in_count;i++)
             if(typed_index_text_key_into(ts,(size_t)field,c->in_values[i],strlen(c->in_values[i]),NULL,0,&len)!=1||len>543)return 0;
@@ -5269,7 +5450,7 @@ static int find_via_trigram_starts_with(const char *db_root, const char *object,
                                         int offset, int limit,
                                         const char **proj_fields, int proj_count,
                                         int dict_fmt,
-                                        QueryDeadline *dl)
+                                        QueryDeadline *dl, FindEnvelope *env)
 {
     size_t plen = strlen(search_criterion_value(seed));
     if (plen < 3) return 0;
@@ -5319,7 +5500,7 @@ static int find_via_trigram_starts_with(const char *db_root, const char *object,
                               tree, excluded, offset, limit,
                               proj_fields, proj_count,
                               fs, 0 /*rows_fmt*/, dict_fmt, 0 /*csv_delim*/,
-                              NULL /*joins*/, 0 /*njoins*/, dl);
+                              NULL /*joins*/, 0 /*njoins*/, dl, env);
     keyset_free(ks);
     return rc;
 }
@@ -6194,7 +6375,8 @@ static int keyset_emit_find(const char *db_root, const char *object,
                             ExcludedKeys *excluded, int offset, int limit,
                             const char **proj_fields, int proj_count,
                             FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
-                            JoinSpec *joins, int njoins, QueryDeadline *dl) {
+                            JoinSpec *joins, int njoins, QueryDeadline *dl,
+                            FindEnvelope *env) {
     KEF_STAT_ADD(calls, 1);
     int need_rematch = (tree_for_rematch != NULL);
     CriteriaNode *tree = tree_for_rematch;
@@ -6297,12 +6479,13 @@ static int keyset_emit_find(const char *db_root, const char *object,
                 }
             }
             if (!error && !dropped && ++count > offset) {
+                find_envelope_open_once(env);
                 if (typed_query_emit_row(g_out ? g_out : stdout, keybuf, strlen(keybuf), raw,
                         value_len, hdr2, fs, proj_fields, proj_count, rows_fmt, dict_fmt,
                         csv_delim, printed > 0, joins, njoins, refs,
                         g_query_buffer_max_bytes - charge))
                     error = errno ? errno : EILSEQ;
-                else printed++;
+                else { printed++; find_test_note_row(dl, printed); }
             }
             if (refs) { for (int j = 0; j < njoins; j++) release_record_ref(&refs[j]); free(refs); }
             if (error) break;
@@ -6352,7 +6535,8 @@ static int keyset_emit_find_reference(const char *db_root, const char *object,
                             ExcludedKeys *excluded, int offset, int limit,
                             const char **proj_fields, int proj_count,
                             FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
-                            JoinSpec *joins, int njoins, QueryDeadline *dl) {
+                            JoinSpec *joins, int njoins, QueryDeadline *dl,
+                            FindEnvelope *env) {
     int need_rematch = (tree_for_rematch != NULL);
     CriteriaNode *tree = tree_for_rematch;
     (void)tree;  /* used only when need_rematch */
@@ -6455,11 +6639,12 @@ static int keyset_emit_find_reference(const char *db_root, const char *object,
                 }
             }
             if(!error&&!dropped&&++count>offset){
+                find_envelope_open_once(env);
                 if(typed_query_emit_row(g_out?g_out:stdout,keybuf,strlen(keybuf),raw,value_len,
                     fhdr2s[fi],fs,proj_fields,proj_count,rows_fmt,dict_fmt,csv_delim,
                     printed>0,joins,njoins,refs,g_query_buffer_max_bytes-charge))
                     error=errno?errno:EILSEQ;
-                else printed++;
+                else { printed++; find_test_note_row(dl, printed); }
             }
             if(refs){for(int i=0;i<njoins;i++)release_record_ref(&refs[i]);free(refs);}
             if(error)break;
@@ -6521,9 +6706,9 @@ int keyset_emit_find_for_test(const char *eff_root, const char *object, KeySet *
     }
     int rc = use_reference
         ? keyset_emit_find_reference(eff_root, object, &sch, ks, tree, &excluded, offset, limit,
-                                     NULL, 0, &fs, rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl)
+                                     NULL, 0, &fs, rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl, NULL)
         : keyset_emit_find(eff_root, object, &sch, ks, tree, &excluded, offset, limit,
-                           NULL, 0, &fs, rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl);
+                           NULL, 0, &fs, rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl, NULL);
     int e = errno;
     g_out = saved;
     objlock_rdunlock(eff_root, object);
@@ -6542,7 +6727,7 @@ static int keyset_find_from_or(const char *db_root, const char *object,
                                FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
                                JoinSpec *joins, int njoins,
                                QueryDeadline *dl, int *out_budget_exceeded,
-                               size_t *out_total) {
+                               size_t *out_total, FindEnvelope *env) {
     /* Pure-OR (root IS the or_node, OR root is a single-child AND wrapping
        the or_node — common shape parsed from `[{"or":[...]}]`). In both,
        every KeySet member already matches the full tree, so we can skip
@@ -6570,7 +6755,7 @@ static int keyset_find_from_or(const char *db_root, const char *object,
                               need_rematch ? tree : NULL,
                               excluded, offset, limit,
                               proj_fields, proj_count, fs, rows_fmt, dict_fmt, csv_delim,
-                              joins, njoins, dl);
+                              joins, njoins, dl, env);
     keyset_free(ks);
     return rc;
 }
@@ -6587,7 +6772,7 @@ static int keyset_find_from_intersect(const char *db_root, const char *object,
                                       FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
                                       JoinSpec *joins, int njoins, QueryDeadline *dl,
                                       size_t *out_total, int *out_declined,
-                                      int *out_budget_exceeded) {
+                                      int *out_budget_exceeded, FindEnvelope *env) {
     int small_primary = 0;
     /* The checked builder reports WHY the build failed (deadline, buffer
        budget, insertion capacity, hard I/O); the plain wrapper folds all
@@ -6657,7 +6842,7 @@ static int keyset_find_from_intersect(const char *db_root, const char *object,
                               need_rematch ? tree : NULL,
                               excluded, offset, limit,
                               proj_fields, proj_count, fs, rows_fmt, dict_fmt, csv_delim,
-                              joins, njoins, dl);
+                              joins, njoins, dl, env);
     keyset_free(ks);
     return rc;
 }
@@ -6818,11 +7003,11 @@ void cmd_explain_tree(const char *db_root, const char *object, CriteriaNode *tre
     {
         char verr[256];
         if (validate_criteria_tree_fields(tree, fs.ts, verr, sizeof(verr)) < 0) {
-            OUT("{\"error\":\"%s\"}\n", verr);
+            find_write_error("{\"error\":\"%s\"}\n", verr);
             return;
         }
     }
-    if(compile_criteria_tree_checked(tree,fs.ts,NULL,0)){OUT("{\"error\":\"invalid criteria value\"}\n");return;}
+    if(compile_criteria_tree_checked(tree,fs.ts,NULL,0)){find_write_error("{\"error\":\"invalid criteria value\"}\n");return;}
 
     long long table_rows = get_live_count_ll(db_root, object);
     FilterPlan fp = plan_filter(tree, db_root, object, &fs, sch.splits,
@@ -7284,20 +7469,42 @@ size_t idx_count_for_leaf_ck(const char *db_root, const char *object,
                              SearchCriterion *leaf, QueryDeadline *dl,
                              CandidateBuildOut *out);
 
-static int cmd_count_with_tree(const char *db_root, const char *object,
-                                CriteriaNode *tree) {
+static void count_emit_adjusted(const char *db_root, const char *object,
+                                const Schema *sch, CriteriaNode *tree,
+                                FieldSchema *fs, const ExcludedKeys *excluded,
+                                size_t base) {
+    size_t adjusted = base;
+    int err = 0;
+    if (excluded && excluded->count > 0)
+        count_excluded_adjust(db_root, object, sch, tree, fs, excluded,
+                              base, &adjusted, &err);
+    if (err == ETIMEDOUT) find_write_error("{\"error\":\"query_timeout\"}\n");
+    else if (err == ENOMEM) find_write_error("{\"error\":\"out of memory\"}\n");
+    else if (err) find_write_error("{\"error\":\"invalid typed record\"}\n");
+    else OUT("%zu\n", adjusted);
+}
+
+static int cmd_count_with_tree_ex(const char *db_root, const char *object,
+                                  CriteriaNode *tree,
+                                  const ExcludedKeys *excluded) {
     Schema sch = load_schema(db_root, object);
     FieldSchema fs;
     init_field_schema(&fs, db_root, object);
+    if (!tree) {
+        long long nll = get_live_count_ll(db_root, object);
+        size_t n = nll > 0 ? (size_t)nll : 0;
+        count_emit_adjusted(db_root, object, &sch, NULL, &fs, excluded, n);
+        return 0;
+    }
 
     {
         char verr[256];
         if (validate_criteria_tree_fields(tree, fs.ts, verr, sizeof(verr)) < 0) {
-            OUT("{\"error\":\"%s\"}\n", verr);
+            find_write_error("{\"error\":\"%s\"}\n", verr);
             return 1;
         }
     }
-    if(compile_criteria_tree_checked(tree,fs.ts,NULL,0)){OUT("{\"error\":\"invalid criteria value\"}\n");return 1;}
+    if(compile_criteria_tree_checked(tree,fs.ts,NULL,0)){find_write_error("{\"error\":\"invalid criteria value\"}\n");return 1;}
 
     char data_dir[PATH_MAX];
     snprintf(data_dir, sizeof(data_dir), "%s/%s/data", db_root, object);
@@ -7342,14 +7549,18 @@ static int cmd_count_with_tree(const char *db_root, const char *object,
                 if (count_full_record_checked(db_root, object, tree, &fs,
                                               &sch, &dl, &count) != 0 &&
                     !dl.timed_out) {
-                    OUT("{\"error\":\"invalid typed record\"}\n");
+                    find_write_error("{\"error\":\"invalid typed record\"}\n");
                     return -1;
                 }
                 BMKS_STAT_FALLBACK("count");
             }
-            if (dl.timed_out) OUT("{\"error\":\"query_timeout\"}\n");
-            else if(count==SIZE_MAX)OUT("{\"error\":\"invalid typed record\"}\n");
-                    else OUT("%zu\n", count);
+            if (dl.timed_out) find_write_error("{\"error\":\"query_timeout\"}\n");
+            else if(count==SIZE_MAX) {
+                if (cb.reason == CBF_HARD && cb.saved_errno == ENOMEM)
+                    find_write_error("{\"error\":\"out of memory\"}\n");
+                else find_write_error("{\"error\":\"invalid typed record\"}\n");
+            } else count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                             excluded, count);
         } else {
             int picked = pick_index_for_leaf(db_root, object, pc);
             if (picked == IT_TRIGRAM) {
@@ -7358,13 +7569,18 @@ static int cmd_count_with_tree(const char *db_root, const char *object,
                 if (tg_ks) {
                     CollectedHash *entries = NULL;
                     size_t n = 0;
-                    keyset_to_collected_hashes(tg_ks, sch.splits, &entries, &n);
+                    if (keyset_to_collected_hashes(tg_ks, sch.splits, &entries, &n) != 0) {
+                        keyset_free(tg_ks);
+                        find_write_error("{\"error\":\"out of memory\"}\n");
+                        return -1;
+                    }
                     size_t count = parallel_indexed_count(db_root, object, &sch,
                                                           entries, (int)n,
                                                           tree, &fs, &dl, &fp);
-                    if (dl.timed_out) OUT("{\"error\":\"query_timeout\"}\n");
-                    else if(count==SIZE_MAX)OUT("{\"error\":\"invalid typed record\"}\n");
-                    else OUT("%zu\n", count);
+                    if (dl.timed_out) find_write_error("{\"error\":\"query_timeout\"}\n");
+                    else if(count==SIZE_MAX)find_write_error("{\"error\":\"invalid typed record\"}\n");
+                    else count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                             excluded, count);
                     free(entries);
                     keyset_free(tg_ks);
                     return 0;
@@ -7373,7 +7589,12 @@ static int cmd_count_with_tree(const char *db_root, const char *object,
                     idx_err_reply("count failed: ", errno);
                     return -1;
                 }
-                OUT("0\n");
+                if (dl.timed_out) {
+                    find_write_error("{\"error\":\"query_timeout\"}\n");
+                    return -1;
+                }
+                count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                    excluded, 0);
                 return 0;
             }
 
@@ -7385,20 +7606,21 @@ static int cmd_count_with_tree(const char *db_root, const char *object,
             cc.deadline = &dl;
             cc.tf = pc_tf;
             if(btree_dispatch_checked(db_root, object, pc->field, sch.splits,
-                           pc, pc_tf, collect_hash_cb, &cc)<0){collect_ctx_destroy(&cc);OUT("{\"error\":\"invalid index criterion\"}\n");return -1;}
+                           pc, pc_tf, collect_hash_cb, &cc)<0){collect_ctx_destroy(&cc);find_write_error("{\"error\":\"invalid index criterion\"}\n");return -1;}
 
             if (cc.budget_exceeded) {
                 LOG_WARN(LOG_SUB_QUERY, "cmd_count: query buffer cap exceeded");
-                OUT(QUERY_BUFFER_ERR);
+                find_write_error(QUERY_BUFFER_ERR);
                 collect_ctx_destroy(&cc);
                 return -1;
             }
             size_t count = parallel_indexed_count(db_root, object, &sch,
                                                   cc.entries, (int)cc.count,
                                                   tree, &fs, &dl, &fp);
-            if (dl.timed_out) OUT("{\"error\":\"query_timeout\"}\n");
-            else if(count==SIZE_MAX)OUT("{\"error\":\"invalid typed record\"}\n");
-                    else OUT("%zu\n", count);
+            if (dl.timed_out) find_write_error("{\"error\":\"query_timeout\"}\n");
+            else if(count==SIZE_MAX)find_write_error("{\"error\":\"invalid typed record\"}\n");
+                    else count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                             excluded, count);
             collect_ctx_destroy(&cc);
         }
     } else if (fp.kind == FP_INTERSECT) {
@@ -7420,45 +7642,54 @@ static int cmd_count_with_tree(const char *db_root, const char *object,
             if (count_full_record_checked(db_root, object, tree, &fs, &sch,
                                           &dl, &full) != 0) {
                 if (!dl.timed_out) {
-                    OUT("{\"error\":\"invalid typed record\"}\n");
+                    find_write_error("{\"error\":\"invalid typed record\"}\n");
                     return -1;
                 }
-                OUT("{\"error\":\"query_timeout\"}\n");
+                find_write_error("{\"error\":\"query_timeout\"}\n");
                 return 0;
             }
             if (cb.reason == CBF_INSERT_CAPACITY)
                 BMKS_STAT_FALLBACK("count");
-            if (dl.timed_out) OUT("{\"error\":\"query_timeout\"}\n");
-            else OUT("%zu\n", full);
+            if (dl.timed_out) find_write_error("{\"error\":\"query_timeout\"}\n");
+            else count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                     excluded, full);
             return 0;
         }
         if (!result) {
-            if(errno)OUT("{\"error\":\"index candidate construction failed\"}\n");
-            else if (dl.timed_out) OUT("{\"error\":\"query_timeout\"}\n");
-            else OUT("0\n");
+            if(errno)find_write_error("{\"error\":\"index candidate construction failed\"}\n");
+            else if (dl.timed_out) find_write_error("{\"error\":\"query_timeout\"}\n");
+            else count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                     excluded, 0);
         } else {
             CollectedHash *batch = NULL;
             size_t batch_count = 0;
             int rc = keyset_to_collected_hashes(result, sch.splits, &batch, &batch_count);
             keyset_free(result);
-            if (rc != 0 || batch_count == 0) { free(batch); OUT("0\n"); }
+            if (rc != 0) { free(batch);
+                find_write_error("{\"error\":\"out of memory\"}\n");
+                return -1; }
+            if (batch_count == 0) { free(batch);
+                count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                    excluded, 0); }
             else {
                 size_t n = parallel_indexed_count(db_root, object, &sch, batch,
                                                   (int)batch_count, tree, &fs, &dl, &fp);
                 free(batch);
-                if (dl.timed_out) OUT("{\"error\":\"query_timeout\"}\n");
-                else if(n==SIZE_MAX)OUT("{\"error\":\"invalid typed record\"}\n");
-                else OUT("%zu\n", n);
+                if (dl.timed_out) find_write_error("{\"error\":\"query_timeout\"}\n");
+                else if(n==SIZE_MAX)find_write_error("{\"error\":\"invalid typed record\"}\n");
+                else count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                         excluded, n);
             }
         }
     } else if (fp.kind == FP_UNION) {
         int budget_exceeded = 0;
         size_t count = keyset_count_from_or(db_root, object, &sch, tree, fp.or_node,
                                             &fs, &dl, &budget_exceeded);
-        if (budget_exceeded) OUT(QUERY_BUFFER_ERR);
-        else if (dl.timed_out) OUT("{\"error\":\"query_timeout\"}\n");
-        else if(count==SIZE_MAX)OUT("{\"error\":\"invalid typed record\"}\n");
-                    else OUT("%zu\n", count);
+        if (budget_exceeded) find_write_error(QUERY_BUFFER_ERR);
+        else if (dl.timed_out) find_write_error("{\"error\":\"query_timeout\"}\n");
+        else if(count==SIZE_MAX)find_write_error("{\"error\":\"invalid typed record\"}\n");
+                    else count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                             excluded, count);
     } else {
         const CompiledCriterion *fast_cc = NULL;
         if (tree) {
@@ -7478,41 +7709,47 @@ static int cmd_count_with_tree(const char *db_root, const char *object,
             int match_status=scan_shards_v2_o_direct_match_checked(sdb, &fs, fast_cc,
                                             fast_cc ? NULL : tree,
                                             &dl, &match_count);
-            if(match_status)OUT("{\"error\":\"invalid typed record\"}\n");
-            else if (dl.timed_out) OUT("{\"error\":\"query_timeout\"}\n");
-            else OUT("%lld\n", (long long)match_count);
+            if(match_status)find_write_error("{\"error\":\"invalid typed record\"}\n");
+            else if (dl.timed_out) find_write_error("{\"error\":\"query_timeout\"}\n");
+            else count_emit_adjusted(db_root, object, &sch, tree, &fs,
+                                     excluded,
+                                     match_count > 0 ? (size_t)match_count : 0);
         } else {
-            OUT("{\"error\":\"object not open\"}\n");
+            find_write_error("{\"error\":\"object not open\"}\n");
         }
     }
 
     return 0;
 }
 
-int cmd_count(const char *db_root, const char *object, const char *criteria_json) {
-    /* No criteria = O(1) from metadata */
-    if (!criteria_json || criteria_json[0] == '\0') {
-        long long n = get_live_count_ll(db_root, object);
-        OUT("%lld\n", n);
-        return 0;
-    }
+static int cmd_count_with_tree(const char *db_root, const char *object,
+                                CriteriaNode *tree) {
+    return cmd_count_with_tree_ex(db_root, object, tree, NULL);
+}
+
+int cmd_count_ex(const char *db_root, const char *object,
+                 const char *criteria_json, const ExcludedKeys *excluded) {
+    /* No criteria = O(1) from metadata plus excluded-key correction */
+    if (!criteria_json || criteria_json[0] == '\0')
+        return cmd_count_with_tree_ex(db_root, object, NULL, excluded);
 
     const char *perr = NULL;
     CriteriaNode *tree = parse_criteria_tree(criteria_json, &perr);
     if (perr) {
-        OUT("{\"error\":\"bad criteria: %s\"}\n", perr);
+        find_write_error("{\"error\":\"bad criteria: %s\"}\n", perr);
         free_criteria_tree(tree);
         return 1;
     }
-    if (!tree) {
-        long long n = get_live_count_ll(db_root, object);
-        OUT("%lld\n", n);
-        return 0;
-    }
+    if (!tree)
+        return cmd_count_with_tree_ex(db_root, object, NULL, excluded);
 
-    int r = cmd_count_with_tree(db_root, object, tree);
+    int r = cmd_count_with_tree_ex(db_root, object, tree, excluded);
     free_criteria_tree(tree);
     return r;
+}
+
+int cmd_count(const char *db_root, const char *object, const char *criteria_json) {
+    return cmd_count_ex(db_root, object, criteria_json, NULL);
 }
 
 int cmd_count_tree(const char *db_root, const char *object, CriteriaNode *tree) {
@@ -7572,7 +7809,14 @@ size_t idx_count_for_leaf_ck(const char *db_root, const char *object,
         if (ks) {
             CollectedHash *entries = NULL;
             size_t n = 0;
-            keyset_to_collected_hashes(ks, sch->splits, &entries, &n);
+            if (keyset_to_collected_hashes(ks, sch->splits, &entries, &n) != 0) {
+                keyset_free(ks);
+                free_compiled_criteria(cc, 1);
+                out->reason = CBF_HARD;
+                out->saved_errno = ENOMEM;
+                errno = ENOMEM;
+                return SIZE_MAX;
+            }
             cnt = parallel_indexed_count(db_root, object, sch,
                                          entries, (int)n,
                                          &leaf_node, (FieldSchema *)fs, dl, NULL);
@@ -7630,8 +7874,28 @@ size_t idx_count_for_leaf_ck(const char *db_root, const char *object,
                        leaf, tf, collect_hash_cb, &col)<0){collect_ctx_destroy(&col);free_compiled_criteria(cc,1);return SIZE_MAX;}
         if (col.budget_exceeded) {
             collect_ctx_destroy(&col);
+            if (candidate_deadline_expired(dl)) {
+                free_compiled_criteria(cc, 1);
+                out->reason = CBF_TIMEOUT;
+                out->saved_errno = 0;
+                return 0;
+            }
+            size_t full = 0;
+            if (count_full_record_checked(db_root, object, &leaf_node,
+                                          (FieldSchema *)fs, sch, dl,
+                                          &full) != 0) {
+                int saved = errno;
+                free_compiled_criteria(cc, 1);
+                errno = saved;
+                out->reason = dl->timed_out ? CBF_TIMEOUT : CBF_HARD;
+                out->saved_errno = saved;
+                if (!dl->timed_out) return SIZE_MAX;
+                return 0;
+            }
+            BMKS_STAT_FALLBACK("count");
+            cb_out_init(out);
             free_compiled_criteria(cc, 1);
-            return 0;
+            return full;
         }
         cnt = parallel_indexed_count(db_root, object, sch,
                                      col.entries, (int)col.count,
@@ -7819,6 +8083,7 @@ typedef struct {
 typedef struct {
     char *key;
     size_t key_len;
+    uint8_t hash[16];       /* record key hash — final paging tie-break */
     uint8_t *record;        /* malloc'd copy of [key bytes | value bytes] */
     size_t value_len;       /* length of the value portion */
     uint8_t hdr2;           /* record generation (SREC_FLAG_NULLMAP) */
@@ -7946,6 +8211,7 @@ static int ordered_collect_cb(const SlotHeader *hdr, const uint8_t *block, void 
              key_needs[i],&sv[i].key_len)!=1)goto locked_error;
     }
     memcpy(candidate.key,block,hdr->key_len);candidate.key[hdr->key_len]=0;
+    memcpy(candidate.hash,hdr->hash,16);
     memcpy(candidate.record,block,rec_len);candidate.key_len=hdr->key_len;
     candidate.value_len=hdr->value_len;candidate.hdr2=(uint8_t)(hdr->flag>>8);
     candidate.nsort=oc->nsort;memcpy(candidate.keys,sv,sizeof(sv));
@@ -7985,7 +8251,25 @@ static int cmp_row_asc(const void *a, const void *b) {
         }
         if (c) return ka->dir ? -c : c;
     }
-    return 0;
+    /* Deterministic paging tie-break: key hash then primary key bytes,
+     * following the shared sort direction. Mixed-direction multi-field
+     * sorts have no cursor and tie-break ascending. */
+    int tie_desc = 0;
+    if (n > 0) {
+        int uniform = 1;
+        for (int i = 1; i < n; i++)
+            if (ra->keys[i].dir != ra->keys[0].dir) { uniform = 0; break; }
+        if (uniform) tie_desc = ra->keys[0].dir;
+    }
+    int tc = memcmp(ra->hash, rb->hash, 16);
+    if (tc == 0) {
+        size_t m = ra->key_len < rb->key_len ? ra->key_len : rb->key_len;
+        if (m) tc = memcmp(ra->key, rb->key, m);
+        if (tc == 0)
+            tc = ra->key_len < rb->key_len ? -1 :
+                 ra->key_len > rb->key_len ?  1 : 0;
+    }
+    return tie_desc ? -tc : tc;
 }
 
 /* ========== Find cursor (keyset pagination) ==========
@@ -8194,6 +8478,7 @@ typedef struct {
        reach THIS request's socket. */
     FILE          *parent_out;
     int predicate_error;
+    FindEnvelope *env;
 } CursorFindCtx;
 
 static int cursor_capture(CursorFindCtx *c,const uint8_t *raw,size_t len,
@@ -8360,6 +8645,7 @@ static int cursor_find_cb(const char *val, size_t vlen,
     if(cursor_capture(c,raw,value_len,rr.hdr2,key_buf,klen)){
         c->predicate_error=errno?errno:EILSEQ;release_record_ref(&rr);return -1;
     }
+    find_envelope_open_once(c->env);
     if(typed_query_emit_row(c->parent_out,key_buf,klen,raw,value_len,rr.hdr2,c->fs,
          c->proj_fields,c->proj_count,c->rows_fmt,c->dict_fmt,0,c->printed>0,
          NULL,0,NULL,g_query_buffer_max_bytes)){
@@ -8367,6 +8653,7 @@ static int cursor_find_cb(const char *val, size_t vlen,
     }
 
     c->printed++;
+    find_test_note_row(c->deadline, c->printed);
     release_record_ref(&rr);
     return 0;
 }
@@ -8570,8 +8857,8 @@ static int d2_batch_cb(const uint8_t hash16[16],
 
 static int sort_request_error(int error){
     errno=error?error:EILSEQ;
-    if(errno==ENOBUFS)OUT(QUERY_BUFFER_ERR);
-    else OUT("{\"error\":\"ordered query failed: %s\"}\n",strerror(errno));
+    if(errno==ENOBUFS)find_write_error(QUERY_BUFFER_ERR);
+    else find_write_error("{\"error\":\"ordered query failed: %s\"}\n",strerror(errno));
     return -1;
 }
 /* Memcmp on the index-encoded sort_key bytes — they're produced by
@@ -8931,7 +9218,7 @@ static size_t find_via_fetch_sort(const char *db_root, const char *object,
                                   int dict_fmt,
                                   QueryDeadline *dl,
                                   KeySet *prebuilt, int have_prebuilt,
-                                  KeySetBudget *budget)
+                                  KeySetBudget *budget, FindEnvelope *env)
 {
     /* Resolve order_by → typed-field index for typed_field_to_index_key. */
     int order_field_idx = -1;
@@ -9087,6 +9374,7 @@ static size_t find_via_fetch_sort(const char *db_root, const char *object,
     cc.deadline        = dl;
     cc.prefilter_ks    = NULL;
     cc.parent_out      = g_out;
+    cc.env             = env;
 
     for (int i = 0; i < out_n; i++) {
         if (cursor_find_cb("", 0, out[i].hash, NULL, &cc) < 0) break;
@@ -9562,8 +9850,8 @@ static void prepared_find_destroy(PreparedBitmapFind *p) {
 /* One deterministic error object for a pre-emission failure; candidate
    memory exhaustion keeps the existing buffer error text. */
 static void prepared_find_report(int err) {
-    if (err == ENOBUFS) OUT(QUERY_BUFFER_ERR);
-    else OUT("{\"error\":\"bitmap index unavailable\"}\n");
+    if (err == ENOBUFS) find_write_error(QUERY_BUFFER_ERR);
+    else find_write_error("{\"error\":\"bitmap index unavailable\"}\n");
 }
 
 /* Response total for an ordered/D-path or tail fallback: the prepared value
@@ -9792,39 +10080,6 @@ static int prepared_find_prepare(PreparedBitmapFind *p, const FilterPlan *fp,
     return 0;
 }
 
-/* Close the response envelope cmd_find_do_impl opened, for an exit that
-   has emitted NO row yet. Formats: rows and joined finds opened
-   {"columns":[..],"rows":[ ; dict opened { ({"rows":{ with total) ; the
-   default format opened [ ; CSV is a bare text body with nothing to
-   close. These are the normal tail's close strings with the total
-   rendered null (it was never computed).
-
-   Only exits whose contract is "close, then render an error" call this:
-   the budget refusals and collect-phase errors that already closed on
-   main, plus the AND-intersect build failure, the trigram walk failures
-   and the composite-exact walk (each gated on nothing but the prefix
-   being on the wire, t_find_rows_emitted == 0).
-   Every other failure after the response has started stays unterminated —
-   docs/query-protocol/find.md keeps that shape on purpose (a closed short
-   page can pass for success, a truncated one cannot). */
-static void find_close_envelope_on_error(int has_joins, int rows_fmt,
-                                         int dict_fmt, int csv_delim,
-                                         int want_total) {
-    if (csv_delim) return;
-    if (has_joins || rows_fmt)
-        OUT(want_total ? "],\"total\":null}\n" : "]}\n");
-    else if (dict_fmt)
-        OUT(want_total ? "},\"total\":null}\n" : "}\n");
-    else
-        OUT(want_total ? "],\"total\":null}\n" : "]\n");
-}
-
-/* Shorthand for cmd_find_do_impl's exits — it names that function's
-   format flags, so it is only valid inside it. */
-#define FIND_CLOSE_ENVELOPE() \
-    find_close_envelope_on_error(has_joins, rows_fmt, dict_fmt, csv_delim, \
-                                 want_total)
-
 static int cmd_find_do_impl(const char *db_root, const char *object,
                         CriteriaNode *tree,
                         JoinSpec *joins, int njoins,
@@ -9833,7 +10088,8 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                         const char *format, const char *delimiter,
                         const char *order_by, const char *order_dir,
                         const char *cursor_json,int want_total,
-                        const Schema *explicit_schema,const FieldSchema *explicit_fields) {
+                        const Schema *explicit_schema,const FieldSchema *explicit_fields,
+                        FindEnvelope *env) {
     BmFindScope bm_flag_guard __attribute__((cleanup(bm_find_flag_reset))) =
         { bm_find_candidates_disabled, bm_find_candidates_active };
     bm_find_candidates_disabled = 0;
@@ -9871,7 +10127,8 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
     if (excluded.invalid) {
         free_excluded(&excluded);
         free_joins(joins, njoins);
-        OUT(excluded.invalid == 2 ? "{\"error\":\"out of memory\"}\n" : "{\"error\":\"invalid key\"}\n");
+        find_write_error(excluded.invalid == 2 ? "{\"error\":\"out of memory\"}\n"
+                                              : "{\"error\":\"invalid key\"}\n");
         return -1;
     }
 
@@ -9903,7 +10160,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             int  on = 0;
             const char *oerr = NULL;
             if (order_by_split(order_by, oparts, &on, &oerr) != 0) {
-                OUT("{\"error\":\"%s\"}\n", oerr);
+                find_write_error("{\"error\":\"%s\"}\n", oerr);
                 free_joins(joins, njoins);
                 free_excluded(&excluded);
                 return -1;
@@ -9915,7 +10172,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             }
         }
         if (vbad) {
-            OUT("{\"error\":\"%s\"}\n", verr);
+            find_write_error("{\"error\":\"%s\"}\n", verr);
             free_joins(joins, njoins);
             free_excluded(&excluded);
             return -1;
@@ -9937,7 +10194,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         const char *ospec_err = NULL;
         if (order_spec_resolve(&driver_fs, order_by, shared_desc,
                                &ospec, &ospec_err) != 0) {
-            OUT("{\"error\":\"%s\"}\n",
+            find_write_error("{\"error\":\"%s\"}\n",
                 ospec_err ? ospec_err : "invalid order_by");
             free_joins(joins, njoins);
             free_excluded(&excluded);
@@ -9956,12 +10213,20 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         order_by = order_norm;
     }
 
-    if(compile_criteria_tree_checked(tree,driver_fs.ts,NULL,0)){free_joins(joins,njoins);free_excluded(&excluded);OUT("{\"error\":\"invalid criteria value\"}\n");return -1;}
+    if(compile_criteria_tree_checked(tree,driver_fs.ts,NULL,0)){free_joins(joins,njoins);free_excluded(&excluded);find_write_error("{\"error\":\"invalid criteria value\"}\n");return -1;}
 
+    /* The response envelope is lazy: configured now, written on the first
+       row or on a successful zero-row tail, never before dispatch. */
+    FieldSchema *env_fs = (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL;
+    find_envelope_configure(env, object, env_fs,
+                            proj_count > 0 ? proj_fields : NULL, proj_count,
+                            has_joins, rows_fmt, dict_fmt,
+                            (cursor_json && cursor_json[0]) != 0,
+                            csv_delim, want_total, joins, njoins);
 
     /* total+csv is not supported (CSV has no envelope to wrap). */
     if (want_total && csv_delim) {
-        OUT("{\"error\":\"\\\"total\\\" with format=csv is not supported\"}\n");
+        find_write_error("{\"error\":\"\\\"total\\\" with format=csv is not supported\"}\n");
         free_joins(joins, njoins);
         free_excluded(&excluded);
         return -1;
@@ -9975,22 +10240,22 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         FindCursor cur __attribute__((cleanup(find_cursor_release)))={0};
         int cr = parse_cursor_object(cursor_json, order_by, &cur, &cerr);
         if (cr < 0) {
-            OUT("{\"error\":\"%s\"}\n", cerr ? cerr : "invalid cursor");
+            find_write_error("{\"error\":\"%s\"}\n", cerr ? cerr : "invalid cursor");
             free_joins(joins, njoins); free_excluded(&excluded);
             return -1;
         }
         if (!order_by || !order_by[0]) {
-            OUT("{\"error\":\"cursor requires order_by\"}\n");
+            find_write_error("{\"error\":\"cursor requires order_by\"}\n");
             free_joins(joins, njoins); free_excluded(&excluded);
             return -1;
         }
         if (has_joins) {
-            OUT("{\"error\":\"cursor with join is not supported\"}\n");
+            find_write_error("{\"error\":\"cursor with join is not supported\"}\n");
             free_joins(joins, njoins); free_excluded(&excluded);
             return -1;
         }
         if (csv_delim) {
-            OUT("{\"error\":\"cursor with format=csv is not supported\"}\n");
+            find_write_error("{\"error\":\"cursor with format=csv is not supported\"}\n");
             free_joins(joins, njoins); free_excluded(&excluded);
             return -1;
         }
@@ -9999,27 +10264,30 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         char composite_name[1100] = "";   /* set below when n > 1 */
         if (ospec.n == 1) {
             if (!btree_idx_exists(db_root, object, order_by, sch.splits)) {
-                OUT("{\"error\":\"cursor requires order_by field to be indexed\",\"field\":\"%s\"}\n",
-                    order_by);
+                if (field_has_index_type(db_root, object, order_by, IT_BITMAP))
+                    find_write_error("{\"error\":\"cursor requires a btree index on the order_by field (this field has a bitmap index)\"}\n");
+                else
+                    find_write_error("{\"error\":\"cursor requires order_by field to be indexed\",\"field\":\"%s\"}\n",
+                        order_by);
                 free_joins(joins, njoins); free_excluded(&excluded);
                 return -1;
             }
         } else {
             if (!order_spec_uniform(&ospec)) {
-                OUT("{\"error\":\"cursor pagination requires one shared order direction across all order_by fields\","
+                find_write_error("{\"error\":\"cursor pagination requires one shared order direction across all order_by fields\","
                     "\"order_by\":\"%s\"}\n", order_by);
                 free_joins(joins, njoins); free_excluded(&excluded);
                 return -1;
             }
             if (!order_spec_nonfinal_fixed(&ospec)) {
-                OUT("{\"error\":\"multi-field order_by requires all but the last field to be fixed-width (non-varchar)\","
+                find_write_error("{\"error\":\"multi-field order_by requires all but the last field to be fixed-width (non-varchar)\","
                     "\"order_by\":\"%s\"}\n", order_by);
                 free_joins(joins, njoins); free_excluded(&excluded);
                 return -1;
             }
             order_spec_composite_name(&ospec, composite_name, sizeof(composite_name));
             if (!btree_idx_exists(db_root, object, composite_name, sch.splits)) {
-                OUT("{\"error\":\"multi-field order_by requires a composite index\",\"index\":\"%s\"}\n",
+                find_write_error("{\"error\":\"multi-field order_by requires a composite index\",\"index\":\"%s\"}\n",
                     composite_name);
                 free_joins(joins, njoins); free_excluded(&excluded);
                 return -1;
@@ -10053,7 +10321,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                     if (json_unescape_string(cur.part[i].value,
                                               cur.part[i].vlen,
                                               &unesc, &ulen) != 0) {
-                        OUT("{\"error\":\"cursor order_by value has a malformed JSON escape\"}\n");
+                        find_write_error("{\"error\":\"cursor order_by value has a malformed JSON escape\"}\n");
                         free_joins(joins, njoins); free_excluded(&excluded);
                         return -1;
                     }
@@ -10078,10 +10346,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                     int present=typed_index_text_key_into(driver_fs.ts,(size_t)ospec.parts[i].idx,
                         cur.part[i].value,cur.part[i].vlen,NULL,0,&payloads[i]);
                     if(present<0){free_joins(joins,njoins);free_excluded(&excluded);return sort_request_error(errno?errno:EINVAL);}
-                    /* A data-derived probe outside the field's grammar
-                       (legacy zero/invalid stored text) encodes as an empty
-                       component, never an error. */
-                    if(present==0)payloads[i]=0;
+                    if(present==0){find_write_error("{\"error\":\"invalid cursor value for order_by field '%s'\"}\n",ospec.parts[i].name);free_joins(joins,njoins);free_excluded(&excluded);return -1;}
                 }
                 if(payloads[i]>sizeof(cur_value_buf)-cur_value_len-1){
                     free_joins(joins,njoins);free_excluded(&excluded);return sort_request_error(E2BIG);
@@ -10096,10 +10361,11 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                     size_t n=0;
                     if(typed_index_text_key_into(driver_fs.ts,(size_t)ospec.parts[i].idx,
                          cur.part[i].value,cur.part[i].vlen,cur_value_buf+pos,
-                         sizeof(cur_value_buf)-pos,&n)<0){
-                        free_joins(joins,njoins);free_excluded(&excluded);return sort_request_error(errno);
+                         sizeof(cur_value_buf)-pos,&n)<1){
+                        if(errno){free_joins(joins,njoins);free_excluded(&excluded);return sort_request_error(errno);}
+                        find_write_error("{\"error\":\"invalid cursor value for order_by field '%s'\"}\n",ospec.parts[i].name);
+                        free_joins(joins,njoins);free_excluded(&excluded);return -1;
                     }
-                    /* n==0: out-of-grammar probe (R4) → empty component. */
                 }
                 pos+=payloads[i];
             }
@@ -10181,12 +10447,11 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
            null cursor and return. */
         if (cursor_prefilter_ks &&
             keyset_size(cursor_prefilter_ks) == 0) {
-            if (want_total)
-                OUT(dict_fmt ? "{\"rows\":{},\"cursor\":null,\"total\":0}\n"
-                             : "{\"rows\":[],\"cursor\":null,\"total\":0}\n");
-            else
-                OUT(dict_fmt ? "{\"rows\":{},\"cursor\":null}\n"
-                             : "{\"rows\":[],\"cursor\":null}\n");
+            find_envelope_open_once(env);
+            OUT(dict_fmt ? "}" : "]");
+            OUT(",\"cursor\":null");
+            if (want_total) OUT(",\"total\":0");
+            OUT("}\n");
             keyset_free(cursor_prefilter_ks);
             free_joins(joins, njoins);
             free_excluded(&excluded);
@@ -10420,7 +10685,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                 cc.deadline        = &cdl;
                 cc.prefilter_ks    = NULL;
                 cc.parent_out      = g_out;
-                OUT(dict_fmt ? "{\"rows\":{" : "{\"rows\":[");
+                cc.env             = env;
                 for (int i = 0; i < n_kept; i++) {
                     if (cursor_find_cb((const char *)small_row_key(&sp_rows[i]),
                                        sp_rows[i].sort_key_len,
@@ -10434,6 +10699,14 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                     keyset_free(cursor_prefilter_ks);free_joins(joins,njoins);free_excluded(&excluded);
                     errno=error;return -1;
                 }
+                if (cdl.timed_out) {
+                    sort_array_free(sp_rows,n_pre,n_pre,&sort_owned_bytes);
+                    for(int i=0;i<MAX_ORDER_FIELDS;i++)free(cc.last_value[i]);
+                    free(cc.last_key_str);
+                    keyset_free(cursor_prefilter_ks);free_joins(joins,njoins);free_excluded(&excluded);
+                    return find_timeout_finish(env, 0);
+                }
+                find_envelope_open_once(env);
                 OUT(dict_fmt ? "}" : "]");
                 if (!cc.predicate_error && cc.printed >= limit && cc.last_key_str) {
                     int vals_ok = 1;
@@ -10514,6 +10787,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         cc.deadline    = &cdl;
         cc.prefilter_ks = cursor_prefilter_ks;
         cc.parent_out   = g_out;
+        cc.env          = env;
 
         /* Cursor response always uses the {rows:..., cursor:...} wrapper so
            clients get a single stable shape regardless of format. dict_fmt
@@ -10529,7 +10803,6 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                bound folding into the walk is single-field only. */
             memset(&owb, 0, sizeof(owb));
         }
-        OUT(dict_fmt ? "{\"rows\":{" : "{\"rows\":[");
         const char *walk_idx = (ospec.n == 1) ? order_by : composite_name;
         if (desc) {
             /* DESC: start (upper) = cursor when resuming, else window-high
@@ -10587,6 +10860,14 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             free(cc.last_key_str);
             free_joins(joins,njoins);free_excluded(&excluded);errno=error;return -1;
         }
+        if (cdl.timed_out) {
+            if(cursor_prefilter_ks)keyset_free(cursor_prefilter_ks);
+            for(int i=0;i<MAX_ORDER_FIELDS;i++)free(cc.last_value[i]);
+            free(cc.last_key_str);
+            free_joins(joins,njoins);free_excluded(&excluded);
+            return find_timeout_finish(env, 0);
+        }
+        find_envelope_open_once(env);
         OUT(dict_fmt ? "}" : "]");
 
         /* Emit next-page cursor if we actually hit the limit (there might be
@@ -10706,34 +10987,6 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
        prepared_find_recover already recomputed from the full record scan. */
 
 
-    if (has_joins) {
-        /* Joined queries are tabular by default (rows_fmt-style). format=csv
-           emits an equivalent CSV table with `<as>.<field>` column names. */
-        FieldSchema *fs_ptr = (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL;
-        if (csv_delim) {
-            emit_joined_csv_header(object, fs_ptr, joins, njoins,
-                                   proj_count > 0 ? proj_fields : NULL, proj_count,
-                                   csv_delim);
-        } else {
-            /* rows_fmt/joins always use {"rows":[...]} envelope — want_total
-               just appends ,"total":null before the closing }. No open change
-               needed here; the close is handled below. */
-            emit_joined_columns(object, fs_ptr, joins, njoins,
-                                proj_count > 0 ? proj_fields : NULL, proj_count);
-        }
-    } else if (csv_delim) {
-        csv_emit_header(proj_count > 0 ? proj_fields : NULL, proj_count,
-                        (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
-                        csv_delim);
-    } else if (rows_fmt) {
-        emit_rows_columns(proj_fields, proj_count,
-                          (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL);
-    } else if (dict_fmt) {
-        OUT(want_total ? "{\"rows\":{" : "{");
-    } else {
-        OUT(want_total ? "{\"rows\":[" : "[");
-    }
-
     int has_order = (order_by && order_by[0] && !has_joins);
 
     /* ===== D1: composite-prefix sorted scan (Phase 1c step 3/6) =====
@@ -10750,18 +11003,18 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
        through to the existing ordered-collect + in-memory sort path. */
     if (fp.order == FP_ORDER_COMPOSITE_EXACT &&
         !has_joins && !rows_fmt && !csv_delim && fp.n_source >= 1) {
-        /* The envelope is already open. A walk failure must never close
-           it as if the page were complete — that was the silently short
-           result this exit used to return. While no row is out it closes
-           the bare envelope and renders the error; after that the
-           documented contract applies and the page stays unterminated. */
+        /* The envelope opens lazily with the first row. A walk failure must
+           never close it as if the page were complete. If nothing was
+           opened the error is one complete reply (idx_err_reply); once the
+           envelope is open find_write_error is a no-op and the page stays
+           unterminated (the hosted wrapper marks the abort). */
         t_find_rows_emitted = -1;
         if (find_via_composite_key(
                 db_root, object, &sch,
                 (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
                 fp.composite_field, fp.source_leaves, fp.n_source,
                 tree, &excluded, offset, limit,
-                proj_fields, proj_count, dict_fmt, &dl) < 0) {
+                proj_fields, proj_count, dict_fmt, &dl, env) < 0) {
             int cerr = errno;
             LOG_WARN(LOG_SUB_QUERY, "cmd_find_do: composite-exact walk "
                                     "failed (object=%s)", object);
@@ -10769,7 +11022,6 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                 free_excluded(&excluded); free_joins(joins, njoins);
                 return -1;   /* rows on the wire: leave it unterminated */
             }
-            FIND_CLOSE_ENVELOPE();
             free_excluded(&excluded); free_joins(joins, njoins);
             idx_err_reply("indexed find failed: ", cerr);
             return -1;
@@ -10778,6 +11030,11 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         if (want_total) ex_total = prepared_or_fp_total(&prep, &fp, tree, db_root, object,
                                                     &sch, &driver_fs, &dl, &ex_null);
         if(ex_total==SIZE_MAX){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
+        if (dl.timed_out) {
+            free_excluded(&excluded); free_joins(joins,njoins);
+            return find_timeout_finish(env, 0);
+        }
+        find_envelope_open_once(env);
         if (dict_fmt) {
             if (!want_total) OUT("}\n");
             else if (ex_null) OUT("},\"total\":null}\n");
@@ -10801,7 +11058,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             fp.source_leaves[0], order_by, desc,
             fp.order_range,
             tree, &excluded, offset, limit,
-            proj_fields, proj_count, dict_fmt, &dl);
+            proj_fields, proj_count, dict_fmt, &dl, env);
         if(composite_rc==-2)goto find_ordered_fallback;
         if(composite_rc<0){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
 
@@ -10813,6 +11070,11 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         if (want_total) d1_total = prepared_or_fp_total(&prep, &fp, tree, db_root, object,
                                                     &sch, &driver_fs, &dl, &d1_null);
         if(d1_total==SIZE_MAX){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
+        if (dl.timed_out) {
+            free_excluded(&excluded); free_joins(joins,njoins);
+            return find_timeout_finish(env, 0);
+        }
+        find_envelope_open_once(env);
         if (dict_fmt) {
             if (!want_total) OUT("}\n");
             else if (d1_null) OUT("},\"total\":null}\n");
@@ -10845,13 +11107,18 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
             order_by, desc,
             tree, &excluded, offset, limit,
-            proj_fields, proj_count, dict_fmt, &dl)<0){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
+            proj_fields, proj_count, dict_fmt, &dl, env)<0){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
         /* Close the envelope opened above and return.  When want_total,
          * compute the real match count via fp_compute_total. */
         size_t d3_total = 0; int d3_null = 1;
         if (want_total) d3_total = prepared_or_fp_total(&prep, &fp, tree, db_root, object,
                                                     &sch, &driver_fs, &dl, &d3_null);
         if(d3_total==SIZE_MAX){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
+        if (dl.timed_out) {
+            free_excluded(&excluded); free_joins(joins,njoins);
+            return find_timeout_finish(env, 0);
+        }
+        find_envelope_open_once(env);
         if (dict_fmt) {
             if (!want_total) OUT("}\n");
             else if (d3_null) OUT("},\"total\":null}\n");
@@ -10898,9 +11165,14 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             &fp, order_by, desc,
             tree, &excluded, offset, limit,
             proj_fields, proj_count, dict_fmt, &dl,
-            prep.d2_prefilter, prep.d2_ready, &prep.budget);
+            prep.d2_prefilter, prep.d2_ready, &prep.budget, env);
         prep.d2_prefilter = NULL;   /* ownership handed off */
         if(d2_matched==SIZE_MAX){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
+        if (dl.timed_out) {
+            free_excluded(&excluded); free_joins(joins,njoins);
+            return find_timeout_finish(env, 0);
+        }
+        find_envelope_open_once(env);
         if (dict_fmt) {
             if (!want_total) OUT("}\n");
             else if (prep.total_ready && prep.total_null)
@@ -11003,6 +11275,12 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                Turns 14s "scan all, find nothing" into ~constant time
                on selective filters with zero hits. */
             if (prefilter_ks && keyset_size(prefilter_ks) == 0) {
+                if (dl.timed_out) {
+                    keyset_free(prefilter_ks);
+                    free_joins(joins,njoins); free_excluded(&excluded);
+                    return find_timeout_finish(env, 0);
+                }
+                find_envelope_open_once(env);
                 if (dict_fmt)
                     OUT(want_total ? "},\"total\":null}\n" : "}\n");
                 else if (rows_fmt)
@@ -11114,7 +11392,6 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
 
                     if(sort_error){
                         sort_array_free(rows,n_pre,n_pre,&sort_owned_bytes);keyset_free(prefilter_ks);
-                        FIND_CLOSE_ENVELOPE();
                         free_joins(joins,njoins);free_excluded(&excluded);return sort_request_error(sort_error);
                     }
                     qsort(rows, (size_t)n_kept, sizeof(SmallPrefilterRow),
@@ -11150,6 +11427,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                     cc.deadline        = &dl;
                     cc.prefilter_ks    = NULL;   /* already filtered */
                     cc.parent_out      = g_out;
+                    cc.env             = env;
 
                     for (int i = 0; i < n_kept; i++) {
                         if (cursor_find_cb("", 0, rows[i].hash, NULL, &cc) < 0) break;
@@ -11165,6 +11443,11 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                     /* Phase 1d.2: small-prefilter sorted all candidates
                        before emitting, so n_kept is the exact total.
                        Use it instead of null when want_total is set. */
+                    if (dl.timed_out) {
+                        free_joins(joins,njoins); free_excluded(&excluded);
+                        return find_timeout_finish(env, 0);
+                    }
+                    find_envelope_open_once(env);
                     if (dict_fmt) {
                         if (want_total) OUT("},\"total\":%d}\n", n_kept);
                         else            OUT("}\n");
@@ -11204,6 +11487,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             cc.deadline        = &dl;
             cc.prefilter_ks    = prefilter_ks;
             cc.parent_out      = g_out;
+            cc.env             = env;
 
             {
                 OrderWalkBounds owb;
@@ -11233,6 +11517,12 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             free(cc.last_key_str);
                 free_joins(joins,njoins);free_excluded(&excluded);errno=error;return -1;
             }
+            if (dl.timed_out) {
+                if (prefilter_ks) keyset_free(prefilter_ks);
+                free_joins(joins,njoins); free_excluded(&excluded);
+                return find_timeout_finish(env, 0);
+            }
+            find_envelope_open_once(env);
             if (dict_fmt) {
                 if (!want_total) OUT("}\n");
                 else if (!tree) OUT("},\"total\":%zu}\n", find_N_live);
@@ -11287,9 +11577,21 @@ find_ordered_fallback: ;
             }
             free(oc.rows);
             pthread_mutex_destroy(&oc.lock);
-            FIND_CLOSE_ENVELOPE();
             free_excluded(&excluded);free_joins(joins,njoins);
             return sort_request_error(oc.predicate_error?oc.predicate_error:ENOBUFS);
+        }
+
+        if (dl.timed_out) {
+            /* The deadline fired during collection: nothing is written yet,
+               so reply one clean timeout error instead of a partial page. */
+            for (size_t i = 0; i < oc.count; i++) {
+                free(oc.rows[i].key); free(oc.rows[i].record);
+                row_sort_keys_release(oc.rows[i].keys);
+            }
+            free(oc.rows);
+            pthread_mutex_destroy(&oc.lock);
+            free_excluded(&excluded);free_joins(joins,njoins);
+            return find_timeout_finish(env, csv_delim);
         }
 
         if (oc.count > 1)
@@ -11303,12 +11605,14 @@ find_ordered_fallback: ;
             OrderedRow *r=&oc.rows[i];char wire_key[1100];
             format_query_wire_key(&driver_fs,(const uint8_t*)r->key,r->key_len,wire_key);
             const uint8_t *value=r->record+r->key_len;
+            find_envelope_open_once(env);
             if(typed_query_emit_row(g_out,wire_key,strlen(wire_key),value,r->value_len,r->hdr2,
                 &driver_fs,proj_count>0?proj_fields:NULL,proj_count,rows_fmt,dict_fmt,
                 csv_delim,printed>0,NULL,0,NULL,g_query_buffer_max_bytes)){
                 emit_error=errno?errno:EILSEQ;break;
             }
             printed++;
+            find_test_note_row(&dl, printed);
         }
 
         for (size_t i = 0; i < oc.count; i++) {
@@ -11332,14 +11636,14 @@ find_ordered_fallback: ;
                 prc = prepared_bitmap_find_stream(db_root, object, &sch, prep.ks,
                                                   tree, &excluded, offset, limit,
                                                   proj_fields, proj_count, pfs,
-                                                  rows_fmt, dict_fmt, csv_delim, &dl);
+                                                  rows_fmt, dict_fmt, csv_delim, &dl, env);
             else
                 prc = keyset_emit_find(db_root, object, &sch, prep.ks,
                                        prep.need_rematch ? tree : NULL,
                                        &excluded, offset, limit,
                                        proj_fields, proj_count, pfs,
                                        rows_fmt, dict_fmt, csv_delim,
-                                       joins, njoins, &dl);
+                                       joins, njoins, &dl, env);
         }
         prepared_find_destroy(&prep);
         if (prc < 0) { free_excluded(&excluded); free_joins(joins, njoins); return -1; }
@@ -11367,7 +11671,7 @@ find_ordered_fallback: ;
                               proj_fields, proj_count, excluded, rfs,
                               rows_fmt, dict_fmt, csv_delim,
                               object, joins, njoins, db_root, &dl, 0,
-                              PTHREAD_MUTEX_INITIALIZER, 0 };
+                              PTHREAD_MUTEX_INITIALIZER, 0, env };
         int use_streaming = (limit > 0 && limit <= 1000) &&
                             !has_order;   /* ordered shapes use ordered-collect */
         if (use_streaming) {
@@ -11424,7 +11728,7 @@ find_ordered_fallback: ;
                            tree, &excluded, offset, limit,
                            proj_fields, proj_count,
                            (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
-                           rows_fmt, dict_fmt, csv_delim, &dl)<0){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
+                           rows_fmt, dict_fmt, csv_delim, &dl, env)<0){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
         /* Streaming fast path: compute total after the emit walk.
            FP_PRIMARY_LEAF / FP_BITMAP_SMALLER → idx_count_for_leaf on seed leaf
            gives the exact match count.
@@ -11454,14 +11758,13 @@ find_ordered_fallback: ;
                                    (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
                                    rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl,
                                    want_total ? &find_total : NULL,
-                                   &intersect_declined, &budget_exceeded);
+                                   &intersect_declined, &budget_exceeded, env);
         if (krc < 0) {
-            /* A KeySet-build failure leaves nothing but the envelope
-               prefix on the wire: close it, then render the error the way
-               the OR-union path does — budget refusal with
+            /* A KeySet-build failure happens before any row: render the
+               error the way the OR-union path does — budget refusal with
                QUERY_BUFFER_ERR, a hard build failure with a storage-error
-               object. Once the emit phase has put rows out, the documented
-               contract applies instead and the page stays unterminated. */
+               object. Once the emit phase has put rows out, the page stays
+               unterminated instead. */
             if (t_find_rows_emitted != 0) {
                 free_excluded(&excluded); free_joins(joins, njoins);
                 return -1;   /* rows on the wire: leave it unterminated */
@@ -11483,7 +11786,6 @@ find_ordered_fallback: ;
             LOG_WARN(LOG_SUB_QUERY,
                      "cmd_find_do: intersect keyset build failed (object=%s)",
                      object);
-            FIND_CLOSE_ENVELOPE();
             free_excluded(&excluded); free_joins(joins, njoins);
             idx_err_reply("indexed find failed: ", ierr);
             return -1;
@@ -11532,26 +11834,30 @@ find_ordered_fallback: ;
                     db_root, object, &sch,
                     (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
                     pc, tree, &excluded, offset, limit,
-                    proj_fields, proj_count, dict_fmt, &dl);
+                    proj_fields, proj_count, dict_fmt, &dl, env);
                 if (trc == -2) {
                     /* Index walk failed before any row was emitted: close
                        the prefix and render a complete error. Capacity and
                        allocation failures are not storage errors. */
                     int terr = errno;
-                    FIND_CLOSE_ENVELOPE();
                     free_excluded(&excluded); free_joins(joins, njoins);
                     if (terr == ENOBUFS)
-                        OUT("{\"error\":\"query memory buffer exceeded; "
+                        find_write_error("{\"error\":\"query memory buffer exceeded; "
                             "narrow the criteria\"}\n");
                     else if (terr == ENOMEM)
-                        OUT("{\"error\":\"out of memory\"}\n");
+                        find_write_error("{\"error\":\"out of memory\"}\n");
                     else
-                        OUT("{\"error\":\"indexed find failed: index "
+                        find_write_error("{\"error\":\"indexed find failed: index "
                             "storage error\"}\n");
                     return -1;
                 }
                 if (trc < 0) { free_excluded(&excluded); free_joins(joins, njoins); return -1; }
                 /* Close the envelope opened above and return. */
+                if (dl.timed_out) {
+                    free_excluded(&excluded); free_joins(joins,njoins);
+                    return find_timeout_finish(env, 0);
+                }
+                find_envelope_open_once(env);
                 if (dict_fmt)
                     OUT(want_total ? "},\"total\":null}\n" : "}\n");
                 else
@@ -11568,14 +11874,12 @@ find_ordered_fallback: ;
                                       proj_fields, proj_count,
                                       (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
                                       rows_fmt, dict_fmt, csv_delim,
-                                      joins, njoins, &dl);
+                                      joins, njoins, &dl, env);
                 keyset_free(tg_ks);
             } else if (errno && !dl.timed_out) {
                 /* Hard build failure (unreadable trigram shard, OOM): not an
-                   empty result. Nothing but the prefix is out, so close it
-                   and render a complete error. */
+                   empty result. Nothing is out yet: render a complete error. */
                 int terr2 = errno;
-                FIND_CLOSE_ENVELOPE();
                 free_excluded(&excluded); free_joins(joins, njoins);
                 idx_err_reply("indexed find failed: ", terr2);
                 return -1;
@@ -11588,7 +11892,7 @@ find_ordered_fallback: ;
                          pc, check_primary, &excluded, offset, limit,
                          proj_fields, proj_count,
                          (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
-                         rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl);
+                         rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl, env);
         /* Phase 1d.2: for PRIMARY_LEAF/BITMAP_SMALLER, compute total after emit.
            ORDER_NONE / ORDER_SORT → idx_count_for_leaf on the seed leaf.
            ORDER_INDEX_WALK / ORDER_COMPOSITE → spec says null (handled above as
@@ -11626,9 +11930,8 @@ find_ordered_fallback: ;
         if(rc==-1){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
         if (rc == -2) {
             LOG_WARN(LOG_SUB_QUERY, "cmd_find_do: scan dispatch returned rc=-2 (query buffer cap exceeded, object=%s)", object);
-            FIND_CLOSE_ENVELOPE();
             free_excluded(&excluded); free_joins(joins, njoins);
-            OUT(QUERY_BUFFER_ERR);
+            find_write_error(QUERY_BUFFER_ERR);
             return -1;
         }
     } else if (fp.kind == FP_UNION) {
@@ -11638,7 +11941,7 @@ find_ordered_fallback: ;
                             &excluded, offset, limit, proj_fields, proj_count,
                             (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
                             rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl, &budget_exceeded,
-                            want_total ? &find_total : NULL)<0){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
+                            want_total ? &find_total : NULL, env)<0){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
         /* a union plan carrying has_subtree (partial-union AND
            with no indexed leaves) has a keyset total that is an upper
            bound — keep the null flag set; the tail's fp_compute_total
@@ -11647,11 +11950,10 @@ find_ordered_fallback: ;
             find_total_null = (fp.has_subtree);
         if (budget_exceeded) {
             LOG_WARN(LOG_SUB_QUERY, "cmd_find_do: query buffer cap exceeded during OR union (object=%s)", object);
-            /* Already wrote no rows. Close the open envelope cleanly, then emit error. */
-            FIND_CLOSE_ENVELOPE();
+            /* No rows written yet: emit the single error document. */
             free_excluded(&excluded);
             free_joins(joins, njoins);
-            OUT(QUERY_BUFFER_ERR);
+            find_write_error(QUERY_BUFFER_ERR);
             return -1;
         }
     } else {
@@ -11673,7 +11975,7 @@ find_ordered_fallback: ;
                              proj_fields, proj_count, excluded, &driver_fs,
                              rows_fmt, dict_fmt, csv_delim,
                              object, joins, njoins, db_root, &dl, 0,
-                             PTHREAD_MUTEX_INITIALIZER, 0 };
+                             PTHREAD_MUTEX_INITIALIZER, 0, env };
         /* Limit-bound full scan? Use the streaming walker so cb's stop
            response is per-record. Otherwise the buffered Pass-1 path
            collects refs the limit will never read. Same threshold + form
@@ -11697,6 +11999,11 @@ find_ordered_fallback: ;
     /* find_total_error = idx_count_for_leaf hard error (the
        SIZE_MAX sentinel never rides in the slot; both abort the query). */
     if(find_total==SIZE_MAX||find_total_error){free_excluded(&excluded);free_joins(joins,njoins);return -1;}
+    if (dl.timed_out) {
+        free_excluded(&excluded); free_joins(joins, njoins);
+        return find_timeout_finish(env, csv_delim);
+    }
+    find_envelope_open_once(env);
     if (csv_delim)
         { /* CSV body already ends with its own \n per row — nothing to close (joined or not) */ }
     else if (want_total) {
@@ -11739,11 +12046,55 @@ find_ordered_fallback: ;
     return 0;
 }
 
+/* Hosted find wrapper: owns the per-request lazy envelope and one catch-all
+   error document for silent failures before the first row. */
+static int cmd_find_do_hosted(const char *root,const char *object,CriteriaNode *tree,
+ JoinSpec *joins,int njoins,int offset,int limit,const char *proj,const char *excluded,
+ const char *format,const char *delimiter,const char *order_by,const char *order_dir,
+ const char *cursor,int total,const Schema *schema,const FieldSchema *fields){
+    FindEnvelope env;
+    memset(&env,0,sizeof(env));
+    pthread_mutex_init(&env.lock,NULL);
+    t_find_reply_written = 0;
+    t_response_abort = 0;
+    t_find_env = &env;
+    int rc = cmd_find_do_impl(root,object,tree,joins,njoins,offset,limit,proj,excluded,
+        format,delimiter,order_by,order_dir,cursor,total,schema,fields,&env);
+    int saved = errno;
+    t_find_env = NULL;
+    if (rc != 0 && env.opened) {
+        /* Rows or the prefix are already out: no error document can follow.
+           A JSON body stays unterminated (parsers see it is incomplete). A
+           CSV body has no in-band error marker, so it is cut off without a
+           frame terminator (embedded: -1 with the failing errno) and the
+           client cannot mistake it for a complete reply. */
+        if (env.csv_delim) {
+            int ae = t_find_timeout_after_rows ? t_find_timeout_after_rows
+                                               : (saved ? saved : EIO);
+            if (!t_find_timeout_after_rows) t_find_timeout_after_rows = ae;
+            if (!t_response_abort) t_response_abort = ae;
+        }
+    }
+    if (rc != 0 && !env.opened && !t_find_reply_written) {
+        if (saved == ENOBUFS)
+            find_write_error(QUERY_BUFFER_ERR);
+        else if (saved == ETIMEDOUT)
+            find_write_error("{\"error\":\"query_timeout\"}\n");
+        else if (saved == ENOMEM)
+            find_write_error("{\"error\":\"out of memory\"}\n");
+        else
+            find_write_error("{\"error\":\"internal error\"}\n");
+    }
+    pthread_mutex_destroy(&env.lock);
+    errno = saved;
+    return rc;
+}
+
 static int cmd_find_do(const char *root,const char *object,CriteriaNode *tree,
  JoinSpec *joins,int njoins,int offset,int limit,const char *proj,const char *excluded,
  const char *format,const char *delimiter,const char *order_by,const char *order_dir,
  const char *cursor,int total){
-    return cmd_find_do_impl(root,object,tree,joins,njoins,offset,limit,proj,excluded,
+    return cmd_find_do_hosted(root,object,tree,joins,njoins,offset,limit,proj,excluded,
         format,delimiter,order_by,order_dir,cursor,total,NULL,NULL);
 }
 #ifdef TEST_BUILD
@@ -11751,7 +12102,7 @@ int cmd_find_with_schema_for_test(const char *root,const char *object,
  const Schema *schema,const FieldSchema *fields,CriteriaNode *tree,int offset,int limit,
  const char *format,const char *order_by,const char *order_dir,const char *cursor){
     if(!schema||!fields||!fields->ts){errno=EINVAL;return -1;}
-    return cmd_find_do_impl(root,object,tree,NULL,0,offset,limit,NULL,NULL,
+    return cmd_find_do_hosted(root,object,tree,NULL,0,offset,limit,NULL,NULL,
         format,NULL,order_by,order_dir,cursor,0,schema,fields);
 }
 #endif
@@ -11770,13 +12121,13 @@ int cmd_find(const char *db_root, const char *object,
     int njoins = 0;
     if (join_json && join_json[0]) {
         if (parse_joins_json(join_json, &joins, &njoins) < 0) {
-            OUT("{\"error\":\"invalid 'join' array\"}\n");
+            find_write_error("{\"error\":\"invalid 'join' array\"}\n");
             return -1;
         }
     }
 
     if (dict_fmt && njoins > 0) {
-        OUT("{\"error\":\"format=dict is not supported with join\"}\n");
+        find_write_error("{\"error\":\"format=dict is not supported with join\"}\n");
         free_joins(joins, njoins);
         return -1;
     }
@@ -11785,7 +12136,7 @@ int cmd_find(const char *db_root, const char *object,
     const char *perr = NULL;
     CriteriaNode *tree = parse_criteria_tree(criteria_json, &perr);
     if (perr) {
-        OUT("{\"error\":\"bad criteria: %s\"}\n", perr);
+        find_write_error("{\"error\":\"bad criteria: %s\"}\n", perr);
         free_criteria_tree(tree);
         free_joins(joins, njoins);
         return -1;
@@ -11863,7 +12214,7 @@ int composite_prefix_walk_for_test(const char *db_root, const char *object,
         fp.source_leaves[0], order_by, order_desc,
         fp.order_range,
         tree, &excluded, 0, limit,
-        NULL, 0, 0, &dl);
+        NULL, 0, 0, &dl, NULL);
     int error = errno;
     long scanned = g_order_walk_scanned;
     fclose(g_out);

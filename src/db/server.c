@@ -23,6 +23,7 @@ void  tls_close(SSL *ssl, int fd);
 #include "connio.h"
 #include "slotcask.h"
 #include "bitmap.h"
+#include "query_internal.h"
 
 /* Forward decls for monitoring counters (defined lower in this file). */
 extern _Atomic int active_threads;
@@ -644,51 +645,34 @@ static void restore_merge_object_tokens(const char *raw_db_root, const char *dir
 
 static int auto_key_normalize(const Schema *sc, const char *key,
                               char **out_buf, size_t *out_len) {
-    if (sc->auto_key == AK_UUID) {
-        if (!key || !key[0]) {
-            OUT("{\"error\":\"Missing key for auto_key=uuid object\"}\n");
+    if (sc->auto_key == AK_UUID && (!key || !key[0])) {
+        OUT("{\"error\":\"Missing key for auto_key=uuid object\"}\n");
+        return -1;
+    }
+    if (sc->auto_key == AK_SEQ && (!key || !key[0])) {
+        OUT("{\"error\":\"Missing key for auto_key=seq object\"}\n");
+        return -1;
+    }
+    if (sc->auto_key == AK_NONE && !key) {
+        OUT("{\"error\":\"Missing key\"}\n");
+        return -1;
+    }
+    errno = 0;
+    if (auto_key_normalize_pure(sc, key, out_buf, out_len) != 0) {
+        if (errno == ENOMEM) {
+            LOG_ERROR(LOG_SUB_SERVER, "auto_key_normalize: allocation failed for auto_key kind %d",
+                      (int)sc->auto_key);
+            OUT("{\"error\":\"oom\"}\n");
             return -1;
         }
-        uint8_t bin[16];
-        if (parse_uuid_string(key, bin) < 0) {
+        if (sc->auto_key == AK_UUID)
             OUT("{\"error\":\"Invalid key for auto_key=uuid: must be 36-char dashed UUID\"}\n");
-            return -1;
-        }
-        char *buf = malloc(16);
-        if (!buf) {
-            LOG_ERROR(LOG_SUB_SERVER, "auto_key_normalize: malloc(16) failed for AK_UUID key");
-            OUT("{\"error\":\"oom\"}\n"); return -1;
-        }
-        memcpy(buf, bin, 16);
-        *out_buf = buf; *out_len = 16;
-        return 0;
-    }
-    if (sc->auto_key == AK_SEQ) {
-        if (!key || !key[0]) {
-            OUT("{\"error\":\"Missing key for auto_key=seq object\"}\n");
-            return -1;
-        }
-        int64_t v;
-        if (parse_seq_key(key, &v) < 0) {
+        else if (sc->auto_key == AK_SEQ)
             OUT("{\"error\":\"Invalid key for auto_key=seq(...): must be strict decimal int64\"}\n");
-            return -1;
-        }
-        char *buf = malloc(8);
-        if (!buf) {
-            LOG_ERROR(LOG_SUB_SERVER, "auto_key_normalize: malloc(8) failed for AK_SEQ key");
-            OUT("{\"error\":\"oom\"}\n"); return -1;
-        }
-        for (int i = 7; i >= 0; i--) {
-            buf[i] = (char)(v & 0xFF);
-            v >>= 8;
-        }
-        *out_buf = buf; *out_len = 8;
-        return 0;
+        else
+            OUT("{\"error\":\"Missing key\"}\n");
+        return -1;
     }
-    /* AK_NONE — verbatim. */
-    if (!key) { OUT("{\"error\":\"Missing key\"}\n"); return -1; }
-    *out_buf = strdup(key);
-    *out_len = strlen(key);
     return 0;
 }
 
@@ -845,15 +829,18 @@ static void dispatch_nql_query(const char *raw_db_root, const char *line,
    the quotes. Array form: each element's raw (escaped) text with literal commas
    re-escaped as \u002c so an element can never split. A non-string element
    yields a bad escape (an undecodable piece -> `invalid key` downstream). */
-static char *excluded_keys_csv(const JsonObj *req, int *oom) {
+static char *excluded_keys_csv(const JsonObj *req, int *oom, int *bad_type) {
     const char *v; size_t vl;
     *oom = 0;
+    *bad_type = 0;
     if (!json_obj_get(req, "excludedKeys", &v, &vl) || vl == 0) return NULL;
-    if (v[0] != '[') {
+    if (v[0] == '"') {
+        if (vl < 2 || v[vl - 1] != '"') { *bad_type = 1; return NULL; }
         char *plain = json_obj_string_or_array(req, "excludedKeys");
         if (!plain) *oom = 1;
         return plain;
     }
+    if (v[0] != '[') { *bad_type = 1; return NULL; }
     char *out = malloc(vl * 6 + 2);
     if (!out) { *oom = 1; return NULL; }
     size_t op = 0;
@@ -862,13 +849,11 @@ static char *excluded_keys_csv(const JsonObj *req, int *oom) {
     while (p < end) {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) p++;
         if (p >= end || *p == ']') break;
+        if (*p != '"') {
+            free(out); *bad_type = 1; return NULL;
+        }
         if (!first) out[op++] = ',';
         first = 0;
-        if (*p != '"') {
-            out[op++] = '\\'; out[op++] = 'q';   /* bad escape: element rejected as invalid */
-            while (p < end && *p != ',' && *p != ']') p++;
-            continue;
-        }
         p++;
         while (p < end && *p != '"') {
             if (*p == '\\' && p + 1 < end) { out[op++] = *p++; out[op++] = *p++; continue; }
@@ -879,6 +864,169 @@ static char *excluded_keys_csv(const JsonObj *req, int *oom) {
     }
     out[op] = 0;
     return out;
+}
+
+/* Non-negative JSON integer or decimal string parameter. 0 = absent/valid
+   (with *present set), -1 = syntax/type invalid, -2 = out of int range. */
+static int json_param_nonneg_int(const JsonObj *req, const char *key,
+                                 int *out, int *present) {
+    const char *v; size_t vl;
+    *present = 0;
+    if (!json_obj_get(req, key, &v, &vl)) return 0;
+    *present = 1;
+    if (vl >= 2 && v[0] == '"' && v[vl - 1] == '"') { v++; vl -= 2; }
+    else if (vl >= 1 && v[0] == '"') return -1;
+    if (vl == 0) return -1;
+    uint64_t val = 0;
+    int overflow = 0;
+    for (size_t i = 0; i < vl; i++) {
+        unsigned char c = (unsigned char)v[i];
+        if (c < '0' || c > '9') return -1;
+        if (val > (UINT64_MAX - 9) / 10) overflow = 1;
+        else val = val * 10 + (uint64_t)(c - '0');
+    }
+    if (overflow || val > (uint64_t)INT_MAX) return -2;
+    *out = (int)val;
+    return 0;
+}
+
+static int json_param_order_valid(const JsonObj *req) {
+    const char *v; size_t vl;
+    if (!json_obj_get(req, "order", &v, &vl)) return 1;
+    if (vl < 2 || v[0] != '"' || v[vl - 1] != '"') return 0;
+    size_t n = vl - 2;
+    if (n == 3 && strncasecmp(v + 1, "asc", 3) == 0) return 1;
+    if (n == 4 && strncasecmp(v + 1, "desc", 4) == 0) return 1;
+    return 0;
+}
+
+static int json_param_format_valid(const JsonObj *req) {
+    const char *v; size_t vl;
+    if (!json_obj_get(req, "format", &v, &vl)) return 1;
+    if (vl < 2 || v[0] != '"' || v[vl - 1] != '"') return 0;
+    size_t n = vl - 2;
+    return (n == 4 && memcmp(v + 1, "rows", 4) == 0) ||
+           (n == 3 && memcmp(v + 1, "csv", 3) == 0) ||
+           (n == 4 && memcmp(v + 1, "dict", 4) == 0);
+}
+
+/* Decoded single-byte CSV delimiter for find/fetch. NULL output = absent.
+   A JSON-decoded "\\t" (two characters backslash+t) maps to TAB. Returns
+   0 ok, -1 invalid syntax/value, -2 out of memory. */
+static int json_param_delimiter(const JsonObj *req, char **out) {
+    *out = NULL;
+    const char *v; size_t vl;
+    if (!json_obj_get(req, "delimiter", &v, &vl)) return 0;
+    if (vl < 2 || v[0] != '"' || v[vl - 1] != '"') return -1;
+    char *dec = NULL; size_t dl = 0;
+    if (json_unescape_string(v + 1, vl - 2, &dec, &dl) != 0) return -2;
+    if (dl == 2 && dec[0] == '\\' && dec[1] == 't') {
+        free(dec);
+        dec = malloc(2);
+        if (!dec) return -2;
+        dec[0] = '\t'; dec[1] = '\0'; dl = 1;
+    }
+    if (dl != 1 || dec[0] == '\0' || dec[0] == '"' ||
+        dec[0] == '\r' || dec[0] == '\n') {
+        free(dec);
+        return -1;
+    }
+    *out = dec;
+    return 0;
+}
+
+/* Validate order_by's JSON shape (string or array of strings) and that its
+   flattened CSV has no empty or duplicate field parts. Sets *err_msg to the
+   same detailed messages cmd_find's order_by_split uses (the new validation
+   must not mask them). */
+static int json_param_order_by(const JsonObj *req, char **out,
+                               const char **err_msg) {
+    *out = NULL;
+    if (err_msg) *err_msg = NULL;
+    const char *v; size_t vl;
+    if (!json_obj_get(req, "order_by", &v, &vl)) return 0;
+    if (err_msg) *err_msg = "order_by must not contain duplicate or empty fields";
+    if (vl == 0) return -1;
+    if (v[0] == '"') {
+        if (vl < 2 || v[vl - 1] != '"') return -1;
+    } else if (v[0] == '[') {
+        const char *p = v + 1, *end = v + vl;
+        while (p < end) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' ||
+                               *p == '\r' || *p == ',')) p++;
+            if (p >= end || *p == ']') break;
+            if (*p != '"') return -1;
+            p++;
+            while (p < end && *p != '"') {
+                if (*p == '\\' && p + 1 < end) p++;
+                p++;
+            }
+            if (p >= end) return -1;
+            p++;
+        }
+    } else {
+        return -1;
+    }
+    char *flat = json_obj_string_or_array(req, "order_by");
+    if (!flat) return -2;
+    const char *p = flat;
+    char names[4][256];
+    int n = 0;
+    while (*p) {
+        if (n >= 4) {
+            if (err_msg) *err_msg = "order_by supports at most 4 fields";
+            free(flat); return -1;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (end == start) {
+            if (err_msg) *err_msg = "order_by contains an empty field name";
+            free(flat); return -1;
+        }
+        size_t len = (size_t)(end - start);
+        if (len >= sizeof(names[0])) {
+            if (err_msg) *err_msg = "order_by field name too long";
+            free(flat); return -1;
+        }
+        memcpy(names[n], start, len);
+        names[n][len] = '\0';
+        char *colon = strrchr(names[n], ':');
+        if (colon) {
+            if (strcmp(colon + 1, "asc") != 0 && strcmp(colon + 1, "desc") != 0) {
+                if (err_msg)
+                    *err_msg = "order_by has invalid per-field order direction; use asc or desc";
+                free(flat); return -1;
+            }
+            *colon = '\0';
+        }
+        if (!names[n][0]) {
+            if (err_msg) *err_msg = "order_by contains an empty field name";
+            free(flat); return -1;
+        }
+        for (int k = 0; k < n; k++)
+            if (strcmp(names[k], names[n]) == 0) {
+                if (err_msg) *err_msg = "order_by must not contain duplicate or empty fields";
+                free(flat); return -1;
+            }
+        n++;
+        if (*p == ',') {
+            p++;
+            if (!*p) {
+                if (err_msg) *err_msg = "order_by contains an empty field name";
+                free(flat); return -1;
+            }
+        }
+    }
+    if (n == 0) {
+        if (err_msg) *err_msg = "order_by contains an empty field name";
+        free(flat); return -1;
+    }
+    *out = flat;
+    if (err_msg) *err_msg = NULL;
+    return 0;
 }
 
 /* Request key accessor (slice 2): the JSON-decoded key bytes. dispatch_json_query
@@ -2382,31 +2530,65 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         if (json_obj_is_true(&req, "explain")) {
             cmd_explain(db_root, object, criteria, NULL, 0);
         } else {
-            cmd_count(db_root, object, criteria);
+            int excl_oom = 0, excl_bad = 0;
+            char *excl_csv = excluded_keys_csv(&req, &excl_oom, &excl_bad);
+            ExcludedKeys excl = {0};
+            if (excl_oom) {
+                OUT("{\"error\":\"out of memory\"}\n");
+            } else if (excl_bad) {
+                OUT("{\"error\":\"excludedKeys must be a string or array of strings\"}\n");
+            } else {
+                excl = parse_excluded_keys(excl_csv);
+                if (excl.invalid) {
+                    OUT(excl.invalid == 2 ? "{\"error\":\"out of memory\"}\n"
+                                          : "{\"error\":\"invalid key\"}\n");
+                } else {
+                    cmd_count_ex(db_root, object, criteria, &excl);
+                }
+            }
+            free_excluded(&excl);
+            free(excl_csv);
         }
         free(criteria);
     } else if (strcmp(mode, "find") == 0) {
         char *criteria = json_obj_strdup_raw(&req, "criteria");
-        char *off_s = json_obj_strdup(&req, "offset");
-        char *lim_s = json_obj_strdup(&req, "limit");
         char *fields = json_obj_string_or_array(&req, "fields");
-        int excl_oom = 0;
-        char *excl = excluded_keys_csv(&req, &excl_oom);
+        int excl_oom = 0, excl_bad = 0;
+        char *excl = excluded_keys_csv(&req, &excl_oom, &excl_bad);
         char *fmt = json_obj_strdup(&req, "format");
-        char *delim = json_obj_strdup(&req, "delimiter");
+        char *delim = NULL;
+        int delim_rc = json_param_delimiter(&req, &delim);
         char *join = json_obj_strdup_raw(&req, "join");
-        char *ob = json_obj_string_or_array(&req, "order_by");
+        char *ob = NULL;
+        const char *ob_err = NULL;
+        int ob_rc = json_param_order_by(&req, &ob, &ob_err);
         char *od = json_obj_strdup(&req, "order");
         char *cur = json_obj_strdup_raw(&req, "cursor");
-        int off = off_s ? atoi(off_s) : 0;
-        int lim = lim_s ? atoi(lim_s) : 0;
-        if (off < 0 || excl_oom) {
-            OUT(excl_oom ? "{\"error\":\"out of memory\"}\n"
-                         : "{\"error\":\"offset must not be negative\"}\n");
+        int off = 0, lim = 0, pres = 0;
+        int off_rc = json_param_nonneg_int(&req, "offset", &off, &pres);
+        int lim_rc = json_param_nonneg_int(&req, "limit", &lim, &pres);
+        int ord_ok = json_param_order_valid(&req);
+        int fmt_ok = json_param_format_valid(&req);
+        const char *param_err = NULL;
+        if (excl_oom) param_err = "out of memory";
+        else if (off_rc == -1) param_err = "offset must be a non-negative integer";
+        else if (off_rc == -2) param_err = "offset out of range";
+        else if (lim_rc == -1) param_err = "limit must be a non-negative integer";
+        else if (lim_rc == -2) param_err = "limit out of range";
+        else if (!ord_ok) param_err = "order must be asc or desc";
+        else if (!fmt_ok) param_err = "format must be rows, csv, or dict";
+        else if (delim_rc == -2 || ob_rc == -2) param_err = "out of memory";
+        else if (delim_rc < 0) param_err = "delimiter must be a single character";
+        else if (excl_bad) param_err = "excludedKeys must be a string or array of strings";
+        else if (ob_rc < 0)
+            param_err = ob_err ? ob_err
+                               : "order_by must not contain duplicate or empty fields";
+        if (param_err) {
+            OUT("{\"error\":\"%s\"}\n", param_err);
             if (took_wrlock) objlock_wrunlock(db_root, object);
             else if (took_rdlock) objlock_rdunlock(db_root, object);
-            free(criteria); free(off_s); free(lim_s); free(fields); free(excl); free(fmt);
-            free(delim); free(join); free(ob); free(od); free(cur);
+            free(criteria); free(fields); free(excl); free(fmt); free(delim);
+            free(join); free(ob); free(od); free(cur);
             free(mode); free(dir); free(object);
             return;
         }
@@ -2420,41 +2602,55 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         } else {
             OUT("{\"error\":\"Missing criteria\"}\n");
         }
-        free(criteria); free(off_s); free(lim_s); free(fields); free(excl); free(fmt);
-        free(delim); free(join); free(ob); free(od); free(cur);
+        free(criteria); free(fields); free(excl); free(fmt); free(delim);
+        free(join); free(ob); free(od); free(cur);
     } else if (strcmp(mode, "keys") == 0) {
-        char *off_s = json_obj_strdup(&req, "offset");
-        char *lim_s = json_obj_strdup(&req, "limit");
         char *fmt = json_obj_strdup(&req, "format");
-        char *delim = json_obj_strdup(&req, "delimiter");
-        {
-            int off = off_s ? atoi(off_s) : 0;
-            if (off < 0) {
-                OUT("{\"error\":\"offset must not be negative\"}\n");
-                free(off_s); free(lim_s); free(fmt); free(delim);
-            } else {
-                cmd_keys(db_root, object, off, lim_s ? atoi(lim_s) : 0, fmt, delim);
-                free(off_s); free(lim_s); free(fmt); free(delim);
-            }
+        char *delim = NULL;
+        int delim_rc = json_param_delimiter(&req, &delim);
+        int off = 0, lim = 0, pres = 0;
+        int off_rc = json_param_nonneg_int(&req, "offset", &off, &pres);
+        int lim_rc = json_param_nonneg_int(&req, "limit", &lim, &pres);
+        int fmt_ok = json_param_format_valid(&req);
+        const char *param_err = NULL;
+        if (off_rc == -1) param_err = "offset must be a non-negative integer";
+        else if (off_rc == -2) param_err = "offset out of range";
+        else if (lim_rc == -1) param_err = "limit must be a non-negative integer";
+        else if (lim_rc == -2) param_err = "limit out of range";
+        else if (!fmt_ok) param_err = "format must be rows, csv, or dict";
+        else if (delim_rc == -2) param_err = "out of memory";
+        else if (delim_rc < 0) param_err = "delimiter must be a single character";
+        if (param_err) {
+            OUT("{\"error\":\"%s\"}\n", param_err);
+        } else {
+            cmd_keys(db_root, object, off, lim, fmt, delim);
         }
+        free(fmt); free(delim);
     } else if (strcmp(mode, "fetch") == 0) {
-        char *off_s = json_obj_strdup(&req, "offset");
-        char *lim_s = json_obj_strdup(&req, "limit");
         char *fields = json_obj_string_or_array(&req, "fields");
         char *cur = json_obj_strdup(&req, "cursor");
         char *fmt = json_obj_strdup(&req, "format");
-        char *delim = json_obj_strdup(&req, "delimiter");
+        char *delim = NULL;
+        int delim_rc = json_param_delimiter(&req, &delim);
         int want_total = json_obj_is_true(&req, "total");
-        {
-            int off = off_s ? atoi(off_s) : 0;
-            if (off < 0) {
-                OUT("{\"error\":\"offset must not be negative\"}\n");
-                free(off_s); free(lim_s); free(fields); free(cur); free(fmt); free(delim);
-            } else {
-                cmd_fetch(db_root, object, off, lim_s ? atoi(lim_s) : 0, fields, cur, fmt, delim, want_total);
-                free(off_s); free(lim_s); free(fields); free(cur); free(fmt); free(delim);
-            }
+        int off = 0, lim = 0, pres = 0;
+        int off_rc = json_param_nonneg_int(&req, "offset", &off, &pres);
+        int lim_rc = json_param_nonneg_int(&req, "limit", &lim, &pres);
+        int fmt_ok = json_param_format_valid(&req);
+        const char *param_err = NULL;
+        if (off_rc == -1) param_err = "offset must be a non-negative integer";
+        else if (off_rc == -2) param_err = "offset out of range";
+        else if (lim_rc == -1) param_err = "limit must be a non-negative integer";
+        else if (lim_rc == -2) param_err = "limit out of range";
+        else if (!fmt_ok) param_err = "format must be rows, csv, or dict";
+        else if (delim_rc == -2) param_err = "out of memory";
+        else if (delim_rc < 0) param_err = "delimiter must be a single character";
+        if (param_err) {
+            OUT("{\"error\":\"%s\"}\n", param_err);
+        } else {
+            cmd_fetch(db_root, object, off, lim, fields, cur, fmt, delim, want_total);
         }
+        free(fields); free(cur); free(fmt); free(delim);
     } else if (strcmp(mode, "add-index") == 0) {
         char *field = json_obj_strdup(&req, "field");
         char *fields_arr = json_obj_strdup_raw(&req, "fields");
@@ -3326,7 +3522,18 @@ void *worker_thread(void *arg) {
                     break;
                 }
 
+                t_response_abort = 0;
+                t_find_timeout_after_rows = 0;
                 server_process_fast(wa->db_root, line, client_ip);
+                if (t_response_abort) {
+                    /* CSV find timed out after at least one row: no frame
+                       separator, close the connection so the client sees
+                       an incomplete frame instead of a valid CSV body. */
+                    t_response_abort = 0;
+                    t_find_timeout_after_rows = 0;
+                    fflush(g_out);
+                    break;
+                }
                 /* Single fflush per response: the response body, the \0
                    terminator, and the \n separator all share the FILE*
                    buffer and reach the kernel in one write() syscall.

@@ -1,0 +1,74 @@
+{"status":"created","object":"big","dir":"a","splits":16,"ma
+{"status":"created","object":"bigx","dir":"a","splits":16,"m
+bulk big 0 {"inserted":100000}
+
+bulk bigx 0 {"inserted":100000}
+
+bulk big 100000 {"inserted":100000}
+
+bulk bigx 100000 {"inserted":100000}
+
+bulk big 200000 {"inserted":100000}
+
+bulk bigx 200000 {"inserted":100000}
+
+bulk big 300000 {"inserted":100000}
+
+bulk bigx 300000 {"inserted":100000}
+
+bulk big 400000 {"inserted":100000}
+
+bulk bigx 400000 {"inserted":100000}
+
+bulk big 500000 {"inserted":100000}
+
+bulk bigx 500000 {"inserted":100000}
+
+loaded 600000 600000
+trigram like 'ka' ix 0 scan 0 OK
+trigram contains 'ka' ix 162516 scan 162516 OK
+trigram icontains 'ka' ix 162516 scan 162516 OK
+trigram ilike 'ka' ix 0 scan 0 OK
+trigram like 'kaka' ix 0 scan 0 OK
+trigram contains 'kaka' ix 10027 scan 11380 DIFF
+trigram icontains 'kaka' ix 10027 scan 11380 DIFF
+trigram ilike 'kaka' ix 0 scan 0 OK
+trigram like 'ro%' ix 59688 scan 59688 OK
+trigram contains 'ro%' ix 0 scan 0 OK
+trigram icontains 'ro%' ix 0 scan 0 OK
+trigram ilike 'ro%' ix 59688 scan 59688 OK
+trigram like '%mi' ix 162675 scan 162675 OK
+trigram contains '%mi' ix 0 scan 0 OK
+trigram icontains '%mi' ix 0 scan 0 OK
+trigram ilike '%mi' ix 162675 scan 162675 OK
+trigram like '%uvelo%' ix 1215 scan 1215 OK
+trigram contains '%uvelo%' ix 0 scan 0 OK
+trigram icontains '%uvelo%' ix 0 scan 0 OK
+trigram ilike '%uvelo%' ix 1215 scan 1215 OK
+trigram like 'zz' ix 0 scan 0 OK
+trigram contains 'zz' ix 0 scan 0 OK
+trigram icontains 'zz' ix 0 scan 0 OK
+trigram ilike 'zz' ix 0 scan 0 OK
+trigram like 'a' ix 0 scan 0 OK
+trigram contains 'a' ix 292297 scan 292297 OK
+trigram icontains 'a' ix 292297 scan 292297 OK
+trigram ilike 'a' ix 0 scan 0 OK
+find unordered no limit (GLOBAL_LIMIT)           0.17s bytes=6089108   [{"key":"k0000172","value":{"s":"pean","n":376,"t":"tusuan"}
+limit 1e6 rows: 600000
+order_by n unindexed full (buffer 8MB)           0.05s bytes=107       []\n{"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"}\n
+order_by n indexed full                          0.00s bytes=179       [{"key":"k0366512","value":{"s":"katu","n":0,"t":"karoan"}},{"key":"k0043196","value":{"s"
+order_by s offset 500000 limit 3                 0.06s bytes=107       []\n{"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"}\n
+order_by n indexed offset 500000                 0.04s bytes=185       [{"key":"k0298989","value":{"s":"rotu","n":833,"t":"zizizi"}},{"key":"k0147915","value":{"
+cursor deep page (walk 30 pages)                 0.00s bytes=59074     {"rows":[{"key":"k0366512","value":{"s":"katu","n":0,"t":"ka
+count regex full scan                            0.14s bytes=5         5873\n
+count regex timeout_ms=1                         0.02s bytes=26        {"error":"query_timeout"}\n
+find regex timeout_ms=1                          0.02s bytes=672       [{"key":"k0017413","value":{"s":"kazi","n":241,"t":"zimiro"}},{"key":"k0032266","value":{"
+count regex timeout_ms=5                         0.02s bytes=26        {"error":"query_timeout"}\n
+find regex timeout_ms=5                          0.02s bytes=672       [{"key":"k0017413","value":{"s":"kazi","n":241,"t":"zimiro"}},{"key":"k0032266","value":{"
+count regex timeout_ms=20                        0.02s bytes=26        {"error":"query_timeout"}\n
+find regex timeout_ms=20                         0.02s bytes=22455     [{"key":"k0006389","value":{"s":"kazi","n":106,"t":"kamizi"}},{"key":"k0019883","value":{"
+find 1e5 limit contains                          0.20s bytes=6088904   [{"key":"k0000298","value":{"s":"kape","n":577,"t":"loturo"}
+count s contains k                               0.03s bytes=7         114110\n
+count n in 5000 values                           0.08s bytes=2         0\n
+count n_field eq_field                           0.04s bytes=7         600000\n
+scale unordered paging: pages 3009 unique 2407

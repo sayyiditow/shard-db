@@ -9,6 +9,20 @@
  * until the calling thread's next call. */
 const char *idx_err_text(int e);
 
+/* Pure auto-key wire -> stored-key normaliser (query_find.c). No user reply;
+   returns 0 or -1 (errno EINVAL/ENOMEM). */
+int auto_key_normalize_pure(const Schema *sc, const char *key,
+                            char **out_buf, size_t *out_len);
+/* 0 found, 1 not found, -1 error (errno). read_record_ref folds 1 and -1. */
+int read_record_ref_status(const char *db_root, const char *object,
+                           const Schema *sch, const uint8_t hash[16],
+                           RecordRef *out);
+/* count excludedKeys correction (query_find.c). */
+int count_excluded_adjust(const char *db_root, const char *object,
+                          const Schema *sch, CriteriaNode *tree,
+                          FieldSchema *fs, const ExcludedKeys *excluded,
+                          size_t base, size_t *out, int *err_out);
+
 #ifdef TEST_BUILD
 typedef void (*order_walk_test_pause_fn)(void *ctx);
 void order_walk_test_set_pause_hook(order_walk_test_pause_fn fn, void *ctx);
@@ -260,6 +274,34 @@ typedef struct JoinSpec {
     const TypedField *local_tf;
     int local_is_composite;
 } JoinSpec;
+
+/* Per-request lazy find response envelope. Opened once on the first row
+   emit (or on a successful zero-row tail); errors before the first row
+   emit a single error document and never open it. */
+typedef struct FindEnvelope {
+    pthread_mutex_t lock;
+    int opened;
+    int has_joins;
+    int rows_fmt;
+    int dict_fmt;
+    int want_total;
+    int cursor_shape;
+    char csv_delim;
+    const char *driver_object;
+    const FieldSchema *fs;
+    const char **proj_fields;
+    int proj_count;
+    const JoinSpec *joins;
+    int njoins;
+} FindEnvelope;
+
+void find_envelope_configure(FindEnvelope *env, const char *driver_object,
+                             const FieldSchema *fs,
+                             const char **proj_fields, int proj_count,
+                             int has_joins, int rows_fmt, int dict_fmt,
+                             int cursor_shape, char csv_delim, int want_total,
+                             const JoinSpec *joins, int njoins);
+void find_envelope_open_once(FindEnvelope *env);
 
 /* ========== v2 scan bridge (shared by query.c + query_find.c) ========== */
 typedef struct {
@@ -531,6 +573,7 @@ typedef struct {
     int dl_counter;
     pthread_mutex_t lock;
     int predicate_error;
+    FindEnvelope *env;
 } AdvSearchCtx;
 
 /* query.c — callback functions (used by query_aggregate.c) */
@@ -636,6 +679,19 @@ int parse_joins_json(const char *json, JoinSpec **out, int *count);
 void free_joins(JoinSpec *arr, int n);
 int resolve_joins(JoinSpec *joins, int n, const char *db_root,
                   const char *driver_object, FieldSchema *driver_fs);
+/* Number of rows emitted on the current find sub-path (and the shared
+   error-document writer used by find code). */
+extern __thread long t_find_rows_emitted;
+void find_write_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#ifdef TEST_BUILD
+void find_test_arm_timeout_after_row(int on);
+void find_test_note_row(QueryDeadline *dl, int printed);
+void find_test_set_defer_budget(size_t v);
+#else
+static inline void find_test_arm_timeout_after_row(int on) { (void)on; }
+static inline void find_test_note_row(QueryDeadline *dl, int printed) { (void)dl; (void)printed; }
+static inline void find_test_set_defer_budget(size_t v) { (void)v; }
+#endif
 int buf_driver_values(const uint8_t *driver_raw, size_t driver_len, FieldSchema *driver_fs,
                       const char **driver_proj, int driver_proj_count,
                       uint8_t driver_hdr2, char *buf, size_t bufsz);
@@ -659,6 +715,19 @@ typedef struct { size_t k; int saturated; int estimable; int walk_err; } CardEst
 
 void compile_one(CompiledCriterion *cc, const SearchCriterion *c,
                  const TypedSchema *ts);
+/* Shared SQL-style LIKE matcher (query_plan.c): `%`, `_` (one UTF-8
+   character), `\` escape (trailing lone `\` is a literal backslash);
+   `*` is an alias for `%` iff star_alias is nonzero. ci lowercases ASCII
+   only. No allocation. */
+int like_match_raw(const char *pat, size_t plen, const char *hay,
+                   size_t hlen, int ci, int star_alias);
+/* Literal prefix of a LIKE pattern up to the first unescaped wildcard
+   (`%`, `_`, or aliased `*`), with escapes resolved. out may be NULL to
+   measure only. Returns 0, or -1 if the decoded prefix does not fit cap.
+   *literal_complete is 1 iff no wildcard was encountered. */
+int like_literal_prefix(const char *pat, size_t plen, int star_alias,
+                        char *out, size_t cap, size_t *out_len,
+                        int *literal_complete);
 int validate_field_list(const char *const *names, int n,
                         const TypedSchema *ts, const char *label,
                         char *err, size_t err_sz);

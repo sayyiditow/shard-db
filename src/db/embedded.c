@@ -1176,6 +1176,8 @@ int shard_db_query(ShardDb *db, const char *json, char **out, size_t *out_len) {
     if (!mf) return -1;
 
     g_out = mf;
+    t_response_abort = 0;
+    t_find_timeout_after_rows = 0;
     uint64_t _t0 = (g_slow_query_ms > 0) ? now_ms() : 0;
     dispatch_json_query(db->db_root, json, "127.0.0.1");
     if (g_slow_query_ms > 0) {
@@ -1196,6 +1198,18 @@ int shard_db_query(ShardDb *db, const char *json, char **out, size_t *out_len) {
     fflush(mf);
     fclose(mf);
     g_out = NULL;
+
+    if (t_response_abort || t_find_timeout_after_rows) {
+        int abort_errno = t_response_abort ? t_response_abort
+                                           : t_find_timeout_after_rows;
+        t_response_abort = 0;
+        t_find_timeout_after_rows = 0;
+        free(buf);
+        *out = NULL;
+        *out_len = 0;
+        errno = abort_errno > 1 ? abort_errno : ETIMEDOUT;
+        return -1;
+    }
 
     /* Strip the protocol \0\n terminator if present. */
     if (sz >= 2 && buf[sz-2] == '\0' && buf[sz-1] == '\n') sz -= 2;

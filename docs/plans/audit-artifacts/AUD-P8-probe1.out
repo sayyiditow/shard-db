@@ -1,0 +1,53 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+{"status":"created","object":"nx","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+bulk ix {"inserted":300}
+
+bulk nx {"inserted":300}
+
+counts 300
+ 300
+
+BOTH-ERR [{"field": "s", "op": "eq", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "neq", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "lt", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "gt", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "lte", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "gte", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "starts", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "ends", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "contains", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "like", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "not_like", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "ilike", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "not_ilike", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "icontains", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "not_icontains", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "istarts", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "iends", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "not_contains", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "ncontains", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "like", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "not_like", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "ilike", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "e", "op": "eq", "value": "nosuch"}] -> ERR:invalid criteria value
+BOTH-ERR [{"field": "e", "op": "neq", "value": "nosuch"}] -> ERR:invalid criteria value
+BOTH-ERR [{"field": "s", "op": "in", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "regex", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "n", "op": "gt_field", "value": "nosuch"}] -> ERR:unknown field 'nosuch' in criteria (rhs)
+BOTH-ERR [{"field": "nosuch", "op": "eq", "value": "1"}] -> ERR:unknown field 'nosuch' in criteria
+BOTH-ERR [{"field": "n", "op": "eq", "value": "abc"}] -> ERR:invalid criteria value
+BOTH-ERR [{"field": "n", "op": "eq", "value": "1.5"}] -> ERR:invalid criteria value
+BOTH-ERR [{"field": "n", "op": "eq", "value": "99999999999"}] -> ERR:invalid criteria value
+BOTH-ERR [{"field": "n", "op": "gt", "value": ""}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "dt", "op": "eq", "value": "20240230"}] -> ERR:invalid criteria value
+BOTH-ERR [{"field": "s", "op": "nosuchop", "value": "x"}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "eq"}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"op": "eq", "value": "x"}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "s", "op": "eq", "value": null}] -> ERR:bad criteria: invalid criterion: missing field, op or value
+BOTH-ERR [{"field": "n", "op": "eq", "value": true}] -> ERR:invalid criteria value
+BOTH-ERR [{"or": []}] -> ERR:bad criteria: empty or/and
+BOTH-ERR [{"and": []}] -> ERR:bad criteria: empty or/and
+
+cases 387 mismatch 0 both-error 40

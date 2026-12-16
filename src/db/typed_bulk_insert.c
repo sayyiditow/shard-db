@@ -27,7 +27,7 @@ enum {W_NONE=0,W_INVALID_KEY,W_MISSING_KEY,W_KEY_LONG,W_NOT_OBJECT,W_FEW,W_MANY,
       W_CTOR,W_BOUND,W_NOMEM,W_OLD,W_COMMIT,W_SHARD_FULL};
 static const char *const bulk_why_text[]={"","invalid key","missing key","key too long",
     "value is not an object","row has too few cells","row has too many cells","",
-    "record exceeds storage bound","out of memory","invalid OLD record","commit failed",
+    "record exceeds storage bound","out of memory (index memory budget exceeded: reduce the request size or raise QUERY_BUFFER_MB)","invalid OLD record","commit failed",
     /* ENG-13: the shard's stage refused at the 2^31-slot growth ceiling
        (a capacity state, not a retryable commit failure); text shared
        with the single-write mapping (SHARD_FULL_MSG in slotcask.h). */
@@ -692,7 +692,7 @@ void bulk_upd_agg_not_attempted(BulkUpdAgg *g,const Schema *sc,const char *key,s
 static const char *bulk_upd_text(const BulkRow *r){
     if(r->why==W_CTOR)return r->errtext?r->errtext:"invalid packed update";
     if(r->why)return bulk_why_text[r->why];
-    return r->error==ENOMEM?"out of memory":r->error==EILSEQ?"invalid OLD record":
+    return r->error==ENOMEM?"out of memory (index memory budget exceeded: reduce the request size or raise QUERY_BUFFER_MB)":r->error==EILSEQ?"invalid OLD record":
         r->error==E2BIG?"record exceeds storage bound":r->error==EIO?"bulk update failed":"invalid packed update";
 }
 /* Fold one run's parse-time rejects and engine rows into the aggregate, merged
@@ -1066,7 +1066,7 @@ static int typed_bulk_command(const char *root,const char *object,
     bulk_free(&b);free(json);return response;
 fail:{
     int saved=errno?errno:EINVAL;bulk_free(&b);free(json);errno=saved;
-    const char *text=saved==ENOMEM?"out of memory":saved==ETIMEDOUT?"query_timeout":
+    const char *text=saved==ENOMEM?"out of memory (index memory budget exceeded: reduce the request size or raise QUERY_BUFFER_MB)":saved==ETIMEDOUT?"query_timeout":
         saved==BULK_E_STORAGE?"storage read failed":
         saved==EEXIST?"duplicate key in records":"invalid packed bulk input";
     if(o->agg){o->agg->fatal=text;o->agg->global_error=1;return 1;}   /* the chunk loop prints */

@@ -11,6 +11,8 @@
 /* ========== Config ========== */
 
 _Thread_local uint32_t g_request_timeout_ms = 0;  /* per-request override; 0 = use g_timeout */
+_Thread_local int t_response_abort = 0;           /* find CSV timeout after rows */
+_Thread_local int t_find_timeout_after_rows = 0;  /* embedded find timeout after rows */
 
 uint64_t now_ms(void) {
     struct timespec ts;
@@ -39,6 +41,36 @@ static int parse_bulk_commit_window(const char *text, int *out) {
         return -1;
     *out = (int)value;
     return 0;
+}
+
+/* Pure INDEX_PAGE_SIZE parser. Keeps the historical atoi() leading-digits
+   semantics byte-for-byte (e.g. "8192 # c" and "8192kb" -> 8192, quoted
+   "8192" -> 0 -> 4096 fallback). *out_size is the effective page size
+   (parsed value when in 1024..65536, else 4096); *warn is set when the
+   value is out of range or has trailing text other than whitespace/CR/LF.
+   Returns 1 when the in-range value should be applied, 0 for the fallback. */
+int index_page_size_parse(const char *value, int *out_size, int *warn) {
+    int ps = value ? atoi(value) : 0;
+    int in_range = (ps >= 1024 && ps <= 65536);
+    int trailing = 0;
+    if (value) {
+        const char *q = value;
+        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' ||
+               *q == '\v' || *q == '\f')
+            q++;
+        if (*q == '+' || *q == '-') q++;
+        while (*q >= '0' && *q <= '9') q++;
+        for (; *q; q++) {
+            if (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r' ||
+                *q == '\v' || *q == '\f')
+                continue;
+            trailing = 1;
+            break;
+        }
+    }
+    if (out_size) *out_size = in_range ? ps : 4096;
+    if (warn) *warn = (!in_range || trailing) ? 1 : 0;
+    return in_range ? 1 : 0;
 }
 
 /* Coarse clock: ~1-4ms granularity, essentially free (vDSO, no syscall)
@@ -541,10 +573,16 @@ int load_db_root(char *out, size_t outlen) {
                         g_db ? g_bulk_commit_window : 1024);
             }
         } else if (strncmp(p, "INDEX_PAGE_SIZE=", 16) == 0) {
-            int ps = atoi(p + 16);
-            if (ps >= 1024 && ps <= 65536) {
-                if (g_db) g_index_page_size = ps;
+            int ps = 4096, warn = 0;
+            int valid = index_page_size_parse(p + 16, &ps, &warn);
+            if (warn && g_db) {
+                int kept = valid ? ps : g_index_page_size;
+                fprintf(stderr,
+                        "config: INDEX_PAGE_SIZE=\"%.*s\" is out of range or has "
+                        "trailing text; keeping %d\n",
+                        (int)strcspn(p + 16, "\r\n"), p + 16, kept);
             }
+            if (valid && g_db) g_index_page_size = ps;
         } else if (strncmp(p, "THREADS=", 8) == 0) {
             g_max_threads = atoi(p + 8);
         } else if (strncmp(p, "IO_THREADS=", 11) == 0) {

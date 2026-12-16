@@ -1,0 +1,10 @@
+after request 1: records 100000  reachable via index 100000  lost 0  under-wrong-value 0
+   lost by value (top): []
+   lost key numbers: min None max None; chunk membership Counter()
+   sample lost: [] []
+   lost by key%16: []
+after request 2: records 200000  reachable via index 198960  lost 1040  under-wrong-value 0
+   lost by value (top): [(2, 136), (10, 105), (3, 100), (4, 79), (5, 79), (11, 72), (515, 53), (12, 52)]
+   lost key numbers: min k0000218 max k0199921; chunk membership Counter({0: 674, 1: 366})
+   sample lost: ['k0000218', 'k0000477', 'k0001040', 'k0001162', 'k0001617'] [11, 56, 2, 2, 10]
+   lost by key%16: [(0, 58), (1, 56), (2, 64), (3, 62), (4, 71), (5, 65), (6, 79), (7, 74), (8, 57), (9, 60), (10, 75), (11, 65), (12, 62), (13, 67), (14, 57), (15, 68)]

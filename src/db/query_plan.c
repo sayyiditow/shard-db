@@ -82,6 +82,99 @@ fail:search_criterion_clear(&c);return -1;
 }
 void search_criterion_move(SearchCriterion *dst,SearchCriterion *src){*dst=*src;memset(src,0,sizeof(*src));}
 
+/* ========== Shared SQL-style LIKE matcher ========== */
+static int like_ci_eq(unsigned char h, unsigned char p, int ci) {
+    if (ci) {
+        if (h >= 'A' && h <= 'Z') h = (unsigned char)(h + 32);
+        if (p >= 'A' && p <= 'Z') p = (unsigned char)(p + 32);
+    }
+    return h == p;
+}
+static size_t like_utf8_step(const unsigned char *hay, size_t h_len, size_t h) {
+    unsigned char b = hay[h];
+    size_t n = 1;
+    if ((b & 0xE0) == 0xC0) n = 2;
+    else if ((b & 0xF0) == 0xE0) n = 3;
+    else if ((b & 0xF8) == 0xF0) n = 4;
+    /* Anything else (ASCII or an invalid lead byte) advances one byte. */
+    if (n > h_len - h) n = h_len - h;
+    return n;
+}
+
+int like_match_raw(const char *pat, size_t plen, const char *hay,
+                   size_t hlen, int ci, int star_alias) {
+    if (!plen) return hlen == 0;
+    const unsigned char *p = (const unsigned char *)pat;
+    const unsigned char *h = (const unsigned char *)hay;
+    size_t pi = 0, hi = 0;
+    size_t star_p = SIZE_MAX, star_h = 0;
+    while (hi < hlen) {
+        if (pi >= plen) {
+            if (star_p != SIZE_MAX) { pi = star_p + 1; star_h += like_utf8_step(h, hlen, star_h); hi = star_h; continue; }
+            return 0;
+        }
+        unsigned char pc = p[pi];
+        if (pc == '%' || (star_alias && pc == '*')) {
+            star_p = pi;
+            star_h = hi;
+            pi++;
+            continue;
+        }
+        if (pc == '_') {
+            pi++;
+            hi += like_utf8_step(h, hlen, hi);
+            continue;
+        }
+        unsigned char lit;
+        if (pc == '\\') {
+            if (pi + 1 < plen) { lit = p[pi + 1]; pi += 2; }
+            else { lit = '\\'; pi++; }
+        } else {
+            lit = pc;
+            pi++;
+        }
+        if (like_ci_eq(h[hi], lit, ci)) { hi++; continue; }
+        if (star_p != SIZE_MAX) { pi = star_p + 1; star_h += like_utf8_step(h, hlen, star_h); hi = star_h; continue; }
+        return 0;
+    }
+    /* Haystack exhausted: only trailing wildcards may remain. */
+    while (pi < plen) {
+        unsigned char pc = p[pi];
+        if (pc == '%' || (star_alias && pc == '*')) { pi++; continue; }
+        return 0;
+    }
+    return 1;
+}
+
+int like_literal_prefix(const char *pat, size_t plen, int star_alias,
+                        char *out, size_t cap, size_t *out_len,
+                        int *literal_complete) {
+    const unsigned char *p = (const unsigned char *)pat;
+    size_t i = 0, o = 0;
+    int saw_wild = 0;
+    while (i < plen) {
+        unsigned char c = p[i];
+        if (c == '\\') {
+            unsigned char lit;
+            if (i + 1 < plen) { lit = p[i + 1]; i += 2; }
+            else { lit = '\\'; i++; }
+            if (out) { if (o >= cap) return -1; out[o] = (char)lit; }
+            o++;
+            continue;
+        }
+        if (c == '%' || c == '_' || (star_alias && c == '*')) {
+            saw_wild = 1;
+            break;
+        }
+        if (out) { if (o >= cap) return -1; out[o] = (char)c; }
+        o++;
+        i++;
+    }
+    if (out_len) *out_len = o;
+    if (literal_complete) *literal_complete = !saw_wild;
+    return 0;
+}
+
 /* ========== Compiled criteria ========== */
 /* ========== Typed-binary compiled criteria (fast path) ==========
  *
@@ -279,6 +372,10 @@ static int predicate_numeric_comparison(enum SearchOp op){
 }
 static int predicate_has_literal(enum SearchOp op){return op!=OP_EXISTS&&op!=OP_NOT_EXISTS&&!predicate_is_field(op)&&op!=OP_IN&&op!=OP_NOT_IN;}
 static int predicate_validate_value(const SearchCriterion *c,const TypedField *f,const char *s,size_t n,char *err,size_t cap){
+    if(n==0&&f->type!=FT_VARCHAR&&f->type!=FT_ENUM){
+        if(err&&cap)snprintf(err,cap,"invalid criteria value");
+        errno=EINVAL;return -1;
+    }
     if(f->type==FT_VARCHAR||f->type==FT_NUMERIC)return 0;
     /* R4: strict grammar validation applies to comparison ops only.
        Pattern/substring ops operate on rendered text and stay unvalidated. */
@@ -419,6 +516,12 @@ int compile_one_checked(CompiledCriterion *cc, const SearchCriterion *c,
        actually write. Failed regcomp leaves re_compiled=0 → no record
        matches OP_REGEX, every record matches OP_NOT_REGEX. */
     if (cc->op == OP_REGEX || cc->op == OP_NOT_REGEX) {
+        /* Empty pattern: regex matches every string; not_regex matches none
+           (avoid regcomp's platform-specific REG_EMPTY on macOS). */
+        if (search_criterion_value_len(c) == 0) {
+            cc->re_empty = 1;
+            return 0;
+        }
         cc->re = malloc(sizeof(regex_t));
             if(!cc->re) goto fail;
         if (cc->re && regcomp(cc->re, search_criterion_value(c), REG_EXTENDED) == 0) {
@@ -549,17 +652,56 @@ int compile_one_checked(CompiledCriterion *cc, const SearchCriterion *c,
         cc->like_kind = LK_EXACT;
 
         if (is_like_op) {
-            if (pl >= 2 && pat[0] == '%' && pat[pl-1] == '%') {
-                cc->like_kind = LK_CONTAINS;
+            /* The '*' alias is JSON like/not_like only (never ilike, NQL). */
+            int alias = c->star_alias &&
+                        (c->op == OP_LIKE || c->op == OP_NOT_LIKE);
+            int has_escape = 0, has_us = 0, nwild = 0;
+            size_t first = SIZE_MAX, last = SIZE_MAX;
+            for (size_t i = 0; i < pl; i++) {
+                unsigned char ch = (unsigned char)pat[i];
+                if (ch == '\\') {
+                    has_escape = 1;
+                    if (i + 1 < pl) i++;
+                } else if (ch == '_') {
+                    has_us = 1;
+                } else if (ch == '%' || (alias && ch == '*')) {
+                    if (nwild == 0) first = i;
+                    last = i;
+                    nwild++;
+                }
+            }
+            if (!has_escape && !has_us) {
+                if (nwild == 0) {
+                    cc->like_kind = LK_EXACT;
+                } else if (nwild == 1 && first == 0 && last == pl - 1) {
+                    /* Single wildcard as the whole pattern (e.g. "%"). */
+                    cc->like_kind = LK_CONTAINS;
+                    needle_start = pat + pl;
+                    needle_len = 0;
+                } else if (nwild == 1 && last == pl - 1) {
+                    cc->like_kind = LK_PREFIX;
+                    needle_len = pl - 1;
+                } else if (nwild == 1 && first == 0) {
+                    cc->like_kind = LK_SUFFIX;
+                    needle_start = pat + 1;
+                    needle_len = pl - 1;
+                } else if (nwild == 2 && first == 0 && last == pl - 1) {
+                    cc->like_kind = LK_CONTAINS;
+                    needle_start = pat + 1;
+                    needle_len = pl - 2;
+                } else {
+                    cc->like_kind = LK_GLOB;
+                }
+            } else {
+                cc->like_kind = LK_GLOB;
+            }
+            if (cc->like_kind == LK_GLOB) {
+                needle_start = pat;
+                needle_len = pl;
+            } else if (cc->like_kind == LK_CONTAINS && nwild == 1 &&
+                       pl == 1) {
                 needle_start = pat + 1;
-                needle_len = pl - 2;
-            } else if (pl >= 1 && pat[0] == '%') {
-                cc->like_kind = LK_CONTAINS;
-                needle_start = pat + 1;
-                needle_len = pl - 1;
-            } else if (pl >= 1 && pat[pl-1] == '%') {
-                cc->like_kind = LK_PREFIX;
-                needle_len = pl - 1;
+                needle_len = 0;
             }
         }
 
@@ -767,9 +909,22 @@ static int match_typed_varchar_span(const uint8_t *content, size_t elen,
                    memcmp(hay, cc->needle_lc, cc->needle_len) == 0;
         case LK_PREFIX:
             return elen >= cc->needle_len &&
-                   memcmp(hay, cc->needle_lc, cc->needle_len) == 0;
+                   (cc->needle_len == 0 ||
+                    memcmp(hay, cc->needle_lc, cc->needle_len) == 0);
+        case LK_SUFFIX:
+            return elen >= cc->needle_len &&
+                   (cc->needle_len == 0 ||
+                    memcmp(hay + elen - cc->needle_len, cc->needle_lc,
+                           cc->needle_len) == 0);
         case LK_CONTAINS:
+            if (cc->needle_len == 0) return 1;
             return simd_memmem(hay, elen, cc->needle_lc, cc->needle_len) != NULL;
+        case LK_GLOB: {
+            int alias = c && c->star_alias &&
+                        (c->op == OP_LIKE || c->op == OP_NOT_LIKE);
+            return like_match_raw(cc->needle_lc, cc->needle_len, hay, elen,
+                                  0, alias);
+        }
         }
         return 0;
     case OP_NOT_LIKE: {
@@ -777,15 +932,20 @@ static int match_typed_varchar_span(const uint8_t *content, size_t elen,
         return !match_typed_varchar_span(content, elen, &tmp);
     }
     case OP_CONTAINS:
+        if (cc->needle_len == 0) return 1;
         return simd_memmem(hay, elen, cc->needle_lc, cc->needle_len) != NULL;
     case OP_NOT_CONTAINS:
+        if (cc->needle_len == 0) return 0;
         return simd_memmem(hay, elen, cc->needle_lc, cc->needle_len) == NULL;
     case OP_STARTS_WITH:
         return elen >= cc->needle_len &&
-               memcmp(hay, cc->needle_lc, cc->needle_len) == 0;
+               (cc->needle_len == 0 ||
+                memcmp(hay, cc->needle_lc, cc->needle_len) == 0);
     case OP_ENDS_WITH:
         return elen >= cc->needle_len &&
-               memcmp(hay + elen - cc->needle_len, cc->needle_lc, cc->needle_len) == 0;
+               (cc->needle_len == 0 ||
+                memcmp(hay + elen - cc->needle_len, cc->needle_lc,
+                       cc->needle_len) == 0);
     /* CI variants — needle is pre-lowered in compile_one; haystack is
        lowered per char on the hot path. memcasemem fuses both. */
     case OP_ILIKE:
@@ -807,8 +967,20 @@ static int match_typed_varchar_span(const uint8_t *content, size_t elen,
                 if (a != b) return 0;
             }
             return 1;
+        case LK_SUFFIX:
+            if (elen < cc->needle_len) return 0;
+            for (size_t i = 0; i < cc->needle_len; i++) {
+                char a = hay[elen - cc->needle_len + i], b = cc->needle_lc[i];
+                if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+                if (a != b) return 0;
+            }
+            return 1;
         case LK_CONTAINS:
+            if (cc->needle_len == 0) return 1;
             return simd_memcasemem(hay, elen, cc->needle_lc, cc->needle_len) != NULL;
+        case LK_GLOB:
+            return like_match_raw(cc->needle_lc, cc->needle_len, hay, elen,
+                                  1, 0);
         }
         return 0;
     case OP_INOT_LIKE: {
@@ -816,8 +988,10 @@ static int match_typed_varchar_span(const uint8_t *content, size_t elen,
         return !match_typed_varchar_span(content, elen, &tmp);
     }
     case OP_ICONTAINS:
+        if (cc->needle_len == 0) return 1;
         return simd_memcasemem(hay, elen, cc->needle_lc, cc->needle_len) != NULL;
     case OP_INOT_CONTAINS:
+        if (cc->needle_len == 0) return 0;
         return simd_memcasemem(hay, elen, cc->needle_lc, cc->needle_len) == NULL;
     case OP_ISTARTS_WITH: {
         if (elen < cc->needle_len) return 0;
@@ -859,6 +1033,7 @@ static int match_typed_varchar_span(const uint8_t *content, size_t elen,
     case OP_LEN_BETWEEN:    return (int64_t)elen >= cc->i1 && (int64_t)elen <= cc->i2;
     case OP_REGEX:
     case OP_NOT_REGEX: {
+        if (cc->re_empty) return cc->op == OP_REGEX ? 1 : 0;
         if (!cc->re_compiled) return cc->op == OP_REGEX ? 0 : 1;
         /* Substring pre-filter: if the pattern reduces to a flat set
            of literal alternatives, regex CAN'T match unless at least
@@ -1341,13 +1516,57 @@ static int op_requires_value(enum SearchOp op) {
     return op != OP_EXISTS && op != OP_NOT_EXISTS;
 }
 
+/* String/enum-compatible operators that accept an empty-string operand. */
+static int op_accepts_empty_string(enum SearchOp op) {
+    switch (op) {
+    case OP_EQUAL: case OP_NOT_EQUAL:
+    case OP_LESS: case OP_GREATER: case OP_LESS_EQ: case OP_GREATER_EQ:
+    case OP_BETWEEN:
+    case OP_LIKE: case OP_NOT_LIKE: case OP_ILIKE: case OP_INOT_LIKE:
+    case OP_STARTS_WITH: case OP_ENDS_WITH:
+    case OP_ISTARTS_WITH: case OP_IENDS_WITH:
+    case OP_CONTAINS: case OP_NOT_CONTAINS:
+    case OP_ICONTAINS: case OP_INOT_CONTAINS:
+    case OP_IN: case OP_NOT_IN:
+    case OP_REGEX: case OP_NOT_REGEX:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+typedef enum {
+    CPR_OK = 0,
+    CPR_INVALID,
+    CPR_NEEDS_FIELD_OP,
+    CPR_UNKNOWN_OP,
+    CPR_VALUE_MISSING,
+    CPR_VALUE_NULL
+} CritParseReason;
+static __thread char crit_err_buf[192];
+static __thread char crit_bad_op[128];
+static const char *crit_reason_message(CritParseReason r) {
+    switch (r) {
+    case CPR_NEEDS_FIELD_OP: return "criterion needs field and op";
+    case CPR_UNKNOWN_OP:
+        snprintf(crit_err_buf, sizeof(crit_err_buf), "unknown operator '%s'",
+                 crit_bad_op);
+        return crit_err_buf;
+    case CPR_VALUE_MISSING: return "criterion value missing";
+    case CPR_VALUE_NULL: return "criterion value must not be null";
+    default: return "invalid criterion: missing field, op or value";
+    }
+}
+
 /* Parse one criterion leaf from a JSON object buffer.
    Returns 0 on success, -1 on error (missing field, missing/unknown op,
    missing value for ops that require one, or missing value2 for
    between/len_between).
    On error, c is zeroed. */
-static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,CriterionBudget *budget) {
+static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,CriterionBudget *budget,
+                               CritParseReason *reason_out) {
     memset(c, 0, sizeof(*c));
+    if (reason_out) *reason_out = CPR_INVALID;
 
     JsonObj cobj;
     json_parse_object(obj_buf, strlen(obj_buf), &cobj);
@@ -1360,15 +1579,34 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
     char *v2    = json_obj_strdup(&cobj, "value2");
 
     /* Validate field — every criterion must name a field */
-    if (!f || f[0] == '\0') { free(f); free(o); free(v); free(v_raw); free(v2); return -1; }
+    if (!f || f[0] == '\0') {
+        if (reason_out) *reason_out = CPR_NEEDS_FIELD_OP;
+        free(f); free(o); free(v); free(v_raw); free(v2); return -1;
+    }
     strncpy(c->field, f, 255); free(f);
 
     /* Validate op — must be present and recognised */
     if (o) {
+        /* The name is echoed inside a JSON error string: keep only plain
+           printable ASCII (no quote, backslash or partial UTF-8) so the
+           reply stays valid JSON however the cut lands. */
+        {
+            size_t k = 0;
+            for (const unsigned char *q = (const unsigned char *)o;
+                 *q && k < 120; q++)
+                crit_bad_op[k++] = (*q >= 0x20 && *q < 0x7f &&
+                                    *q != '"' && *q != '\\') ? (char)*q : '?';
+            crit_bad_op[k] = '\0';
+        }
         c->op = parse_op(o);
         free(o);
-        if (c->op == OP_UNKNOWN) { free(v); free(v_raw); free(v2); return -1; }
+        if (c->op == OP_UNKNOWN) {
+            if (reason_out) *reason_out = CPR_UNKNOWN_OP;
+            free(v); free(v_raw); free(v2); return -1;
+        }
+        c->star_alias = (c->op == OP_LIKE || c->op == OP_NOT_LIKE);
     } else {
+        if (reason_out) *reason_out = CPR_NEEDS_FIELD_OP;
         free(v); free(v_raw); free(v2);
         return -1;   /* neither "op" nor "operator" present */
     }
@@ -1408,6 +1646,7 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
                                     start[plen - 1] == '\n'))
                     plen--;
                 if (plen == 4 && json_span_is_null(start, 4)) {
+                    if (reason_out) *reason_out = CPR_VALUE_NULL;
                     free(parts[0]);free(parts[1]);free(v);free(v_raw);free(v2);
                     return -1;
                 }
@@ -1416,7 +1655,7 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
             if(!parts[pi]){free(parts[0]);free(v);free(v_raw);free(v2);return -1;}
             pi++;
         }
-        if (pi == 2 && parts[0][0] && parts[1][0]) {
+        if (pi == 2) {
             free(v);
             v = parts[0];parts[0]=NULL;
             v2 = parts[1];parts[1]=NULL;
@@ -1432,10 +1671,18 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
        IN/NOT_IN array members (checked at the split below). */
     if (op_requires_value(c->op) && v_raw &&
         json_span_is_null(v_raw, strlen(v_raw))) {
+        if (reason_out) *reason_out = CPR_VALUE_NULL;
         free(v); free(v_raw); free(v2);
         return -1;
     }
-    if (op_requires_value(c->op) && (!v || v[0] == '\0')) {
+    if (op_requires_value(c->op) && !v) {
+        if (reason_out) *reason_out = CPR_VALUE_MISSING;
+        free(v); free(v_raw); free(v2);
+        return -1;
+    }
+    if (op_requires_value(c->op) && v[0] == '\0' &&
+        !op_accepts_empty_string(c->op)) {
+        if (reason_out) *reason_out = CPR_VALUE_MISSING;
         free(v); free(v_raw); free(v2);
         return -1;
     }
@@ -1444,6 +1691,7 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
         int v2_null = v2_raw && json_span_is_null(v2_raw, strlen(v2_raw));
         free(v2_raw);
         if (v2_null) {
+            if (reason_out) *reason_out = CPR_VALUE_NULL;
             free(v); free(v_raw); free(v2);
             return -1;
         }
@@ -1451,9 +1699,17 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
 
     /* Validate value2 — between/len_between need both bounds; a missing
        value2 must not silently fall back to an empty-string bound. */
-    if ((c->op == OP_BETWEEN || c->op == OP_LEN_BETWEEN) && (!v2 || v2[0] == '\0')) {
-        free(v); free(v_raw); free(v2);
-        return -1;
+    if (c->op == OP_BETWEEN || c->op == OP_LEN_BETWEEN) {
+        if (!v2) {
+            if (reason_out) *reason_out = CPR_VALUE_MISSING;
+            free(v); free(v_raw); free(v2);
+            return -1;
+        }
+        if (v2[0] == '\0' && !op_accepts_empty_string(c->op)) {
+            if (reason_out) *reason_out = CPR_VALUE_MISSING;
+            free(v); free(v_raw); free(v2);
+            return -1;
+        }
     }
 
     /* v/v2 are still raw JSON-escaped text here, regardless of whether
@@ -1487,16 +1743,19 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
     if (v) {
         /* Inline compatibility snapshot; final operand ownership below. */
         strncpy(c->value, v, sizeof(c->value) - 1);
-        /* LIKE/NOT_LIKE accept '*' as an alias for '%'. Normalize once
-           so both the typed and legacy match paths see a single form. */
-        if (c->op == OP_LIKE || c->op == OP_NOT_LIKE) {
-            for (char *q = c->value; *q; q++) if (*q == '*') *q = '%';
-        }
         if (c->op == OP_IN || c->op == OP_NOT_IN) {
             c->in_cap = 64;
             if(criterion_budget_take(budget,(size_t)c->in_cap*sizeof(char*))){free(v);free(v_raw);free(v2);return -1;}
             c->in_values = malloc(c->in_cap * sizeof(char *));
             if(!c->in_values){free(v);free(v_raw);free(v2);return -1;}
+            if (v[0] == '\0') {
+                char *empty = strdup("");
+                if (!empty) {
+                    free(c->in_values); c->in_values = NULL; c->in_cap = 0;
+                    free(v); free(v_raw); free(v2); return -1;
+                }
+                c->in_values[c->in_count++] = empty;
+            } else {
             const char *ap = v_raw ? v_raw : v;
             if (*ap == '"') ap++;
             if (*ap == '[') {
@@ -1517,6 +1776,7 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
                        not a value; quoted "null" stays a string element. */
                     if (*ap == 'n' && ap + 4 <= v_raw + strlen(v_raw) &&
                         json_span_is_null(ap, 4)) {
+                        if (reason_out) *reason_out = CPR_VALUE_NULL;
                         for (int i = 0; i < c->in_count; i++) free(c->in_values[i]);
                         free(c->in_values); c->in_values = NULL;
                         c->in_count = 0; c->in_cap = 0;
@@ -1664,11 +1924,12 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
                 }
                 free(iv);
             }
+            } /* empty-string IN member handled above */
         }
-        if(c->op==OP_LIKE||c->op==OP_NOT_LIKE)for(char *q=v;*q;q++)if(*q=='*')*q='%';
         if(search_criterion_set_budget(c,0,v,strlen(v),budget)){free(v);free(v_raw);free(v2);search_criterion_clear(c);return -1;}
         free(v);
     }
+    if (reason_out) *reason_out = CPR_OK;
     free(v_raw);
     if(v2){if(search_criterion_set_budget(c,1,v2,strlen(v2),budget)){free(v2);search_criterion_clear(c);return -1;}free(v2);}
     if (op_is_length(c->op)) {
@@ -1701,6 +1962,7 @@ static int predicate_decimal_match(const dec_t *value,const CompiledCriterion *c
 }
 static int predicate_bytes_cmp(const uint8_t *a,size_t an,const uint8_t *b,size_t bn){size_t n=an<bn?an:bn;int r=memcmp(a,b,n);return r?r:(an<bn?-1:an>bn);}
 static int predicate_regex_match(const uint8_t *data,size_t len,const CompiledCriterion *cc,int *matched){
+    if(cc->re_empty){*matched=cc->op==OP_REGEX;return 0;}
     if(!cc->re_compiled){*matched=cc->op==OP_NOT_REGEX;return 0;}
     if(cc->re_anchor_count>0&&!regex_anchors_match(cc,(const char*)data,len)){*matched=cc->op==OP_NOT_REGEX;return 0;}
     regmatch_t pm={.rm_so=0,.rm_eo=(regoff_t)len};
@@ -1812,7 +2074,7 @@ int parse_criteria_json(const char *json, SearchCriterion **out, int *count) {
             size_t obj_len = obj_end - obj_start;
             char *obj_buf=strndup(obj_start,obj_len);
             if(!obj_buf){free_criteria(criteria,n);*out=NULL;*count=0;return -1;}
-            int parsed=parse_one_criterion(obj_buf,&criteria[n],&budget);free(obj_buf);
+            int parsed=parse_one_criterion(obj_buf,&criteria[n],&budget,NULL);free(obj_buf);
             if (parsed != 0) {
                 free_criteria(criteria, n);
                 *out = NULL;
@@ -2043,10 +2305,13 @@ static CriteriaNode *parse_tree_element(const char *obj_buf, int depth,
         if (err) *err = "out of memory";
         return NULL;
     }
-    if (parse_one_criterion(obj_buf, &n->leaf,budget) != 0) {
-        free_criteria_tree(n);
-        if (err) *err = "invalid criterion: missing field, op or value";
-        return NULL;
+    {
+        CritParseReason reason = CPR_INVALID;
+        if (parse_one_criterion(obj_buf, &n->leaf, budget, &reason) != 0) {
+            free_criteria_tree(n);
+            if (err) *err = crit_reason_message(reason);
+            return NULL;
+        }
     }
     if (n->leaf.field[0] == '\0') {
         free_criteria_tree(n);
@@ -2196,10 +2461,13 @@ static CriteriaNode *parse_criteria_tree_budget(const char *json,const char **er
                 if (err) *err = "out of memory";
                 return NULL;
             }
-            if (parse_one_criterion(p, &n->leaf,budget) != 0) {
-                free_criteria_tree(n);
-                if (err) *err = "invalid criterion: missing field, op or value";
-                return NULL;
+            {
+                CritParseReason reason = CPR_INVALID;
+                if (parse_one_criterion(p, &n->leaf, budget, &reason) != 0) {
+                    free_criteria_tree(n);
+                    if (err) *err = crit_reason_message(reason);
+                    return NULL;
+                }
             }
             return n;
         }

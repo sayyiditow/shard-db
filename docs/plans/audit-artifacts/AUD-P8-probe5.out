@@ -1,0 +1,83 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+{"status":"created","object":"nx","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+bulk ix {"inserted":300}
+
+bulk nx {"inserted":300}
+
+counts 300
+ 300
+
+NQL count 'n > 0 and s = alpha'              -> 12\n JSON=12 OK
+NQL find  'n > 0 and s = alpha'              -> [{"key":"k234","value":{"s":"alpha","n":100,"d":-1.5,"b":false,"e":"blue","dt":"20200101","m":99999999.99,"t":
+NQL count 'n > 0 or s = beta'                -> 190\n JSON=190 OK
+NQL find  'n > 0 or s = beta'                -> [{"key":"k028","value":{"s":"","n":1,"d":null,"b":false,"e":"blue","dt":"19991231","m":null,"t":"dog"}},{"key"
+NQL count "s like 'al%'"                     -> 44\n JSON=44 OK
+NQL find  "s like 'al%'"                     -> [{"key":"k104","value":{"s":"alpha","n":1,"d":null,"b":false,"e":"blue","dt":"20240229","m":99999999.99,"t":"d
+NQL count 's starts al'                      -> 44\n JSON=44 OK
+NQL find  's starts al'                      -> [{"key":"k130","value":{"s":"alpha","n":100,"d":null,"b":true,"e":"blue","dt":"20261231","m":0.00,"t":"dogma"}
+NQL count 'not n = 0'                        -> {"error":"unknown operator 'n'"}\n
+NQL find  'not n = 0'                        -> {"error":"unknown operator 'n'"}\n
+NQL count 'n in (1,2)'                       -> 63\n JSON=63 OK
+NQL find  'n in (1,2)'                       -> [{"key":"k071","value":{"s":"a_b","n":2,"d":1,"b":false,"e":"green","dt":"20200101","m":99999999.99,"t":"dogma
+NQL count '(n > 0 and s = alpha) or e = red' -> 95\n JSON=95 OK
+NQL find  '(n > 0 and s = alpha) or e = red' -> [{"key":"k025","value":{"s":null,"n":3,"d":-1.5,"b":true,"e":"red","dt":"20200101","m":-3.25,"t":"dog"}},{"key
+NQL count 'n between 1 and 5'                -> 93\n JSON=93 OK
+NQL find  'n between 1 and 5'                -> [{"key":"k030","value":{"s":"a_b","n":2,"d":0,"b":false,"e":"green","dt":null,"m":null,"t":"dog"}},{"key":"k11
+NQL count "s ilike 'ALPHA'"                  -> 50\n JSON=50 OK
+NQL find  "s ilike 'ALPHA'"                  -> [{"key":"k057","value":{"s":"ALPHA","n":3,"d":0.5,"b":null,"e":"green","dt":"20261231","m":null,"t":"Cat"}},{"
+NQL count 's exists'                         -> 267\n JSON=267 OK
+NQL find  's exists'                         -> [{"key":"k124","value":{"s":"alphabet","n":1,"d":0.5,"b":false,"e":"blue","dt":null,"m":0.00,"t":"dog"}},{"key
+NQL count 's is null'                        -> {"error":"unknown operator 'is'"}\n
+NQL find  's is null'                        -> {"error":"unknown operator 'is'"}\n
+NQL count "s = ''"                           -> 17\n
+NQL find  "s = ''"                           -> [{"key":"k225","value":{"s":"","n":100,"d":2.25,"b":false,"e":"red","dt":null,"m":1.50,"t":"dog"}},{"key":"k10
+NQL count "s = 'a b'"                        -> 0\n
+NQL find  "s = 'a b'"                        -> []\n
+NQL count 's = x y'                          -> {"error":"unexpected token at end of filter"}\n
+NQL find  's = x y'                          -> {"error":"unexpected token at end of filter"}\n
+NQL count 's = alpha and and'                -> {"error":"expected operator after field 'and'"}\n
+NQL find  's = alpha and and'                -> {"error":"expected operator after field 'and'"}\n
+NQL count 'n >'                              -> {"error":"expected value, got ''"}\n
+NQL find  'n >'                              -> {"error":"expected value, got ''"}\n
+NQL count 'bogus = 1'                        -> {"error":"unknown field 'bogus' in criteria"}\n
+NQL find  'bogus = 1'                        -> {"error":"unknown field 'bogus' in criteria"}\n
+NQL count "s = 'it''s'"                      -> 0\n
+NQL find  "s = 'it''s'"                      -> []\n
+NQL count 'n = 1 or n = 2 and s = beta'      -> 37\n
+NQL find  'n = 1 or n = 2 and s = beta'      -> [{"key":"k132","value":{"s":"Alpha","n":1,"d":0.5,"b":true,"e":null,"dt":"20261231","m":null,"t":null}},{"key"
+NQL count 'n gt 0'                           -> 179\n JSON=179 OK
+NQL find  'n gt 0'                           -> [{"key":"k124","value":{"s":"alphabet","n":1,"d":0.5,"b":false,"e":"blue","dt":null,"m":0.00,"t":"dog"}},{"key
+NQL count 'n >= 0'                           -> 205\n JSON=205 OK
+NQL find  'n >= 0'                           -> [{"key":"k030","value":{"s":"a_b","n":2,"d":0,"b":false,"e":"green","dt":null,"m":null,"t":"dog"}},{"key":"k11
+NQL count 'n != 0'                           -> 246\n JSON=246 OK
+NQL find  'n != 0'                           -> [{"key":"k032","value":{"s":"alpha","n":1,"d":2.25,"b":true,"e":"blue","dt":"19991231","m":99999999.99,"t":"Ca
+NQL count 'n<>0'                             -> {"error":"expected value, got '>'"}\n
+NQL find  'n<>0'                             -> {"error":"expected value, got '>'"}\n
+NQL count 'S = alpha'                        -> {"error":"unknown field 'S' in criteria"}\n
+NQL find  'S = alpha'                        -> {"error":"unknown field 'S' in criteria"}\n
+NQL count 's = ALPHA'                        -> 19\n
+NQL find  's = ALPHA'                        -> [{"key":"k009","value":{"s":"ALPHA","n":null,"d":-1.5,"b":true,"e":"blue","dt":"20200101","m":null,"t":"cat"}}
+NQL count 'n = -5'                           -> 25\n JSON=25 OK
+NQL find  'n = -5'                           -> [{"key":"k206","value":{"s":"a%b","n":-5,"d":1,"b":false,"e":"green","dt":"20261231","m":99999999.99,"t":"Cat"
+NQL count 'd = 1e10'                         -> {"error":"unexpected token at end of filter"}\n
+NQL find  'd = 1e10'                         -> {"error":"unexpected token at end of filter"}\n
+NQL count 'n > 0 limit 2'                    -> {"error":"unexpected token at end of filter"}\n
+NQL find  'n > 0 limit 2'                    -> {"error":"unexpected token at end of filter"}\n
+NQL count ''                                 -> 300\n
+NQL find  ''                                 -> [{"key":"k124","value":{"s":"alphabet","n":1,"d":0.5,"b":false,"e":"blue","dt":null,"m":0.00,"t":"dog"}},{"key
+flags: [{"key":"k127","value":{"s":null,"n":2147483647,"d":null,"b":true,"e":"blue","dt":"19991231","m":1.50,"t":"cat"}},{"key":"k185","value":{"s":"beta","n":2147483647,"d":10000000000,"b":true,"e":null,"dt
+flags bad: {"error":"--limit must be a non-negative integer, got 'abc'"}\n
+flags bad2: {"error":"NQL: unknown flag '--bogus'"}\n
+flags offset: []\n
+delimiter '|' -> 'key|s|n\nk105|zed|0\nk237|Zed|0\n'
+delimiter '\\t' -> 'key,s,n\nk131,gamma,0\nk045,,0\n'
+delimiter '\t' -> 'key\ts\tn\nk131\tgamma\t0\nk068\tZed\t0\n'
+delimiter ';' -> 'key;s;n\nk086;delta;0\nk016;alp;0\n'
+delimiter 'ab' -> 'key,s,n\nk219,delta,0\nk191,,0\n'
+delimiter '"' -> 'key,s,n\nk086,delta,0\nk227,a*b,0\n'
+delimiter '\n' -> 'key,s,n\nk045,,0\nk090,alphabet,0\n'
+delimiter '' -> 'key,s,n\nk086,delta,0\nk191,,0\n'
+delimiter ',' -> 'key,s,n\nk227,a*b,0\nk173,gamma,0\n'
+delimiter '\\\\' -> 'key,s,n\nk227,a*b,0\nk173,gamma,0\n'

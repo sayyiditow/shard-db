@@ -1446,6 +1446,16 @@ int test_env_ctl_set_restore_fault(TestEnv *env, int mask, int swap_index) {
     return ctl_set_globals(env, 14, (uint64_t)mask, (uint64_t)swap_index);
 }
 
+int test_env_ctl_set_find_timeout_after_row(TestEnv *env, int on) {
+    /* phase 17 = TEST_HOOK_SET_GLOBALS_FIND_TIMEOUT_AFTER_ROW. */
+    return ctl_set_globals(env, 17, (uint64_t)(on ? 1 : 0), 0);
+}
+
+int test_env_ctl_set_defer_budget(TestEnv *env, size_t budget) {
+    /* phase 18 = TEST_HOOK_SET_GLOBALS_DEFER_BUDGET. */
+    return ctl_set_globals(env, 18, (uint64_t)budget, 0);
+}
+
 int test_env_ctl_reset_pathlog(TestEnv *env) {
     /* phase 16 = TEST_HOOK_SET_GLOBALS_IDX_SYNC_LOG_RESET
        (test_control.c). */

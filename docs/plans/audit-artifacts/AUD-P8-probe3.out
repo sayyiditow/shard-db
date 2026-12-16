@@ -1,0 +1,45 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+{"status":"created","object":"nx","dir":"a","splits":8,"max_key":12,"value_size":101,"fields":8,"storage_version":2,"streams":8}
+
+bulk ix {"inserted":300}
+
+bulk nx {"inserted":300}
+
+counts 300
+ 300
+
+like 'alpha'  -> SAME ['alpha']
+like 'alp%'   -> SAME ['alpha', 'alphabet']
+like '%ha'    -> SAME ['Alpha', 'alpha', 'alphabet', 'ha', 'hah', 'xalpha']
+like '%lph%'  -> SAME ['Alpha', 'alpha', 'alphabet', 'xalpha']
+like 'a%b'    -> SAME ['a%b']
+like 'a*b'    -> SAME ['a%b']
+like 'a%'     -> SAME ['a', 'a%b', 'a*b', 'aXXb', 'aXb', 'a_b', 'ab', 'alpha', 'alphabet']
+like '%'      -> SAME ['', 'Alpha', 'a', 'a%b', 'a*b', 'aXXb', 'aXb', 'a_b', 'ab', 'alpha', 'alphabet', 'b', 'ha', 'hah', 'xalpha']
+like '*'      -> SAME ['', 'Alpha', 'a', 'a%b', 'a*b', 'aXXb', 'aXb', 'a_b', 'ab', 'alpha', 'alphabet', 'b', 'ha', 'hah', 'xalpha']
+like 'a%%b'   -> SAME []
+like '%a%b%'  -> SAME ['a%b']
+like 'a_b'    -> SAME ['a_b']
+like 'al_ha'  -> SAME []
+like '%h_'    -> SAME []
+like '\\%'    -> SAME []
+like 'a\\%b'  -> SAME []
+not_like  '%ha' SAME ['', 'a', 'a%b', 'a*b', 'aXXb', 'aXb', 'a_b', 'ab', 'b']
+ilike     '%ha' SAME ['Alpha', 'alpha', 'alphabet', 'ha', 'hah', 'xalpha']
+contains  '%ha' SAME []
+ends      '%ha' SAME []
+not_like  'a%b' SAME ['', 'Alpha', 'a', 'a*b', 'aXXb', 'aXb', 'a_b', 'ab', 'alpha', 'alphabet', 'b', 'ha', 'hah', 'xalpha']
+ilike     'a%b' SAME ['a%b']
+contains  'a%b' SAME ['a%b']
+ends      'a%b' SAME ['a%b']
+unordered ix: pages=300 unique=203 same-twice=False
+order_by n ix: pages=300 unique=300 same-twice=True
+order_by s ix: pages=300 unique=300
+order_by n,s ix: pages=300 unique=297
+unordered nx: pages=300 unique=196 same-twice=False
+order_by n nx: pages=300 unique=262 same-twice=False
+order_by s nx: pages=300 unique=286
+order_by n,s nx: pages=300 unique=297
+repeat order_by n limit10 identical: False
+repeat unordered limit10 identical: False

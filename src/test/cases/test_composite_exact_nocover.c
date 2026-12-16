@@ -179,12 +179,15 @@ static int test_composite_exact_nocover_run(void) {
     /* 2..5: every format returns exactly the oracle's rows. */
     static const char *fmts[] = { NULL, "csv", "rows", "dict" };
     for (int f = 0; f < 4; f++) {
-        snprintf(req, sizeof(req),
-                 "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"cex_nc\","
-                 "\"criteria\":%s,\"limit\":300%s%s}", CRIT_ABC,
-                 fmts[f] ? ",\"format\":\"" : "",
-                 fmts[f] ? fmts[f] : "");
-        if (fmts[f]) strcat(req + strlen(req) - 1, "\"}");
+        if (fmts[f])
+            snprintf(req, sizeof(req),
+                     "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"cex_nc\","
+                     "\"criteria\":%s,\"limit\":300,\"format\":\"%s\"}",
+                     CRIT_ABC, fmts[f]);
+        else
+            snprintf(req, sizeof(req),
+                     "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"cex_nc\","
+                     "\"criteria\":%s,\"limit\":300}", CRIT_ABC);
         tc_request(tc, req, &resp);
         ASSERT_NOT_NULL(resp, "format find");
         ASSERT_TRUE(resp && SAFE_STRSTR(resp, "\"error\"") == NULL,

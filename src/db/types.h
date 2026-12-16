@@ -396,6 +396,7 @@ typedef struct {
     int max_exclusive;
     int64_t len_target;    /* pre-parsed for OP_LEN_* ops, 0 otherwise */
     int64_t len_target2;   /* second bound for OP_LEN_BETWEEN */
+    int star_alias;        /* JSON like/not_like: '*' is an alias for '%' */
 } SearchCriterion;
 
 const char *search_criterion_value(const SearchCriterion *c);
@@ -408,9 +409,11 @@ int search_criterion_clone(SearchCriterion *dst, const SearchCriterion *src);
 void search_criterion_move(SearchCriterion *dst, SearchCriterion *src);
 
 /* Like-kind for OP_LIKE / OP_ILIKE — determined at compile-criteria time
-   from the pattern shape (no wildcards → LK_EXACT, trailing % → LK_PREFIX,
-   leading+trailing % → LK_CONTAINS).  Replaces a runtime string search. */
-typedef enum LikeKind { LK_EXACT, LK_PREFIX, LK_CONTAINS } LikeKind;
+   from the pattern shape. Fast paths only when every wildcard sits at an
+   end and there is no `_` or `\` escape:
+   no wildcard -> LK_EXACT, trailing % -> LK_PREFIX, leading % -> LK_SUFFIX,
+   leading+trailing % -> LK_CONTAINS; everything else -> LK_GLOB. */
+typedef enum LikeKind { LK_EXACT, LK_PREFIX, LK_SUFFIX, LK_CONTAINS, LK_GLOB } LikeKind;
 
 /* Compiled criterion — created by compile_criteria() and consumed by
    match_typed() in the scan hot path.  Fully visible so io_direct.c's
@@ -466,6 +469,7 @@ typedef struct CompiledCriterion {
     /* OP_REGEX / OP_NOT_REGEX */
     regex_t  *re;
     int       re_compiled;
+    int       re_empty;     /* empty pattern: regex matches all, not_regex none */
 
     /* Literal-substring pre-filter for regex ops */
     char    **re_anchors;
@@ -568,6 +572,10 @@ void slot_cleanup(int *held);
    resolve_timeout_ms() is the single read point used everywhere a
    QueryDeadline is constructed. */
 extern _Thread_local uint32_t g_request_timeout_ms;
+/* Set by a find that timed out after emitting at least one CSV row; the TCP
+   worker loop skips the frame separator and closes the connection. */
+extern _Thread_local int t_response_abort;
+extern _Thread_local int t_find_timeout_after_rows;
 /* resolve_timeout_ms defined after shard_db_internal.h include below */
 
 /* Token permission levels.
@@ -995,6 +1003,11 @@ int shard_db_version_decide(const char *disk_version, int version_present,
 
 /* config.c */
 int load_db_root(char *out, size_t outlen);
+/* Pure INDEX_PAGE_SIZE parser (leading-digits atoi semantics preserved):
+   *out_size is the effective size (parsed value in [1024,65536], else
+   4096); *warn reports out-of-range or non-whitespace trailing text.
+   Returns 1 when the parsed value is in range, 0 for the fallback. */
+int index_page_size_parse(const char *value, int *out_size, int *warn);
 Schema load_schema(const char *effective_root, const char *object);
 /* Strict layout-token reader over the text after "dir:object:" of a
    schema.conf line. *out = 1 for exactly one `layout=packed` token, else 0.
@@ -1780,6 +1793,8 @@ int cmd_orphaned(const char *db_root, const char *object);
 void cmd_explain(const char *db_root, const char *object, const char *criteria_json,
                  const char *order_by, int fetching);
 int cmd_count(const char *db_root, const char *object, const char *criteria_json);
+int cmd_count_ex(const char *db_root, const char *object,
+                 const char *criteria_json, const ExcludedKeys *excluded);
 int cmd_count_tree(const char *db_root, const char *object, CriteriaNode *tree);
 
 /* Object-scope write guard: pass only when (require_match) at least one

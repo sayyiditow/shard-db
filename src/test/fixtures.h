@@ -177,6 +177,8 @@ int test_env_ctl_set_restore_fault(TestEnv *env, int mask, int swap_index);
    exact path bytes (0 when i is out of range; -1 on a control-channel
    error — the daemon replies UINT64_MAX only for unknown selectors).
    Requires a test-server daemon (test_control_fd >= 0). */
+int test_env_ctl_set_find_timeout_after_row(TestEnv *env, int on);
+int test_env_ctl_set_defer_budget(TestEnv *env, size_t budget);
 int test_env_ctl_reset_pathlog(TestEnv *env);
 int test_env_ctl_get_pathlog_count(TestEnv *env);
 int test_env_ctl_get_pathlog_hash(TestEnv *env, int i, unsigned long long *out);

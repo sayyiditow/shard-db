@@ -116,8 +116,8 @@ int btree_idx_delete(const char *db_root, const char *object,
                      const char *field, int splits,
                      const char *value, size_t vlen,
                      const uint8_t hash[BT_HASH_SIZE]) {
-    /* Best-effort parity with the insert side (btree_insert rejects,
-       btree_insert_batch_locked skips): oversized index keys are never
+    /* Best-effort parity with the insert side (btree_insert and the batch paths
+       refuse with EMSGSIZE): oversized index keys are never
        stored, so an oversized delete is a no-op, not an error. */
     if (vlen > BT_MAX_VAL_LEN) return 0;
     int idx_shard = idx_shard_for_hash(hash, splits);

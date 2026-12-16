@@ -1,0 +1,11 @@
+after chunk 1                      ix/scan: n=0 46/46 | n<10 562/562 | n>=0 50000/50000 | contains kaka 950/950
+after chunk 2                      ix/scan: n=0 83/83 | n<10 1035/1060! | n>=0 100000/100000 | contains kaka 1881/1881
+after chunk 3                      ix/scan: n=0 136/136 | n<10 1521/1572! | n>=0 150000/150000 | contains kaka 2812/2812
+after chunk 4                      ix/scan: n=0 194/194 | n<10 1854/2063! | n>=0 200000/200000 | contains kaka 3787/3787
+after chunk 5                      ix/scan: n=0 236/236 | n<10 2148/2537! | n>=0 250000/250000 | contains kaka 4727/4727
+after chunk 6                      ix/scan: n=0 272/272 | n<10 2605/3035! | n>=0 300000/300000 | contains kaka 5643/5643
+shutdown rc 0
+after clean restart                ix/scan: n=0 272/272 | n<10 2605/3035! | n>=0 300000/300000 | contains kaka 5643/5643
+reindex: {"status":"reindexed","objects":1,"skipped":0,"indexes":2,"duration_ms":288}
+
+after reindex                      ix/scan: n=0 272/272 | n<10 3035/3035 | n>=0 300000/300000 | contains kaka 5643/5643

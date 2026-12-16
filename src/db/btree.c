@@ -22,6 +22,9 @@ int bt_page_size = 4096;
 #include <errno.h>
 #include <limits.h>
 #include <time.h>
+#ifdef TEST_BUILD
+#include <assert.h>
+#endif
 
 /* Defined in util.c — forward-declared here to avoid pulling all of types.h
    (types.h carries heavy server/storage deps that btree.c doesn't need). */
@@ -115,6 +118,15 @@ static inline const uint8_t *leaf_entry_hash(uint8_t *entry) {
 /* Encoded size of a leaf entry with given suffix_len (including 2-byte len field). */
 static inline size_t leaf_entry_bytes(size_t suffix_len) {
     return 2 + 1 + suffix_len + BT_HASH_SIZE;
+}
+
+/* Maximum leaf entries for the configured page size: page bytes minus the
+   page header, each minimum-size entry costs 19 bytes of encoding plus its
+   2-byte slot (21 total). Dynamic scratch arrays are sized from this. */
+static size_t leaf_max_entries(void) {
+    if (bt_page_size <= (int)sizeof(BtPageHeader)) return 0;
+    return ((size_t)bt_page_size - sizeof(BtPageHeader)) /
+           (leaf_entry_bytes(0) + sizeof(uint16_t));
 }
 
 /* Space available on a page for new entries */
@@ -1599,29 +1611,53 @@ static int leaf_decode_value_at(uint8_t *page, int slot_idx,
 
    Byte-identical to what leaf_rebuild produces from the same record set
    on a fresh insert sequence. dead_bytes is reset to 0. */
+/* Scratch allocation failed: distinct from -1 ("no room, split") so the
+   insert path reports ENOMEM instead of splitting a page that has space. */
+#define PAGE_ERR_NOMEM (-2)
+
 static int page_leaf_compact(uint8_t *page) {
     BtPageHeader *ph = (BtPageHeader *)page;
-#define PLC_MAX_ENTRIES 260
-    LeafRec  recs[PLC_MAX_ENTRIES];
-    /* Two scratch buffers: one for key bytes (chained via LeafRec.value
-       pointers, freed when the function returns), one for hashes. Sized
-       for the worst case of 256 entries * 512 B = 128 KB on stack. */
-    char     buf[PLC_MAX_ENTRIES * BT_MAX_VAL_LEN];
-    uint8_t  hashbuf[PLC_MAX_ENTRIES * BT_HASH_SIZE];
+    size_t cap = leaf_max_entries();
+    if (cap == 0) { errno = ENOMEM; return PAGE_ERR_NOMEM; }
+    LeafRec *recs = malloc(cap * sizeof(*recs));
+    char    *buf  = malloc(cap * BT_MAX_VAL_LEN);
+    uint8_t *hashbuf = malloc(cap * BT_HASH_SIZE);
+    if (!recs || !buf || !hashbuf) {
+        free(recs); free(buf); free(hashbuf);
+        errno = ENOMEM;
+        return PAGE_ERR_NOMEM;
+    }
 
     LeafIter it; leaf_iter_init(&it, page);
     char *p = buf; uint8_t *h = hashbuf;
     int dst = 0;
-    while (leaf_iter_next(&it) && dst < PLC_MAX_ENTRIES) {
+    int overflow = 0;
+    while (leaf_iter_next(&it)) {
+        if ((size_t)dst >= cap) { overflow = 1; break; }
         memcpy(p, it.key_buf, it.key_len);
         memcpy(h, it.hash, BT_HASH_SIZE);
         recs[dst].value = p; recs[dst].vlen = it.key_len; recs[dst].hash = h;
         p += it.key_len; h += BT_HASH_SIZE; dst++;
     }
-    int rc = leaf_rebuild(page, recs, dst);
+    int rc = overflow ? -1 : leaf_rebuild(page, recs, dst);
     if (rc == 0) ph->dead_bytes = 0;
+    free(recs); free(buf); free(hashbuf);
     return rc;
-#undef PLC_MAX_ENTRIES
+}
+
+/* Space a leaf compaction would reclaim on top of page_free_space: every
+   tombstoned slot's encoded entry bytes plus its slot-directory entry.
+   Computed on demand; never added to ph->dead_bytes (dead_bytes tracks
+   already-orphaned encoding bytes separately and is reset by compaction). */
+static size_t page_leaf_tombstone_reclaimable(uint8_t *page) {
+    BtPageHeader *ph = (BtPageHeader *)page;
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < ph->count; i++) {
+        uint8_t *e = page_entry(page, (int)i);
+        if (leaf_entry_is_tomb(e))
+            bytes += 2 + (size_t)entry_data_len(e) + sizeof(uint16_t);
+    }
+    return bytes;
 }
 
 /* Per-affected-slot patch: a slot in the NEW layout (after the shift) whose
@@ -1645,6 +1681,55 @@ typedef struct {
     uint16_t new_offset;          /* byte offset of new encoding within the page */
 } LeafPatch;
 
+/* Per-thread scratch for page_insert_at_leaf's patch and slot arrays: reused
+   across calls instead of a ~33 KB (4 KiB pages) malloc/free per insert.
+   Grown on demand to the page-size-derived need and kept for the thread's
+   lifetime. Not shared across calls that overlap on one thread: the only
+   nesting (the post-compaction retry) happens after the arrays are done with,
+   and it re-borrows the same buffer from scratch. */
+static __thread struct {
+    LeafPatch *patches; size_t patch_cap;
+    uint16_t  *slots;   size_t slot_cap;
+} t_leaf_ins_scratch;
+
+/* Thread-exit cleanup: the thread-local struct dies with the thread, so a
+   pthread key destructor frees the arrays (otherwise they leak per worker). */
+static pthread_key_t t_leaf_ins_key;
+static pthread_once_t t_leaf_ins_once = PTHREAD_ONCE_INIT;
+static void leaf_insert_scratch_free(void *unused) {
+    (void)unused;
+    free(t_leaf_ins_scratch.patches);
+    free(t_leaf_ins_scratch.slots);
+    memset(&t_leaf_ins_scratch, 0, sizeof(t_leaf_ins_scratch));
+}
+static void leaf_insert_scratch_key_init(void) {
+    pthread_key_create(&t_leaf_ins_key, leaf_insert_scratch_free);
+}
+
+static int leaf_insert_scratch(size_t patch_cap, size_t slot_cap,
+                               LeafPatch **patches, uint16_t **slots) {
+    if (!t_leaf_ins_scratch.patches && !t_leaf_ins_scratch.slots) {
+        pthread_once(&t_leaf_ins_once, leaf_insert_scratch_key_init);
+        /* Any non-NULL value arms the destructor for this thread. */
+        pthread_setspecific(t_leaf_ins_key, &t_leaf_ins_scratch);
+    }
+    if (t_leaf_ins_scratch.patch_cap < patch_cap) {
+        LeafPatch *np = realloc(t_leaf_ins_scratch.patches, patch_cap * sizeof(*np));
+        if (!np) return -1;
+        t_leaf_ins_scratch.patches = np;
+        t_leaf_ins_scratch.patch_cap = patch_cap;
+    }
+    if (t_leaf_ins_scratch.slot_cap < slot_cap) {
+        uint16_t *ns = realloc(t_leaf_ins_scratch.slots, slot_cap * sizeof(*ns));
+        if (!ns) return -1;
+        t_leaf_ins_scratch.slots = ns;
+        t_leaf_ins_scratch.slot_cap = slot_cap;
+    }
+    *patches = t_leaf_ins_scratch.patches;
+    *slots = t_leaf_ins_scratch.slots;
+    return 0;
+}
+
 /* Insert leaf entry at position pos (the physical slot index returned by
    page_bsearch_leaf). In-place: only ~10 entries are re-encoded per insert
    on average vs the previous ~256 (full rebuild). The old encoded bytes of
@@ -1664,21 +1749,47 @@ static int page_insert_at_leaf(uint8_t *page, int pos, const char *value, size_t
     }
     if (vlen > BT_MAX_VAL_LEN) return -1;
 
-    /* Append fast path. */
+    /* Append fast path. Before appending, reclaim tombstones (and dead
+       bytes) when free space alone is insufficient: a full all-tombstoned
+       leaf must compact in place rather than fall through to a split. */
     if (pos == N) {
         char last_key[BT_MAX_VAL_LEN]; size_t last_key_len = 0;
         if (N > 0 && (N & (K - 1)) != 0) {
             if (leaf_decode_value_at(page, N - 1, last_key, &last_key_len) != 0)
                 return -1;
         }
+        size_t suffix_len = vlen;
+        if (N > 0 && (N & (K - 1)) != 0) {
+            size_t p = common_prefix_len(last_key, last_key_len, value, vlen);
+            suffix_len = vlen - p;
+        }
+        size_t append_need = leaf_entry_bytes(suffix_len) + sizeof(uint16_t);
+        size_t append_free = page_free_space(page);
+        if (append_free < append_need) {
+            size_t reclaimable = append_free + (size_t)ph->dead_bytes +
+                                 page_leaf_tombstone_reclaimable(page);
+            if (reclaimable >= append_need) {
+                int crc = page_leaf_compact(page);
+                if (crc != 0) return crc;
+                int new_pos = page_bsearch_leaf_vh(page, value, vlen, hash);
+                return page_insert_at_leaf(page, new_pos, value, vlen, hash);
+            }
+        }
         return leaf_append(page, value, vlen, hash, last_key, &last_key_len);
     }
 
-    /* In-place algorithm. Capacity 64 covers the worst case at K=16:
-       2 patches for pos / pos+1 + 2 patches per anchor crossing × at
-       most ceil(256/16) = 16 crossings = 34, comfortably within 64. */
-#define LPI_MAX_PATCHES 64
-    LeafPatch patches[LPI_MAX_PATCHES];
+    /* In-place algorithm. Patch capacity is derived from the configured page
+       size: 2 patches for pos / pos+1 + at most 2 per anchor crossing
+       (<= ceil(max_entries/K) crossings). Scratch is a per-thread
+       reusable buffer (about 430 KB of LeafPatch at 65536-byte pages). */
+    size_t max_entries = leaf_max_entries();
+    if (max_entries == 0) { errno = ENOMEM; return PAGE_ERR_NOMEM; }
+    size_t patch_cap = 2 + 2 * ((max_entries + (size_t)K - 1) / (size_t)K) + 2;
+    LeafPatch *patches; uint16_t *new_slots;
+    if (leaf_insert_scratch(patch_cap, max_entries + 1, &patches, &new_slots) != 0) {
+        errno = ENOMEM;
+        return PAGE_ERR_NOMEM;
+    }
     int n = 0;
 
     /* Patch at slot pos: the new entry. */
@@ -1694,8 +1805,9 @@ static int page_insert_at_leaf(uint8_t *page, int pos, const char *value, size_t
             p->is_anchor = 1;
         } else {
             p->is_anchor = 0;
-            if (leaf_decode_value_at(page, pos - 1, p->pred_buf, &p->pred_len) != 0)
+            if (leaf_decode_value_at(page, pos - 1, p->pred_buf, &p->pred_len) != 0) {
                 return -1;
+            }
         }
     }
 
@@ -1704,8 +1816,9 @@ static int page_insert_at_leaf(uint8_t *page, int pos, const char *value, size_t
     {
         LeafPatch *p = &patches[n++];
         p->new_slot = pos + 1;
-        if (leaf_decode_value_at(page, pos, p->val_buf, &p->val_len) != 0)
+        if (leaf_decode_value_at(page, pos, p->val_buf, &p->val_len) != 0) {
             return -1;
+        }
         uint8_t *src_e = page_entry(page, pos);
         p->hash = leaf_entry_hash(src_e);
         p->is_tomb = leaf_entry_is_tomb(src_e);
@@ -1732,15 +1845,16 @@ static int page_insert_at_leaf(uint8_t *page, int pos, const char *value, size_t
         first_anchor = ((pos + 1) / K + 1) * K;
     }
     for (int s = first_anchor; s <= N; s += K) {
-        if (n + 2 > LPI_MAX_PATCHES) {
-            LOG_ERROR(LOG_SUB_BTREE, "page_insert_at_leaf: patch array overflow (n=%d, cap=%d) inserting at pos=%d", n, LPI_MAX_PATCHES, pos);
-            return -1; /* shouldn't trip at K=16 */
+        if ((size_t)n + 2 > patch_cap) {
+            LOG_ERROR(LOG_SUB_BTREE, "page_insert_at_leaf: patch array overflow (n=%d, cap=%d) inserting at pos=%d", n, (int)patch_cap, pos);
+            return -1; /* should not trip: cap derived from page capacity */
         }
         /* Anchor patch at slot s: value comes from old slot (s - 1). */
         LeafPatch *a = &patches[n++];
         a->new_slot = s;
-        if (leaf_decode_value_at(page, s - 1, a->val_buf, &a->val_len) != 0)
+        if (leaf_decode_value_at(page, s - 1, a->val_buf, &a->val_len) != 0) {
             return -1;
+        }
         uint8_t *src_a = page_entry(page, s - 1);
         a->hash = leaf_entry_hash(src_a);
         a->is_tomb = leaf_entry_is_tomb(src_a);
@@ -1752,8 +1866,9 @@ static int page_insert_at_leaf(uint8_t *page, int pos, const char *value, size_t
         if (s + 1 <= N) {
             LeafPatch *q = &patches[n++];
             q->new_slot = s + 1;
-            if (leaf_decode_value_at(page, s, q->val_buf, &q->val_len) != 0)
+            if (leaf_decode_value_at(page, s, q->val_buf, &q->val_len) != 0) {
                 return -1;
+            }
             uint8_t *src_q = page_entry(page, s);
             q->hash = leaf_entry_hash(src_q);
             q->is_tomb = leaf_entry_is_tomb(src_q);
@@ -1792,11 +1907,17 @@ static int page_insert_at_leaf(uint8_t *page, int pos, const char *value, size_t
     /* Space check. Need data room for the new entries + one extra slot
        directory entry. */
     size_t need = total_new_bytes + sizeof(uint16_t);
-    size_t free = page_free_space(page);
-    if (free < need) {
-        size_t reclaimable = free + (size_t)ph->dead_bytes;
-        if (reclaimable < need) return -1; /* caller drives split */
-        if (page_leaf_compact(page) != 0) return -1;
+    size_t free_space = page_free_space(page);
+    if (free_space < need) {
+        size_t reclaimable = free_space + (size_t)ph->dead_bytes +
+                             page_leaf_tombstone_reclaimable(page);
+        if (reclaimable < need) {
+            return -1; /* caller drives split */
+        }
+        int crc = page_leaf_compact(page);
+        if (crc != 0) {
+            return crc;
+        }
         /* Compaction drops tombstones, so the slot count may have shrunk
            and `pos` from the pre-compaction bsearch no longer points at
            the right insertion slot. Re-bsearch with the same target
@@ -1805,7 +1926,6 @@ static int page_insert_at_leaf(uint8_t *page, int pos, const char *value, size_t
            patch list from scratch against the compacted page. It cannot
            recurse further because the page is now tight (free space
            alone covers `need`). */
-#undef LPI_MAX_PATCHES
         int new_pos = page_bsearch_leaf_vh(page, value, vlen, hash);
         return page_insert_at_leaf(page, new_pos, value, vlen, hash);
     }
@@ -1833,9 +1953,8 @@ static int page_insert_at_leaf(uint8_t *page, int pos, const char *value, size_t
 
     /* Slot directory rewrite. Conceptually: shift slots[pos..N-1] up by one,
        then point each patched slot at its new offset. Stage to a scratch
-       array to keep the logic linear; max length 257 (N+1). */
+       array to keep the logic linear; max length N+1 <= max_entries+1. */
     uint16_t *slots = page_slots(page);
-    uint16_t new_slots[260];
     for (int i = 0; i < pos; i++) new_slots[i] = slots[i];
     new_slots[pos] = 0;  /* placeholder; patch for slot pos overwrites */
     for (int i = pos + 1; i <= N; i++) new_slots[i] = slots[i - 1];
@@ -1908,59 +2027,57 @@ static void page_remove_at(uint8_t *page, int pos) {
 /* Split a leaf page. Returns new page_id. Promotes the first key+hash of
    the new (right) half via out params; the caller uses that tuple as the
    separator on the parent internal page. */
+__attribute__((noinline))
 static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
                               char *promote_val, size_t *promote_vlen,
                               uint8_t promote_hash[BT_HASH_SIZE]) {
-    uint32_t new_id = bt_alloc_page(bt);
     uint8_t *old_pg = bt_page(bt, page_id);
-    uint8_t *new_pg = bt_page(bt, new_id);
-
     BtPageHeader *old_h = (BtPageHeader *)old_pg;
 
-    /* Init new page as leaf; inherits old's next_leaf and gets old as
-       prev_leaf. The leaf chain becomes: old → new → (old's old next).
-       prev_leaf maintenance: new->prev = page_id (old).
-                              (old's old next)->prev = new_id (if exists).
-       last_leaf_page maintenance: if old WAS the rightmost leaf,
-                                   new becomes the rightmost. */
-    BtPageHeader *new_h = (BtPageHeader *)new_pg;
-    new_h->page_type = 1;
-    new_h->count = 0;
-    new_h->next_leaf = old_h->next_leaf;
-    new_h->prev_leaf = page_id;
-    new_h->data_end = bt_page_size;
-
-    /* If old had a successor, fix that successor's prev_leaf to point at new. */
-    if (old_h->next_leaf != 0) {
-        BtPageHeader *succ_h = (BtPageHeader *)bt_page(bt, old_h->next_leaf);
-        succ_h->prev_leaf = new_id;
-    } else {
-        /* Old was the last leaf; new takes over that role. */
-        BtFileHeader *fh = (BtFileHeader *)bt->map;
-        fh->last_leaf_page = new_id;
+    /* Decode all non-tombstoned entries into heap scratch BEFORE allocating
+       or relinking anything, so an all-tombstoned leaf (live == 0) is
+       refused defensively without leaving an empty page in the chain.
+       Cap derives from the configured page size (minimum entry 21 bytes);
+       the decoded key buffer is capacity * BT_MAX_VAL_LEN (up to ~1.7 MB at
+       65536-byte pages), hence heap-allocated per call. */
+    size_t cap = leaf_max_entries();
+    if (cap == 0) { errno = ENOMEM; return 0; }
+    LeafRec *recs = malloc(cap * sizeof(*recs));
+    char    *buf  = malloc(cap * BT_MAX_VAL_LEN);
+    uint8_t *hashbuf = malloc(cap * BT_HASH_SIZE);
+    if (!recs || !buf || !hashbuf) {
+        free(recs); free(buf); free(hashbuf);
+        errno = ENOMEM;
+        return 0;
     }
-
-    /* Decode all non-tombstoned entries into stack buffers.
-       Worst case: a 4KB page holds ~195 entries (minimum-size keys);
-       each decoded key is up to BT_MAX_VAL_LEN (512), giving ~100KB
-       decoded data. Stack-allocate to avoid 3 malloc/free per split.
-       256KB total is well within the 8MB default Linux stack limit. */
-#define BT_SPLIT_MAX_ENTRIES 256
-    LeafRec  recs[BT_SPLIT_MAX_ENTRIES];
-    char     buf[BT_SPLIT_MAX_ENTRIES * BT_MAX_VAL_LEN];
-    uint8_t  hashbuf[BT_SPLIT_MAX_ENTRIES * BT_HASH_SIZE];
 
     LeafIter it;
     leaf_iter_init(&it, old_pg);
     char *p = buf;
     uint8_t *h = hashbuf;
     int live = 0;
-    while (leaf_iter_next(&it) && live < BT_SPLIT_MAX_ENTRIES) {
+    int overflow = 0;
+    while (leaf_iter_next(&it)) {
+        if ((size_t)live >= cap) { overflow = 1; break; }
         memcpy(p, it.key_buf, it.key_len);
         memcpy(h, it.hash, BT_HASH_SIZE);
         recs[live].value = p; recs[live].vlen = it.key_len; recs[live].hash = h;
         p += it.key_len; h += BT_HASH_SIZE; live++;
     }
+    if (overflow) {
+        free(recs); free(buf); free(hashbuf);
+        errno = EIO;
+        return 0;
+    }
+    if (live == 0) {
+        /* Defensive: page_insert_at_leaf compacts all-tombstoned leaves
+           before ever reaching the split path. Never allocate/relink a page
+           for an empty live set. */
+        free(recs); free(buf); free(hashbuf);
+        errno = EIO;
+        return 0;
+    }
+
     /* Split by bytes, not entry count: values range from a few bytes to
        BT_MAX_VAL_LEN, so a count-based middle can leave one half nearly full
        and unable to take the entry whose insert triggered this split (it
@@ -1986,14 +2103,43 @@ static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
     memcpy(promote_val, recs[split_at].value, *promote_vlen);
     memcpy(promote_hash, recs[split_at].hash, BT_HASH_SIZE);
 
+    uint32_t new_id = bt_alloc_page(bt);
+    /* bt_alloc_page may have remapped; refresh both page pointers. */
+    old_pg = bt_page(bt, page_id);
+    uint8_t *new_pg = bt_page(bt, new_id);
+    old_h = (BtPageHeader *)old_pg;
+
+    /* Init new page as leaf; inherits old's next_leaf and gets old as
+       prev_leaf. The leaf chain becomes: old → new → (old's old next).
+       prev_leaf maintenance: new->prev = page_id (old).
+                              (old's old next)->prev = new_id (if exists).
+       last_leaf_page maintenance: if old WAS the rightmost leaf,
+                                   new becomes the rightmost. */
+    BtPageHeader *new_h = (BtPageHeader *)new_pg;
+    new_h->page_type = 1;
+    new_h->count = 0;
+    new_h->next_leaf = old_h->next_leaf;
+    new_h->prev_leaf = page_id;
+    new_h->data_end = bt_page_size;
+
+    /* If old had a successor, fix that successor's prev_leaf to point at new. */
+    if (old_h->next_leaf != 0) {
+        BtPageHeader *succ_h = (BtPageHeader *)bt_page(bt, old_h->next_leaf);
+        succ_h->prev_leaf = new_id;
+    } else {
+        /* Old was the last leaf; new takes over that role. */
+        BtFileHeader *fh = (BtFileHeader *)bt->map;
+        fh->last_leaf_page = new_id;
+    }
+
     /* Rebuild new first (inherits old's next_leaf already). */
     leaf_rebuild(new_pg, &recs[split_at], live - split_at);
     /* Set old's next_leaf to new before rebuild so rebuild preserves it. */
     old_h->next_leaf = new_id;
     leaf_rebuild(old_pg, recs, split_at);
+    free(recs); free(buf); free(hashbuf);
 
     return new_id;
-#undef BT_SPLIT_MAX_ENTRIES
 }
 
 /* Split an internal page. Similar to leaf split, but the split point is
@@ -2104,13 +2250,27 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
         }
 
         /* Try to insert */
-        if (page_insert_at_leaf(page, pos, value, vlen, hash) == 0) {
+        int irc = page_insert_at_leaf(page, pos, value, vlen, hash);
+        if (irc == 0) {
             return BT_INSERT_NO_SPLIT; /* success, no split */
+        }
+        if (irc == PAGE_ERR_NOMEM) {
+            /* Scratch allocation failed: the page may well have room, so
+               do not split; report the failed insert with ENOMEM. */
+            *failed = 1;
+            errno = ENOMEM;
+            return BT_INSERT_NO_SPLIT;
         }
 
         /* Page full — split */
         *new_child = bt_split_leaf(bt, page_id, promote_val, promote_vlen,
                                     promote_hash);
+        if (*new_child == 0) {
+            /* Defensive refusal (all-tombstoned live == 0): report as a
+               failed insert without linking a page or propagating a split. */
+            *failed = 1;
+            return BT_INSERT_NO_SPLIT;
+        }
 
         /* Determine which page to insert into. Compare the inserting
            (value, hash) tuple against the promoted (value, hash)
@@ -2120,12 +2280,16 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
         if (val_hash_cmp(value, vlen, hash,
                           promote_val, *promote_vlen, promote_hash) >= 0) {
             pos = page_bsearch_leaf_vh(new_pg, value, vlen, hash);
-            if (page_insert_at_leaf(new_pg, pos, value, vlen, hash) != 0)
-                *failed = 1;
+            int prc = page_insert_at_leaf(new_pg, pos, value, vlen, hash);
+            if (prc != 0) {
+                *failed = 1; errno = prc == PAGE_ERR_NOMEM ? ENOMEM : EIO;
+            }
         } else {
             pos = page_bsearch_leaf_vh(page, value, vlen, hash);
-            if (page_insert_at_leaf(page, pos, value, vlen, hash) != 0)
-                *failed = 1;
+            int prc = page_insert_at_leaf(page, pos, value, vlen, hash);
+            if (prc != 0) {
+                *failed = 1; errno = prc == PAGE_ERR_NOMEM ? ENOMEM : EIO;
+            }
         }
 
         /* A failed post-split insert is reported through *failed and the
@@ -2185,14 +2349,16 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
             ipos = page_bsearch_internal_vh(new_pg, sub_promote, sub_promote_len,
                                              sub_promote_hash);
             if (page_insert_at_internal(new_pg, ipos, sub_promote, sub_promote_len,
-                                        sub_promote_hash, sub_new_child) != 0)
-                *failed = 1;
+                                        sub_promote_hash, sub_new_child) != 0) {
+                *failed = 1; errno = EIO;
+            }
         } else {
             ipos = page_bsearch_internal_vh(page, sub_promote, sub_promote_len,
                                              sub_promote_hash);
             if (page_insert_at_internal(page, ipos, sub_promote, sub_promote_len,
-                                        sub_promote_hash, sub_new_child) != 0)
-                *failed = 1;
+                                        sub_promote_hash, sub_new_child) != 0) {
+                *failed = 1; errno = EIO;
+            }
         }
 
         return 0; /* split propagated */
@@ -2306,6 +2472,7 @@ static int btree_insert_locked(const char *path, const char *value, size_t vlen,
     uint32_t new_child;
     int failed = 0;
 
+    errno = 0;
     int result = bt_insert_rec(&bt, fh->root_page, value, vlen, hash,
                                promote_val, &promote_vlen, promote_hash,
                                &new_child, &failed);
@@ -2334,8 +2501,9 @@ static int btree_insert_locked(const char *path, const char *value, size_t vlen,
     }
 
     if (failed) {
+        int saved_err = errno ? errno : EIO;
         bt_release(&bt);
-        errno = EIO;
+        errno = saved_err;
         return -1;
     }
 
@@ -2369,12 +2537,20 @@ int btree_insert(const char *path, const char *value, size_t vlen,
 static int btree_insert_batch_locked(const char *path, BtEntry *entries, size_t count) {
     if (count == 0) return 0;
 
+    /* Defensive whole-batch validation before any mutation: an entry that
+       cannot fit the configured index key bound refuses the entire batch
+       (no half-applied batch, no silent skip). */
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].vlen > BT_MAX_VAL_LEN) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+    }
+
     BtFile bt;
     if (bt_acquire(&bt, path, 1) != 0) return -1;
 
     for (size_t i = 0; i < count; i++) {
-        if (entries[i].vlen > BT_MAX_VAL_LEN) continue;
-
         BtFileHeader *fh = (BtFileHeader *)bt.map;
         char    promote_val[BT_MAX_VAL_LEN];
         size_t  promote_vlen;
@@ -2382,6 +2558,7 @@ static int btree_insert_batch_locked(const char *path, BtEntry *entries, size_t 
         uint32_t new_child;
         int failed = 0;
 
+        errno = 0;
         int result = bt_insert_rec(&bt, fh->root_page, entries[i].value, entries[i].vlen,
                                    entries[i].hash, promote_val, &promote_vlen,
                                    promote_hash, &new_child, &failed);
@@ -2401,8 +2578,9 @@ static int btree_insert_batch_locked(const char *path, BtEntry *entries, size_t 
             fh->height++;
         }
         if (failed) {
+            int saved_err = errno ? errno : EIO;
             bt_release(&bt);
-            errno = EIO;
+            errno = saved_err;
             return -1;
         }
         if (result != BT_INSERT_DUPLICATE) {
@@ -3305,7 +3483,7 @@ int btree_walk_all_values(const char *path, bt_value_only_cb cb, void *ctx) {
             } else {
                 /* Prefix-compressed: keep first plen bytes of previous
                    key, append this slot's suffix. */
-                /* plen ≤ 255 (uint8_t) and BT_MAX_VAL_LEN is 512, so
+                /* plen ≤ 255 (uint8_t) and BT_MAX_VAL_LEN is 544, so
                    key_buf + plen is always in-range; only clamp the
                    total length. */
                 size_t klen = (size_t)plen + slen;
@@ -3377,9 +3555,14 @@ static int bt_rebuild_temp_path(const char *target, char out[PATH_MAX]) {
 }
 
 /* Minimum (value, hash) stored under `page_id`: descend leftmost children to
-   the first leaf and read its first live entry. Returns the value length, or
-   (size_t)-1 if the subtree holds no entry; key_buf must hold BT_MAX_VAL_LEN
-   bytes. */
+   the first leaf and read its first live entry. Contract: only called on
+   freshly built bottom-up trees (the bulk builders), where every linked
+   subtree's leftmost leaf is non-empty. It reads only that first leaf and
+   deliberately does NOT walk next_leaf to search for a live entry: a
+   subtree's right boundary is its sibling's range, so walking next_leaf
+   would cross into the sibling subtree. Returns the value length, or
+   (size_t)-1 if the subtree holds no entry; key_buf must hold
+   BT_MAX_VAL_LEN bytes. */
 static size_t bt_subtree_min_key(BtFile *bt, uint32_t page_id, char *key_buf,
                                  uint8_t key_hash[BT_HASH_SIZE]) {
     for (;;) {
@@ -3388,7 +3571,11 @@ static size_t bt_subtree_min_key(BtFile *bt, uint32_t page_id, char *key_buf,
         if (ph->page_type == 1) {
             LeafIter it;
             leaf_iter_init(&it, page);
-            if (!leaf_iter_next(&it)) return (size_t)-1;
+            int found = leaf_iter_next(&it);
+#ifdef TEST_BUILD
+            assert(found && "bt_subtree_min_key: built subtree's first leaf must be non-empty");
+#endif
+            if (!found) return (size_t)-1;
             size_t n = it.key_len > BT_MAX_VAL_LEN ? BT_MAX_VAL_LEN : it.key_len;
             memcpy(key_buf, it.key_buf, n);
             memcpy(key_hash, it.hash, BT_HASH_SIZE);
@@ -3399,6 +3586,14 @@ static size_t bt_subtree_min_key(BtFile *bt, uint32_t page_id, char *key_buf,
 }
 
 static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t count) {
+    /* Same whole-batch admission as btree_insert_batch_locked, checked
+       before opening/creating the temp output or touching the target. */
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].vlen > BT_MAX_VAL_LEN) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+    }
     char parent[PATH_MAX];
     if (parent_dir_copy(path, parent, sizeof(parent)) != 0) return -1;
     mkdirp(parent);
@@ -3445,11 +3640,6 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
     size_t stored = 0;
 
     for (size_t i = 0; i < count; i++) {
-        /* Best-effort index policy (mirrors btree_insert_batch_locked):
-           an index key longer than BT_MAX_VAL_LEN cannot be stored in a
-           leaf, so skip it rather than overflow the prefix buffer. The
-           record still exists in the data shard. */
-        if (entries[i].vlen > BT_MAX_VAL_LEN) continue;
         uint8_t *page = bt_page(&bt, cur_leaf);
         int result = leaf_append(page, entries[i].value, entries[i].vlen,
                                  entries[i].hash, last_key, &last_key_len);
@@ -3480,13 +3670,19 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
 
             /* Reset prefix buffer for new leaf — first slot is always an anchor. */
             last_key_len = 0;
-            /* If this also fails, the entry is too large to fit in any page
-               (value > bt_page_size). Skip the entry — record still exists
-               in the data shard, just not indexed. */
+            /* Validated vlen <= BT_MAX_VAL_LEN fits any configured page
+               (minimum 1024 bytes); a failure here is a hard refusal. */
             int ins = leaf_append(bt_page(&bt, cur_leaf),
                                   entries[i].value, entries[i].vlen,
                                   entries[i].hash, last_key, &last_key_len);
-            if (ins == 0) stored++;
+            if (ins != 0) {
+                free(leaf_ids);
+                bt_release(&bt);
+                unlink(tmp_path);
+                errno = EMSGSIZE;
+                return -1;
+            }
+            stored++;
         } else {
             stored++;
         }
@@ -3713,6 +3909,11 @@ int bt_stream_build_add(BtStreamBuilder *b,
                         const char *value, size_t vlen,
                         const uint8_t hash[BT_HASH_SIZE]) {
     if (!b || b->fatal) return -1;
+    if (vlen > BT_MAX_VAL_LEN) {
+        b->fatal = 1;
+        errno = EMSGSIZE;
+        return -1;
+    }
 
     uint8_t *page = bt_page(&b->bt, b->cur_leaf);
     int rc = leaf_append(page, value, vlen, hash,
@@ -3750,12 +3951,16 @@ int bt_stream_build_add(BtStreamBuilder *b,
         /* Reset prefix compression — first slot of a new leaf is an anchor. */
         b->last_key_len = 0;
 
-        /* Second attempt on fresh leaf. If THIS still fails the entry is
-           larger than bt_page_size; we silently skip it (same policy as
-           btree_bulk_build). */
-        (void)leaf_append(bt_page(&b->bt, b->cur_leaf),
-                          value, vlen, hash,
-                          b->last_key, &b->last_key_len);
+        /* Validated vlen <= BT_MAX_VAL_LEN fits any configured page
+           (minimum 1024 bytes); a failure here is fatal (never a silent
+           skip or a published partial tree). */
+        if (leaf_append(bt_page(&b->bt, b->cur_leaf),
+                        value, vlen, hash,
+                        b->last_key, &b->last_key_len) != 0) {
+            b->fatal = 1;
+            errno = EMSGSIZE;
+            return -1;
+        }
     }
     b->total_entries++;
     return 0;

@@ -14,7 +14,7 @@ Placed in the working directory where you run shard-db (usually `build/bin/db.en
 | `LOG_DIR` | `./logs` | Directory for async logs (`info-YYYY-MM-DD.log`, `error-YYYY-MM-DD.log`, `slow-YYYY-MM-DD.log`). |
 | `LOG_LEVEL` | `3` | `0`=off · `1`=errors · `2`=warnings · `3`=info · `4`=debug. |
 | `LOG_RETAIN_DAYS` | `7` | Auto-prune logs older than N days. `0` = keep forever. |
-| `INDEX_PAGE_SIZE` | `4096` | B+ tree page size in bytes (power of 2, 1024–65536). |
+| `INDEX_PAGE_SIZE` | `4096` | B+ tree page size in bytes, effective range 1024–65536 (no power-of-two requirement; out-of-range falls back to 4096 with a WARN). Parsed with `atoi` leading-digits semantics — `8192 # c`, `8192 `, `8192kb` run at 8192; quoted `"8192"` gives 0 and falls back to 4096. `BtFileHeader` stores no page size, so changing this value for an existing root requires `reindex` (existing indexes keep the size they were built with). |
 | `THREADS` | `0` (auto) | Parallel-for worker pool — drives every parallel hot path (shard scans, indexed find/count/aggregate fan-out, parallel index builds, bulk-insert phase 2). `0` = `4 × nproc`, minimum 4. |
 | `IO_THREADS` | `0` (auto) | Separate I/O thread pool size for cache-bypassing operations (O_DIRECT scans, bulk-fetch). `0` = `4 × nproc`. I/O threads wait on page faults and benefit from oversubscription without starving CPU-bound queries. |
 | `WORKERS` | `0` (auto) | Server-worker pool that accepts connections + dispatches request handlers. `0` = auto (CPU count, minimum 4). |

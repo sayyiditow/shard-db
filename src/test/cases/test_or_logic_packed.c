@@ -89,7 +89,7 @@ static int test_or_logic_packed_run(void) {
     resp = req(tc,
         "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"or_ordersp\","
         "\"criteria\":[{\"field\":\"\"}]}");
-    ASSERT_CONTAINS(resp, "missing field", "missing field rejected"); free(resp);
+    ASSERT_CONTAINS(resp, "criterion needs field and op", "missing field rejected"); free(resp);
 
     /* === SHAPE A (AND only) — regression baseline === */
     resp = req(tc,

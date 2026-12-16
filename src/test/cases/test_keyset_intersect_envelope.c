@@ -17,17 +17,17 @@
  *   hard (I/O...)   -> the same envelope close, then a storage-error
  *                      object (fail closed, still parseable).
  *
- * Scenarios (both assert a CLOSED, parseable response):
- *   1. timeout - a wide two-leaf intersect find with "timeout_ms":1:
- *      the deadline expires in the candidate build or in the emit phase
- *      (which one fires is timing-dependent; both must leave a closed,
- *      parseable envelope with "total":null and no error object).
+ * Task 5 / D6-D7 update: the envelope prefix is lazy, so a hard build
+ * failure before the first row is ONE {"error":...} document (no closed
+ * envelope prefix); a timeout before rows is one {"error":"query_timeout"}
+ * document and a timeout after rows leaves the envelope unterminated (never
+ * a closed `"total":null` success). Scenarios:
+ *   1. timeout - a wide two-leaf intersect find with "timeout_ms":10:
+ *      deadline may fire in the candidate build (single error doc) or in
+ *      emit (unterminated rows); never a closed success.
  *   2. hard - arm the per-leaf KeySet-build alloc-fault countdown (a
- *      deterministic ENOMEM on the seed build; the bt range-open seam
- *      only covers btree_range_iter_open — cursor/aggregate walks —
- *      not the find-side shard walks): closed envelope + the storage-
- *      error object (RED on base: silent-empty in the pre-round-2
- *      tree, malformed JSON in the round-2 tree).
+ *      deterministic ENOMEM on the seed build): fail-closed error object
+ *      rendered as the sole document before any envelope/prefix.
  * The wide finds are issued WITHOUT limit (limit>0 flips planning to
  * the estimate-skip path, which single-seeds instead of intersecting).
  * Baselines: a limit-bounded wide find (data health) and an unbounded
@@ -134,9 +134,10 @@ static int test_keyset_intersect_envelope_run(void) {
                 "baseline: all rows present (first and last key)");
     free(resp); resp = NULL;
 
-    /* 1: timeout - a 10 ms per-request deadline expires before/during
-     * the candidate build. RED on the -1-only behavior: unterminated
-     * envelope, no total:null. */
+    /* 1: timeout - a 10 ms per-request deadline. Task 5 / D6+D7: before
+     * the first row this is a single error document; after rows the
+     * envelope is left unterminated. Either way it is never a closed
+     * successful array with total:null. */
     snprintf(req, sizeof(req),
              "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"keb_ix\","
              "\"criteria\":%s,\"timeout_ms\":10,\"total\":true}", CRIT_AB);
@@ -146,10 +147,15 @@ static int test_keyset_intersect_envelope_run(void) {
              resp ? strlen(resp) : 0,
              resp && SAFE_STRSTR(resp, "\"total\":null") != NULL,
              resp && SAFE_STRSTR(resp, "\"error\"") != NULL);
-    ASSERT_TRUE(resp && SAFE_STRSTR(resp, "\"total\":null") != NULL,
-                "timeout: closed envelope with total:null");
-    ASSERT_TRUE(resp && SAFE_STRSTR(resp, "\"error\"") == NULL,
-                "timeout: deadline-style partial, not an error");
+    ASSERT_TRUE(resp && SAFE_STRSTR(resp, "\"total\":null") == NULL,
+                "timeout: no closed envelope with total:null");
+    {
+        int unclosed_rows = resp && resp[0] &&
+            (resp[0] == '[' || strncmp(resp, "{\"rows\":[", 9) == 0) &&
+            resp[strlen(resp) - 1] != ']';
+        ASSERT_TRUE(resp && (SAFE_STRSTR(resp, "\"error\":") != NULL || unclosed_rows),
+                    "timeout: single error doc or unterminated rows");
+    }
     free(resp); resp = NULL;
 
     /* 2: hard build failure - the per-leaf KeySet-build alloc fault
@@ -171,10 +177,13 @@ static int test_keyset_intersect_envelope_run(void) {
              resp && SAFE_STRSTR(resp, "]\n{") != NULL);
     ASSERT_TRUE(resp && SAFE_STRSTR(resp, "index storage error") != NULL,
                 "hard: fail-closed error object rendered");
-    /* total=true: the closed envelope ends ],"total":null} before the
-     * error object. */
-    ASSERT_TRUE(resp && SAFE_STRSTR(resp, "}\n{\"error\"") != NULL,
-                "hard: envelope closed before the error object");
+    /* Task 5 / D6: before the first row the error is one JSON document
+       with no envelope prefix or closed `[]`/`total:null` before it. */
+    ASSERT_TRUE(resp && strncmp(resp, "{\"error\":", 9) == 0,
+                "hard: single error document (no envelope prefix)");
+    ASSERT_TRUE(resp && SAFE_STRSTR(resp, "]\n{") == NULL &&
+                        SAFE_STRSTR(resp, "}\n{") == NULL,
+                "hard: no closed envelope before the error object");
     free(resp); resp = NULL;
     ASSERT_EQ_INT(test_env_ctl_set_keyset_leaf_fail_alloc(&env, 0), 0,
                   "disarm");

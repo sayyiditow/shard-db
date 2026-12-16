@@ -200,11 +200,10 @@ static int test_btree_run(void) {
     free(entries);
     unlink(path);
 
-    /* Oversized index-key guard (CID 1699814 + best-effort parity):
-       btree_bulk_build skips entries with vlen > BT_MAX_VAL_LEN instead
-       of overflowing the prefix-compression buffer, and btree_delete
-       rejects them outright (the insert side already refuses them, so no
-       legitimate delete can ever carry such a key). */
+    /* Oversized index-key guard (Task 9.4): a batch containing an entry
+       over BT_MAX_VAL_LEN is refused whole with EMSGSIZE before anything
+       is published (no silent skip), and btree_delete rejects oversized
+       keys outright. */
     {
         BtEntry skip_entries[3];
         char *long_key = malloc(1280);
@@ -216,21 +215,16 @@ static int test_btree_run(void) {
         skip_entries[0].value = long_key; skip_entries[0].vlen = 1280;
         skip_entries[1].value = smalls1;  skip_entries[1].vlen = 5;
         skip_entries[2].value = smalls2;  skip_entries[2].vlen = 4;
-        ASSERT_EQ_INT(btree_bulk_build(path, skip_entries, 3), 0,
-                      "bulk build with oversized entry still succeeds");
+        errno = 0;
+        ASSERT_EQ_INT(btree_bulk_build(path, skip_entries, 3), -1,
+                      "bulk build with oversized entry refused");
+        ASSERT_EQ_INT(errno, EMSGSIZE, "bulk build oversized errno EMSGSIZE");
         g_bt_count = 0;
         btree_search(path, "alpha", 5, bt_count_cb, NULL);
-        ASSERT_EQ_INT(g_bt_count, 1, "small entries present after oversized skip");
+        ASSERT_EQ_INT(g_bt_count, 0, "no small entries published on oversize refusal");
         g_bt_count = 0;
         btree_search(path, "beta", 4, bt_count_cb, NULL);
-        ASSERT_EQ_INT(g_bt_count, 1, "second small entry present");
-        /* entry_count must reflect only the stored entries, or the next
-           merge's extract-all fails with EINVAL (count != entry_count). */
-        ASSERT_EQ_INT(btree_bulk_build(path, skip_entries, 3), 0,
-                      "rebuild over tree with skipped entries (extract-all intact)");
-        g_bt_count = 0;
-        btree_search(path, "alpha", 5, bt_count_cb, NULL);
-        ASSERT_EQ_INT(g_bt_count, 1, "small entries survive the second merge");
+        ASSERT_EQ_INT(g_bt_count, 0, "second small entry absent on oversize refusal");
         errno = 0;
         ASSERT_EQ_INT(btree_delete(path, long_key, 1280, skip_entries[0].hash),
                       -1, "oversized delete rejected");
