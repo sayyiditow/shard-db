@@ -28,11 +28,10 @@ static void ec_load(TestClient *tc, const char *obj) {
         size_t off = 0;
         body[off++] = '{';
         for (int i = base; i < base + chunk && i < EC_ROWS; i++) {
-            int n = snprintf(body + off, (size_t)chunk * 80 + 64 - off,
+            if (tu_appendf(body, (size_t)chunk * 80 + 64, &off,
                 "%s\"k%05d\":{\"n\":%d,\"s\":\"%s\"}",
                 i == base ? "" : ",", i, i % 1000,
-                (i % 2 == 0) ? "alpha" : "beta");
-            off += (size_t)n;
+                (i % 2 == 0) ? "alpha" : "beta") != 0) break;
         }
         body[off++] = '}';
         body[off] = '\0';
@@ -138,12 +137,11 @@ static void run_core_contracts(TestClient *tc) {
         char *crit = malloc(cap);
         size_t off = 0;
         if (crit) {
-            off += (size_t)snprintf(crit + off, cap - off,
+            (void)tu_appendf(crit, cap, &off,
                 "[{\"field\":\"n\",\"op\":\"in\",\"value\":[");
             for (int i = 0; i < 1000; i++)
-                off += (size_t)snprintf(crit + off, cap - off, "%s%d",
-                                        i ? "," : "", i);
-            off += (size_t)snprintf(crit + off, cap - off, "]}]");
+                (void)tu_appendf(crit, cap, &off, "%s%d", i ? "," : "", i);
+            (void)tu_appendf(crit, cap, &off, "]}]");
         }
         if (crit) {
             char *req2 = malloc(off + 256);

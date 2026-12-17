@@ -54,10 +54,10 @@ static void insert_rows(TestClient *tc, const char *obj, int n) {
     char body[65536]; size_t off = 0;
     body[off++] = '{';
     for (int i = 0; i < n; i++) {
-        int k = snprintf(body + off, sizeof(body) - off,
+        if (tu_appendf(body, sizeof(body), &off,
             "%s\"k%02d\":{\"n\":%d,\"s\":\"%s\",\"t\":%d}",
-            i ? "," : "", i, i % 5, (i % 2 == 0) ? "alpha" : "beta", i % 3);
-        off += (size_t)k;
+            i ? "," : "", i, i % 5, (i % 2 == 0) ? "alpha" : "beta", i % 3) != 0)
+            return;
     }
     body[off++] = '}';
     body[off] = '\0';

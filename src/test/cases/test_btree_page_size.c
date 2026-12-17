@@ -61,13 +61,15 @@ static int ps_seed(TestClient *tc, int total, int chunk) {
     int bad = 0;
     for (int base = 0; base < total; base += chunk) {
         size_t off = 0;
-        off += (size_t)snprintf(body + off, (size_t)chunk * 96 + 64 - off, "[");
-        for (int i = base; i < base + chunk && i < total; i++) {
-            off += (size_t)snprintf(body + off, (size_t)chunk * 96 + 64 - off,
+        const size_t bcap = (size_t)chunk * 96 + 64;
+        int fits = tu_appendf(body, bcap, &off, "[") == 0;
+        for (int i = base; fits && i < base + chunk && i < total; i++) {
+            fits = tu_appendf(body, bcap, &off,
                 "%s{\"key\":\"k%06d\",\"value\":{\"n\":%d}}",
-                i == base ? "" : ",", i, i * 2);
+                i == base ? "" : ",", i, i * 2) == 0;
         }
-        off += (size_t)snprintf(body + off, (size_t)chunk * 96 + 64 - off, "]");
+        if (fits) fits = tu_appendf(body, bcap, &off, "]") == 0;
+        if (!fits) { bad = 1; break; }
         char *req = malloc(off + 512);
         if (!req) { bad = 1; break; }
         snprintf(req, off + 512,
