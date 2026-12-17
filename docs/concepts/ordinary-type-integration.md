@@ -16,10 +16,21 @@ The private packed CSV route no longer reserves every shard's writer gate.
 
 GET, fetch (default/rows/dict/CSV), projected values, multi-get, keys and existence
 routes preserve explicit key lengths, JSON escaping and decimal number text.
-Fetch keeps its existing envelope and numeric skip cursor. Offsets skip live
-entries in the keyfile before segment access, preserving the earlier pagination
-optimization; only returned records require backing-reference checks. Multi-get keeps
-request order and duplicate members; missing records render null. Bounded owned
+Fetch uses a stable `(kf shard id, hash16)` keyset order and an opaque
+`k1:<splits>:<shard>:<hash>` cursor (see
+[query protocol → fetch](../query-protocol/find.md#fetch-full-object-streaming));
+its default/rows/dict envelopes carry the cursor (rows gains the additive
+member), `total:true` returns the numeric live count and keeps the cursor, old
+numeric cursors and `cursor`+positive `offset` are rejected, and `csv` stays
+offset-only (any cursor with CSV answers `cursor cannot be combined with format
+csv`). A walk serves every row that exists for the whole walk exactly once while
+`splits` is unchanged; a reshard makes the token stale. `keys` stays in keyfile
+slot order. Offsets and cursors select via exact scanned live counts (never the
+advisory kf headers) with a bounded heap charged to the query budget; offsets
+skip segment access for unselected rows, and only returned records require
+backing-reference checks. Deep offsets can now hit the query memory budget.
+Multi-get keeps request order and duplicate members; missing records render null;
+over-long keys render null/false and an invalid element names its index. Bounded owned
 response chunks share the request budget with selector copies and temporary
 rendering allocations. Packed rendering reserves conservative decimal/join
 workspace before validation; its length admission scan does not replace record

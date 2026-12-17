@@ -4005,7 +4005,7 @@ int encode_json_field_checked(const TypedField *f, const char *val,
         if (err && errsz)
             snprintf(err, errsz, decode_errno == ENOMEM
                      ? "out of memory decoding JSON value for field '%s'"
-                     : "malformed JSON escape in value for field '%s'",
+                     : "invalid JSON escape in value for field '%s'",
                      f->name);
         errno = decode_errno;
         return -1;

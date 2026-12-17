@@ -559,6 +559,9 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_reindex_spill_collision.c \
     src/test/cases/test_slow_query_log.c \
     src/test/cases/test_find_with_total.c \
+    src/test/cases/test_fetch_keyset_walk.c \
+    src/test/cases/test_value_surrogate_pairs.c \
+    src/test/cases/test_read_param_validation.c \
     src/test/cases/test_find_subtree_totals.c \
     src/test/cases/test_o_direct_scan.c \
     src/test/cases/test_registry_single_flight.c \

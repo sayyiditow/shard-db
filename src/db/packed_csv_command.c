@@ -11,19 +11,32 @@ typedef struct {
     CsvLine *head,*tail;
     size_t bytes;
     int error,found;
-    int64_t skip;
     size_t count,limit;
     const uint8_t *storage_key;
     size_t storage_len;
     const char *wire_key;
     size_t wire_len;
     uint64_t started;
+    char msg[128];
 } CsvCommand;
 static void csv_lines_free(CsvCommand *c){
     while(c->head){CsvLine *line=c->head;c->head=line->next;free(line->text);free(line);}
     c->tail=NULL;c->bytes=0;
 }
-static int csv_error(FILE *out,int code){
+static int csv_error(FILE *out,int code,const char *msg){
+    if(!out){errno=code;return -1;}
+    if(msg&&msg[0]){
+        char esc[128*6+1];
+        int en=json_escape_into(esc,sizeof(esc)-1,msg,strlen(msg));
+        if(en>=0){
+            static const char prefix[]={'{','"','e','r','r','o','r','"',':','"'};
+            static const char suffix[]={'"','}','\n'};
+            if(fwrite(prefix,1,sizeof(prefix),out)!=sizeof(prefix)||
+               fwrite(esc,1,(size_t)en,out)!=(size_t)en||
+               fwrite(suffix,1,sizeof(suffix),out)!=sizeof(suffix)||fflush(out)||ferror(out)){errno=EIO;return -1;}
+            errno=code;return -1;
+        }
+    }
     const char *message=code==ENOMEM?"{\"error\":\"CSV response allocation or buffer limit exceeded\"}\n":
         code==ENOBUFS?"{\"error\":\"query memory buffer exceeded; reduce CSV rows or projection\"}\n":
         code==EILSEQ?"{\"error\":\"invalid packed CSV record or schema\"}\n":
@@ -32,7 +45,6 @@ static int csv_error(FILE *out,int code){
         code==E2BIG?"{\"error\":\"CSV selector or key exceeds limit\"}\n":
         code==ENOTSUP?"{\"error\":\"total with format=csv is not supported\"}\n":
         "{\"error\":\"invalid packed CSV request\"}\n";
-    if(!out){errno=code;return -1;}
     size_t n=strlen(message);
     if(fwrite(message,1,n,out)!=n||fflush(out)||ferror(out)){errno=EIO;return -1;}
     errno=code;return -1;
@@ -61,7 +73,8 @@ static int csv_add(CsvCommand *c,char *text,size_t n){
     c->tail=line;c->bytes+=sizeof(*line)+n+1;return 0;
 }
 static int csv_finish(CsvCommand *c,FILE *out){
-    if(c->error){int code=c->error;csv_lines_free(c);return csv_error(out,code);}
+    if(c->error){int code=c->error;char msg[128];memcpy(msg,c->msg,sizeof(msg));
+        csv_lines_free(c);return csv_error(out,code,msg);}
     for(CsvLine *p=c->head;p;p=p->next){
         if(fwrite(p->text,1,p->len,out)!=p->len||ferror(out)){csv_lines_free(c);errno=EIO;return -1;}
     }
@@ -101,26 +114,24 @@ static int csv_fetch_record(const uint8_t hash[16],const void *key,size_t klen,
     if(csv_record(c,value,vlen,hdr2,wire,(size_t)len))return 1;
     c->count++;return c->count>=c->limit;
 }
-static int csv_offset(const char *cursor,int offset,int64_t *out){
-    uint64_t n=0;
-    if(cursor)for(const unsigned char *p=(const unsigned char*)cursor;*p;p++){
-        if(*p<'0'||*p>'9'||n>((uint64_t)INT64_MAX-(*p-'0'))/10){errno=EINVAL;return -1;}
-        n=n*10+(*p-'0');
-    }
-    uint64_t add=offset>0?(uint64_t)offset:0;
-    if(n>(uint64_t)INT64_MAX-add){errno=EINVAL;return -1;}
-    *out=(int64_t)(n+add);return 0;
-}
 int packed_csv_fetch(SlotcaskDb *db,const FieldSchema *fs,int offset,int limit,
     const char *cursor,int want_total,const PackedCsvOptions *options,FILE *out){
     CsvCommand c;
     if(csv_start(&c,fs,options,out))return csv_finish(&c,out);
     if(!db){c.error=EIO;return csv_finish(&c,out);}
-    if(limit<=0||csv_offset(cursor,offset,&c.skip)){c.error=EINVAL;return csv_finish(&c,out);}
+    if(limit<=0){c.error=EINVAL;return csv_finish(&c,out);}
+    if(cursor){
+        c.error=EINVAL;
+        snprintf(c.msg,sizeof(c.msg),"cursor cannot be combined with format csv");
+        return csv_finish(&c,out);
+    }
     if(want_total){c.error=ENOTSUP;return csv_finish(&c,out);}
     c.limit=(size_t)limit;
-    int rc=slotcask_walk_live_skip_checked(db,c.skip,csv_fetch_record,&c);
-    if(rc<0&&!c.error)c.error=EIO;
+    int64_t skip=offset>0?(int64_t)offset:0;
+    SlotcaskCursorPos last;
+    int rc=slotcask_walk_live_after_checked(db,NULL,skip,c.limit,
+        options->buffer_budget,&c.bytes,csv_fetch_record,&c,&last);
+    if(rc<0&&!c.error)c.error=errno==ENOMEM?ENOBUFS:EIO;
     if(rc==1&&!c.error&&c.count!=c.limit)c.error=EIO;
     if(!c.error)csv_deadline(&c);
     return csv_finish(&c,out);

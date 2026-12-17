@@ -16,13 +16,27 @@ typedef struct ReadPart {struct ReadPart *next;char *data;size_t len;} ReadPart;
 typedef struct {
     const FieldSchema *fs;const Schema *schema;const TypedReadOptions *options;
     ReadPart *head,*tail;size_t retained,count;int error,rows,dict,csv,found;
-    int64_t skip,start;uint64_t began;const void *key;size_t keylen;
+    int64_t skip;uint64_t began;const void *key;size_t keylen;
     const char *wire;size_t wirelen;
     char *selection;
     const char *names[MAX_FIELDS];int indices[MAX_FIELDS];size_t nfields;
+    SlotcaskCursorPos after,last;int has_after;
+    char msg[128];
 } ReadCommand;
-static int read_error(FILE *out,int code){
+static int read_error(FILE *out,int code,const char *msg){
     if(!out){errno=code;return -1;}
+    if(msg&&msg[0]){
+        char esc[128*6+1];
+        int en=json_escape_into(esc,sizeof(esc)-1,msg,strlen(msg));
+        if(en>=0){
+            static const char prefix[]={'{','"','e','r','r','o','r','"',':','"'};
+            static const char suffix[]={'"','}','\n'};
+            if(fwrite(prefix,1,sizeof(prefix),out)!=sizeof(prefix)||
+               fwrite(esc,1,(size_t)en,out)!=(size_t)en||
+               fwrite(suffix,1,sizeof(suffix),out)!=sizeof(suffix)||fflush(out)||ferror(out)){errno=EIO;return -1;}
+            errno=code;return -1;
+        }
+    }
     const char *message=code==ENOMEM||code==ENOBUFS?
         "{\"error\":\"query memory buffer exceeded or allocation failed\"}\n":
         code==ETIMEDOUT?"{\"error\":\"query timed out\"}\n":
@@ -75,10 +89,37 @@ static int read_deadline(ReadCommand *c){
     if(c->options->timeout_ms&&now_ms_coarse()-c->began>=c->options->timeout_ms){c->error=ETIMEDOUT;return -1;}return 0;
 }
 static int read_finish(ReadCommand *c,FILE *out){
-    if(c->error){int code=c->error;read_free(c);return read_error(out,code);}
+    if(c->error){int code=c->error;char msg[128];memcpy(msg,c->msg,sizeof(msg));read_free(c);return read_error(out,code,msg);}
     for(ReadPart *p=c->head;p;p=p->next)if(fwrite(p->data,1,p->len,out)!=p->len||ferror(out)){
         read_free(c);errno=EIO;return -1;}
     read_free(c);if(fflush(out)||ferror(out)){errno=EIO;return -1;}return 0;
+}
+static int read_live_field_index(const TypedSchema *ts,const char *name,size_t len){
+    for(int i=0;i<ts->nfields;i++){
+        const TypedField *f=&ts->fields[i];
+        if(!f->removed&&(size_t)f->name_len==len&&!memcmp(f->name,name,len))return i;
+    }
+    return -1;
+}
+static int read_projection_known(const TypedSchema *ts,const char *name){
+    if(!strchr(name,'+')){
+        size_t len=strlen(name);
+        return read_live_field_index(ts,name,len)>=0;
+    }
+    const char *p=name;
+    while(*p){
+        if(*p=='+')return 0;
+        const char *end=strchr(p,'+');
+        if(!end)end=p+strlen(p);
+        if(read_live_field_index(ts,p,(size_t)(end-p))<0)return 0;
+        p=end;
+        if(*p=='+'){p++;if(!*p||*p=='+')return 0;}
+    }
+    return 1;
+}
+static void read_selection_error(ReadCommand *c,const char *msg){
+    c->error=EINVAL;
+    snprintf(c->msg,sizeof(c->msg),"%s",msg);
 }
 static int read_selection(ReadCommand *c){
     const char *fields=c->options->fields;
@@ -92,9 +133,46 @@ static int read_selection(ReadCommand *c){
     if(n+1>read_available(c)){c->error=ENOBUFS;return -1;}
     c->selection=malloc(n+1);if(!c->selection){c->error=ENOMEM;return -1;}
     memcpy(c->selection,fields,n+1);c->retained+=n+1;
-    char *save=NULL;
-    for(char *p=strtok_r(c->selection,",",&save);p;p=strtok_r(NULL,",",&save)){
-        if(c->nfields==MAX_FIELDS){c->error=E2BIG;return -1;}c->names[c->nfields]=p;c->indices[c->nfields++]=-1;
+    size_t at=0;
+    while(at<=n){
+        size_t end=at;
+        while(end<n&&c->selection[end]!=',')end++;
+        if(end==at){
+            read_selection_error(c,"fields must be a string or array of field names");
+            return -1;
+        }
+        c->selection[end]='\0';
+        char *name=c->selection+at;
+        for(size_t i=0;i<c->nfields;i++){
+            if(!strcmp(c->names[i],name)){
+                read_selection_error(c,"fields must be a string or array of field names");
+                return -1;
+            }
+        }
+        const TypedSchema *ts=c->fs->ts;
+        if(!read_projection_known(ts,name)){
+            char buf[128];
+            if(strchr(name,'+')){
+                const char *p=name,*bad=NULL;size_t badlen=0;
+                while(*p&&!bad){
+                    const char *e=strchr(p,'+');if(!e)e=p+strlen(p);
+                    if(read_live_field_index(ts,p,(size_t)(e-p))<0){
+                        bad=p;badlen=(size_t)(e-p);
+                    }
+                    p=e;while(*p=='+')p++;
+                }
+                if(bad)snprintf(buf,sizeof(buf),"unknown field '%.*s' in projection",(int)badlen,bad);
+                else snprintf(buf,sizeof(buf),"unknown field '%s' in projection",name);
+            }else{
+                snprintf(buf,sizeof(buf),"unknown field '%s' in projection",name);
+            }
+            read_selection_error(c,buf);
+            return -1;
+        }
+        if(c->nfields==MAX_FIELDS){c->error=E2BIG;return -1;}
+        c->names[c->nfields]=name;c->indices[c->nfields++]=-1;
+        if(end==n)break;
+        at=end+1;
     }
     return 0;
 }
@@ -173,15 +251,53 @@ static int read_lookup(const uint8_t hash[16],const void *key,size_t klen,
     }
     return 1;
 }
-static int read_offset(const TypedReadOptions *o,int64_t *skip){
-    uint64_t n=0;
-    for(const unsigned char *p=(const unsigned char*)(o->cursor?o->cursor:"");*p;p++){
-        if(*p<'0'||*p>'9'||n>((uint64_t)INT64_MAX-(*p-'0'))/10){errno=EINVAL;return -1;}
-        n=n*10+(*p-'0');
+#define FETCH_CURSOR_STALE_MSG "cursor is stale: object was resharded; restart the walk"
+static int fetch_cursor_dec(const char **pp,int *out){
+    const char *p=*pp;
+    if(*p<'0'||*p>'9')return -1;
+    if(*p=='0'&&p[1]>='0'&&p[1]<='9')return -1;
+    uint64_t v=0;
+    while(*p>='0'&&*p<='9'){
+        v=v*10+(uint64_t)(*p-'0');
+        if(v>(uint64_t)INT_MAX)return -1;
+        p++;
     }
-    uint64_t add=o->offset>0?(uint64_t)o->offset:0;
-    if(n>(uint64_t)INT64_MAX-add){errno=EINVAL;return -1;}
-    *skip=(int64_t)(n+add);return 0;
+    *out=(int)v;*pp=p;return 0;
+}
+static int fetch_hex_lower(char ch){
+    if(ch>='0'&&ch<='9')return ch-'0';
+    if(ch>='a'&&ch<='f')return 10+(ch-'a');
+    return -1;
+}
+/* Returns 0 ok, -1 invalid. *stale is set for a well-formed token whose
+   splits field differs from the live object (reshard invalidated it). */
+static int fetch_cursor_parse(const char *s,int splits,SlotcaskCursorPos *out,int *stale){
+    *stale=0;
+    if(!s||strncmp(s,"k1:",3))return -1;
+    const char *p=s+3;
+    int tok_splits=0,shard=0;
+    if(fetch_cursor_dec(&p,&tok_splits)||*p++!=':'||tok_splits<1)return -1;
+    if(fetch_cursor_dec(&p,&shard)||*p++!=':'||shard<0||shard>=tok_splits)return -1;
+    for(int i=0;i<16;i++){
+        int hi=fetch_hex_lower(p[0]),lo=fetch_hex_lower(p[1]);
+        if(hi<0||lo<0)return -1;
+        out->hash[i]=(uint8_t)((hi<<4)|lo);
+        p+=2;
+    }
+    if(*p)return -1;
+    if(tok_splits!=splits){*stale=1;return -1;}
+    out->shard=shard;
+    return 0;
+}
+static int fetch_cursor_encode(char *out,size_t cap,int splits,const SlotcaskCursorPos *pos){
+    int n=snprintf(out,cap,"k1:%d:%d:",splits,pos->shard);
+    if(n<0||(size_t)n>=cap)return -1;
+    for(int i=0;i<16;i++){
+        int m=snprintf(out+n,cap-(size_t)n,"%02x",pos->hash[i]);
+        if(m<0||(size_t)m>=cap-(size_t)n)return -1;
+        n+=m;
+    }
+    return 0;
 }
 static int read_open(ReadCommand *c,const FieldSchema *fs,const Schema *sc,const TypedReadOptions *o,FILE *out){
     memset(c,0,sizeof(*c));c->fs=fs;c->schema=sc;c->options=o;
@@ -196,9 +312,13 @@ static int read_open(ReadCommand *c,const FieldSchema *fs,const Schema *sc,const
     if(c->csv&&separator!='\t'&&(separator<32||separator>126||separator=='"'||separator=='\\')){
         c->error=EINVAL;return -1;
     }
+    if(o->kind==TYPED_READ_GET_MULTI&&o->fields){
+        read_selection_error(c,"fields is not supported with keys");
+        return -1;
+    }
     if((o->kind==TYPED_READ_FETCH||o->kind==TYPED_READ_GET_MULTI)&&read_selection(c))return -1;
     if(o->kind==TYPED_READ_FETCH){
-        if(o->limit<=0||read_offset(o,&c->skip)){c->error=EINVAL;return -1;}c->start=c->skip;
+        if(o->limit<=0){c->error=EINVAL;return -1;}
         if(c->csv&&o->want_total){c->error=ENOTSUP;return -1;}
     }
     if(c->csv)return read_csv_header(c);
@@ -208,8 +328,7 @@ static int read_open(ReadCommand *c,const FieldSchema *fs,const Schema *sc,const
             for(size_t i=0;i<c->nfields;i++)if(read_literal(c,",")||read_quote(c,c->names[i],strlen(c->names[i])))return -1;
             return read_literal(c,"],\"rows\":[");
         }
-        return read_literal(c,o->want_total?(c->dict?"{\"rows\":{":"{\"rows\":["):
-            (c->dict?"{\"results\":{":"{\"results\":["));
+        return read_literal(c,c->dict?"{\"results\":{":"{\"results\":[");
     }
     if(c->csv){
         if(o->kind!=TYPED_READ_EXISTS_MULTI)return read_literal(c,"key\n");
@@ -328,20 +447,38 @@ static void *batch_shard_worker(void *ptr){
     }
     return NULL;
 }
+static void read_key_error(ReadCommand *c,size_t index,const char *reason){
+    c->error=EINVAL;
+    snprintf(c->msg,sizeof(c->msg),"invalid key at index %zu: %s",index,reason);
+}
 static int read_keys_json(ReadCommand *c,SlotcaskDb *db){
     const Schema *sc=c->schema;const char *json=c->options->keys;
-    if(!json||typed_json_validate(json)||sc->max_key<1||sc->max_key>MAX_KEY_CEILING||sc->splits<1||sc->splits!=db->num_shards||sc->splits>MAX_SPLITS){c->error=EINVAL;return -1;}
-    if(c->csv&&c->options->kind==TYPED_READ_GET_MULTI&&c->options->fields){c->error=EINVAL;return -1;}
+    if(!json||typed_json_validate(json)||sc->max_key<1||sc->max_key>MAX_KEY_CEILING||sc->splits<1||sc->splits!=db->num_shards||sc->splits>MAX_SPLITS){
+        c->error=EINVAL;
+        snprintf(c->msg,sizeof(c->msg),"keys must be an array of strings");
+        return -1;
+    }
+    if(c->options->fields){
+        c->error=EINVAL;
+        snprintf(c->msg,sizeof(c->msg),"fields is not supported with keys");
+        return -1;
+    }
     ReadMemory memory={.limit=c->options->budget};atomic_init(&memory.used,c->retained);
     ReadEntry *entries=NULL;size_t count=0,capacity=0;ReadEntry **ordered=NULL;
     size_t *counts=NULL,*starts=NULL,*fill=NULL;ReadShard *workers=NULL;size_t nworkers=0;
-    const char *p=json_skip(json);if(*p++!='['){c->error=EINVAL;return -1;}p=json_skip(p);
+    const char *p=json_skip(json);if(*p++!='['){
+        c->error=EINVAL;
+        snprintf(c->msg,sizeof(c->msg),"keys must be an array of strings");
+        return -1;
+    }
+    p=json_skip(p);
     while(*p!=']'&&!c->error){
         if(read_deadline(c))break;
-        if(*p!='"'){c->error=EINVAL;break;}
+        size_t index=count;
+        if(*p!='"'){read_key_error(c,index,"key must be a string");break;}
         const char *start=++p,*end=json_raw_string_end(start);size_t raw=(size_t)(end-start);
-        size_t maxwire=sc->auto_key==AK_NONE?(size_t)sc->max_key:MAX_KEY_CEILING;
-        if(*end!='"'||raw>6*maxwire){c->error=E2BIG;break;}
+        size_t raw_limit=6u*(size_t)MAX_KEY_CEILING;
+        if(*end!='"'||raw>raw_limit){read_key_error(c,index,"invalid key");break;}
         if(count==capacity){
             size_t next=capacity?capacity*2:16;
             if(next<capacity||next>SIZE_MAX/sizeof(*entries)||batch_take(&memory,next*sizeof(*entries))){c->error=ENOBUFS;break;}
@@ -351,20 +488,35 @@ static int read_keys_json(ReadCommand *c,SlotcaskDb *db){
         }
         ReadEntry *e=&entries[count];
         if(batch_take(&memory,raw+1)){c->error=errno;break;}
-        {int krc=json_unescape_key(start,raw,&e->wire,&e->wirelen,1);if(krc){c->error=krc==-2?ENOMEM:EKEYREJECTED;break;}}
+        {int krc=json_unescape_key(start,raw,&e->wire,&e->wirelen,1);if(krc){
+            c->error=krc==-2?ENOMEM:EINVAL;
+            if(krc!=-2)snprintf(c->msg,sizeof(c->msg),"invalid key at index %zu: invalid key",index);
+            break;}}
         e->wirecharge=raw+1;count++;
-        if(!e->wirelen||e->wirelen>maxwire){c->error=EINVAL;break;}
+        if(!e->wirelen){read_key_error(c,index,"key must not be empty");break;}
+        if(e->wirelen>MAX_KEY_CEILING){read_key_error(c,index,"key too long");break;}
         e->klen=e->wirelen;
-        if(sc->auto_key==AK_UUID){if(strlen(e->wire)!=e->wirelen||parse_uuid_string(e->wire,e->binary))c->error=EINVAL;e->klen=16;}
-        else if(sc->auto_key==AK_SEQ){
-            int64_t n;if(strlen(e->wire)!=e->wirelen||parse_seq_key(e->wire,&n))c->error=EINVAL;
-            else for(int j=7;j>=0;j--){e->binary[j]=(uint8_t)(uint64_t)n;n=(int64_t)((uint64_t)n>>8);}
+        if(sc->auto_key==AK_UUID){
+            if(strlen(e->wire)!=e->wirelen||parse_uuid_string(e->wire,e->binary)){
+                read_key_error(c,index,"Invalid key for auto_key=uuid: must be 36-char dashed UUID");break;
+            }
+            e->klen=16;
+        }else if(sc->auto_key==AK_SEQ){
+            int64_t n;
+            if(strlen(e->wire)!=e->wirelen||parse_seq_key(e->wire,&n)){
+                read_key_error(c,index,"Invalid key for auto_key=seq(...): must be strict decimal int64");break;
+            }
+            for(int j=7;j>=0;j--){e->binary[j]=(uint8_t)(uint64_t)n;n=(int64_t)((uint64_t)n>>8);}
             e->klen=8;
-        }else if(sc->auto_key!=AK_NONE)c->error=EINVAL;
-        if(e->klen>(size_t)sc->max_key)c->error=E2BIG;
-        if(c->error)break;
+        }else if(sc->auto_key!=AK_NONE){read_key_error(c,index,"invalid key");break;}
+        if(sc->auto_key!=AK_NONE&&e->klen>(size_t)sc->max_key){
+            read_key_error(c,index,"key exceeds max_key");break;
+        }
         compute_hash_raw(batch_key(e,sc),e->klen,e->hash);e->shard=compute_record_shard(e->hash,sc->splits);
-        p=json_skip(end+1);if(*p==',')p=json_skip(p+1);else if(*p!=']')c->error=EINVAL;
+        p=json_skip(end+1);if(*p==',')p=json_skip(p+1);else if(*p!=']'){
+            c->error=EINVAL;
+            snprintf(c->msg,sizeof(c->msg),"keys must be an array of strings");
+        }
     }
     if(c->error||!count)goto done;
     size_t arrays=(size_t)sc->splits*3*sizeof(size_t)+count*sizeof(*ordered);
@@ -434,25 +586,63 @@ int typed_read_command(SlotcaskDb *db,const FieldSchema *fs,const Schema *schema
     if(!db){c.error=EIO;return read_finish(&c,out);}
     if(o->kind==TYPED_READ_FETCH||o->kind==TYPED_READ_KEYS){
         if(o->limit<=0){c.error=EINVAL;}
-        else{
-            if(o->kind==TYPED_READ_KEYS)c.skip=o->offset>0?o->offset:0;
+        else if(o->kind==TYPED_READ_KEYS){
+            c.skip=o->offset>0?o->offset:0;
             int rc=slotcask_walk_live_skip_checked(db,c.skip,read_walk,&c);
-            if(rc<0&&!c.error)c.error=EIO;
+            if(rc<0&&!c.error)c.error=errno==ENOMEM?ENOMEM:EIO;
+        }else{
+            if(o->cursor&&o->offset>0){
+                c.error=EINVAL;
+                snprintf(c.msg,sizeof(c.msg),"offset cannot be combined with cursor");
+            }else{
+                if(o->cursor){
+                    int stale=0;
+                    if(fetch_cursor_parse(o->cursor,db->num_shards,&c.after,&stale)<0){
+                        c.error=EINVAL;
+                        snprintf(c.msg,sizeof(c.msg),"%s",stale?FETCH_CURSOR_STALE_MSG:"invalid cursor");
+                    }else c.has_after=1;
+                }
+                if(!c.error){
+                    int rc=slotcask_walk_live_after_checked(db,
+                        c.has_after?&c.after:NULL,o->offset>0?o->offset:0,
+                        (size_t)o->limit,o->budget,&c.retained,read_walk,&c,&c.last);
+                    if(rc<0&&!c.error)c.error=errno==ENOMEM?ENOMEM:EIO;
+                }
+            }
         }
     }else read_keys_json(&c,db);
     if(!c.error)read_deadline(&c);
     if(!c.error){
         if(o->kind==TYPED_READ_FETCH){
-            if(c.csv){}
-            else if(c.rows)read_literal(&c,"]}\n");
-            else{
-                read_literal(&c,c.dict?"}":"]");
-                if(o->want_total)read_literal(&c,",\"total\":null}\n");
-                else if(c.count==(size_t)o->limit){
-                    if(c.start>INT64_MAX-(int64_t)c.count)c.error=EOVERFLOW;
-                    else{char tail[96];snprintf(tail,sizeof(tail),",\"cursor\":\"%lld\"}\n",(long long)(c.start+(int64_t)c.count));read_literal(&c,tail);}
-                }else read_literal(&c,",\"cursor\":null}\n");
+            if(c.rows){
+                if(read_literal(&c,"]"))return read_finish(&c,out);
+            }else{
+                if(read_literal(&c,c.dict?"}":"]"))return read_finish(&c,out);
             }
+            char cursor_tail[160];
+            if(c.count==(size_t)o->limit){
+                char tok[96];
+                if(fetch_cursor_encode(tok,sizeof(tok),db->num_shards,&c.last)<0){
+                    c.error=EOVERFLOW;
+                    return read_finish(&c,out);
+                }
+                if(snprintf(cursor_tail,sizeof(cursor_tail),",\"cursor\":\"%s\"",tok)>=(int)sizeof(cursor_tail)){
+                    c.error=EOVERFLOW;return read_finish(&c,out);
+                }
+            }else{
+                snprintf(cursor_tail,sizeof(cursor_tail),",\"cursor\":null");
+            }
+            if(read_literal(&c,cursor_tail))return read_finish(&c,out);
+            if(o->want_total){
+                uint64_t total=0,deleted=0;
+                if(slotcask_sum_kf_totals(db,&total,&deleted)!=0)c.error=EIO;
+                else{
+                    uint64_t live=total>deleted?total-deleted:0;
+                    char total_tail[80];
+                    snprintf(total_tail,sizeof(total_tail),",\"total\":%llu}\n",(unsigned long long)live);
+                    if(read_literal(&c,total_tail))return read_finish(&c,out);
+                }
+            }else if(read_literal(&c,"}\n"))return read_finish(&c,out);
         }else if(!c.csv)read_literal(&c,o->kind==TYPED_READ_KEYS||o->kind==TYPED_READ_NOT_EXISTS?"]\n":"}\n");
     }
     return read_finish(&c,out);
@@ -462,7 +652,7 @@ int typed_read_single(SlotcaskDb *db,const FieldSchema *fs,const void *key,
     TypedReadOptions options={.fields=fields,.budget=budget,.kind=TYPED_READ_GET_MULTI};
     ReadCommand c;memset(&c,0,sizeof(c));c.fs=fs;c.options=&options;
     if(!db||!fs||!fs->ts||!fs->ts->typed||!key||!keylen||keylen>MAX_KEY_CEILING||!out)
-        return read_error(out,EINVAL);
+        return read_error(out,EINVAL,NULL);
     if(read_selection(&c))return read_finish(&c,out);
     c.key=key;c.keylen=keylen;
     uint8_t hash[16];compute_hash_raw(key,keylen,hash);
@@ -488,16 +678,16 @@ int typed_read_single_route(const char *root,const char *object,const void *key,
 }
 int typed_read_exists(const char *root,const char *object,const void *key,size_t len){
     FILE *out=g_out?g_out:stdout;
-    if(!key||!len||len>MAX_KEY_CEILING)return read_error(out,EINVAL);
+    if(!key||!len||len>MAX_KEY_CEILING)return read_error(out,EINVAL,NULL);
     Schema sc=load_schema(root,object);
     SlotcaskSchemaInfo info={.splits=sc.splits,.slot_size=sc.slot_size,.streams=sc.streams};
     SlotcaskDb *db SDB_REG_REF = slotcask_registry_get(root,object,&info);
-    if(!db)return read_error(out,EIO);
+    if(!db)return read_error(out,EIO,NULL);
     TypedReadOptions options={.kind=TYPED_READ_EXISTS_MULTI};
     ReadCommand c={.key=key,.keylen=len,.options=&options};
     uint8_t hash[16];compute_hash_raw(key,len,hash);
     int rc=slotcask_lookup_by_hash_checked(db,hash,read_lookup,&c);
-    if(rc<0)return read_error(out,EIO);
+    if(rc<0)return read_error(out,EIO,NULL);
     const char *text=c.found?"true\n":"false\n";size_t n=strlen(text);
     if(fwrite(text,1,n,out)!=n||fflush(out)||ferror(out)){errno=EIO;return -1;}
     return c.found?0:1;

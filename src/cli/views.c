@@ -776,8 +776,8 @@ int tui_show_table(const char *title, const char *json) {
     /* tui_show_table is the single render path for every data-returning
        JSON response. Eight shapes the daemon emits today, all handled here:
 
-         1. {"columns":[...],"rows":[[v1,v2],...]}     — find/fetch format=rows
-         2. {"results":[{...}], "cursor":...}          — fetch default
+         1. {"columns":[...],"rows":[[v1,v2],...],"cursor":...} — find/fetch format=rows
+         2. {"results":[{...}], "cursor":"k1:..."}       — fetch default (opaque keyset cursor, not display data)
          3. {"rows":[...]}                             — generic envelope
          4. [{...},{...}]                              — find default, agg group_by
          5. ["s1","s2"]                                — keys default

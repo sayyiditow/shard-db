@@ -1,0 +1,370 @@
+{"status":"created","object":"t","dir":"a","splits":8,"max_key":24,"value_size":74,"fields":4,"storage_version":2,"streams":8}
+
+{"status":"created","object":"e","dir":"a","splits":8,"max_key":24,"value_size":44,"fields":2,"storage_version":2,"streams":8}
+
+{"status":"created","object":"u","dir":"a","splits":8,"max_key":16,"value_size":40,"fields":1,"storage_version":2,"streams":8}
+
+{"status":"created","object":"s","dir":"a","splits":8,"max_key":8,"value_size":40,"fields":1,"storage_version":2,"streams":8}
+
+count 25
+
+========= keys
+## counts: default 7 limit0 7 limit1 1 limit25 25 limit26 25 limit1e9 25 limit INT_MAX 25 limit INT_MAX+1 1
+## offset: 0 25 24 1 25 0 26 0 huge 0 INT_MAX+1 1
+## keys neg offset
+   {"error":"offset must be a non-negative integer"}\n
+## keys neg limit
+   {"error":"limit must be a non-negative integer"}\n
+## keys float offset
+   {"error":"offset must be a non-negative integer"}\n
+## keys float limit
+   {"error":"limit must be a non-negative integer"}\n
+## keys str offset
+   ["k03","k02"]\n
+## keys str limit
+   ["k22","k16"]\n
+## keys garbage limit
+   {"error":"limit must be a non-negative integer"}\n
+## keys bool limit
+   {"error":"limit must be a non-negative integer"}\n
+## keys null limit
+   {"error":"limit must be a non-negative integer"}\n
+## keys array offset
+   {"error":"offset must be a non-negative integer"}\n
+## keys offset 1e2
+   {"error":"offset must be a non-negative integer"}\n
+## keys limit 0x10
+   {"error":"limit must be a non-negative integer"}\n
+## keys limit ' 2'
+   {"error":"limit must be a non-negative integer"}\n
+## keys limit '+2'
+   {"error":"limit must be a non-negative integer"}\n
+## keys limit '02'
+   ["k22","k16"]\n
+## keys bad format
+   {"error":"format must be rows, csv, or dict"}\n
+## keys format null
+   {"error":"format must be rows, csv, or dict"}\n
+## keys format number
+   {"error":"format must be rows, csv, or dict"}\n
+## keys delimiter 2ch
+   {"error":"delimiter must be a single character"}\n
+## keys delimiter empty
+   {"error":"delimiter must be a single character"}\n
+## keys delimiter quote
+   {"error":"delimiter must be a single character"}\n
+## keys delimiter tab-text
+   key\nk22\nk16\n
+## keys delimiter tab-real
+   key\nk22\nk16\n
+## keys delimiter pipe json fmt
+   ["k22","k16"]\n
+## keys delimiter number
+   {"error":"delimiter must be a single character"}\n
+## keys delimiter nl
+   {"error":"delimiter must be a single character"}\n
+## keys delimiter backslash
+   {"error":"delimiter must be a single character"}\n
+## keys delimiter utf8
+   {"error":"delimiter must be a single character"}\n
+## keys csv
+   key\nk22\nk16\nk03\n
+## keys rows
+   ["k22","k16","k03"]\n
+## keys dict
+   ["k22","k16","k03"]\n
+## keys FORMAT case
+   {"error":"format must be rows, csv, or dict"}\n
+## keys csv pipe
+   key\nk22\nk16\nk03\n
+## keys csv offset
+   key\nk11\nk21\n
+## keys csv offset past
+   key\n
+## keys rows offset past
+   []\n
+## keys dict offset past
+   []\n
+## keys json offset past
+   []\n
+========= fetch
+## counts: default 7 limit0 7 limit1 1 limit25 25 limit26 25 limit1e9 25 limit INT_MAX 25 limit INT_MAX+1 1
+## offset: 0 25 24 1 25 0 26 0 huge 0 INT_MAX+1 1
+## fetch neg offset
+   {"error":"offset must be a non-negative integer"}\n
+## fetch neg limit
+   {"error":"limit must be a non-negative integer"}\n
+## fetch float offset
+   {"error":"offset must be a non-negative integer"}\n
+## fetch float limit
+   {"error":"limit must be a non-negative integer"}\n
+## fetch str offset
+   {"results":[{"key":"k03","value":{"g":"v3","n":3,"m":3.50,"b":false}},{"key":"k02","value":{"g":"v2","n":2,"m":2.50,"b":true}}],"cursor":"4"}\n
+## fetch str limit
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"cursor":"2"}\n
+## fetch garbage limit
+   {"error":"limit must be a non-negative integer"}\n
+## fetch bool limit
+   {"error":"limit must be a non-negative integer"}\n
+## fetch null limit
+   {"error":"limit must be a non-negative integer"}\n
+## fetch array offset
+   {"error":"offset must be a non-negative integer"}\n
+## fetch offset 1e2
+   {"error":"offset must be a non-negative integer"}\n
+## fetch limit 0x10
+   {"error":"limit must be a non-negative integer"}\n
+## fetch limit ' 2'
+   {"error":"limit must be a non-negative integer"}\n
+## fetch limit '+2'
+   {"error":"limit must be a non-negative integer"}\n
+## fetch limit '02'
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"cursor":"2"}\n
+## fetch bad format
+   {"error":"format must be rows, csv, or dict"}\n
+## fetch format null
+   {"error":"format must be rows, csv, or dict"}\n
+## fetch format number
+   {"error":"format must be rows, csv, or dict"}\n
+## fetch delimiter 2ch
+   {"error":"delimiter must be a single character"}\n
+## fetch delimiter empty
+   {"error":"delimiter must be a single character"}\n
+## fetch delimiter quote
+   {"error":"delimiter must be a single character"}\n
+## fetch delimiter tab-text
+   key	g	n	m	b\nk22	v22	22	22.50	true\nk16	v16	16	16.50	true\n
+## fetch delimiter tab-real
+   key	g	n	m	b\nk22	v22	22	22.50	true\nk16	v16	16	16.50	true\n
+## fetch delimiter pipe json fmt
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"cursor":"2"}\n
+## fetch delimiter number
+   {"error":"delimiter must be a single character"}\n
+## fetch delimiter nl
+   {"error":"delimiter must be a single character"}\n
+## fetch delimiter backslash
+   {"error":"delimiter must be a single character"}\n
+## fetch delimiter utf8
+   {"error":"delimiter must be a single character"}\n
+## fetch csv
+   key,g,n,m,b\nk22,v22,22,22.50,true\nk16,v16,16,16.50,true\nk03,v3,3,3.50,false\n
+## fetch rows
+   {"columns":["key","g","n","m","b"],"rows":[["k22","v22",22,22.50,"true"],["k16","v16",16,16.50,"true"],["k03","v3",3,3.50,"false"]]}\n
+## fetch dict
+   {"results":{"k22":{"g":"v22","n":22,"m":22.50,"b":true},"k16":{"g":"v16","n":16,"m":16.50,"b":true},"k03":{"g":"v3","n":3,"m":3.50,"b":false}},"cursor":"3"}\n
+## fetch FORMAT case
+   {"error":"format must be rows, csv, or dict"}\n
+## fetch csv pipe
+   key|g|n|m|b\nk22|v22|22|22.50|true\nk16|v16|16|16.50|true\nk03|v3|3|3.50|false\n
+## fetch csv offset
+   key,g,n,m,b\nk11,v11,11,11.50,false\nk21,v21,21,21.50,false\n
+## fetch csv offset past
+   key,g,n,m,b\n
+## fetch rows offset past
+   {"columns":["key","g","n","m","b"],"rows":[]}\n
+## fetch dict offset past
+   {"results":{},"cursor":null}\n
+## fetch json offset past
+   {"results":[],"cursor":null}\n
+## fetch fields csv
+   {"results":[{"key":"k22","value":{"g":"v22","n":22}},{"key":"k16","value":{"g":"v16","n":16}},{"key":"k03","value":{"g":"v3","n":3}}],"cursor":"3"}\n
+## fetch fields arr
+   {"results":[{"key":"k22","value":{"n":22,"g":"v22"}},{"key":"k16","value":{"n":16,"g":"v16"}},{"key":"k03","value":{"n":3,"g":"v3"}}],"cursor":"3"}\n
+## fetch fields csv fmt csv
+   key,n,g\nk22,22,v22\nk16,16,v16\nk03,3,v3\n
+## fetch fields unknown
+   {"results":[{"key":"k22","value":{"zz":null}},{"key":"k16","value":{"zz":null}}],"cursor":"2"}\n
+## fetch fields unknown csv
+   key,g,zz\nk22,v22,\nk16,v16,\n
+## fetch fields unknown rows
+   {"columns":["key","g","zz"],"rows":[["k22","v22",null],["k16","v16",null]]}\n
+## fetch fields dup
+   {"results":[{"key":"k22","value":{"n":22,"n":22}},{"key":"k16","value":{"n":16,"n":16}}],"cursor":"2"}\n
+## fetch fields dup csv
+   key,n,n\nk22,22,22\nk16,16,16\n
+## fetch fields dict
+   {"results":{"k22":{"n":22},"k16":{"n":16}},"cursor":"2"}\n
+## fetch fields rows
+   {"columns":["key","n","g"],"rows":[["k22",22,"v22"],["k16",16,"v16"]]}\n
+## fetch fields empty
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"cursor":"2"}\n
+## fetch fields ,
+   {"results":[{"key":"k22","value":{}},{"key":"k16","value":{}}],"cursor":"2"}\n
+## fetch fields spaced
+   {"results":[{"key":"k22","value":{"n":22," g":null}},{"key":"k16","value":{"n":16," g":null}}],"cursor":"2"}\n
+## fetch fields number
+   {"results":[{"key":"k22","value":{"5":null}},{"key":"k16","value":{"5":null}}],"cursor":"2"}\n
+## fetch fields arr nonstring
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"cursor":"2"}\n
+## fetch fields null
+   {"results":[{"key":"k22","value":{"null":null}},{"key":"k16","value":{"null":null}}],"cursor":"2"}\n
+## fetch fields quote
+   {"results":[{"key":"k22","value":{"n\\\"x":null}},{"key":"k16","value":{"n\\\"x":null}}],"cursor":"2"}\n
+## fetch total
+   {"rows":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"total":null}\n
+## fetch total csv
+   {"error":"total with format=csv is not supported"}\n
+## fetch total rows
+   {"columns":["key","g","n","m","b"],"rows":[["k22","v22",22,22.50,"true"],["k16","v16",16,16.50,"true"]]}\n
+## fetch total dict
+   {"rows":{"k22":{"g":"v22","n":22,"m":22.50,"b":true},"k16":{"g":"v16","n":16,"m":16.50,"b":true}},"total":null}\n
+## fetch total str
+   {"rows":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"total":null}\n
+## fetch cursor 0
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"cursor":"2"}\n
+## fetch cursor null
+   {"error":"invalid read request"}\n
+## fetch cursor num
+   {"results":[{"key":"k03","value":{"g":"v3","n":3,"m":3.50,"b":false}},{"key":"k02","value":{"g":"v2","n":2,"m":2.50,"b":true}}],"cursor":"4"}\n
+## fetch cursor garbage
+   {"error":"invalid read request"}\n
+## fetch cursor neg
+   {"error":"invalid read request"}\n
+## fetch cursor huge
+   {"error":"invalid read request"}\n
+## fetch cursor + offset
+   {"results":[{"key":"k17","value":{"g":"v17","n":17,"m":17.50,"b":false}},{"key":"k15","value":{"g":null,"n":null,"m":null,"b":null}}],"cursor":"6"}\n
+## fetch cursor csv
+   key,g,n,m,b\nk03,v3,3,3.50,false\nk02,v2,2,2.50,true\n
+## fetch cursor dict
+   {"results":{"k03":{"g":"v3","n":3,"m":3.50,"b":false},"k02":{"g":"v2","n":2,"m":2.50,"b":true}},"cursor":"4"}\n
+## fetch cursor rows
+   {"columns":["key","g","n","m","b"],"rows":[["k03","v3",3,3.50,"false"],["k02","v2",2,2.50,"true"]]}\n
+## fetch cursor beyond
+   {"results":[],"cursor":null}\n
+## fetch cursor empty str
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"cursor":"2"}\n
+## fetch cursor obj
+   {"error":"invalid read request"}\n
+## fetch join
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}}],"cursor":"2"}\n
+## fetch criteria ignored
+   {"results":[{"key":"k22","value":{"g":"v22","n":22,"m":22.50,"b":true}},{"key":"k16","value":{"g":"v16","n":16,"m":16.50,"b":true}},{"key":"k03","value":{"g":"v
+## cursor walk
+walk keys 25 unique 25 cursor-last None
+keys list (25, ['k22', 'k16', 'k03', 'k02', 'k17'])
+fetch offset walk == keys: True
+keys paged by offset: 25 25
+fetch paged by offset: 25 25
+## empty object
+## empty keys None
+   []\n
+## empty keys csv
+   key\n
+## empty keys rows
+   []\n
+## empty keys dict
+   []\n
+## empty fetch None
+   {"results":[],"cursor":null}\n
+## empty fetch csv
+   key,g,n\n
+## empty fetch rows
+   {"columns":["key","g","n"],"rows":[]}\n
+## empty fetch dict
+   {"results":{},"cursor":null}\n
+## empty fetch total
+   {"rows":[],"total":null}\n
+## empty get-multi csv
+   key,g,n\nx,,\n
+## fetch bad obj
+   {"error":"Object [zz] not found. Use create-object first."}\n
+## keys bad obj
+   {"error":"Object [zz] not found. Use create-object first."}\n
+## fetch no dir
+   {"error":"Missing mode, dir, or object"}\n
+## keys no object
+   {"error":"Missing mode, dir, or object"}\n
+## special keys in keys/fetch
+   keys None json-valid | ["'; x","a b","ab","a b","<script>","a,b","a\"b"]\n
+   fetch None json-valid | {"results":[{"key":"'; x","value":{"g":"'; x","n":1}},{"key":"a b","value":{"g":"a b","n":1}},{"key":"ab","value":{"g":"ab","n":1}},{"key":"a b","value":{"g":"a b","n":1}},{"key":"<script>","value":{"g":"<script>","n":1}},{"key":"a,b","value":{"g":"a,b","n":1}},{"key":"a\"b","value":{"g":"a\"b","n":1}}],"cursor":"7"}\n
+   keys csv  | key\n'; x\na b\na\u007fb\na b\n<script>\n"a,b"\n"a""b"\n
+   fetch csv  | key,g,n\n'; x,'; x,1\na b,a b,1\na\u007fb,a\u007fb,1\na b,a b,1\n<script>,<script>,1\n"a,b","a,b",1\n"a""b","a""b",1\n
+   keys rows json-valid | ["'; x","a b","ab","a b","<script>","a,b","a\"b"]\n
+   fetch rows json-valid | {"columns":["key","g","n"],"rows":[["'; x","'; x",1],["a b","a b",1],["ab","ab",1],["a b","a b",1],["<script>","<script>",1],["a,b","a,b",1],["a\"b","a\"b",1]]}\n
+   keys dict json-valid | ["'; x","a b","ab","a b","<script>","a,b","a\"b"]\n
+   fetch dict json-valid | {"results":{"'; x":{"g":"'; x","n":1},"a b":{"g":"a b","n":1},"ab":{"g":"ab","n":1},"a b":{"g":"a b","n":1},"<script>":{"g":"<script>","n":1},"a,b":{"g":"a,b","n":1},"a\"b":{"g":"a\"b","n":1}},"cursor":"7"}\n
+## auto_key
+{"status":"inserted","key":"358f5f62-9733-48c7-856f-91916db3309e"}
+ {"status":"inserted","key":"60e6038b-212d-452e-a0be-f401b3ca94b9"}
+
+{"status":"inserted","key":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}
+
+{"status":"inserted","key":"9223372036854775807"}
+
+{"status":"inserted","key":"0"}
+
+## auto u keys None
+   ["60e6038b-212d-452e-a0be-f401b3ca94b9","358f5f62-9733-48c7-856f-91916db3309e","aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]\n
+## auto u keys csv
+   key\n60e6038b-212d-452e-a0be-f401b3ca94b9\n358f5f62-9733-48c7-856f-91916db3309e\naaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n
+## auto u keys rows
+   ["60e6038b-212d-452e-a0be-f401b3ca94b9","358f5f62-9733-48c7-856f-91916db3309e","aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]\n
+## auto u keys dict
+   ["60e6038b-212d-452e-a0be-f401b3ca94b9","358f5f62-9733-48c7-856f-91916db3309e","aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]\n
+## auto u fetch None
+   {"results":[{"key":"60e6038b-212d-452e-a0be-f401b3ca94b9","value":{"g":"y"}},{"key":"358f5f62-9733-48c7-856f-91916db3309e","value":{"g":"x"}},{"key":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","value":{"g":"up"}}],"cursor":null}\n
+## auto u fetch csv
+   key,g\n60e6038b-212d-452e-a0be-f401b3ca94b9,y\n358f5f62-9733-48c7-856f-91916db3309e,x\naaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,up\n
+## auto u fetch rows
+   {"columns":["key","g"],"rows":[["60e6038b-212d-452e-a0be-f401b3ca94b9","y"],["358f5f62-9733-48c7-856f-91916db3309e","x"],["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","up"]]}\n
+## auto u fetch dict
+   {"results":{"60e6038b-212d-452e-a0be-f401b3ca94b9":{"g":"y"},"358f5f62-9733-48c7-856f-91916db3309e":{"g":"x"},"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee":{"g":"up"}},"cursor":null}\n
+  get each: [('60e6038b-212d-452e-a0be-f401b3ca94b9', '{"g":"y"}\n', 'true\n'), ('358f5f62-9733-48c7-856f-91916db3309e', '{"g":"x"}\n', 'true\n')]
+  uuid upper/lower get: {"g":"y"}
+ true
+
+  multi get: {"error":"invalid read request"}
+
+  multi exists: {"error":"invalid read request"}
+
+  multi get csv: key,g
+60e6038b-212d-452e-a0be-f401b3ca94b9,y
+358f5f62-9733-48c7-856f-91916db3309e,x
+
+## auto s keys None
+   ["9223372036854775807","3","0","2","1"]\n
+## auto s keys csv
+   key\n9223372036854775807\n3\n0\n2\n1\n
+## auto s keys rows
+   ["9223372036854775807","3","0","2","1"]\n
+## auto s keys dict
+   ["9223372036854775807","3","0","2","1"]\n
+## auto s fetch None
+   {"results":[{"key":"9223372036854775807","value":{"g":"max"}},{"key":"3","value":{"g":"s2"}},{"key":"0","value":{"g":"zero"}},{"key":"2","value":{"g":"s1"}},{"key":"1","value":{"g":"s0"}}],"cursor":null}\n
+## auto s fetch csv
+   key,g\n9223372036854775807,max\n3,s2\n0,zero\n2,s1\n1,s0\n
+## auto s fetch rows
+   {"columns":["key","g"],"rows":[["9223372036854775807","max"],["3","s2"],["0","zero"],["2","s1"],["1","s0"]]}\n
+## auto s fetch dict
+   {"results":{"9223372036854775807":{"g":"max"},"3":{"g":"s2"},"0":{"g":"zero"},"2":{"g":"s1"},"1":{"g":"s0"}},"cursor":null}\n
+  get each: [('9223372036854775807', '{"g":"max"}\n', 'true\n'), ('3', '{"g":"s2"}\n', 'true\n')]
+  uuid upper/lower get: {"g":"max"}
+ true
+
+  multi get: {"error":"invalid read request"}
+
+  multi exists: {"error":"invalid read request"}
+
+  multi get csv: key,g
+9223372036854775807,max
+3,s2
+
+## auto bad key get
+   {"error":"Invalid key for auto_key=uuid: must be 36-char dashed UUID"}\n
+## auto bad key exists
+   {"error":"Invalid key for auto_key=uuid: must be 36-char dashed UUID"}\n
+## auto bad key multi
+   {"error":"invalid read request"}\n
+## auto bad key multi exists
+   {"error":"invalid read request"}\n
+## seq bad key
+   {"error":"Invalid key for auto_key=seq(...): must be strict decimal int64"}\n
+## seq key +1
+   {"error":"Invalid key for auto_key=seq(...): must be strict decimal int64"}\n
+## seq key 1
+   {"g":"s0"}\n
+## seq exists 1
+   true\n
+## seq exists '01'
+   {"error":"Invalid key for auto_key=seq(...): must be strict decimal int64"}\n

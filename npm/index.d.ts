@@ -111,16 +111,23 @@ declare namespace ShardDb {
     // ── CRUD ──────────────────────────────────────────────────────────────
     | { mode: 'get'
         dir: string; object: string
-        /** Single-key form. */
+        /** Single-key form. Must be a JSON string. */
         key?: string
-        /** Multi-key form — response is {key: value | null}. */
+        /** Multi-key form — response is {key: value | null}; `fields` is not supported with `keys`. */
         keys?: string[]
-        fields?: Fields }
+        /** Single-key projection only: a field name string or array of unique live field names. */
+        fields?: Fields
+        /** Validated on every get form; unknown values answer `format must be rows, csv, or dict`. */
+        format?: 'rows' | 'csv' | 'dict'
+        /** Validated on multi-key get (CSV delimiter). */
+        delimiter?: string }
 
     | { mode: 'exists'
         dir: string; object: string
         key?: string
-        keys?: string[] }
+        keys?: string[]
+        format?: 'rows' | 'csv' | 'dict'
+        delimiter?: string }
 
     | { mode: 'insert'
         dir: string; object: string
@@ -180,7 +187,9 @@ declare namespace ShardDb {
 
     | { mode: 'not-exists'
         dir: string; object: string
-        keys: string[] }
+        keys: string[]
+        format?: 'rows' | 'csv' | 'dict'
+        delimiter?: string }
 
     // ── Bulk ──────────────────────────────────────────────────────────────
     | { mode: 'bulk-insert'
@@ -249,10 +258,13 @@ declare namespace ShardDb {
     | { mode: 'fetch'
         dir: string; object: string
         offset?: number; limit?: number
+        /** Projection: string or array of unique live field names. */
         fields?: Fields
         format?: 'rows' | 'dict' | 'csv'
         delimiter?: string
+        /** Opaque `k1:<splits>:<shard>:<32 hex>` token from the previous page; null/absent starts. Rejected with format csv or positive offset. */
         cursor?: string | null
+        /** Add the numeric live record count (advisory header counters) while keeping `cursor`. */
         total?: boolean }
 
     | { mode: 'count'

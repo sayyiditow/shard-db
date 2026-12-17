@@ -15,11 +15,12 @@ released before FILE output. Callbacks do no index work, network I/O or database
 reentry. Different rows can reflect different committed times; no object-wide
 snapshot or cross-request cursor snapshot is promised.
 
-Offsets skip live entries directly in the keyfile without accessing their
-segments. Returned rows still require checked backing-reference reads; failures
-are reported instead of silently dropping rows. Limits stop further scanning
-once enough rows are collected. No global integrity proof or throughput
-improvement is claimed.
+Offsets select the `(shard, hash16)`-ordered rows using exact scanned live
+counts and a bounded heap charged to `buffer_budget`, without accessing the
+segments of skipped entries. Returned rows still require checked
+backing-reference reads; failures are reported instead of silently dropping
+rows. Limits stop further scanning once enough rows are collected. No global
+integrity proof or throughput improvement is claimed.
 
 Each line is rendered completely with the checked byte-aware CSV helpers. The
 backend owns a linked list of exact header/row buffers and publishes nothing
@@ -42,12 +43,14 @@ there is no truncated fallback or unbounded response streaming. Borrowed request
 input, storage cache mappings and fixed automatic frames are excluded. The
 allowance is a conservative admission bound, not a schema-ceiling allocation.
 
-Fetch accepts NULL/empty cursor as zero, otherwise only nonnegative decimal
-digits; leading zeros are allowed. Cursor+positive offset must fit int64.
-Negative offset remains zero; the effective limit must be positive after the
-command applies its existing global default. Fields/composites/delimiter follow
-the checked CSV helpers, without the legacy selector truncation. total+CSV is
-rejected. Empty objects produce a header-only response.
+Fetch CSV is offset-only: any non-NULL cursor (old numeric or `k1:` token)
+answers `cursor cannot be combined with format csv`. The effective limit must be
+positive after the command applies its existing global default; negative offset
+remains zero. Fields/composites/delimiter follow the checked CSV helpers,
+without the legacy selector truncation. total+CSV is rejected. Empty objects
+produce a header-only response. The keyset heap's capacity is charged to
+`buffer_budget` and mapped to the CSV buffer-limit error; the charge is released
+on every exit path.
 
 Multi-get requires a valid JSON array of strings. It decodes each string once,
 uses explicit key lengths, preserves request order and duplicates, and emits a

@@ -616,66 +616,20 @@ static int hex_nibble_u8(char c) {
 
 int json_unescape_string(const char *in, size_t in_len,
                          char **out_buf, size_t *out_len) {
-    if (!out_buf || !out_len) return -1;
-    /* Worst case: every escape decodes to fewer bytes than its source,
-       so in_len + 1 is a safe upper bound for the output buffer. */
-    char *out = malloc(in_len + 1);
-    if (!out) {
-        fprintf(stderr, "json_unescape_string: malloc(%zu) failed\n", in_len + 1);
-        return -1;
-    }
-    size_t op = 0;
-    for (size_t i = 0; i < in_len; i++) {
-        char c = in[i];
-        if (c != '\\') {
-            out[op++] = c;
-            continue;
-        }
-        if (i + 1 >= in_len) { free(out); return -1; }
-        char e = in[++i];
-        switch (e) {
-            case '"':  out[op++] = '"';  break;
-            case '\\': out[op++] = '\\'; break;
-            case '/':  out[op++] = '/';  break;
-            case 'b':  out[op++] = '\b'; break;
-            case 'f':  out[op++] = '\f'; break;
-            case 'n':  out[op++] = '\n'; break;
-            case 'r':  out[op++] = '\r'; break;
-            case 't':  out[op++] = '\t'; break;
-            case 'u': {
-                if (i + 4 >= in_len) { free(out); return -1; }
-                int h1 = hex_nibble_u8(in[i + 1]);
-                int h2 = hex_nibble_u8(in[i + 2]);
-                int h3 = hex_nibble_u8(in[i + 3]);
-                int h4 = hex_nibble_u8(in[i + 4]);
-                if (h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0) { free(out); return -1; }
-                unsigned cp = (h1 << 12) | (h2 << 8) | (h3 << 4) | h4;
-                i += 4;
-                /* UTF-8 encode the codepoint. Surrogate pairs intentionally
-                   pass through as separate 3-byte sequences — JSON callers
-                   that need full astral plane support should already be
-                   sending UTF-8 directly. */
-                if (cp < 0x80) {
-                    out[op++] = (char)cp;
-                } else if (cp < 0x800) {
-                    out[op++] = (char)(0xC0 | (cp >> 6));
-                    out[op++] = (char)(0x80 | (cp & 0x3F));
-                } else {
-                    out[op++] = (char)(0xE0 | (cp >> 12));
-                    out[op++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                    out[op++] = (char)(0x80 | (cp & 0x3F));
-                }
-                break;
-            }
-            default:
-                /* Unknown escape — refuse rather than silently pass through. */
-                free(out);
-                return -1;
-        }
-    }
-    out[op] = '\0';
+    if (!out_buf || !out_len) { errno = EINVAL; return -1; }
+    *out_buf = NULL;
+    *out_len = 0;
+    /* One decoder for keys and values (audit slice 11, FKE-2): the key
+       decoder's surrogate-pair rules now apply to record values too, and
+       validate=0 keeps embedded NULs/exact lengths. A lone or mispaired
+       surrogate is a malformed escape (-1, EINVAL). */
+    char *out = NULL;
+    size_t olen = 0;
+    int rc = json_unescape_key(in, in_len, &out, &olen, 0);
+    if (rc == -2) { errno = ENOMEM; return -1; }
+    if (rc != 0) { errno = EINVAL; return -1; }
     *out_buf = out;
-    *out_len = op;
+    *out_len = olen;
     return 0;
 }
 
@@ -686,6 +640,7 @@ int json_unescape_cstring(const char *in, size_t in_len,
         free(*out_buf);
         *out_buf = NULL;
         *out_len = 0;
+        errno = EINVAL;
         return -1;
     }
     return 0;

@@ -37,7 +37,7 @@ Required: `mode`, `dir`, `object`, `criteria`.
 | `excludedKeys` | string OR array of strings | none | Skip these keys from results. Comma-separated string or array. Each piece is JSON-decoded like any key (a comma inside a key is written `\u002c` in the string form); a non-string/array value answers `excludedKeys must be a string or array of strings`, and an undecodable piece (bad escape, NUL) answers `{"error":"invalid key"}`. |
 | `order_by` | string (CSV) or array of strings | — | Sort by one or more fields (`"a,b"` or `["a","b"]`, max 4, shared direction). Each part may carry its own `:asc`/`:desc` suffix. No empty part and no duplicate field (answers `order_by must not contain duplicate or empty fields`). Without `cursor`, matches are buffered and sorted before pagination. Multi-field cursor pagination requires the exact composite index (see [Cursor rules](#cursor-rules)). |
 | `order` | `"asc"` or `"desc"` (any case) | `"asc"` | Shared sort direction when `order_by` is set; per-field suffixes override it per part. Anything else answers `order must be asc or desc`. |
-| `total` | bool | false | With `cursor` pagination, also return the total match count in a single round-trip; for `find` + `cursor` it is always numeric (falls back to a full count when no cheap count is available). In non-cursor finds it requests a total field (`rows`/dict envelope) where the plan can compute one. `mode:"fetch"` `total` is unchanged. |
+| `total` | bool | false | With `cursor` pagination, also return the total match count in a single round-trip; for `find` + `cursor` it is always numeric (falls back to a full count when no cheap count is available). In non-cursor finds it requests a total field (`rows`/dict envelope) where the plan can compute one. `mode:"fetch"` `total:true` adds the numeric live record count and keeps `cursor` (see [fetch](#fetch-full-object-streaming)). |
 | `format` | `"rows"` / `"csv"` / `"dict"` or absent | JSON array | See response shapes below. Ignored when `join` is present (always tabular). Unknown values answer `format must be rows, csv, or dict`. |
 | `delimiter` | one byte after JSON decoding (`\t` also accepts the two-character text `\t`) | `,` | CSV separator. `"` / CR / LF / empty / multi-byte values answer `delimiter must be a single character`. |
 | `join` | array | none | See [joins](joins.md). |
@@ -105,7 +105,7 @@ u1,Alice,a@x.com,30
 u2,Bob,b@x.com,22
 ```
 
-Plain text body — no JSON wrapping. Optional `"delimiter":"|"` picks a single-char separator (a TAB byte or the two-character JSON text `\t` for tab; defaults to `,`). Values containing the delimiter or `"` are RFC-4180-quoted with internal `"` doubled; newlines inside values are replaced with a space so one physical line equals one logical row. Errors still come as JSON `{"error":"..."}`. Combines with `join` (2026.05.1+) — emits the same column-prefixed tabular table as the JSON shape, just CSV-encoded. Same shape works on [`fetch`](#fetch) and [`aggregate`](aggregate.md).
+Plain text body — no JSON wrapping. Optional `"delimiter":"|"` picks a single-char separator (a TAB byte or the two-character JSON text `\t` for tab; defaults to `,`). Values containing the delimiter or `"` are RFC-4180-quoted with internal `"` doubled; after CSV decoding the reversible byte-escape layer applies: a literal backslash doubles (`\` → `\\`), and C0 control bytes and DEL (including newline) become `\u00xx` (so newline is `\u000a`, and literal text `\u000a` is `\\u000a`). Errors still come as JSON `{"error":"..."}`. Combines with `join` (2026.05.1+) — emits the same column-prefixed tabular table as the JSON shape, just CSV-encoded. Same shape works on [`fetch`](#fetch-full-object-streaming) and [`aggregate`](aggregate.md); CSV cannot distinguish NULL from an empty string `""` (both render as an empty cell — use JSON or `rows` when they differ).
 
 **Error and timeout framing (2026.12).** The response envelope (array `[`,
 `{"rows":[`, dict `{`, the table `{"columns":...,"rows":[`, and the CSV
@@ -252,12 +252,19 @@ Compiled once at criteria-parse time; matched per record with `REG_STARTEND` on 
 ### Value formatting
 
 - **varchar** — raw string.
-- **int / long / short** — numeric string (`"30"`, `"1000"`).
-- **double** — numeric string with optional decimal (`"3.14"`).
-- **bool** — `"true"` / `"false"`.
+- **int / long / short / numeric** — bare JSON numbers (`30`, `1500.75`) in the
+  default array and `dict` forms; the same token text appears in CSV and in
+  `rows` cells (which returns cell text as given by the typed renderer).
+- **double / float** — bare JSON numbers with round-trip precision: `double`
+  uses up to 17 significant digits and `float` up to 9 (`3.14` is emitted as
+  `3.1400000000000001` for a double and `0.100000001` for a float value of 0.1);
+  values round-trip exactly, only the text is longer.
+- **bool** — a JSON boolean `true` / `false` in array/dict forms; `rows`
+  renders it as the string `"true"` / `"false"`.
 - **date** — `"yyyyMMdd"` (e.g., `"20260418"`).
 - **datetime** — `"yyyyMMddHHmmss"` (e.g., `"20260418153012"`).
-- **numeric** — decimal string matching the declared scale (`"1500.75"` for `numeric:12,2`).
+- **NULL vs empty string** — JSON and `rows` distinguish `null` from `""`;
+  CSV renders both as an empty cell.
 
 Types are enforced: passing a non-numeric string to `gt` on an `int` field returns an error.
 
@@ -277,7 +284,81 @@ therefore only repeatable when it is ordered: use `order_by` on an indexed
 unique-ish field, or use `cursor` pagination for deep paging. Unordered finds
 with `offset`/`limit` still stop early once enough rows are emitted.
 
-For streaming through large results in an arbitrary order, use `fetch` with keyset `cursor` pagination instead.
+For streaming through large result sets, use `fetch` with keyset `cursor` pagination (stable `(shard, hash16)` order; see [fetch](#fetch-full-object-streaming)).
+
+## fetch (full-object streaming)
+
+`fetch` streams an entire object without criteria:
+
+```json
+{"mode":"fetch","dir":"default","object":"users","limit":100,"cursor":null}
+```
+
+Parameters: `offset`, `limit`, `fields`, `format` (`rows`/`dict`/`csv`, absent =
+default array), `delimiter`, `cursor`, `total`. `criteria` and `join` are rejected
+(`fetch does not support criteria; use find` / `fetch does not support join; use find`).
+`fields` is strict exactly like `find` (`unknown field '<name>' in projection`,
+duplicates/shape -> `fields must be a string or array of field names`).
+
+**Order.** Every `fetch` format (default array, `rows`, `dict`, `csv`, legacy
+offset paging) uses the stable total order `(kf shard id, hash16 memcmp)`. A
+key's shard and hash do not change when a shard grows/resplits or when other
+keys are inserted/deleted, so the order is stable for as long as the object's
+`splits` are unchanged. `keys` has no cursor and stays in keyfile slot order;
+the two orders do not correspond.
+
+**Cursor.** The returned `cursor` is an opaque token
+`k1:<splits>:<shard>:<32 lowercase hex>` naming the position of the last row
+served. Pass it back verbatim as `"cursor":"..."` to resume. `"cursor":null` or
+an absent cursor starts a walk. Any other value (an old numeric cursor, `""`,
+the string `"null"`, a number/bool/object/array, malformed hex, or a shard >=
+splits) answers `{"error":"invalid cursor"}`. If `splits` differs from the live
+object (a `vacuum --splits` or auto-reshard happened), the token answers
+`{"error":"cursor is stale: object was resharded; restart the walk"}` — restart
+the walk. `cursor` with a positive `offset` answers
+`offset cannot be combined with cursor` (`offset:0` is allowed). A page whose
+row count equals `limit` emits a token (even if it is the final full page); the
+next call then returns no rows and `"cursor":null`. A response with fewer rows
+than `limit` emits `"cursor":null`.
+
+**Guarantee.** A walk started on an object with unchanged `splits` serves every
+row that exists for the whole walk exactly once, never serves a row twice, and
+may or may not serve rows inserted/updated during the walk (an insert whose
+hash sorts after the cursor in the current or a later shard is served). A
+`splits` change invalidates the token.
+
+**Offset paging.** `offset` (without `cursor`) uses the same `(shard, hash16)`
+order, so offset pages `0, N, 2N, ...` are contiguous and complete on a quiet
+object, and the offset page's tail cursor is the token of its last row
+(offset-then-cursor paging is contiguous). Skipping uses exact scanned live
+counts (never the advisory keyfile header counters). Offset paging is inherently
+approximate under concurrent writes — an insert/delete before the current
+position shifts later offset pages; only the cursor walk carries the
+exactly-once guarantee. A page beyond the end answers `"cursor":null`.
+
+**Response shapes.** Default array and dict keep the `results` envelope and
+always carry `cursor`:
+`{"results":[...],"cursor":"k1:..."}` / `{"results":{"k1":{...}},"cursor":...}`.
+`rows` carries `"columns"`, `"rows"`, and its additive `"cursor"` member:
+`{"columns":[...],"rows":[...],"cursor":...}`. `total:true` adds the numeric
+live record count from the keyfile headers (advisory, same as `count`) and
+keeps `cursor` in all three JSON formats:
+`{"results":[...],"cursor":...,"total":N}` (rows:
+`{"columns":...,"rows":...,"cursor":...,"total":N}`). `csv` returns raw CSV
+(header + rows) and is offset-only: `cursor` with `format:"csv"` answers
+`cursor cannot be combined with format csv` (`cursor:null` is treated as
+absent), and `total` with CSV stays an error.
+
+**Cost and memory.** Each page scans the keyfile slots of the touched shard(s)
+once (no segment reads for rows that are selected out), selects the smallest
+`remaining + limit` entries with a bounded max-heap, then reads segment values
+only for the emitted rows. Per-page cost is `O(shard size)` — flat in page
+depth, not `O(limit)` — and the keyfile read lock is held from the scan through
+emission of that shard's rows (a large scan can delay growth/resplit writers on
+that shard). The heap holds at most `min(shard live entries, remaining+limit)`
+24-byte entries and is charged to `QUERY_BUFFER_MB`; a very deep offset on a
+very large shard can answer `query memory buffer exceeded`. Unlike `find`, the
+slot scan loop has no per-slot deadline check.
 
 ## Cursor pagination (keyset)
 
@@ -315,7 +396,7 @@ To get both the page results and the total match count in a single request:
 {"rows":[...], "cursor":{"amount":"500.00","key":"ord_4912"}, "total":5234}
 ```
 
-The `total` field contains the complete match count against the criteria (minus distinct existing `excludedKeys` that match the criteria), allowing UI pagination controls to render "Page 1 of N" immediately. It is always numeric for `find` + `cursor`: when the planner cannot compute a cheap indexed/KeySet count it falls back to a full count (which can be a full scan), so `total:true` on every page repeats that work — request it once (for example on page 1). It only applies when cursor pagination is active (`cursor:null` or `cursor:{...}`); `mode:"fetch"` `total` behaviour is unchanged. A timeout while computing it returns one `{"error":"query_timeout"}` document before any response bytes.
+The `total` field contains the complete match count against the criteria (minus distinct existing `excludedKeys` that match the criteria), allowing UI pagination controls to render "Page 1 of N" immediately. It is always numeric for `find` + `cursor`: when the planner cannot compute a cheap indexed/KeySet count it falls back to a full count (which can be a full scan), so `total:true` on every page repeats that work — request it once (for example on page 1). It only applies when cursor pagination is active (`cursor:null` or `cursor:{...}`); `mode:"fetch"` `total:true` returns the numeric live record count and keeps the cursor (see [fetch](#fetch-full-object-streaming)). A timeout while computing it returns one `{"error":"query_timeout"}` document before any response bytes.
 
 ### Multi-field cursor
 

@@ -13618,6 +13618,185 @@ int slotcask_walk_live_skip_checked(SlotcaskDb *db, int64_t skip_n,
 int slotcask_walk_live_checked(SlotcaskDb *db, SlotcaskScanCb callback, void *ctx) {
     return slotcask_walk_live_skip_checked(db, 0, callback, ctx);
 }
+
+/* Keyset (shard, hash16) selection state. The heap is a max-heap on hash
+   holding the `want` smallest entries seen so far; capacity is charged to
+   *retained_bytes and released on every exit path. */
+typedef struct {
+    SlotcaskKfEntry *heap;
+    size_t len, cap, charge;
+    size_t budget;
+    size_t *retained;
+} WalkAfterHeap;
+
+static int kf_entry_hash_cmp(const void *a, const void *b) {
+    return memcmp(((const SlotcaskKfEntry *)a)->hash,
+                  ((const SlotcaskKfEntry *)b)->hash, 16);
+}
+static void walk_heap_sift_up(WalkAfterHeap *h, size_t i) {
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        if (memcmp(h->heap[parent].hash, h->heap[i].hash, 16) >= 0) break;
+        SlotcaskKfEntry tmp = h->heap[parent];
+        h->heap[parent] = h->heap[i];
+        h->heap[i] = tmp;
+        i = parent;
+    }
+}
+static void walk_heap_sift_down(WalkAfterHeap *h, size_t i) {
+    for (;;) {
+        size_t left = i * 2 + 1, right = left + 1, largest = i;
+        if (left < h->len &&
+            memcmp(h->heap[left].hash, h->heap[largest].hash, 16) > 0)
+            largest = left;
+        if (right < h->len &&
+            memcmp(h->heap[right].hash, h->heap[largest].hash, 16) > 0)
+            largest = right;
+        if (largest == i) break;
+        SlotcaskKfEntry tmp = h->heap[largest];
+        h->heap[largest] = h->heap[i];
+        h->heap[i] = tmp;
+        i = largest;
+    }
+}
+static int walk_heap_grow(WalkAfterHeap *h, size_t want, size_t need_cap) {
+    size_t newcap = h->cap ? h->cap : 1;
+    while (newcap < need_cap) {
+        if (newcap > SIZE_MAX / 2) { newcap = need_cap; break; }
+        newcap *= 2;
+    }
+    if (newcap > want) newcap = want;
+    if (newcap < need_cap || newcap > SIZE_MAX / sizeof(SlotcaskKfEntry)) {
+        errno = ENOMEM;
+        return -1;
+    }
+    size_t old_bytes = h->cap * sizeof(SlotcaskKfEntry);
+    size_t new_bytes = newcap * sizeof(SlotcaskKfEntry);
+    size_t delta = new_bytes - old_bytes;
+    if (*h->retained > h->budget || delta > h->budget - *h->retained) {
+        errno = ENOMEM;
+        return -1;
+    }
+    SlotcaskKfEntry *grown = realloc(h->heap, new_bytes);
+    if (!grown) { errno = ENOMEM; return -1; }
+    h->heap = grown;
+    h->cap = newcap;
+    h->charge += delta;
+    *h->retained += delta;
+    return 0;
+}
+static int walk_heap_insert(WalkAfterHeap *h, const SlotcaskKfEntry *entry,
+                            size_t want) {
+    if (h->len < want) {
+        if (h->len == h->cap && walk_heap_grow(h, want, h->len + 1) != 0)
+            return -1;
+        h->heap[h->len] = *entry;
+        walk_heap_sift_up(h, h->len);
+        h->len++;
+        return 0;
+    }
+    if (want > 0 && memcmp(entry->hash, h->heap[0].hash, 16) < 0) {
+        h->heap[0] = *entry;
+        walk_heap_sift_down(h, 0);
+    }
+    return 0;
+}
+
+int slotcask_walk_live_after_checked(SlotcaskDb *db,
+    const SlotcaskCursorPos *after, int64_t offset, size_t limit,
+    size_t budget_bytes, size_t *retained_bytes,
+    SlotcaskScanCb callback, void *ctx, SlotcaskCursorPos *last) {
+    if (!db || !callback || !retained_bytes || db->num_shards < 1 ||
+        offset < 0 || limit == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (after && offset > 0) { errno = EINVAL; return -1; }
+    int start_shard = after ? after->shard : 0;
+    if (start_shard < 0 || start_shard >= db->num_shards) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint64_t remaining_offset = (uint64_t)offset;
+    size_t emitted = 0;
+
+    for (int shard = start_shard;
+         shard < db->num_shards && emitted < limit; shard++) {
+        char path[PATH_MAX];
+        kf_path_for(path, db->data_dir, shard);
+        SlotcaskKfHandle keyfile;
+        if (kfcache_acquire(&keyfile, path, db->slots_per_shard, 0) != 0)
+            return -1;
+
+        if (remaining_offset > 0) {
+            uint64_t live = 0;
+            int bad = 0;
+            for (size_t slot = 0; slot < keyfile.capacity; slot++) {
+                const SlotcaskKfEntry *entry = &keyfile.map[slot];
+                uint8_t flag = __atomic_load_n(&entry->flag, __ATOMIC_ACQUIRE);
+                if (!flag || flag == 2) continue;
+                if (flag != 1) { errno = EUCLEAN; bad = 1; break; }
+                live++;
+            }
+            if (bad) {
+                int saved = errno;
+                kfcache_release(&keyfile);
+                errno = saved;
+                return -1;
+            }
+            if (live <= remaining_offset) {
+                remaining_offset -= live;
+                kfcache_release(&keyfile);
+                continue;
+            }
+        }
+
+        int bound = after && shard == after->shard;
+        uint64_t want64 = remaining_offset + (uint64_t)(limit - emitted);
+        if (want64 < remaining_offset) want64 = UINT64_MAX;
+        size_t want = want64 > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)want64;
+        WalkAfterHeap heap = { .budget = budget_bytes, .retained = retained_bytes };
+        int result = 0;
+        for (size_t slot = 0; slot < keyfile.capacity; slot++) {
+            const SlotcaskKfEntry *entry = &keyfile.map[slot];
+            uint8_t flag = __atomic_load_n(&entry->flag, __ATOMIC_ACQUIRE);
+            if (!flag || flag == 2) continue;
+            if (flag != 1) { errno = EUCLEAN; result = -1; break; }
+            if (bound && memcmp(entry->hash, after->hash, 16) <= 0) continue;
+            if (walk_heap_insert(&heap, entry, want) != 0) {
+                result = -1;
+                break;
+            }
+        }
+        if (result == 0 && heap.len > 1)
+            qsort(heap.heap, heap.len, sizeof(SlotcaskKfEntry), kf_entry_hash_cmp);
+        if (result == 0) {
+            size_t start_idx = 0;
+            if (remaining_offset > 0) {
+                start_idx = remaining_offset > (uint64_t)heap.len
+                            ? heap.len : (size_t)remaining_offset;
+            }
+            for (size_t i = start_idx; i < heap.len; i++) {
+                if (last) {
+                    last->shard = shard;
+                    memcpy(last->hash, heap.heap[i].hash, 16);
+                }
+                int erc = slotcask_emit_checked(db, &heap.heap[i], callback, ctx);
+                if (erc) { result = erc; break; }
+                emitted++;
+                if (emitted >= limit) break;
+            }
+        }
+        if (heap.charge) *retained_bytes -= heap.charge;
+        free(heap.heap);
+        int saved = errno;
+        kfcache_release(&keyfile);
+        errno = saved;
+        if (result) return result;
+        remaining_offset = 0;
+    }
+    return 0;
+}
 int slotcask_lookup_by_hash_checked(SlotcaskDb *db,const uint8_t hash[16],
     SlotcaskScanCb callback,void *ctx){
     if(!db||!hash||!callback||db->num_shards<1){errno=EINVAL;return -1;}
