@@ -20,13 +20,13 @@ static char *build_sum_specs(int n, const char *field) {
     char *out = malloc(cap);
     if (!out) return NULL;
     size_t off = 0;
-    off += (size_t)snprintf(out + off, cap - off, "[");
+    (void)tu_appendf(out, cap, &off, "[");
     for (int i = 0; i < n; i++) {
-        off += (size_t)snprintf(out + off, cap - off,
+        (void)tu_appendf(out, cap, &off,
             "%s{\"fn\":\"sum\",\"field\":\"%s\",\"alias\":\"a%d\"}",
             i ? "," : "", field, i);
     }
-    snprintf(out + off, cap - off, "]");
+    (void)tu_appendf(out, cap, &off, "]");
     return out;
 }
 
@@ -36,7 +36,7 @@ static char *build_nql_aggs(int n) {
     if (!out) return NULL;
     size_t off = 0;
     for (int i = 0; i < n; i++) {
-        off += (size_t)snprintf(out + off, cap - off, "%ssum(f%d)",
+        (void)tu_appendf(out, cap, &off, "%ssum(f%d)",
                                 i ? "," : "", i);
     }
     out[off] = '\0';
@@ -57,12 +57,12 @@ static int test_agg_spec_cap_run(void) {
 
     char fields[4096];
     size_t foff = 0;
-    foff += (size_t)snprintf(fields + foff, sizeof(fields) - foff,
+    (void)tu_appendf(fields, sizeof(fields), &foff,
                              "[\"n:int\"");
     for (int i = 0; i < 33; i++)
-        foff += (size_t)snprintf(fields + foff, sizeof(fields) - foff,
+        (void)tu_appendf(fields, sizeof(fields), &foff,
                                  ",\"f%d:int\"", i);
-    snprintf(fields + foff, sizeof(fields) - foff, "]");
+    (void)tu_appendf(fields, sizeof(fields), &foff, "]");
     char req[8192];
     snprintf(req, sizeof(req),
         "{\"mode\":\"create-object\",\"dir\":\"a\",\"object\":\"cap\","

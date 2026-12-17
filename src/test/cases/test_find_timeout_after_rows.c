@@ -298,10 +298,9 @@ static int test_find_timeout_after_rows_run(void) {
         if (body) {
             body[boff++] = '{';
             for (int i = 0; i < N; i++) {
-                int k = snprintf(body + boff, (size_t)N * 96 + 64 - boff,
+                if (tu_appendf(body, (size_t)N * 96 + 64, &boff,
                     "%s\"t%05d\":{\"s\":\"alpha common text %d beta gamma delta epsilon\"}",
-                    i ? "," : "", i, i % 97);
-                boff += (size_t)k;
+                    i ? "," : "", i, i % 97) != 0) break;
             }
             body[boff++] = '}';
             body[boff] = '\0';

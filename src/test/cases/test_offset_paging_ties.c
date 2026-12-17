@@ -126,10 +126,9 @@ static int test_offset_paging_ties_run(void) {
         size_t off = 0;
         if (!body) { tc_close(tc); test_env_stop(&env); return 1; }
         for (int i = 0; i < PT_ROWS; i++) {
-            int n = snprintf(body + off, PT_ROWS * 80 + 64 - off,
+            if (tu_appendf(body, PT_ROWS * 80 + 64, &off,
                 "%s{\"key\":\"k%03d\",\"value\":{\"n\":%d,\"s\":\"%s\"}}",
-                i ? "," : "", i, (i * 17) % 23, (i % 3 == 0) ? "a" : "b");
-            off += (size_t)n;
+                i ? "," : "", i, (i * 17) % 23, (i % 3 == 0) ? "a" : "b") != 0) break;
         }
         char *req = malloc(off + 512);
         if (!req) { free(body); tc_close(tc); test_env_stop(&env); return 1; }

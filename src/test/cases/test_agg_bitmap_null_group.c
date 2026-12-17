@@ -84,13 +84,13 @@ static char *canon_array_body(const char *start, const char *end) {
     size_t cap = (size_t)(end - start) + (size_t)n * 4 + 16;
     char *out = malloc(cap);
     size_t off = 0;
-    off += (size_t)snprintf(out + off, cap - off, "[");
+    (void)tu_appendf(out, cap, &off, "[");
     for (int i = 0; i < n; i++) {
-        off += (size_t)snprintf(out + off, cap - off, "%s%s",
+        (void)tu_appendf(out, cap, &off, "%s%s",
                                 i ? "," : "", rows[i]);
         free(rows[i]);
     }
-    off += (size_t)snprintf(out + off, cap - off, "]");
+    (void)tu_appendf(out, cap, &off, "]");
     free(rows);
     return out;
 }
@@ -182,7 +182,7 @@ static char *canon_csv(const char *resp) {
     memcpy(out, resp, hlen);
     off = hlen;
     for (int i = 0; i < n; i++)
-        off += (size_t)snprintf(out + off, total - off, "%s\n", lines[i]);
+        (void)tu_appendf(out, total, &off, "%s\n", lines[i]);
     free(lines);
     free(copy);
     return out;
@@ -237,52 +237,52 @@ static void build_records(char **out) {
     char *buf = malloc(cap);
     if (!buf) { *out = NULL; return; }
     size_t off = 0;
-    off += (size_t)snprintf(buf + off, cap - off, "[");
+    (void)tu_appendf(buf, cap, &off, "[");
     for (int i = 0; i < NROWS; i++) {
         char val[1024];
         size_t vo = 0;
-        vo += (size_t)snprintf(val + vo, sizeof(val) - vo, "{");
+        (void)tu_appendf(val, sizeof(val), &vo, "{");
         int first = 1;
         if (i % 5 != 0) {
             static const char *ev[] = { "red", "green", "blue" };
-            vo += (size_t)snprintf(val + vo, sizeof(val) - vo,
+            (void)tu_appendf(val, sizeof(val), &vo,
                 "%s\"e\":\"%s\"", first ? "" : ",", ev[i % 3]);
             first = 0;
         }
         if (i % 5 != 1) {
-            vo += (size_t)snprintf(val + vo, sizeof(val) - vo,
+            (void)tu_appendf(val, sizeof(val), &vo,
                 "%s\"b\":%s", first ? "" : ",", (i % 2) ? "true" : "false");
             first = 0;
         }
         if (i % 5 != 2) {
             if (i % 4 == 0)
-                vo += (size_t)snprintf(val + vo, sizeof(val) - vo,
+                (void)tu_appendf(val, sizeof(val), &vo,
                     "%s\"vc\":\"\"", first ? "" : ",");
             else {
                 static const char *vv[] = { "aa", "bb", "cc" };
-                vo += (size_t)snprintf(val + vo, sizeof(val) - vo,
+                (void)tu_appendf(val, sizeof(val), &vo,
                     "%s\"vc\":\"%s\"", first ? "" : ",", vv[i % 3]);
             }
             first = 0;
         }
         /* vc2 and eall are always omitted (all NULL). */
-        vo += (size_t)snprintf(val + vo, sizeof(val) - vo,
+        (void)tu_appendf(val, sizeof(val), &vo,
             "%s\"vcall\":\"\"", first ? "" : ",");
         first = 0;
-        vo += (size_t)snprintf(val + vo, sizeof(val) - vo,
+        (void)tu_appendf(val, sizeof(val), &vo,
             "%s\"nn\":\"%s\"", first ? "" : ",", (i % 2) ? "x" : "y");
         first = 0;
         if (i % 5 != 3) {
-            vo += (size_t)snprintf(val + vo, sizeof(val) - vo,
+            (void)tu_appendf(val, sizeof(val), &vo,
                 "%s\"h\":%d", first ? "" : ",", (i % 7) - 3);
             first = 0;
         }
-        vo += (size_t)snprintf(val + vo, sizeof(val) - vo, "}");
-        off += (size_t)snprintf(buf + off, cap - off,
+        (void)tu_appendf(val, sizeof(val), &vo, "}");
+        (void)tu_appendf(buf, cap, &off,
             "%s{\"key\":\"r%03d\",\"value\":%s}",
             i ? "," : "", i, val);
     }
-    snprintf(buf + off, cap - off, "]");
+    (void)tu_appendf(buf, cap, &off, "]");
     *out = buf;
 }
 

@@ -944,6 +944,18 @@ static const char *dir_name_new_reason(const char *db_root, const char *dir) {
     return NULL;
 }
 
+/* Roll back a tenant directory that dirs_add itself just created. Removes it
+   relative to an fd on db_root with AT_REMOVEDIR, never by a path that was
+   stat'ed earlier: only an (empty) directory named `dir` directly under
+   db_root can be removed, so a swapped-in symlink, file or populated tree is
+   left alone (rmdir/unlinkat refuse them). Best-effort. */
+static void dirs_add_rollback(const char *db_root, const char *dir) {
+    int rfd = open(db_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rfd < 0) return;
+    (void)unlinkat(rfd, dir, AT_REMOVEDIR);
+    close(rfd);
+}
+
 /* Add a new tenant dir. Returns 0 on success, 1 if already exists, negative
    on refusal (see the types.h contract). Persists to dirs.conf and creates
    the on-disk subdirectory. Everything that touches the filesystem runs
@@ -973,7 +985,7 @@ int dirs_add(const char *db_root, const char *dir, char *why, size_t whysz) {
     struct stat tst;
     if (stat(dir_path, &tst) != 0 || !S_ISDIR(tst.st_mode)) {
         if (why && whysz) snprintf(why, whysz, "%s is not a directory", dir);
-        if (created) (void)rmdir(dir_path);
+        if (created) dirs_add_rollback(db_root, dir);
         return -3;
     }
 
@@ -983,14 +995,14 @@ int dirs_add(const char *db_root, const char *dir, char *why, size_t whysz) {
     size_t nents = 0;
     if (startup_read_schema(db_root, &ents, &nents) != 0) {
         if (why && whysz) snprintf(why, whysz, "cannot read schema.conf");
-        if (created) (void)rmdir(dir_path);
+        if (created) dirs_add_rollback(db_root, dir);
         return -3;
     }
     DIR *td = opendir(dir_path);
     if (!td) {
         if (why && whysz) snprintf(why, whysz, "cannot open tenant directory: %s", strerror(errno));
         free(ents);
-        if (created) (void)rmdir(dir_path);
+        if (created) dirs_add_rollback(db_root, dir);
         return -3;
     }
     char missing[512];
