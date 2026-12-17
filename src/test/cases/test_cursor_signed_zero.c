@@ -140,7 +140,8 @@ static int test_cursor_signed_zero_run(void) {
     char *recs = malloc(32768);
     ASSERT_NOT_NULL(recs, "alloc records buffer");
     if (!recs) { tc_close(tc); test_env_stop(&env); return 1; }
-    size_t used = (size_t)snprintf(recs, 32768, "[");
+    size_t used = 0;
+    tu_appendf(recs, 32768, &used, "[");
     for (int i = 0; i < 60; i++) {
         const char *dt, *ft;
         char num[32];
@@ -150,11 +151,11 @@ static int test_cursor_signed_zero_run(void) {
             snprintf(num, sizeof(num), "\"%.1f\"", (double)i - 49.5);
             dt = num; ft = num;
         }
-        used += (size_t)snprintf(recs + used, 32768 - used,
+        tu_appendf(recs, 32768, &used,
             "%s{\"key\":\"k%02d\",\"value\":{\"d\":%s,\"f\":%s}}",
             i ? "," : "", i, dt, ft);
     }
-    used += (size_t)snprintf(recs + used, 32768 - used, "]");
+    tu_appendf(recs, 32768, &used, "]");
     for (int o = 0; o < 2; o++) {
         const char *obj = o == 0 ? "sgn" : "sgn_scan";
         char *req = malloc(32768 + 256);

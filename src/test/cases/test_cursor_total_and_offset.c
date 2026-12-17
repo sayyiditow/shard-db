@@ -94,16 +94,17 @@ static int test_cursor_total_and_offset_run(void) {
     char *recs = malloc(65536);
     ASSERT_NOT_NULL(recs, "alloc records buffer");
     if (!recs) { tc_close(tc); test_env_stop(&env); return 1; }
-    size_t used = (size_t)snprintf(recs, 65536, "[");
+    size_t used = 0;
+    tu_appendf(recs, 65536, &used, "[");
     for (int i = 0; i < 30; i++) {
         char vpart[64] = "";
         if (i % 3 != 0) snprintf(vpart, sizeof(vpart), ",\"v\":%d", i);
-        used += (size_t)snprintf(recs + used, 65536 - used,
+        tu_appendf(recs, 65536, &used,
             "%s{\"key\":\"k%02d\",\"value\":{\"n\":%d%s,\"w\":%d,"
             "\"s\":\"%s\"}}", i ? "," : "", i, i, vpart, i % 4,
             (i % 5 == 0) ? "alpha" : "beta");
     }
-    snprintf(recs + used, 65536 - used, "]");
+    tu_appendf(recs, 65536, &used, "]");
     for (int o = 0; o < 2; o++) {
         char *req = malloc(65536 + 256);
         ASSERT_NOT_NULL(req, "alloc bulk request");
@@ -315,11 +316,12 @@ static int test_cursor_total_and_offset_run(void) {
         char *buf = malloc(cap);
         ASSERT_NOT_NULL(buf, "alloc big bulk buffer");
         if (buf) {
-            size_t off = (size_t)snprintf(buf, cap,
+            size_t off = 0;
+            tu_appendf(buf, cap, &off,
                 "{\"mode\":\"bulk-insert\",\"dir\":\"ct\",\"object\":\"big\","
                 "\"records\":[");
             for (int i = 0; i < 30000; i++)
-                off += (size_t)snprintf(buf + off, cap - off,
+                tu_appendf(buf, cap, &off,
                     "%s{\"key\":\"b%05d\",\"value\":{\"n\":%d,\"s\":\"val%d\"}}",
                     i ? "," : "", i, i, i);
             snprintf(buf + off, cap - off, "]}");

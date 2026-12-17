@@ -151,16 +151,17 @@ static int test_cursor_excluded_keys_run(void) {
     char *buf = malloc(32768);
     ASSERT_NOT_NULL(buf, "alloc bulk buffer");
     if (!buf) { tc_close(tc); test_env_stop(&env); return 1; }
-    size_t used = (size_t)snprintf(buf, 32768, "{\"mode\":\"bulk-insert\","
+    size_t used = 0;
+    tu_appendf(buf, 32768, &used, "{\"mode\":\"bulk-insert\","
         "\"dir\":\"ek\",\"object\":\"ekobj\",\"records\":[");
     for (int i = 0; i < EK_N; i++) {
         EkRow *r = &g_rows[i];
-        used += (size_t)snprintf(buf + used, 32768 - used,
+        tu_appendf(buf, 32768, &used,
             "%s{\"key\":\"%s\",\"value\":{\"n\":%d,\"m\":%d,"
             "\"flag\":\"%s\",\"score\":%d,\"name\":\"%s\"}}",
             i ? "," : "", r->key, r->n, r->m, r->flag, r->score, r->name);
     }
-    snprintf(buf + used, 32768 - used, "]}");
+    tu_appendf(buf, 32768, &used, "]}");
     tc_request(tc, buf, &resp);
     ASSERT_CONTAINS(resp, "\"inserted\":24", "bulk-insert 24 rows");
     free(resp); resp = NULL;
