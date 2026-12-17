@@ -340,8 +340,15 @@ Raised before a mode runs.
 | `Cannot open shard` | The kf shard for the key could not be opened. | Check disk and permissions; restart. |
 | `corrupt record or storage read failed` | A read hit a malformed record or an I/O error. | Check the disk; `vacuum-check`. |
 | `invalid read request` | A typed read request had a malformed member. | Fix the request. |
+| `key must be a string` | A single-key `get`/`exists`/write request carried `key` as a non-string JSON value. | Send the key as a JSON string. |
+| `fields must be a string or array of field names` | `fields` on `get`/`fetch` was not a string or array of strings, was empty/odd (empty part), or repeated a field. | Send a comma-separated string or unique field-name array. |
+| `unknown field '<name>' in projection` | A projected field in `get`/`fetch` names no live schema field. | Fix the name or omit `fields`. |
+| `fields is not supported with keys` | Multi-get (`keys:[...]`) carried `fields`. | Drop `fields`; project single-key `get` only. |
+| `keys must be an array of strings` | Multi-key `get`/`exists`/`not-exists` `keys` is not a JSON array of strings. | Send `["k1","k2"]`. |
+| `invalid key at index <N>: <reason>` | Multi-key `get`/`exists`/`not-exists` element N is not a valid key (`key must be a string`, `key must not be empty`, `invalid key`, an `auto_key` uuid/seq parse reason, or `key too long`). | Fix that element. Keys longer than `max_key` (but within the storage ceiling) instead answer `null`/`false` like the single form. |
+| `invalid JSON string` | A quoted field value has a malformed JSON escape, including a lone or mispaired surrogate. Nothing is stored. | Send valid UTF-8 or a complete surrogate pair. |
 | `query timed out` | The read exceeded `TIMEOUT`/`timeout_ms` (this wording is used by the typed read and CSV paths). | Narrow the request or raise the timeout. |
-| `query memory buffer exceeded or allocation failed` | The typed read buffer crossed `QUERY_BUFFER_MB` or an allocation failed. | Request fewer fields/rows. |
+| `query memory buffer exceeded or allocation failed` | The typed read buffer crossed `QUERY_BUFFER_MB` or an allocation failed (including a `fetch` keyset selection heap over budget). | Request fewer fields/rows; use a smaller page/offset. |
 
 ### Bulk insert, delete and update
 
@@ -375,11 +382,16 @@ Complements the table above for bulk modes.
 | `error` | Cause | Recovery |
 |---|---|---|
 | `offset must be a non-negative integer` / `offset out of range` | `offset` is not a non-negative JSON integer or decimal string, or exceeds `INT_MAX`. | Pass a valid offset. |
-| `offset cannot be combined with cursor` | `find` with both `cursor` and a positive `offset` (`offset:0` or absent is allowed). | Drop `offset` (use the cursor token to resume) or use offset paging without `cursor`. |
+| `offset cannot be combined with cursor` | `find` or `fetch` with both `cursor` and a positive `offset` (`offset:0` or absent is allowed; CSV + `cursor:null` treats the cursor as absent). | Drop `offset` (use the cursor token to resume) or use offset paging without `cursor`. |
+| `invalid cursor` | `fetch` cursor is not an opaque `k1:<splits>:<shard>:<32 lowercase hex>` token: an old numeric cursor, `""`, `"null"`, a non-string non-null JSON value, malformed hex/length/case, or shard >= splits. | Use the `cursor` string from the previous response verbatim (or `null`/omit for page 1). |
+| `cursor is stale: object was resharded; restart the walk` | A well-formed `fetch` token names a different `splits` count than the live object (vacuum `--splits` or auto-reshard happened). | Restart the walk from the beginning. |
+| `cursor cannot be combined with format csv` | `fetch` with `format:"csv"` and any non-null cursor. CSV is offset-only. | Drop `cursor`, or use a JSON format. |
+| `fetch does not support criteria; use find` | `fetch` carried `criteria`. | Use `find` (which supports criteria) or drop `criteria`. |
+| `fetch does not support join; use find` | `fetch` carried `join`. | Use `find` or drop `join`. |
 | `limit must be a non-negative integer` / `limit out of range` | `limit` is not a non-negative JSON integer or decimal string, or exceeds `INT_MAX`. `limit:0` still means the default. | Pass a valid limit. |
 | `order must be asc or desc` | `order` is not `asc`/`desc` (case-insensitive). | Use `asc` or `desc`. |
-| `format must be rows, csv, or dict` | Find/fetch `format` is not one of those values. | Use a supported format or omit it. |
-| `delimiter must be a single character` | Find/fetch `delimiter` does not decode to one byte other than `"`/CR/LF (two-character `\t` text and a real TAB both mean TAB). | Use one delimiter character. |
+| `format must be rows, csv, or dict` | `format` on `find`/`fetch`/`keys`/`get`/`exists`/`not-exists` is not one of those values (or is JSON `null`). | Use a supported format or omit it. |
+| `delimiter must be a single character` | `delimiter` on `find`/`fetch`/`keys` or multi-key `get`/`exists`/`not-exists` does not decode to one byte other than `"`/CR/LF (two-character `\t` text and a real TAB both mean TAB). | Use one delimiter character. |
 | `excludedKeys must be a string or array of strings` | `excludedKeys` is a number/boolean/null/object, or an array with a non-string element. | Send a key string or an array of key strings. |
 | `order_by must not contain duplicate or empty fields` | `order_by` is empty, has an empty part, or repeats a field (ignoring per-part `:asc`/`:desc`). | Remove the empty/duplicate field. |
 | `invalid cursor value for order_by field '<name>'` | A cursor component is not parseable as that order_by field's type. | Use the cursor exactly as returned. |

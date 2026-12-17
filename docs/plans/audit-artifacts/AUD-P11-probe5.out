@@ -1,0 +1,58 @@
+{"status":"created","object":"t","dir":"a","splits":8,"max_key":8,"value_size":4194318,"fields":2,"storage_version":2,"streams":8}
+
+## max_key boundary (max_key=8)
+  key '12345678' 8 insert: {"status":"inserted","key":"12345678"} | get: {"g":null,"n":1} | exists: true | multi get: {"12345678":{"g":null,"n":1}} | multi exists: {"12345678":true}
+  key '123456789' 9 insert: {"error":"key exceeds max_key (8)"} | get: {"error":"Not found"} | exists: false | multi get: {"error":"invalid read request"} | multi exists: {"error":"invalid read request"}
+  key '日本語' 9 insert: {"error":"key exceeds max_key (8)"} | get: {"error":"Not found"} | exists: false | multi get: {"error":"invalid read request"} | multi exists: {"error":"invalid read request"}
+## multi with one over-long key among valid ones
+## get
+   33 {"error":"invalid read request"}\n
+## exists
+   33 {"error":"invalid read request"}\n
+## not-exists
+   33 {"error":"invalid read request"}\n
+## get csv
+   33 {"error":"invalid read request"}\n
+## control chars / NUL in values
+{"status":"inserted","key":"ctl"}
+{"status":"inserted","key":"emp"}
+{"status":"inserted","key":"nul"}
+   get ['key'] '{"g":"a\\u0000b\\u0001c\\u001fd\x7fe\u2028f������\\\\u0041","n":1}\n'
+   get ['keys'] '{"ctl":{"g":"a\\u0000b\\u0001c\\u001fd\x7fe\u2028f������\\\\u0041","n":1}}\n'
+   get ['keys', 'format'] 'key,g,n\nctl,a\\u0000b\\u0001c\\u001fd\\u007fe\u2028f������\\\\u0041,1\n'
+   fetch ['limit'] '{"results":[{"key":"ctl","value":{"g":"a\\u0000b\\u0001c\\u001fd\x7fe\u2028f������\\\\u0041","n":1}},{"key":"nul","value":{"g":null,"n":3}},{"key":"emp","value":{"g":"","n":2}},{"key":"12345678","value":{"g":null,"n":1}}],"cursor":null}\n'
+   fetch ['format', 'limit'] 'key,g,n\nctl,a\\u0000b\\u0001c\\u001fd\\u007fe\u2028f������\\\\u0041,1\nnul,,3\nemp,,2\n12345678,,1\n'
+   fetch ['format', 'limit'] '{"columns":["key","g","n"],"rows":[["ctl","a\\u0000b\\u0001c\\u001fd\x7fe\u2028f������\\\\u0041",1],["nul",null,3],["emp","",2],["12345678",null,1]]}\n'
+   fetch ['format', 'limit'] '{"results":{"ctl":{"g":"a\\u0000b\\u0001c\\u001fd\x7fe\u2028f������\\\\u0041","n":1},"nul":{"g":null,"n":3},"emp":{"g":"","n":2},"12345678":{"g":null,"n":1}},"cursor":null}\n'
+   find ['criteria', 'format'] 'key,g,n\n12345678,,1\nnul,,3\nctl,a\\u0000b\\u0001c\\u001fd\\u007fe\u2028f������\\\\u0041,1\nemp,,2\n'
+## fetch/get roundtrip of g through each format equals the inserted value?
+   get equal: False
+   fetch equal: False
+## fetch + join / format combos
+## fetch join
+   142 {"results":[{"key":"ctl","value":{"g":"a\u0000b\u0001c\u001fde f������\\u0041","n":1}},{"key":"nul","value":{"g":null,"n":3}}],"cursor":"2"}\n
+## fetch join csv
+   66 key,g,n\nctl,a\u0000b\u0001c\u001fd\u007fe f������\\u0041,1\nnul,,3\n
+## fetch join dict
+   110 {"results":{"ctl":{"g":"a\u0000b\u0001c\u001fde f������\\u0041","n":1},"nul":{"g":null,"n":3}},"cursor":"2"}\n
+## find join dict
+   85 {"nul":{"g":null,"n":3},"ctl":{"g":"a\u0000b\u0001c\u001fde f������\\u0041","n":1}}\n
+## keys join
+   31 ["ctl","nul","emp","12345678"]\n
+## get join
+   54 {"g":"a\u0000b\u0001c\u001fde f������\\u0041","n":1}\n
+## NULL vs empty string vs missing in CSV/rows (emp has g='', nul has g=NULL)
+   csv 'key,n,g\nctl,1,a\\u0000b\\u0001c\\u001fd\\u007fe\u2028f������\\\\u0041\nnul,3,\nemp,2,\n12345678,1,\n'
+   rows '{"columns":["key","n","g"],"rows":[["ctl",1,"a\\u0000b\\u0001c\\u001fd\x7fe\u2028f������\\\\u0041"],["nul",3,null],["emp",2,""],["12345678",1,null]]}\n'
+## 100 x 20KB rows with QUERY_BUFFER_MB=1; count = 104
+   fetch {'limit': 100}  (62, '{"error":"query memory buffer exceeded or allocation failed"}\\n', 'ery memory buffer exceeded or allocation failed"}\\n')
+   fetch {'limit': 100, 'format': 'csv'}  (61, '{"error":"CSV response allocation or buffer limit exceeded"}\\n', 'SV response allocation or buffer limit exceeded"}\\n')
+   fetch {'limit': 100, 'format': 'rows'}  (62, '{"error":"query memory buffer exceeded or allocation failed"}\\n', 'ery memory buffer exceeded or allocation failed"}\\n')
+   fetch {'limit': 100, 'format': 'dict'}  (62, '{"error":"query memory buffer exceeded or allocation failed"}\\n', 'ery memory buffer exceeded or allocation failed"}\\n')
+   fetch {'limit': 10}  (180442, '{"results":[{"key":"b30","value":{"g":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'xxxxxxxxxxxxxxxxxxxxxxxx","n":7}}],"cursor":"10"}\\n')
+   fetch {'limit': 100, 'fields': 'n'}  (3110, '{"results":[{"key":"b30","value":{"n":30}},{"key":"b85","value":{"n":8', '},{"key":"b88","value":{"n":88}}],"cursor":"100"}\\n')
+   get {} keys[100] (62, '{"error":"query memory buffer exceeded or allocation failed"}\\n', 'ery memory buffer exceeded or allocation failed"}\\n')
+   get {'format': 'csv'} keys[100] (62, '{"error":"query memory buffer exceeded or allocation failed"}\\n', 'ery memory buffer exceeded or allocation failed"}\\n')
+   get {'key': 'b0'}  (20015, '{"g":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","n":0}\\n')
+   keys {'limit': 1000}  (621, '["b30","b85","ctl","b20","b50","b51","b54","b1","b91","b7","b83","nul"', ',"b61","b48","b71","b88","b55","b77","b28","b49"]\\n')
+   find {'criteria': [], 'limit': 100}  (1923826, '[{"key":"b41","value":{"g":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","n":72}}]\\n')

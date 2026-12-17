@@ -765,12 +765,17 @@ static int patch_err(char *err,size_t cap,const char *fmt,const char *name){
     if(err&&cap)snprintf(err,cap,fmt,name);
     return -1;
 }
-static const TypedField *patch_field(const TypedSchema *ts,const char *name,size_t n){
+static const TypedField *patch_field(const TypedSchema *ts,const char *name,size_t n,
+                                   int *invalid_name){
+    if(invalid_name)*invalid_name=0;
     /* A JSON-escaped name (\"na\\u006de\") names the same field as its decoded form,
      * exactly as the row constructor reads it. */
     char *dec=NULL;size_t dl=0;
     if(memchr(name,'\\',n)){
-        if(json_unescape_string(name,n,&dec,&dl)!=0||!dec)return NULL;
+        if(json_unescape_string(name,n,&dec,&dl)!=0||!dec){
+            if(invalid_name)*invalid_name=1;
+            return NULL;
+        }
         name=dec;n=dl;
     }
     const TypedField *hit=NULL;
@@ -797,8 +802,13 @@ int typed_update_patch_check(const TypedSchema *ts,const char *patch,char *err,s
         char name[260];size_t nl=o->f[i].nlen;
         if(nl>=sizeof(name))nl=sizeof(name)-1;
         memcpy(name,o->f[i].name,nl);name[nl]=0;
-        const TypedField *f=patch_field(ts,o->f[i].name,o->f[i].nlen);
-        if(!f){patch_err(err,cap,"unknown field '%s'",name);goto done;}
+        int invalid_name=0;
+        const TypedField *f=patch_field(ts,o->f[i].name,o->f[i].nlen,&invalid_name);
+        if(!f){
+            if(invalid_name)patch_err(err,cap,"invalid field name '%s'",name);
+            else patch_err(err,cap,"unknown field '%s'",name);
+            goto done;
+        }
         const char *v=o->f[i].val;size_t vl=o->f[i].vlen;
         if(vl&&v[0]=='['){patch_err(err,cap,"invalid value for field '%s'",name);goto done;}
         if(vl&&v[0]=='{'){
@@ -811,10 +821,10 @@ int typed_update_patch_check(const TypedSchema *ts,const char *patch,char *err,s
                     patch_err(err,cap,"invalid increment for field '%s'",name);goto done;}
             }else if(c->nlen==5&&!memcmp(c->name,"$copy",5)){
                 if(c->vlen<2||c->val[0]!='"'){patch_err(err,cap,"invalid copy source for field '%s'",name);goto done;}
-                const TypedField *src=patch_field(ts,c->val+1,c->vlen-2);
+                const TypedField *src=patch_field(ts,c->val+1,c->vlen-2,NULL);
                 if(!src||src->type!=f->type){patch_err(err,cap,"invalid copy source for field '%s'",name);goto done;}
                 for(int k=0;k<o->n;k++)
-                    if(o->f[k].vlen&&o->f[k].val[0]=='{'&&patch_field(ts,o->f[k].name,o->f[k].nlen)==src){
+                    if(o->f[k].vlen&&o->f[k].val[0]=='{'&&patch_field(ts,o->f[k].name,o->f[k].nlen,NULL)==src){
                         patch_err(err,cap,"copy source is computed: '%s'",name);goto done;}
             }else{patch_err(err,cap,"invalid computed update for field '%s'",name);goto done;}
         }

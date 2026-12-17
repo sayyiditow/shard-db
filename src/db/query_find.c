@@ -2251,14 +2251,9 @@ char parse_csv_delim(const char *s) {
 
 /* === v2 cmd_fetch worker ===
  *
- * v1's cursor encodes `(shard_path_idx, slot_idx)` and resumes mid-walk; v2
- * has no analogous addressable position (slotcask_walk_live walks all kf
- * shards). The v2 cursor is a simple `"N"` integer = how many live records
- * were already returned by prior pages. Resume = skip N entries before
- * emitting. Stable across calls because slotcask_walk_live's order is
- * deterministic given an unchanged dataset. Concurrent inserts can shift
- * the slot a record lives in but the per-kf-shard scan itself is
- * deterministic for read-only iteration. */
+ * Fetch is a stable keyset walk over (kf shard id, hash16) order with an
+ * opaque k1:<splits>:<shard>:<hash> cursor token; the JSON/rows/dict/CSV
+ * walk itself lives in typed_read_command.c / packed_csv_command.c. */
 
 
 
@@ -2274,8 +2269,8 @@ static int cmd_fetch_v2(const char *db_root, const char *object,
     return typed_read_route(db_root,object,&options);
 }
 
-/* Cursor-based fetch — scans from cursor position, returns next cursor.
-   Cursor format: "shard_path_idx:slot_idx" or empty for start.
+/* Keyset fetch — walks (kf shard, hash16) order, resumes after the cursor
+   token "k1:<splits>:<shard>:<32 hex>" (absent = start).
    Response: {"results":[...],"cursor":"..."} */
 int cmd_fetch(const char *db_root, const char *object,
                      int offset, int limit, const char *proj_str,

@@ -78,11 +78,38 @@ static void c_routes(void){
     text=c_call(&f,0,NULL,NULL,NULL,0,10,0,4096,',',&rc);
     ASSERT_EQ_INT(rc,0,"fetch CSV");ASSERT_TRUE(text&&strstr(text,arow)&&strstr(text,brow),"fetch complete exact rows");free(text);
     char *first=c_call(&f,0,NULL,"f2,f1+f0",NULL,0,1,0,4096,'|',&rc);
-    ASSERT_EQ_INT(rc,0,"fetch projection/delimiter");ASSERT_TRUE(first&&!strncmp(first,"key|f2|f1+f0\n",13),"projection header");
-    char *next=c_call(&f,0,NULL,"f2,f1+f0","1",0,1,0,4096,'|',&rc);
-    ASSERT_EQ_INT(rc,0,"fetch cursor");ASSERT_TRUE(first&&next&&strcmp(first,next),"cursor advances one physical live record");free(first);free(next);
-    c_error(&f,0,NULL,NULL,"junk",0,0,4096);c_error(&f,0,NULL,NULL,"-1",0,0,4096);
-    c_error(&f,0,NULL,NULL,"9223372036854775807",1,0,4096);
+    ASSERT_EQ_INT(rc,0,"fetch projection/delimiter");ASSERT_TRUE(first&&!strncmp(first,"key|f2|f1+f0\n",13),"projection header");free(first);
+    /* CSV is offset-only in the same (shard, hash) order: pages are contiguous. */
+    char *full=c_call(&f,0,NULL,NULL,NULL,0,10,0,4096,',',&rc);
+    ASSERT_EQ_INT(rc,0,"CSV full listing");
+    char *p0=c_call(&f,0,NULL,NULL,NULL,0,1,0,4096,',',&rc);
+    ASSERT_EQ_INT(rc,0,"CSV offset page 0");
+    char *p1=c_call(&f,0,NULL,NULL,NULL,1,1,0,4096,',',&rc);
+    ASSERT_EQ_INT(rc,0,"CSV offset page 1");
+    {
+        const char *fh=strchr(full?full:"",'\n');
+        const char *p0h=strchr(p0?p0:"",'\n');
+        const char *p1h=strchr(p1?p1:"",'\n');
+        ASSERT_TRUE(fh&&p0h&&p1h,"CSV offset lines have headers");
+        if(fh&&p0h&&p1h){
+            fh++;p0h++;p1h++;
+            size_t r0=strcspn(p0h,"\n"),r1=strcspn(p1h,"\n");
+            ASSERT_TRUE(!strncmp(fh,p0h,r0)&&fh[r0]=='\n',"CSV page 0 is first hash-order row");
+            fh+=r0+1;
+            ASSERT_TRUE(!strncmp(fh,p1h,r1)&&fh[r1]=='\n',"CSV page 1 is next hash-order row");
+            fh+=r1+1;
+            ASSERT_EQ_INT(*fh,'\0',"CSV offset pages cover the full listing without extras");
+        }
+    }
+    free(full);free(p0);free(p1);
+    /* Any cursor with format=csv is the D5 error (old numeric cursors too). */
+    const char *csv_cursors[]={"1","junk","-1","9223372036854775807","k1:1:0:00000000000000000000000000000000"};
+    for(size_t i=0;i<sizeof(csv_cursors)/sizeof(csv_cursors[0]);i++){
+        int erc=0;char *text=c_call(&f,0,NULL,NULL,csv_cursors[i],i==3?1:0,1,0,4096,',',&erc);
+        ASSERT_EQ_INT(erc,-1,"CSV cursor rejected");
+        ASSERT_CONTAINS(text,"cursor cannot be combined with format csv","CSV cursor error names cursor+csv");
+        free(text);
+    }
     c_error(&f,0,NULL,NULL,NULL,0,1,4096);c_error(&f,0,NULL,NULL,NULL,0,0,1);
     c_seed(&f,"a",1,a,SREC_FLAG_NULLMAP);c_error(&f,0,NULL,NULL,NULL,0,0,4096);
     c_seed(&f,"a",1,a,PKR_FLAGS);
@@ -135,7 +162,8 @@ static void c_io(void){
 }
 static void c_maximum(void){
     CFixture f;if(c_open(&f,1)){c_close(&f);return;}c_seed(&f,"a",1,"{\"f127\":\"tiny\"}",PKR_FLAGS);
-    int rc=0;char *text=c_call(&f,0,NULL,"f0,f127",NULL,0,10,0,100,',',&rc);
+    /* Budget includes the bounded keyset heap capacity (24 B for page 1). */
+    int rc=0;char *text=c_call(&f,0,NULL,"f0,f127",NULL,0,10,0,128,',',&rc);
     ASSERT_EQ_INT(rc,0,"maximum schema bounded fetch");ASSERT_EQ_STR(text,"key,f0,f127\na,,tiny\n","actual-size response at large schema ceiling");free(text);c_close(&f);
 }
 static int test_packed_csv_commands_run(void){c_routes();c_auto();c_io();c_maximum();return t_ctx->failed?1:0;}

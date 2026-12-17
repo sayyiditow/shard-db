@@ -622,7 +622,8 @@ static void query_keys(CliConn *c) {
 }
 
 /* Fetch: paginated record listing without criteria. Same UX as find but
-   without the criteria builder (and the server walks insertion order). */
+   without the criteria builder (server walks stable (shard, hash16) order;
+   offset paging keeps working without a cursor). */
 static void query_fetch(CliConn *c) {
     ObjectInfo oi;
     if (pick_object(c, &oi) != 0) return;

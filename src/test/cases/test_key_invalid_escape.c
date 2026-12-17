@@ -46,9 +46,11 @@ static int test_key_invalid_escape_run(void) {
     }
     /* get-multi / exists-multi with an undecodable element. */
     DO("{\"mode\":\"get\"," OBJ ",\"keys\":[\"ok\",\"x\\u0001y\"]}");
-    ASSERT_CONTAINS(resp, "{\"error\":\"invalid key\"}", "get-multi rejects an invalid element");
+    ASSERT_CONTAINS(resp, "{\"error\":\"invalid key at index 1: invalid key\"}",
+                    "get-multi rejects an invalid element");
     DO("{\"mode\":\"exists\"," OBJ ",\"keys\":[\"x\\ud800y\"]}");
-    ASSERT_CONTAINS(resp, "{\"error\":\"invalid key\"}", "exists-multi rejects an invalid element");
+    ASSERT_CONTAINS(resp, "{\"error\":\"invalid key at index 0: invalid key\"}",
+                    "exists-multi rejects an invalid element");
 
     /* Auto-key object: a bad key is an error, not a generated key. */
     DO("{\"mode\":\"insert\",\"dir\":\"default\",\"object\":\"ak\",\"key\":\"x\\u0001y\",\"value\":{\"a\":1}}");

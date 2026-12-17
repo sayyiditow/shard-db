@@ -203,7 +203,7 @@ int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
         errno=0;
         int rc=f->type==FT_VARCHAR?json_unescape_string(text,n,&decoded,&n):
             json_unescape_cstring(text,n,&decoded,&n);
-        if(rc)return row_error(err,cap,errno==ENOMEM?ENOMEM:EINVAL,"malformed JSON string");
+        if(rc)return row_error(err,cap,errno==ENOMEM?ENOMEM:EINVAL,"invalid JSON string");
         text=decoded;was_quoted=0;
     }
     uint8_t *bytes=NULL;size_t used=0;int rc=-1;

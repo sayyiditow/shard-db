@@ -943,7 +943,9 @@ static int json_param_delimiter(const JsonObj *req, char **out) {
     if (!json_obj_get(req, "delimiter", &v, &vl)) return 0;
     if (vl < 2 || v[0] != '"' || v[vl - 1] != '"') return -1;
     char *dec = NULL; size_t dl = 0;
-    if (json_unescape_string(v + 1, vl - 2, &dec, &dl) != 0) return -2;
+    errno = 0;
+    if (json_unescape_string(v + 1, vl - 2, &dec, &dl) != 0)
+        return errno == ENOMEM ? -2 : -1;
     if (dl == 2 && dec[0] == '\\' && dec[1] == 't') {
         free(dec);
         dec = malloc(2);
@@ -957,6 +959,49 @@ static int json_param_delimiter(const JsonObj *req, char **out) {
     }
     *out = dec;
     return 0;
+}
+
+/* Strict `fields` parameter for read modes: absent -> NULL; a JSON string or
+   an array of JSON strings flattened to CSV (raw text, escapes are not
+   decoded); anything else is `bad`; an allocation failure is `oom`. An empty string or empty
+   array yields "" (meaning all fields). */
+static char *json_param_fields_csv(const JsonObj *req, int *bad, int *oom) {
+    *bad = 0; *oom = 0;
+    const char *v; size_t vl;
+    if (!json_obj_get(req, "fields", &v, &vl)) return NULL;
+    if (vl >= 2 && v[0] == '"' && v[vl - 1] == '"') {
+        char *out = malloc(vl - 1);
+        if (!out) { *oom = 1; return NULL; }
+        memcpy(out, v + 1, vl - 2);
+        out[vl - 2] = '\0';
+        return out;
+    }
+    if (vl == 0 || v[0] != '[') { *bad = 1; return NULL; }
+    char *out = malloc(vl + 1);
+    if (!out) { *oom = 1; return NULL; }
+    const char *p = v + 1, *end = v + vl;
+    size_t op = 0;
+    int first = 1;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' ||
+                           *p == '\r' || *p == ',')) p++;
+        if (p >= end || *p == ']') break;
+        if (*p != '"') { free(out); *bad = 1; return NULL; }
+        const char *start = ++p;
+        while (p < end && *p != '"') {
+            if (*p == '\\' && p + 1 < end) p += 2;
+            else p++;
+        }
+        if (p >= end) { free(out); *bad = 1; return NULL; }
+        size_t len = (size_t)(p - start);
+        if (!first) out[op++] = ',';
+        memcpy(out + op, start, len);
+        op += len;
+        first = 0;
+        p++;
+    }
+    out[op] = '\0';
+    return out;
 }
 
 /* Validate order_by's JSON shape (string or array of strings) and that its
@@ -1638,6 +1683,13 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     if (mode && (strcmp(mode, "get") == 0 || strcmp(mode, "insert") == 0 ||
                  strcmp(mode, "update") == 0 || strcmp(mode, "delete") == 0 ||
                  strcmp(mode, "exists") == 0)) {
+        const char *kv; size_t kvl;
+        if (json_obj_get(&req, "key", &kv, &kvl) &&
+            !(kvl >= 2 && kv[0] == '"' && kv[kvl - 1] == '"')) {
+            OUT("{\"error\":\"key must be a string\"}\n");
+            free(mode);
+            return;
+        }
         int krc = json_obj_key_unescaped(&req, "key", NULL, NULL, 1);
         if (krc < 0) {
             OUT(krc == -2 ? "{\"error\":\"out of memory\"}\n"
@@ -2391,12 +2443,29 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     } else if (strcmp(mode, "get") == 0) {
         char *key = req_key_dup(&req);
         char *keys = json_obj_strdup_raw(&req, "keys");
-        char *fields = json_obj_string_or_array(&req, "fields");
-        if (keys) {
-            char *fmt = json_obj_strdup(&req, "format");
-            char *delim = json_obj_strdup(&req, "delimiter");
+        char *fields = NULL;
+        char *fmt = json_obj_strdup(&req, "format");
+        char *delim = NULL;
+        const char *param_err = NULL;
+        int fields_bad = 0, fields_oom = 0;
+        if (!json_param_format_valid(&req))
+            param_err = "format must be rows, csv, or dict";
+        if (!param_err && keys) {
+            int delim_rc = json_param_delimiter(&req, &delim);
+            if (delim_rc == -2) param_err = "out of memory";
+            else if (delim_rc < 0) param_err = "delimiter must be a single character";
+            else if (json_obj_get(&req, "fields", NULL, NULL))
+                param_err = "fields is not supported with keys";
+        } else if (!param_err) {
+            fields = json_param_fields_csv(&req, &fields_bad, &fields_oom);
+            if (fields_oom) param_err = "out of memory";
+            else if (fields_bad)
+                param_err = "fields must be a string or array of field names";
+        }
+        if (param_err) {
+            OUT("{\"error\":\"%s\"}\n", param_err);
+        } else if (keys) {
             cmd_get_multi(db_root, object, keys, fmt, delim);
-            free(keys); free(fmt); free(delim);
         } else if (key) {
             Schema sc_chk = load_schema(db_root, object);
             char *bin = NULL; size_t blen = 0;
@@ -2420,7 +2489,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         } else {
             OUT("{\"error\":\"Missing key or keys\"}\n");
         }
-        free(key); free(fields);
+        free(key); free(keys); free(fields); free(fmt); free(delim);
     } else if (strcmp(mode, "insert") == 0) {
         char *key = req_key_dup(&req);
         char *value = json_obj_strdup_raw(&req, "value");
@@ -2513,11 +2582,20 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     } else if (strcmp(mode, "exists") == 0) {
         char *key = req_key_dup(&req);
         char *keys_json = json_obj_strdup_raw(&req, "keys");
-        if (keys_json) {
-            char *fmt = json_obj_strdup(&req, "format");
-            char *delim = json_obj_strdup(&req, "delimiter");
+        char *fmt = json_obj_strdup(&req, "format");
+        char *delim = NULL;
+        const char *param_err = NULL;
+        if (!json_param_format_valid(&req))
+            param_err = "format must be rows, csv, or dict";
+        if (!param_err && keys_json) {
+            int delim_rc = json_param_delimiter(&req, &delim);
+            if (delim_rc == -2) param_err = "out of memory";
+            else if (delim_rc < 0) param_err = "delimiter must be a single character";
+        }
+        if (param_err) {
+            OUT("{\"error\":\"%s\"}\n", param_err);
+        } else if (keys_json) {
             cmd_exists_multi(db_root, object, keys_json, fmt, delim);
-            free(keys_json); free(fmt); free(delim);
         } else if (key) {
             Schema sc_chk = load_schema(db_root, object);
             if (sc_chk.auto_key != AK_NONE) {
@@ -2532,15 +2610,26 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         } else {
             OUT("{\"error\":\"Missing key or keys\"}\n");
         }
-        free(key);
+        free(key); free(keys_json); free(fmt); free(delim);
     } else if (strcmp(mode, "not-exists") == 0) {
         char *keys_json = json_obj_strdup_raw(&req, "keys");
-        if (keys_json) {
+        char *delim = NULL;
+        const char *param_err = NULL;
+        if (!json_param_format_valid(&req))
+            param_err = "format must be rows, csv, or dict";
+        if (!param_err) {
+            int delim_rc = json_param_delimiter(&req, &delim);
+            if (delim_rc == -2) param_err = "out of memory";
+            else if (delim_rc < 0) param_err = "delimiter must be a single character";
+        }
+        if (param_err) {
+            OUT("{\"error\":\"%s\"}\n", param_err);
+        } else if (keys_json) {
             cmd_not_exists(db_root, object, keys_json);
-            free(keys_json);
         } else {
             OUT("{\"error\":\"Missing keys\"}\n");
         }
+        free(keys_json); free(delim);
     } else if (strcmp(mode, "size") == 0) {
         cmd_size(db_root, object);
     } else if (strcmp(mode, "orphaned") == 0) {
@@ -2632,9 +2721,9 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         char *fmt = json_obj_strdup(&req, "format");
         char *delim = NULL;
         int delim_rc = json_param_delimiter(&req, &delim);
-        int off = 0, lim = 0, pres = 0;
-        int off_rc = json_param_nonneg_int(&req, "offset", &off, &pres);
-        int lim_rc = json_param_nonneg_int(&req, "limit", &lim, &pres);
+        int off = 0, lim = 0, off_pres = 0, lim_pres = 0;
+        int off_rc = json_param_nonneg_int(&req, "offset", &off, &off_pres);
+        int lim_rc = json_param_nonneg_int(&req, "limit", &lim, &lim_pres);
         int fmt_ok = json_param_format_valid(&req);
         const char *param_err = NULL;
         if (off_rc == -1) param_err = "offset must be a non-negative integer";
@@ -2651,17 +2740,22 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         }
         free(fmt); free(delim);
     } else if (strcmp(mode, "fetch") == 0) {
-        char *fields = json_obj_string_or_array(&req, "fields");
-        char *cur = json_obj_strdup(&req, "cursor");
+        char *fields = NULL;
+        char *cur = NULL;
         char *fmt = json_obj_strdup(&req, "format");
         char *delim = NULL;
         int delim_rc = json_param_delimiter(&req, &delim);
         int want_total = json_obj_is_true(&req, "total");
-        int off = 0, lim = 0, pres = 0;
-        int off_rc = json_param_nonneg_int(&req, "offset", &off, &pres);
-        int lim_rc = json_param_nonneg_int(&req, "limit", &lim, &pres);
+        int off = 0, lim = 0, off_pres = 0, lim_pres = 0;
+        int off_rc = json_param_nonneg_int(&req, "offset", &off, &off_pres);
+        int lim_rc = json_param_nonneg_int(&req, "limit", &lim, &lim_pres);
         int fmt_ok = json_param_format_valid(&req);
+        int fmt_csv = fmt && strcmp(fmt, "csv") == 0;
+        const char *cv = ""; size_t cvl = 0;
+        int cursor_present = json_obj_get(&req, "cursor", &cv, &cvl);
+        int cursor_null = cursor_present && json_span_is_null(cv, cvl);
         const char *param_err = NULL;
+        int fields_bad = 0, fields_oom = 0;
         if (off_rc == -1) param_err = "offset must be a non-negative integer";
         else if (off_rc == -2) param_err = "offset out of range";
         else if (lim_rc == -1) param_err = "limit must be a non-negative integer";
@@ -2669,6 +2763,35 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         else if (!fmt_ok) param_err = "format must be rows, csv, or dict";
         else if (delim_rc == -2) param_err = "out of memory";
         else if (delim_rc < 0) param_err = "delimiter must be a single character";
+        else if (json_obj_get(&req, "criteria", NULL, NULL))
+            param_err = "fetch does not support criteria; use find";
+        else if (json_obj_get(&req, "join", NULL, NULL))
+            param_err = "fetch does not support join; use find";
+        else if (cursor_present && !cursor_null && fmt_csv)
+            param_err = "cursor cannot be combined with format csv";
+        else if (cursor_present && !cursor_null &&
+                 !(cvl >= 2 && cv[0] == '"' && cv[cvl - 1] == '"'))
+            param_err = "invalid cursor";
+        else if (cursor_present && !(fmt_csv && cursor_null) && off > 0)
+            param_err = "offset cannot be combined with cursor";
+        if (!param_err) {
+            fields = json_param_fields_csv(&req, &fields_bad, &fields_oom);
+            if (fields_oom) param_err = "out of memory";
+            else if (fields_bad)
+                param_err = "fields must be a string or array of field names";
+        }
+        if (!param_err && cursor_present && !cursor_null) {
+            char *dec = NULL; size_t dl = 0;
+            errno = 0;
+            if (json_unescape_string(cv + 1, cvl - 2, &dec, &dl) != 0) {
+                param_err = errno == ENOMEM ? "out of memory" : "invalid cursor";
+            } else if (strlen(dec) != dl) {
+                free(dec);
+                param_err = "invalid cursor";
+            } else {
+                cur = dec;
+            }
+        }
         if (param_err) {
             OUT("{\"error\":\"%s\"}\n", param_err);
         } else {
@@ -2826,9 +2949,14 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             vacuum_parse_compact(&req, &compact) == 0)
             cmd_vacuum(db_root, object, compact, new_splits);
     } else if (strcmp(mode, "rename-field") == 0) {
+        const char *ov = NULL, *nv = NULL; size_t ol = 0, nl = 0;
+        int has_old = json_obj_get(&req, "old", &ov, &ol);
+        int has_new = json_obj_get(&req, "new", &nv, &nl);
         char *oldn = json_obj_strdup_unescaped(&req, "old", NULL);
         char *newn = json_obj_strdup_unescaped(&req, "new", NULL);
-        if (oldn && newn) cmd_rename_field(db_root, object, oldn, newn);
+        if ((has_old && !oldn) || (has_new && !newn))
+            OUT("{\"error\":\"invalid field name\"}\n");
+        else if (oldn && newn) cmd_rename_field(db_root, object, oldn, newn);
         else OUT("{\"error\":\"Missing 'old' or 'new' field name\"}\n");
         free(oldn); free(newn);
     } else if (!strcmp(mode,"add-field") || !strcmp(mode,"edit-field")) {

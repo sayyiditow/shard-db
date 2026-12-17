@@ -226,25 +226,35 @@ static void r_fetch_skip_layout(void) {
     int rc = fstat(fd, &st);
     ASSERT_EQ_INT(rc, 0, "pagination keyfile size");
     if (rc) { close(fd); c_close(&f); return; }
-    SlotcaskKfEntry first = {0}, second = {0};
-    off_t first_at = 0;
-    int live = 0;
+    uint8_t a_hash[16], b_hash[16];
+    compute_hash_raw("a", 1, a_hash);
+    compute_hash_raw("b", 1, b_hash);
+    SlotcaskKfEntry ea = {0}, eb = {0};
+    off_t ea_at = 0, eb_at = 0;
+    int found_a = 0, found_b = 0;
     for (off_t at = SLOTCASK_KF_HDR_SIZE;
          at <= st.st_size - (off_t)sizeof(SlotcaskKfEntry);
          at += sizeof(SlotcaskKfEntry)) {
         SlotcaskKfEntry entry;
         ssize_t got = pread(fd, &entry, sizeof(entry), at);
-        if (got != sizeof(entry)) { live = -1; break; }
+        if (got != sizeof(entry)) break;
         if (entry.flag != 1) continue;
-        if (!live) { first = entry; first_at = at; }
-        else if (live == 1) second = entry;
-        live++;
+        if (!memcmp(entry.hash, a_hash, 16)) { ea = entry; ea_at = at; found_a = 1; }
+        if (!memcmp(entry.hash, b_hash, 16)) { eb = entry; eb_at = at; found_b = 1; }
     }
-    ASSERT_EQ_INT(live, 2, "two pagination records in traversal order");
-    if (live != 2) { close(fd); c_close(&f); return; }
-    uint8_t a_hash[16];
-    compute_hash_raw("a", 1, a_hash);
-    const char *survivor = memcmp(second.hash, a_hash, 16) ? "b" : "a";
+    ASSERT_TRUE(found_a && found_b, "two pagination records present");
+    if (!found_a || !found_b) { close(fd); c_close(&f); return; }
+    SlotcaskKfEntry first = memcmp(ea.hash, eb.hash, 16) < 0 ? ea : eb;
+    SlotcaskKfEntry last = memcmp(ea.hash, eb.hash, 16) < 0 ? eb : ea;
+    off_t first_at = memcmp(ea.hash, eb.hash, 16) < 0 ? ea_at : eb_at;
+    const char *survivor = memcmp(ea.hash, eb.hash, 16) < 0 ? "b" : "a";
+    char cursor_first[128], cursor_last[128];
+    int n1 = snprintf(cursor_first, sizeof(cursor_first), "k1:1:0:");
+    for (int i = 0; i < 16; i++)
+        n1 += snprintf(cursor_first + n1, sizeof(cursor_first) - (size_t)n1, "%02x", first.hash[i]);
+    int n2 = snprintf(cursor_last, sizeof(cursor_last), "k1:1:0:");
+    for (int i = 0; i < 16; i++)
+        n2 += snprintf(cursor_last + n2, sizeof(cursor_last) - (size_t)n2, "%02x", last.hash[i]);
     uint32_t unavailable = UINT32_MAX;
     off_t offset_at = first_at + offsetof(SlotcaskKfEntry, offset);
     ssize_t written = pwrite(fd, &unavailable, sizeof(unavailable), offset_at);
@@ -252,21 +262,37 @@ static void r_fetch_skip_layout(void) {
     if (written != sizeof(unavailable)) { close(fd); c_close(&f); return; }
     const char *formats[] = {NULL, "rows", "dict", "csv"};
     for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        int is_csv = formats[i] && !strcmp(formats[i], "csv");
         char *text = NULL;
         rc = r_fetch_page(&f, formats[i], 1, NULL, &text);
         ASSERT_EQ_INT(rc, 0, "offset skips segment access");
         char expected[16];
-        snprintf(expected, sizeof(expected), formats[i] && !strcmp(formats[i], "csv") ?
-                 "%s," : "\"%s\"", survivor);
+        snprintf(expected, sizeof(expected), is_csv ? "%s," : "\"%s\"", survivor);
         ASSERT_CONTAINS(text, expected, "page returns the next live key");
         free(text); text = NULL;
-        rc = r_fetch_page(&f, formats[i], 0, "1", &text);
-        ASSERT_EQ_INT(rc, 0, "cursor skips segment access");
-        ASSERT_CONTAINS(text, expected, "cursor returns the next live key");
+        rc = r_fetch_page(&f, formats[i], 0, cursor_first, &text);
+        if (is_csv) {
+            ASSERT_EQ_INT(rc, -1, "csv cursor rejected");
+            ASSERT_CONTAINS(text, "cursor cannot be combined with format csv",
+                            "csv cursor error");
+        } else {
+            ASSERT_EQ_INT(rc, 0, "cursor skips segment access");
+            ASSERT_CONTAINS(text, expected, "cursor returns the next live key");
+        }
         free(text); text = NULL;
-        rc = r_fetch_page(&f, formats[i], 1, "1", &text);
-        ASSERT_EQ_INT(rc, 0, "skip beyond records avoids segment access");
-        ASSERT_TRUE(text && !strstr(text, "\"error\""), "empty page is successful");
+        rc = r_fetch_page(&f, formats[i], 0, cursor_last, &text);
+        if (is_csv) {
+            ASSERT_EQ_INT(rc, -1, "csv cursor rejected beyond last");
+            ASSERT_CONTAINS(text, "cursor cannot be combined with format csv",
+                            "csv cursor error beyond last");
+        } else {
+            ASSERT_EQ_INT(rc, 0, "cursor beyond last live record avoids segment access");
+            ASSERT_TRUE(text && !strstr(text, "\"error\""), "empty cursor page is successful");
+        }
+        free(text); text = NULL;
+        rc = r_fetch_page(&f, formats[i], 2, NULL, &text);
+        ASSERT_EQ_INT(rc, 0, "offset beyond records avoids segment access");
+        ASSERT_TRUE(text && !strstr(text, "\"error\""), "empty offset page is successful");
         free(text); text = NULL;
         rc = r_fetch_page(&f, formats[i], 0, NULL, &text);
         ASSERT_EQ_INT(rc, -1, "returned records still require valid locations");

@@ -174,12 +174,22 @@ With field projection:
 {"name":"Alice","email":"a@x.com"}
 ```
 
+Read-mode parameter rules: `key` must be a JSON string (`key must be a string`), and
+`fields` must be a string or an array of field names with no duplicate and every
+entry naming a live field (`unknown field '<name>' in projection`). Multi-get
+(`keys:[...]`) does not accept `fields` (`fields is not supported with keys`).
+`format` is validated on `get`, `exists`, `not-exists` and `keys` (`format must be
+rows, csv, or dict`); `delimiter` is validated on all multi-key forms. A multi-key
+element that cannot be accepted answers `invalid key at index N: <reason>`; a key
+longer than the object's `max_key` answers `null`/`false` like the single form.
+`keys` with `format:"rows"` or `"dict"` stays a plain array.
+
 ## Pagination patterns
 
 | Pattern | Use when | Speed |
 |---|---|---|
 | `offset` + `limit` | UI-style page numbers | O(matches) — fine for shallow pages, expensive deep |
-| `cursor` (returned by `fetch`) | Stream through an entire object | O(limit) — constant cost per page |
+| `cursor` (returned by `fetch`) | Stream through an entire object | O(shard size) per page — flat in depth; one keyfile-shard pass, no segment reads for skipped rows |
 
 ## Error shape
 

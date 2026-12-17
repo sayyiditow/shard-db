@@ -1356,9 +1356,25 @@ int slotcask_walk_live_strict(SlotcaskDb *db, SlotcaskScanCb cb, void *ctx);
  * nested storage/pool work. Returns 0 complete/miss, 1 callback stop, -1 invalid
  * or unreadable reference. Cache handles are released on every return path. */
 int slotcask_walk_live_checked(SlotcaskDb *db,SlotcaskScanCb cb,void *ctx);
-/* Skip live keyfile entries before accessing segments; validate emitted records. */
+/* Slot-order skip walk (kept for `keys`, which has no cursor); skips live
+   keyfile entries before accessing segments and validates emitted records. */
 int slotcask_walk_live_skip_checked(SlotcaskDb *db, int64_t skip_n,
     SlotcaskScanCb cb, void *ctx);
+/* Stable keyset cursor position: (kf shard id, hash16 memcmp order). */
+typedef struct { int shard; uint8_t hash[16]; } SlotcaskCursorPos;
+/* Keyset walk in (shard, hash16) order. `after` resumes strictly after the
+   given position (NULL = start); `offset` skips exactly `offset` live entries
+   in the same order (mutually exclusive with `after`). Selects the next
+   `limit` entries with a lazily grown bounded heap (capacity charged to
+   *retained_bytes against budget_bytes; ENOMEM when exceeded), then emits
+   them ascending through the checked checked-record path while holding one
+   keyfile read handle per shard from scan through emission. *last is updated
+   to each entry's position before its callback runs. Returns 0 complete,
+   1 callback stop, -1 error. */
+int slotcask_walk_live_after_checked(SlotcaskDb *db,
+    const SlotcaskCursorPos *after, int64_t offset, size_t limit,
+    size_t budget_bytes, size_t *retained_bytes,
+    SlotcaskScanCb cb, void *ctx, SlotcaskCursorPos *last);
 int slotcask_lookup_by_hash_checked(SlotcaskDb *db,const uint8_t hash[16],SlotcaskScanCb cb,void *ctx);
 
 
@@ -1410,9 +1426,8 @@ int slotcask_walk_one_shard_streaming(SlotcaskDb *db, int kf_shard_id,
                                        int *stop_flag);
 
 /* Skip the first `skip_n` live records without loading their values.
-   The cb fires only on records past the skip window. Used by
-   cmd_fetch with offset/cursor — eliminates the per-skipped-record
-   segcache_acquire that walk_live would otherwise do. */
+   The cb fires only on records past the skip window (unchecked legacy
+   helper; ordinary reads use the checked walks). */
 int slotcask_walk_live_skip(SlotcaskDb *db, int64_t skip_n,
                               SlotcaskScanCb cb, void *ctx);
 

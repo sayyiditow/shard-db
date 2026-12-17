@@ -18,7 +18,11 @@ Return paid invoices from the last 30 days, newest first, 50 per page, only the 
  "limit":50}
 ```
 
-For the next page, bump `offset` by `limit`. `find` buffers all matches then sorts, so deep pagination over huge result sets pays `O(matches)`. For raw full-scan pagination over an entire object (no filter), prefer `fetch` with keyset `cursor`. For sorted pagination on an indexed `order_by` field, use the [find cursor](find.md#cursor-pagination) — O(limit) per page, scales to deep offsets.
+For the next page, bump `offset` by `limit`. `find` buffers all matches then sorts, so deep pagination over huge result sets pays `O(matches)`. For raw full-scan pagination over an entire object (no filter), prefer `fetch`
+with its keyset `cursor` (stable `(shard, hash)` order; one keyfile-shard pass per
+page, flat in depth — see [find → fetch](find.md#fetch-full-object-streaming)).
+For sorted pagination on an indexed `order_by` field, use the
+[find cursor](find.md#cursor-pagination) — O(limit) per page, scales to deep offsets.
 
 ## 2. Group-by aggregate with HAVING (revenue by product)
 

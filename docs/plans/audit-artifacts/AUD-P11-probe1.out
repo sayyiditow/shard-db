@@ -1,0 +1,198 @@
+{"status":"created","object":"t","dir":"a","splits":8,"max_key":24,"value_size":200,"fields":19,"storage_version":2,"streams":8}
+
+{"status":"inserted","key":"full"}
+
+{"status":"inserted","key":"empty"}
+
+{"status":"inserted","key":"nul"}
+
+{"status":"inserted","key":"zero"}
+
+## get full
+   {"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000}\n
+## get empty
+   {"g":null,"n":null,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":null,"u":null,"ip":null,"ip6":null,"e":null,"b":null,"by":null,"sh":null,"cur":null}\n
+## get nul
+   {"g":null,"n":null,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":null,"u":null,"ip":null,"ip6":null,"e":null,"b":null,"by":null,"sh":null,"cur":null}\n
+## get zero
+   {"g":"","n":0,"l":null,"d":0,"f":null,"m":0.00,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":null,"u":null,"ip":null,"ip6":null,"e":null,"b":false,"by":null,"sh":null,"cur":null}\n
+## get missing
+   {"error":"Not found"}\n
+## get fields
+   {"g":"hé\"llo\\ \n\t 日本","n":-5,"zz":null}\n
+## get fields arr
+   {"n":-5,"g":"hé\"llo\\ \n\t 日本"}\n
+## get fields empty
+   {"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000}\n
+## get fields [] 
+   {"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000}\n
+## get fields missing key
+   {"error":"Not found"}\n
+## get fields on null rec
+   {"g":null,"n":null,"b":null}\n
+## get fields dup
+   {"n":-5,"n":-5}\n
+## get fields wrong type
+   {"5":null}\n
+## get fields spaces
+   {" n ":null," g ":null}\n
+## get multi
+   {"full":{"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000},"missing":null,"nul":{"g":null,"n":null,"l":null,"d":null,"f":null,"m"
+## get multi empty
+   {}\n
+## get multi fields
+   {"full":{"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000},"missing":null}\n
+## get multi csv
+   key,g,n,l,d,f,m,dt,dtt,dtm,tm,ts,u,ip,ip6,e,b,by,sh,cur\nfull,"hé""llo\\ \u000a\u0009 日本",-5,9007199254740993,0.10000000000000001,1.5,-3.25,20240229,20240229235959,20240229120000123,23:59:59,1700000000000,7fffffff-0000-0000-0000-000000000000,10.0.0.1,::1,green,true,255,-32768,1.5000\nmissing,,,,,,,,,,,,,,,,,,,\nnul,,,,,,,,,,,,,,,,,,,\n
+## get multi csv delim |
+   key|g|n|l|d|f|m|dt|dtt|dtm|tm|ts|u|ip|ip6|e|b|by|sh|cur\nfull|"hé""llo\\ \u000a\u0009 日本"|-5|9007199254740993|0.10000000000000001|1.5|-3.25|20240229|20240229235959|20240229120000123|23:59:59|1700000000000|7fffffff-0000-0000-0000-000000000000|10.0.0.1|::1|green|true|255|-32768|1.5000\nzero||0||0||0.00||||||||||false|||\n
+## get multi csv fields
+   key,g,n,l,d,f,m,dt,dtt,dtm,tm,ts,u,ip,ip6,e,b,by,sh,cur\nfull,"hé""llo\\ \u000a\u0009 日本",-5,9007199254740993,0.10000000000000001,1.5,-3.25,20240229,20240229235959,20240229120000123,23:59:59,1700000000000,7fffffff-0000-0000-0000-000000000000,10.0.0.1,::1,green,true,255,-32768,1.5000\nzero,,0,,0,,0.00,,,,,,,,,,false,,,\n
+## get multi rows
+   {"full":{"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000},"zero":{"g":"","n":0,"l":null,"d":0,"f":null,"m":0.00,"dt":null,"dtt":
+## get multi dict
+   {"full":{"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000},"zero":{"g":"","n":0,"l":null,"d":0,"f":null,"m":0.00,"dt":null,"dtt":
+## get multi bad format
+   {"full":{"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000}}\n
+## get single csv
+   {"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000}\n
+## get single bad fmt
+   {"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000}\n
+## get keys non-array
+   {"error":"invalid read request"}\n
+## get keys with non-string
+   {"error":"invalid read request"}\n
+## get keys with empty
+   {"error":"invalid read request"}\n
+## get key empty
+   {"error":"invalid read request"}\n
+## get no key
+   {"error":"Missing key or keys"}\n
+## get key + keys
+   {"full":{"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000}}\n
+## get key number
+   {"error":"Not found"}\n
+## get key null
+   {"error":"Not found"}\n
+## get bad dir
+   {"error":"Unknown dir: zz"}\n
+## get bad obj
+   {"error":"Object [zz] not found. Use create-object first."}\n
+## get over-long key
+   {"error":"Not found"}\n
+## get over-long key multi
+   {"error":"invalid read request"}\n
+## special keys
+  key='a b' insert={"status":"inserted","key":"a b"}
+ get={"g":"a b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts": exists=true
+
+  key='a"b' insert={"status":"inserted","key":"a\"b"}
+ get={"g":"a\"b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts" exists=true
+
+  key='a\\b' insert={"status":"inserted","key":"a\\b"}
+ get={"g":"a\\b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts" exists=true
+
+  key='a/b' insert={"status":"inserted","key":"a/b"}
+ get={"g":"a/b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts": exists=true
+
+  key='a\nb' insert={"error":"invalid key"}
+ get={"error":"invalid key"}
+ exists={"error":"invalid key"}
+
+  key='a\tb' insert={"error":"invalid key"}
+ get={"error":"invalid key"}
+ exists={"error":"invalid key"}
+
+  key='日本' insert={"status":"inserted","key":"日本"}
+ get={"g":"日本","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":n exists=true
+
+  key='é' insert={"status":"inserted","key":"é"}
+ get={"g":"é","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":nu exists=true
+
+  key='a,b' insert={"status":"inserted","key":"a,b"}
+ get={"g":"a,b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts": exists=true
+
+  key='a|b' insert={"status":"inserted","key":"a|b"}
+ get={"g":"a|b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts": exists=true
+
+  key='a:b' insert={"status":"inserted","key":"a:b"}
+ get={"g":"a:b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts": exists=true
+
+  key='../x' insert={"status":"inserted","key":"../x"}
+ get={"g":"../x","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts" exists=true
+
+  key='a\x01b' insert={"error":"invalid key"}
+ get={"error":"invalid key"}
+ exists={"error":"invalid key"}
+
+  key='ÿ' insert={"status":"inserted","key":"ÿ"}
+ get={"g":"ÿ","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":nu exists=true
+
+  key='xxxxxxxxxxxxxxxxxxxxxxxx' insert={"status":"inserted","key":"xxxxxxxxxxxxxxxxxxxxxxxx"}
+ get={"g":"xxxxxxxxxxxxxxxxxxxxxxxx","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm" exists=true
+
+  key='0' insert={"status":"inserted","key":"0"}
+ get={"g":"0","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":nu exists=true
+
+  key='-1' insert={"status":"inserted","key":"-1"}
+ get={"g":"-1","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":n exists=true
+
+  key='  ' insert={"status":"inserted","key":"  "}
+ get={"g":"  ","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":n exists=true
+
+  key='a\u2028b' insert={"status":"inserted","key":"a b"}
+ get={"g":"a b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts": exists=true
+
+  key="'; DROP" insert={"status":"inserted","key":"'; DROP"}
+ get={"g":"'; DROP","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null," exists=true
+
+## multi special keys
+   {"a b":{"g":"a b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":null,"u":null,"ip":null,"ip6":null,"e":null,"b":null,"by":null,"sh":null,"cur":null},"a\"b":{"g":"a\"b","n":1,"l":null,"d":null,"f":null,"m":null,"dt":null,"dtt":null,"dtm":null,"tm":null,"ts":null,"u":null,"ip":null,"ip6":null,"e":null,"b":null,"by":null,"sh":null,"cur":null},"a\\b":{"g":"a\
+## multi special keys csv
+   key,g,n,l,d,f,m,dt,dtt,dtm,tm,ts,u,ip,ip6,e,b,by,sh,cur\na b,a b,1,,,,,,,,,,,,,,,,,\n"a""b","a""b",1,,,,,,,,,,,,,,,,,\n"a,b","a,b",1,,,,,,,,,,,,,,,,,\na|b,a|b,1,,,,,,,,,,,,,,,,,\n日本,日本,1,,,,,,,,,,,,,,,,,\n
+## exists
+## exists full
+   true\n
+## exists missing
+   false\n
+## exists nul
+   true\n
+## exists multi
+   {"full":true,"missing":false,"full":true}\n
+## exists multi empty
+   {}\n
+## exists multi csv
+   key,exists\nfull,true\nmissing,false\n"a,b",true\n
+## exists multi csv delim
+   key	exists\nfull	true\nmissing	false\n
+## exists multi rows
+   {"full":true,"missing":false}\n
+## exists multi bad fmt
+   {"full":true}\n
+## exists keys non-array
+   {"error":"invalid read request"}\n
+## exists keys mixed types
+   {"error":"invalid read request"}\n
+## exists empty key
+   {"error":"invalid read request"}\n
+## exists no key
+   {"error":"Missing key or keys"}\n
+## exists overlong key
+   false\n
+## exists multi overlong
+   {"error":"invalid read request"}\n
+## not-exists
+   ["missing"]\n
+## not-exists none
+   {"error":"Missing keys"}\n
+## not-exists empty
+   []\n
+## get deleted
+   {"error":"Not found"}\n
+## exists deleted
+   false\n
+## multi deleted
+   {"zero":null,"full":{"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993,"d":0.10000000000000001,"f":1.5,"m":-3.25,"dt":"20240229","dtt":"20240229235959","dtm":"20240229120000123","tm":"23:59:59","ts":1700000000000,"u":"7fffffff-0000-0000-0000-000000000000","ip":"10.0.0.1","ip6":"::1","e":"green","b":true,"by":255,"sh":-32768,"cur":1.5000}}\n
+## dup 1000 keys -> len 172002 {"full":{"g":"hé\"llo\\ \n\t 日本","n":-5,"l":9007199254740993
+## 5000 multi get -> dict 5000 True
+## 6000 multi exists -> 5000

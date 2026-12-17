@@ -1,0 +1,8 @@
+{"status":"created","object":"t","dir":"a","splits":8,"max_key":24,"value_size":6,"fields":1,"storage_version":2,"streams":8}
+
+A. quiet walk: rows 2000 unique 2000 missing stable 0
+B. consume-and-delete walk (delete each served page): served 1000 unique 1000 never served (silently skipped) 1000 left in object 1000
+
+C. walk with 3x60000-row bulk inserts between pages: rows 182000 unique 181435 duplicates 565 stable keys never served 0
+D. walk with in-place updates: rows 2000 unique 2000 missing 0
+E. walk, 1000 rows deleted after page 1: rows 1000 survivors never served 53 of 1000

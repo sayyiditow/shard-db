@@ -7,7 +7,7 @@
  *   - find with both "total":true and "cursor":{} → error
  *   - aggregate without "total" → bare array / bare object (unchanged)
  *   - aggregate with "total":true → {"rows":[...], "total":N} (real value since 1d.3)
- *   - fetch with "total":true → {"rows":[...], "total":null}
+ *   - fetch with "total":true → {"results":[...], "cursor":..., "total":N}
  *
  * Phase 1d.2 tests (real totals):
  *   A1: FP_PRIMARY_LEAF + ORDER_NONE → total = idx_count_for_leaf(seed)
@@ -307,7 +307,7 @@ static int test_aggregate_with_total_nogroup(void) {
 }
 TEST_REGISTER("test-aggregate-with-total-nogroup", test_aggregate_with_total_nogroup)
 
-/* fetch with "total":true → {"rows":[...], "total":null} */
+/* fetch with "total":true → {"results":[...], "cursor":"k1:...", "total":N} */
 static int test_fetch_with_total(void) {
     TestEnv env = {0};
     TestClient *tc = setup_obj(&env, "fcht1",
@@ -321,11 +321,13 @@ static int test_fetch_with_total(void) {
         "\"limit\":3,\"total\":true}",
         &resp);
     ASSERT_NOT_NULL(resp, "fetch+total response not null");
-    ASSERT_CONTAINS(resp, "\"rows\"", "fetch+total → rows key");
-    ASSERT_CONTAINS(resp, "\"total\":null", "fetch+total → total:null");
-    /* Must NOT contain "cursor" key when total mode is active */
-    ASSERT_TRUE(SAFE_STRSTR(resp, "\"cursor\"") == NULL,
-                "fetch+total → no cursor in total-mode response");
+    ASSERT_CONTAINS(resp, "\"results\":", "fetch+total → results envelope");
+    ASSERT_TRUE(SAFE_STRSTR(resp, "\"rows\"") == NULL,
+                "fetch+total → legacy rows envelope no longer used");
+    ASSERT_CONTAINS(resp, "\"total\":5", "fetch+total → numeric live total");
+    ASSERT_TRUE(resp && strstr(resp, "\"cursor\":\"k1:"),
+                "fetch+total → keeps opaque cursor token");
+    ASSERT_EQ_INT(extract_total(resp), 5, "fetch+total → total parses as 5");
     free(resp);
 
     tc_close(tc); test_env_stop(&env);
