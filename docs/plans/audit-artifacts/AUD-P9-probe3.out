@@ -1,0 +1,206 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_
+{"status":"created","object":"nx","dir":"a","splits":8,"max_
+bulk {"inserted":90,"skipped":0,"errors":10,"error":"so
+bulk {"inserted":90,"skipped":0,"errors":10,"error":"so
+## count(field): non-NULL expected 50 (+10 for fields with zero rows 50..59); k present everywhere=100
+nx {'n': 90, 'sh': 90, 'l': 90, 'f': 90, 'd': 90, 'm': 90, 'b': 90, 'by': 90, 'dt': 50, 'dtt': 50, 'dtm': 50, 'tm': 50, 'u': 50, 'e': 90, 'ip': 90, 'ip6': 90, 'ts': 90, 's': 50, 'g': 50, 'k': 90}
+nx grouped count(field) by k: {'e': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}], 'b': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}], 'ip': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}], 'n': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}], 's': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}]}
+ix {'n': 90, 'sh': 90, 'l': 90, 'f': 90, 'd': 90, 'm': 90, 'b': 90, 'by': 90, 'dt': 50, 'dtt': 50, 'dtm': 50, 'tm': 50, 'u': 50, 'e': 90, 'ip': 90, 'ip6': 90, 'ts': 90, 's': 50, 'g': 50, 'k': 90}
+ix grouped count(field) by k: {'e': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}], 'b': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}], 'ip': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}], 'n': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}], 's': [{'k': '0', 'c': 8}, {'k': '1', 'c': 7}]}
+## explain ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "criteria": [{"field": "n", "op": "gt", "value": "1"}], "explain": true}
+  -> {"plan":"leaf","order":"none","total_cheap":true,"table_rows":90,"source":[{"field":"n","op":"gt","index":"btree","role":"seed","estimated_rows":12}],"postfilter":[],"hints":[]}
+
+## explain whole ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "explain": true}
+  -> {"plan":"scan","order":"none","total_cheap":false,"table_rows":90,"source":[],"postfilter":[],"hints":[]}
+
+## explain bad agg ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "sum", "field": "dt", "alias": "c"}], "explain": true}
+  -> {"plan":"scan","order":"none","total_cheap":false,"table_rows":90,"source":[],"postfilter":[],"hints":[]}
+
+## explain nonbool ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "explain": "yes"}
+  -> {"c":90}
+
+## csv group ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}, {"fn": "avg", "field": "n", "alias": "a"}, {"fn": "min", "field": "s", "alias": "mn"}], "group_by": ["k"
+  -> k,c,a,mn
+0,14,5.0000000000000000,v
+1,13,5.0000000000000000,v
+2,12,5.0000000000000000,v
+3,12,5.0000000000000000,v
+4,13,5.0000000000000000,v
+5,13,5.0000000000000000,v
+6,13,5.0000000000000000,v
+
+## csv whole ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}, {"fn": "min", "field": "s", "alias": "mn"}], "format": "csv"}
+  -> c,mn
+90,v
+
+## csv empty ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}, {"fn": "avg", "field": "n", "alias": "a"}], "criteria": [{"field": "n", "op": "eq", "value": "999"}], "f
+  -> c,a
+0,0
+
+## csv delim tab ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["g"], "format": "csv", "delimiter": "\\t"}
+  -> g,c
+gg,50
+,40
+
+## csv bad delim ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["g"], "format": "csv", "delimiter": "ab"}
+  -> g,c
+gg,50
+,40
+
+## format xml ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "format": "xml"}
+  -> {"c":90}
+
+## format dict ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "format": "dict"}
+  -> [{"k":"1","c":13},{"k":"0","c":14},{"k":"3","c":12},{"k":"2","c":12},{"k":"5","c":13},{"k":"4","c":13},{"k":"6","c":13}]
+
+## csv total ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "format": "csv", "total": true}
+  -> k,c
+1,13
+0,14
+3,12
+2,12
+5,13
+4,13
+6,13
+
+## csv with comma/quote group ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["g"], "format": "csv"}
+  -> g,c
+gg,50
+,40
+
+## total+limit ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "limit": 3, "total": true, "order_by": "c", "order": "desc"}
+  -> {"rows":[{"k":"0","c":14},{"k":"1","c":13},{"k":"4","c":13}],"total":7}
+
+## ties order ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "order_by": "c", "order": "desc"}
+  -> [{"k":"0","c":14},{"k":"1","c":13},{"k":"4","c":13},{"k":"5","c":13},{"k":"6","c":13},{"k":"2","c":12},{"k":"3","c":12}]
+
+## ties order asc ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "order_by": "c", "order": "asc"}
+  -> [{"k":"2","c":12},{"k":"3","c":12},{"k":"1","c":13},{"k":"4","c":13},{"k":"5","c":13},{"k":"6","c":13},{"k":"0","c":14}]
+
+## topN ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "order_by": "c", "order": "desc", "limit": 3, "total": true}
+  -> {"rows":[{"k":"0","c":14},{"k":"1","c":13},{"k":"4","c":13}],"total":7}
+
+## topN with min/max ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}, {"fn": "max", "field": "k", "alias": "m"}], "group_by": ["k"], "order_by": "c", "order": "desc", "limit"
+  -> [{"k":"0","c":14,"m":0},{"k":"1","c":13,"m":1},{"k":"4","c":13,"m":4}]
+
+## topN limit 10001 ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "order_by": "c", "limit": 10001}
+  -> [{"k":"2","c":12},{"k":"3","c":12},{"k":"1","c":13},{"k":"4","c":13},{"k":"5","c":13},{"k":"6","c":13},{"k":"0","c":14}]
+
+## having+limit+total ix {"mode": "aggregate", "dir": "a", "object": "ix", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "having": [{"field": "c", "op": "gte", "value": "15"}], "limit": 2, "total": true, "
+  -> {"rows":[],"total":0}
+
+## explain nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "criteria": [{"field": "n", "op": "gt", "value": "1"}], "explain": true}
+  -> {"plan":"scan","order":"none","total_cheap":false,"table_rows":90,"source":[],"postfilter":[],"hints":[]}
+
+## explain whole nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "explain": true}
+  -> {"plan":"scan","order":"none","total_cheap":false,"table_rows":90,"source":[],"postfilter":[],"hints":[]}
+
+## explain bad agg nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "sum", "field": "dt", "alias": "c"}], "explain": true}
+  -> {"plan":"scan","order":"none","total_cheap":false,"table_rows":90,"source":[],"postfilter":[],"hints":[]}
+
+## explain nonbool nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "explain": "yes"}
+  -> {"c":90}
+
+## csv group nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}, {"fn": "avg", "field": "n", "alias": "a"}, {"fn": "min", "field": "s", "alias": "mn"}], "group_by": ["k"
+  -> k,c,a,mn
+0,14,5.0000000000000000,v
+1,13,5.0000000000000000,v
+2,12,5.0000000000000000,v
+3,12,5.0000000000000000,v
+4,13,5.0000000000000000,v
+5,13,5.0000000000000000,v
+6,13,5.0000000000000000,v
+
+## csv whole nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}, {"fn": "min", "field": "s", "alias": "mn"}], "format": "csv"}
+  -> c,mn
+90,v
+
+## csv empty nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}, {"fn": "avg", "field": "n", "alias": "a"}], "criteria": [{"field": "n", "op": "eq", "value": "999"}], "f
+  -> c,a
+
+## csv delim tab nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["g"], "format": "csv", "delimiter": "\\t"}
+  -> g,c
+gg,50
+,40
+
+## csv bad delim nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["g"], "format": "csv", "delimiter": "ab"}
+  -> g,c
+gg,50
+,40
+
+## format xml nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "format": "xml"}
+  -> {"c":90}
+
+## format dict nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "format": "dict"}
+  -> [{"k":"0","c":14},{"k":"1","c":13},{"k":"2","c":12},{"k":"3","c":12},{"k":"4","c":13},{"k":"5","c":13},{"k":"6","c":13}]
+
+## csv total nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "format": "csv", "total": true}
+  -> k,c
+0,14
+1,13
+2,12
+3,12
+4,13
+5,13
+6,13
+
+## csv with comma/quote group nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["g"], "format": "csv"}
+  -> g,c
+gg,50
+,40
+
+## total+limit nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "limit": 3, "total": true, "order_by": "c", "order": "desc"}
+  -> {"rows":[{"k":"0","c":14},{"k":"1","c":13},{"k":"4","c":13}],"total":7}
+
+## ties order nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "order_by": "c", "order": "desc"}
+  -> [{"k":"0","c":14},{"k":"1","c":13},{"k":"4","c":13},{"k":"5","c":13},{"k":"6","c":13},{"k":"2","c":12},{"k":"3","c":12}]
+
+## ties order asc nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "order_by": "c", "order": "asc"}
+  -> [{"k":"2","c":12},{"k":"3","c":12},{"k":"1","c":13},{"k":"4","c":13},{"k":"5","c":13},{"k":"6","c":13},{"k":"0","c":14}]
+
+## topN nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "order_by": "c", "order": "desc", "limit": 3, "total": true}
+  -> {"rows":[{"k":"0","c":14},{"k":"1","c":13},{"k":"4","c":13}],"total":7}
+
+## topN with min/max nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}, {"fn": "max", "field": "k", "alias": "m"}], "group_by": ["k"], "order_by": "c", "order": "desc", "limit"
+  -> [{"k":"0","c":14,"m":0},{"k":"1","c":13,"m":1},{"k":"4","c":13,"m":4}]
+
+## topN limit 10001 nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "order_by": "c", "limit": 10001}
+  -> [{"k":"2","c":12},{"k":"3","c":12},{"k":"1","c":13},{"k":"4","c":13},{"k":"5","c":13},{"k":"6","c":13},{"k":"0","c":14}]
+
+## having+limit+total nx {"mode": "aggregate", "dir": "a", "object": "nx", "aggregates": [{"fn": "count", "alias": "c"}], "group_by": ["k"], "having": [{"field": "c", "op": "gte", "value": "15"}], "limit": 2, "total": true, "
+  -> {"rows":[],"total":0}
+
+## NQL cli: a ix aggregate count() as c group k
+## NQL cli: aggregate a ix count() group_by k
+## NQL cli: aggregate a ix 'k > 2' count(),sum(n) --group-by k
+## NQL cli: aggregate a ix 'e = a' count() --group-by k --order-by k
+## NQL cli: aggregate a ix count(),sum(l) --group-by e --having 'count > 5'
+## cli ['ix', 'count()']
+  -> {"count":90}
+## cli ['ix', 'count()', 'k']
+  -> {"error":"NQL: unknown flag 'k'"}
+## cli ['ix', '[{"fn":"count","alias":"c"}]', 'k']
+  -> [{"k":"1","c":13},{"k":"0","c":14},{"k":"3","c":12},{"k":"2","c":12},{"k":"5","c":13},{"k":"4","c":13},{"k":"6","c":13}]
+## cli ['ix', '[{"fn":"count","alias":"c"}]', 'e', '', '[{"field":"c","op":"gt","value":"5"}]']
+  -> [{"e":"a","c":50}]
+## NQL raw: aggregate a ix count() as c
+  -> {"error":"NQL: unknown flag 'as'"}
+
+## NQL raw: aggregate a ix count() as c group by k
+  -> {"error":"NQL: unknown flag 'as'"}
+
+## NQL raw: aggregate a ix 'k = 1' sum(n) as s,count() as c
+  -> {"error":"NQL: unknown flag 'as'"}
+
+## NQL raw: aggregate a ix count() as c group by e having c > 5 order by c desc limit 2
+  -> {"error":"NQL: unknown flag 'as'"}
+
+## NQL raw: aggregate a zz count() as c
+  -> {"error":"NQL: unknown flag 'as'"}
+
+## NQL raw: aggregate a ix median(n) as c
+  -> {"error":"NQL: unknown flag 'as'"}
+
+## NQL raw: aggregate a ix count() as c group by zz
+  -> {"error":"NQL: unknown flag 'as'"}
+

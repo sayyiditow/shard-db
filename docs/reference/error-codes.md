@@ -423,11 +423,31 @@ Complements the table above for bulk modes.
 | `error` | Cause | Recovery |
 |---|---|---|
 | `Missing aggregates` | `aggregate` without `aggregates`. | Provide at least one. |
-| `No valid aggregates` | No entry of `aggregates` parsed. | Fix the entries. |
+| `unknown aggregate function '<fn>'` | An aggregate spec's `fn` is not count/sum/avg/min/max (the name is echoed with non-printable and quote characters replaced by `?`). | Use a supported function. |
+| `No valid aggregates` | `aggregates` is `[]` (or the NQL aggregate list is empty). | Fix the entries. |
+| `too many aggregates (max 32)` | More than `MAX_AGG_SPECS` (32) aggregate specs (JSON or NQL). | Split the query or drop specs. |
+| `aggregates must be an array` | `aggregates` is present but not a JSON array. | Send an array of spec objects. |
+| `aggregate spec requires fn` | A spec entry omits `fn` (or has `"fn":""`). | Add `fn: count/sum/avg/min/max`. |
+| `aggregate spec object too long (max 1023 bytes)` | One spec object exceeds the 1024-byte parser buffer. | Shorten the spec/alias. |
+| `invalid aggregate spec` | A spec entry is malformed/truncated JSON or has an empty list member. | Fix the JSON. |
+| `aggregate field name too long` | A spec's `field` exceeds 255 bytes. | Use a real field name. |
 | `unknown aggregate function '<fn>'` | Not one of count/sum/avg/min/max. | Fix the function. |
+| `aggregate <fn> requires a field` | `sum`/`avg`/`min`/`max` has an empty or missing `field` (including NQL `sum()`). | Name the field to aggregate. |
+| `aggregate alias must not be empty` | An explicit `alias` is `""` (and cannot default). | Give a non-empty alias or omit it. |
+| `aggregate alias too long (max 255 bytes)` | An explicit or derived alias exceeds 255 bytes. | Shorten the field/alias. |
+| `duplicate aggregate alias '<a>' (give one of the specs a distinct alias)` | Two aggregate specs resolve to the same alias (including two bare `count` specs and NQL `count(),count()`). | Give each spec a unique `alias` (JSON only; NQL cannot alias). |
+| `alias contains an unsupported character` | An alias contains `"`, `\`, or a control character (aliases are printed unescaped). | Rename the alias. |
+| `alias '<a>' collides with a group_by field` | An aggregate alias equals a `group_by` field name. | Rename the alias or the group field. |
+| `group_by must be an array of unique field names` | `group_by` is not an array of unique non-empty (<256-byte) field strings, or a single non-empty string (also returned for `"group_by":""`, `null`, objects, numbers, duplicates, empty/non-string members). | Fix `group_by`. |
+| `limit must be a non-negative integer` / `limit out of range` | `limit` is not a JSON integer or digit-only string in `[0, INT_MAX]`. | Send a non-negative integer. |
+| `order must be asc or desc` | `order` is not `"asc"`/`"desc"` (case-insensitive). | Fix the direction. |
+| `format must be rows or csv` | Aggregate `format` is neither `rows` nor `csv` (`dict` is rejected). | Fix the format. |
+| `delimiter must be a single character` | `delimiter` is not a single valid CSV delimiter byte. | Use one character (or `\t`). |
+| `total must be true or false` / `explain must be true or false` | `total`/`explain` is not a JSON boolean or the strings `"true"`/`"false"` (null, numbers, `"yes"` etc. error). | Send a boolean or `"true"`/`"false"`. |
 | `bad having: <detail>` | `having` failed to parse. | Fix it. |
 | `invalid having condition` | A `having` condition is malformed. | Fix it. |
-| `order_by '<name>' ...` | An aggregate `order_by` names no output column. | Order by an alias or group field. |
+| `unknown field '<name>' in order_by (no matching field, alias, or group_by)` | `order_by` names no known field, aggregate alias, or group_by field (now checked on every path, including whole-table fast paths). | Order by a known alias/field. |
+| `order_by '<name>' is not a group_by field or aggregate alias` | With `group_by`, `order_by` names a typed field that is not in `group_by` and not an alias. | Add it to `group_by` or order by an alias/group field. |
 | `group_by value exceeds aggregate key limit (511 bytes per value, 4096 bytes per composite key) or contains NUL` | A group key is too long or has a NUL byte. | Group on a shorter field. |
 | `aggregate result out of range` | A sum/avg overflowed the result type. | Narrow the rows or cast to a wider type. |
 | `aggregate storage access failed` | A record read failed during the scan. | Retry; check the disk. |

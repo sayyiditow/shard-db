@@ -1,0 +1,37 @@
+count 200000
+ 200000
+
+## ix group 200k distinct u count (QUERY_BUFFER 8MB) 0.01s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## ix group 50k distinct g 0.08s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## ix group u,g composite limit 5 order 0.11s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## ix group g top-N 10000 0.02s 188892 bytes | [{"g":"0","c":4},{"g":"1","c":4},{"g":"2","c":4},{"g":"3","c":4},{"g":"4","c":4},{"g":"5","c":4},{"g":"6","c":4},{"g":"7","c":4},{"g":"8","c":4},{"g":"9","c":4}
+## ix group g top-N limit 10001 0.01s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## ix group by v small 0.03s 190 bytes | {"rows":[{"v":"83","s":206086191256719,"a":99993299979.00000000},{"v":"84","s":206088252262902,"a":99994299982.00000000},{"v":"85","s":206090313269085,"a":99995
+## ix whole table sum w 0.02s 35 bytes | {"s":19999959999700000,"c":200000} 
+## ix timeout_ms 1 group u 0.02s 26 bytes | {"error":"query_timeout"} 
+## ix timeout_ms 1 whole table 0.02s 26 bytes | {"error":"query_timeout"} 
+## ix timeout_ms 5 criteria 0.01s 26 bytes | {"error":"query_timeout"} 
+## ix csv group u 200k 0.00s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## nx group 200k distinct u count (QUERY_BUFFER 8MB) 0.11s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## nx group 50k distinct g 0.09s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## nx group u,g composite limit 5 order 0.11s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## nx group g top-N 10000 0.11s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## nx group g top-N limit 10001 0.11s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+## nx group by v small 0.03s 190 bytes | {"rows":[{"v":"83","s":206086191256719,"a":99993299979.00000000},{"v":"84","s":206088252262902,"a":99994299982.00000000},{"v":"85","s":206090313269085,"a":99995
+## nx whole table sum w 0.02s 35 bytes | {"s":19999959999700000,"c":200000} 
+## nx timeout_ms 1 group u 0.02s 26 bytes | {"error":"query_timeout"} 
+## nx timeout_ms 1 whole table 0.02s 26 bytes | {"error":"query_timeout"} 
+## nx timeout_ms 5 criteria 0.02s 26 bytes | {"error":"query_timeout"} 
+## nx csv group u 200k 0.11s 104 bytes | {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"} 
+scale ix==nx True {'s': 19999959999700000, 'a': 47.997095, 'c': 200000}
+scale ix==nx True [{'e': 'a', 's': 6666653332899999, 'c': 66667}, {'e': 'b', 's': 6666720000100000, 'c': 66667}, {'e':
+scale ix==nx True [{'v': '57', 'c': 4}, {'v': '56', 'c': 4}, {'v': '59', 'c': 4}, {'v': '58', 'c': 4}, {'v': '61', 'c'
+auth None {"error":"auth failed"} | explain: {"error":"auth failed"} | NQL: {"error":"auth failed"}
+auth bogus {"error":"auth failed"} | explain: {"error":"auth failed"} | NQL: {"error":"auth failed"}
+auth G {"c":1} | explain: {"plan":"scan","order":"none","total_cheap":false,"table_row | NQL: {"count":1}
+auth GR {"c":1} | explain: {"plan":"scan","order":"none","total_cheap":false,"table_row | NQL: {"count":1}
+auth T {"c":1} | explain: {"plan":"scan","order":"none","total_cheap":false,"table_row | NQL: {"count":1}
+concurrency: ops 43421 reader errors 0 []
+quiesced: count 88492 sum of group counts 88492 groups [('a', 29383), ('b', 29687), ('c', 29422)]
+alive 88492
+

@@ -247,26 +247,38 @@ static int test_slotcask_v2_parity_run(void) {
 
     /* ===== aggregate ===== */
     ASSERT_PAIR_EQ(tc, "{\"mode\":\"aggregate\",\"dir\":\"" DIR "\",\"object\":\"<obj>\","
-                       "\"aggregates\":[{\"op\":\"count\",\"as\":\"n\"}]}",
+                       "\"aggregates\":[{\"fn\":\"count\",\"alias\":\"n\"}]}",
                     "aggregate count parity");
     ASSERT_PAIR_EQ(tc, "{\"mode\":\"aggregate\",\"dir\":\"" DIR "\",\"object\":\"<obj>\","
-                       "\"aggregates\":[{\"op\":\"sum\",\"field\":\"score\",\"as\":\"s\"}]}",
+                       "\"aggregates\":[{\"fn\":\"sum\",\"field\":\"score\",\"alias\":\"s\"}]}",
                     "aggregate sum parity");
     ASSERT_PAIR_EQ(tc, "{\"mode\":\"aggregate\",\"dir\":\"" DIR "\",\"object\":\"<obj>\","
-                       "\"aggregates\":[{\"op\":\"avg\",\"field\":\"score\",\"as\":\"a\"},"
-                                       "{\"op\":\"min\",\"field\":\"score\",\"as\":\"mn\"},"
-                                       "{\"op\":\"max\",\"field\":\"score\",\"as\":\"mx\"}]}",
+                       "\"aggregates\":[{\"fn\":\"avg\",\"field\":\"score\",\"alias\":\"a\"},"
+                       "{\"fn\":\"min\",\"field\":\"score\",\"alias\":\"mn\"},"
+                       "{\"fn\":\"max\",\"field\":\"score\",\"alias\":\"mx\"}]}",
                     "aggregate avg/min/max parity");
     ASSERT_PAIR_EQ(tc, "{\"mode\":\"aggregate\",\"dir\":\"" DIR "\",\"object\":\"<obj>\","
-                       "\"aggregates\":[{\"op\":\"count\",\"as\":\"n\"},"
-                                       "{\"op\":\"sum\",\"field\":\"score\",\"as\":\"s\"}],"
+                       "\"aggregates\":[{\"fn\":\"count\",\"alias\":\"n\"},"
+                       "{\"fn\":\"sum\",\"field\":\"score\",\"alias\":\"s\"}],"
                        "\"group_by\":\"city\",\"order_by\":\"city\"}",
                     "aggregate group_by parity");
     ASSERT_PAIR_EQ(tc, "{\"mode\":\"aggregate\",\"dir\":\"" DIR "\",\"object\":\"<obj>\","
-                       "\"aggregates\":[{\"op\":\"count\",\"as\":\"n\"}],"
+                       "\"aggregates\":[{\"fn\":\"count\",\"alias\":\"n\"}],"
                        "\"group_by\":\"city\",\"order_by\":\"city\","
                        "\"having\":{\"n\":{\"gt\":1}}}",
                     "aggregate having parity");
+    /* Prove the rewritten specs reach real execution (not two identical
+       validation errors): the count answer on V1 is 6. */
+    {
+        char *r = NULL;
+        tc_request(tc, "{\"mode\":\"aggregate\",\"dir\":\"" DIR "\","
+                       "\"object\":\"" V1 "\","
+                       "\"aggregates\":[{\"fn\":\"count\",\"alias\":\"n\"}]}",
+                   &r);
+        ASSERT_NOT_NULL(r, "aggregate parity real response");
+        ASSERT_CONTAINS(r, "\"n\":6", "aggregate parity executes for real");
+        free(r);
+    }
 
     /* ===== keys ===== Walk order is implementation-defined (neither v1 nor
        v2 promises a stable order from `keys`). Compare the returned key set

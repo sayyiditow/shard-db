@@ -28,6 +28,8 @@
 void build_keyset_leaf_test_set_fail_alloc(int fail_n);
 void find_test_arm_timeout_after_row(int on);
 void find_test_set_defer_budget(size_t v);
+/* query_aggregate.c (TEST_BUILD): one-shot bitmap-group deadline seam. */
+void agg_test_arm_bitmap_timeout(int on);
 /* query_aggregate.c (TEST_BUILD): Pass-1 parallel-route observability. */
 void igb_pass1_parallel_reset_for_test(void);
 int igb_pass1_parallel_taken_for_test(void);
@@ -102,6 +104,7 @@ enum {
 #define TEST_HOOK_SET_GLOBALS_IDX_SYNC_LOG_RESET 16
 #define TEST_HOOK_SET_GLOBALS_FIND_TIMEOUT_AFTER_ROW 17
 #define TEST_HOOK_SET_GLOBALS_DEFER_BUDGET 18
+#define TEST_HOOK_SET_GLOBALS_AGG_BITMAP_TIMEOUT 19
 /* GET_GLOBALS selectors: 12 replies .a = retained path count; 13 takes
    .a = entry index (0 = oldest retained) and replies .a = XXH64 of the
    exact path bytes (0 when the index is out of range; an unknown
@@ -478,6 +481,9 @@ static void *test_control_thread_main(void *arg) {
             } else if (msg.phase ==
                        TEST_HOOK_SET_GLOBALS_DEFER_BUDGET) {
                 find_test_set_defer_budget((size_t)msg.a);
+            } else if (msg.phase ==
+                       TEST_HOOK_SET_GLOBALS_AGG_BITMAP_TIMEOUT) {
+                agg_test_arm_bitmap_timeout((int)msg.a);
             }
             /* an unknown selector is ignored (still ACKed): it must never
                fall through into the kf seams */

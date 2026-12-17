@@ -1456,6 +1456,11 @@ int test_env_ctl_set_defer_budget(TestEnv *env, size_t budget) {
     return ctl_set_globals(env, 18, (uint64_t)budget, 0);
 }
 
+int test_env_ctl_set_agg_bitmap_timeout(TestEnv *env, int on) {
+    /* phase 19 = TEST_HOOK_SET_GLOBALS_AGG_BITMAP_TIMEOUT. */
+    return ctl_set_globals(env, 19, (uint64_t)(on ? 1 : 0), 0);
+}
+
 int test_env_ctl_reset_pathlog(TestEnv *env) {
     /* phase 16 = TEST_HOOK_SET_GLOBALS_IDX_SYNC_LOG_RESET
        (test_control.c). */

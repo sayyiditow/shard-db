@@ -53,9 +53,24 @@ static void agg_topn_deadline_trap(QueryDeadline *dl) {
         nanosleep(&ts, NULL);
     }
 }
+
+/* One-shot bitmap-group deadline seam: armed by a regression test via the
+   test-control channel, consumed at the next popcount/slot-walk loop
+   observation (after dictionary collection), and observes the request's
+   normal QueryDeadline timeout path. */
+static int g_agg_bm_timeout_armed;
+void agg_test_arm_bitmap_timeout(int on) {
+    __atomic_store_n(&g_agg_bm_timeout_armed, on ? 1 : 0, __ATOMIC_RELEASE);
+}
+static void agg_test_bm_timeout_tick(QueryDeadline *dl) {
+    if (!dl || dl->timeout_ms == 0) return;
+    if (__atomic_exchange_n(&g_agg_bm_timeout_armed, 0, __ATOMIC_ACQ_REL))
+        atomic_store_explicit(&dl->timed_out, 1, memory_order_relaxed);
+}
 #else
 #define AGG_CAPACITY_RECOVERY_NOTE() ((void)0)
 static inline void agg_topn_deadline_trap(QueryDeadline *dl) { (void)dl; }
+static inline void agg_test_bm_timeout_tick(QueryDeadline *dl) { (void)dl; }
 #endif
 /* Forward decls — defined below. */
 static int agg_scan_cb(const SlotHeader *hdr, const uint8_t *block, void *raw_ctx);
@@ -287,11 +302,11 @@ static int agg_index_exact_field(const TypedSchema *ts, const TypedField *tf) {
            agg_index_exact(&ns);
 }
 
-/* count(field) presence doctrine: these types carry an encoded unset
-   marker (empty varchar content, all-zero calendar, midnight time,
-   all-zero uuid) that count(field) must exclude. Mirrors the OP_EXISTS
-   semantics in match_typed and get. Numeric zero is a real value and
-   every fixed-width numeric type counts every record. */
+/* count(field) presence doctrine: NULL is excluded for every field type
+   (the per-record null bitmap). These listed types additionally carry an
+   encoded unset marker (empty varchar content, all-zero calendar,
+   midnight time, all-zero uuid) that count(field) must exclude too.
+   Numeric zero is a real value and counts. */
 static int agg_count_inspects_presence(enum FieldType t) {
     return t == FT_VARCHAR || t == FT_DATE || t == FT_DATETIME ||
            t == FT_DATETIMEMS || t == FT_TIME || t == FT_UUID;
@@ -2997,26 +3012,75 @@ static int agg_scan_cb(const SlotHeader *hdr, const uint8_t *block, void *raw_ct
     return 0;
 }
 
-static int parse_agg_specs(const char *json, AggSpec **out) {
-    /* Parse: [{"fn":"sum","field":"total","alias":"revenue"}, ...] */
-    int cap = 16, n = 0;
-    AggSpec *specs = calloc(cap, sizeof(AggSpec));
-    const char *p = json;
-    while (*p && *p != ']') {
-        const char *obj = strchr(p, '{');
-        if (!obj) break;
-        const char *end = strchr(obj, '}');
-        if (!end) break;
-        char buf[1024];
-        int len = end - obj + 1;
-        if (len >= (int)sizeof(buf)) { p = end + 1; continue; }
-        memcpy(buf, obj, len); buf[len] = '\0';
+static __thread char agg_parse_errbuf[320];
 
+static int parse_agg_specs(const char *json, AggSpec **out, const char **err) {
+    /* Parse: [{"fn":"sum","field":"total","alias":"revenue"}, ...] */
+    *out = NULL;
+    if (err) *err = NULL;
+    if (!json) { if (err) *err = "aggregates must be an array"; return -1; }
+    const char *p = json;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '[') { if (err) *err = "aggregates must be an array"; return -1; }
+    p++;
+    int cap = 16, n = 0;
+    AggSpec *specs = calloc((size_t)cap, sizeof(AggSpec));
+    if (!specs) { if (err) *err = "out of memory"; return -1; }
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p == ']') { p++; break; }
+        if (*p != '{') {
+            if (err) *err = "aggregates must be an array";
+            free(specs); return -1;
+        }
+        /* Copy one object boundary string-aware (a '}' inside a string is
+           part of the value, not the end of the spec object). */
+        const char *obj = p;
+        const char *q = p;
+        int depth = 0, instr = 0, esc = 0, closed = 0;
+        for (; *q; q++) {
+            char c = *q;
+            if (instr) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') instr = 0;
+                continue;
+            }
+            if (c == '"') { instr = 1; continue; }
+            if (c == '{') depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) { q++; closed = 1; break; }
+                if (depth < 0) break;
+            }
+        }
+        if (!closed) {
+            if (err) *err = "invalid aggregate spec";
+            free(specs); return -1;
+        }
+        int len = (int)(q - obj);
+        if (len >= 1024) {
+            if (err) *err = "aggregate spec object too long (max 1023 bytes)";
+            free(specs); return -1;
+        }
+        char buf[1024];
+        memcpy(buf, obj, (size_t)len);
+        buf[len] = '\0';
+
+        if (n >= MAX_AGG_SPECS) {
+            /* Stop growing before the shared validator would reject it. */
+            free(specs);
+            if (err) *err = "too many aggregates (max 32)";
+            return -1;
+        }
         if (n >= cap) {
             cap *= 2;
-            AggSpec *t = xrealloc_or_free(specs, cap * sizeof(*t));
-            if (!t) { specs = NULL; break;
-                    }
+            AggSpec *t = xrealloc_or_free(specs, (size_t)cap * sizeof(*t));
+            if (!t) {
+                specs = NULL;
+                if (err) *err = "out of memory";
+                return -1;
+            }
             specs = t;
         }
         AggSpec *s = &specs[n];
@@ -3028,46 +3092,157 @@ static int parse_agg_specs(const char *json, AggSpec **out) {
         char *field = json_obj_strdup(&sobj, "field");
         char *alias = json_obj_strdup(&sobj, "alias");
 
-        if (fn) {
-            if (strcmp(fn, "count") == 0) s->fn = AGG_COUNT;
-            else if (strcmp(fn, "sum") == 0) s->fn = AGG_SUM;
-            else if (strcmp(fn, "avg") == 0) s->fn = AGG_AVG;
-            else if (strcmp(fn, "min") == 0) s->fn = AGG_MIN;
-            else if (strcmp(fn, "max") == 0) s->fn = AGG_MAX;
-            else { free(fn); free(alias); free(field); free(specs); *out = NULL; return 0; }
+        if (!fn || !fn[0]) {
+            free(fn); free(field); free(alias); free(specs);
+            if (err) *err = "aggregate spec requires fn";
+            return -1;
         }
-        if (field) strncpy(s->field, field, 255);
-        if (alias) strncpy(s->alias, alias, 255);
-        else if (fn && field) snprintf(s->alias, 255, "%s_%s", fn, field);
-        else if (fn) strncpy(s->alias, fn, 255);
+        if (strcmp(fn, "count") == 0) s->fn = AGG_COUNT;
+        else if (strcmp(fn, "sum") == 0) s->fn = AGG_SUM;
+        else if (strcmp(fn, "avg") == 0) s->fn = AGG_AVG;
+        else if (strcmp(fn, "min") == 0) s->fn = AGG_MIN;
+        else if (strcmp(fn, "max") == 0) s->fn = AGG_MAX;
+        else {
+            /* fn is raw JSON text (not unescaped): keep only plain
+               printable bytes so the echoed name can never break the
+               JSON error reply. */
+            char safe[101];
+            size_t k = 0;
+            for (const char *c = fn; *c && k < sizeof(safe) - 1; c++)
+                safe[k++] = (*c >= 0x20 && *c < 0x7f &&
+                             *c != '"' && *c != '\\' && *c != '\'')
+                            ? *c : '?';
+            safe[k] = '\0';
+            snprintf(agg_parse_errbuf, sizeof(agg_parse_errbuf),
+                     "unknown aggregate function '%s'", safe);
+            free(fn); free(field); free(alias); free(specs);
+            if (err) *err = agg_parse_errbuf;
+            return -1;
+        }
+        if (field && strlen(field) >= sizeof(s->field)) {
+            free(fn); free(field); free(alias); free(specs);
+            if (err) *err = "aggregate field name too long";
+            return -1;
+        }
+        if (alias && strlen(alias) >= sizeof(s->alias)) {
+            free(fn); free(field); free(alias); free(specs);
+            if (err) *err = "aggregate alias too long (max 255 bytes)";
+            return -1;
+        }
+        if (field) strcpy(s->field, field);
+        if (alias) {
+            strcpy(s->alias, alias);
+        } else if (field && field[0]) {
+            int alen = snprintf(s->alias, sizeof(s->alias), "%s_%s", fn, field);
+            if (alen < 0 || alen >= (int)sizeof(s->alias)) {
+                free(fn); free(field); free(alias); free(specs);
+                if (err) *err = "aggregate alias too long (max 255 bytes)";
+                return -1;
+            }
+        } else {
+            snprintf(s->alias, sizeof(s->alias), "%s", fn);
+        }
 
         free(fn); free(field); free(alias);
         n++;
-        p = end + 1;
+        p = q;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p == ',') {
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (*p == ']') {
+                if (err) *err = "invalid aggregate spec";
+                free(specs); return -1;
+            }
+            continue;
+        }
+        if (*p == ']') { p++; break; }
+        if (err) *err = "aggregates must be an array";
+        free(specs); return -1;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p) {
+        if (err) *err = "aggregates must be an array";
+        free(specs); return -1;
     }
     *out = specs;
     return n;
 }
 
-static int parse_group_by(const char *json, char out[][256]) {
-    /* Parse: ["status","currency"] */
-    int n = 0;
+static int parse_group_by(const char *json, char out[][256],
+                          const char **err) {
+    /* Parse: ["status","currency"] or a single string "status". */
+    const char *bad = "group_by must be an array of unique field names";
+    if (err) *err = NULL;
+    if (!json) return 0;
     const char *p = json;
-    while (*p && n < MAX_FIELDS) {
-        while (*p && *p != '"') p++;
-        if (!*p) break;
-        p++; /* skip opening quote */
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (!*p) return 0;
+    int n = 0;
+    if (*p == '"') {
+        p++;
         const char *start = p;
-        while (*p && *p != '"') p++;
-        int len = p - start;
-        if (len > 0 && len < 256) {
-            memcpy(out[n], start, len);
-            out[n][len] = '\0';
-            n++;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) { p += 2; continue; }
+            p++;
         }
-        if (*p == '"') p++;
+        if (*p != '"') { if (err) *err = bad; return -1; }
+        int len = (int)(p - start);
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p || len <= 0 || len >= 256) { if (err) *err = bad; return -1; }
+        memcpy(out[0], start, (size_t)len);
+        out[0][len] = '\0';
+        return 1;
     }
+    if (*p != '[') { if (err) *err = bad; return -1; }
+    p++;
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p == ']') { p++; break; }
+        if (*p != '"') { if (err) *err = bad; return -1; }
+        p++;
+        const char *start = p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) { p += 2; continue; }
+            p++;
+        }
+        if (*p != '"') { if (err) *err = bad; return -1; }
+        int len = (int)(p - start);
+        p++;
+        if (len <= 0 || len >= 256 || n >= MAX_FIELDS) {
+            if (err) *err = bad;
+            return -1;
+        }
+        char tmp[256];
+        memcpy(tmp, start, (size_t)len);
+        tmp[len] = '\0';
+        for (int i = 0; i < n; i++) {
+            if (strcmp(out[i], tmp) == 0) { if (err) *err = bad; return -1; }
+        }
+        memcpy(out[n], tmp, (size_t)len + 1);
+        n++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p == ',') {
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (*p == ']') { if (err) *err = bad; return -1; }
+            continue;
+        }
+        if (*p == ']') { p++; break; }
+        if (err) *err = bad;
+        return -1;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p) { if (err) *err = bad; return -1; }
     return n;
+}
+
+int agg_validate_group_by_json(const char *json, const char **err) {
+    char tmp[MAX_FIELDS][256];
+    if (!json) { if (err) *err = NULL; return 0; }
+    int r = parse_group_by(json, tmp, err);
+    return r < 0 ? -1 : 0;
 }
 
 static const char *agg_field_type_name(enum FieldType t) {
@@ -4845,33 +5020,6 @@ static int emit_min_max_via_keyset(const char *db_root, const char *object,
     return 1;
 }
 
-/* Bitmap emit → hbk adapter.
-   Called by bitmap_emit_for_shard once per matching record (via bm_emit_cb).
-   Inserts (hash16 → bucket) into the caller's hbk.
-   NOT thread-safe: must be called from a single thread or with external
-   serialization. The bitmap IGB+hbm Phase 1b walks shards serially so
-   this invariant holds. */
-typedef struct {
-    HashBktMap       *hbk;
-    struct AggBucket *bucket;
-    AggCtx           *actx;       /* agg context for spec lookup */
-} BmHbkInsertCtx;
-
-static int bm_hbk_insert_cb(const char *value, size_t vlen,
-                             const uint8_t *hash16, void *ctx) {
-    (void)value; (void)vlen;
-    BmHbkInsertCtx *bx = (BmHbkInsertCtx *)ctx;
-    hbk_insert(bx->hbk, hash16, bx->bucket);
-    /* Increment count accumulators for every AGG_COUNT spec
-       (same semantics as agg_scan_cb — each record matched by the
-       bitmap contributes one to every count spec). */
-    for (int i = 0; i < bx->actx->nspecs; i++) {
-        if (bx->actx->specs[i].fn == AGG_COUNT)
-            bx->bucket->accums[i].count++;
-    }
-    return 0;
-}
-
 /* Callback + context for bitmap group_count dict-value collection.
    bm_iter_values per shard; union unique raw values across shards.
    Collection caps at cap rows — a NEW distinct value beyond it sets overflow (dedup runs first, so no false positives) and the
@@ -4943,6 +5091,148 @@ static int bm_intersect_walk_cb(uint32_t slot, void *ctx) {
     return 0;
 }
 
+/* Slot-level NULL-group remainder walk: walk the first criteria bitmap's
+   slots, require every remaining criteria bitmap to match, and require no
+   group-value bit set in the held shard's own dictionary (values added
+   after the global collection must not be counted as NULL). */
+typedef struct {
+    BitmapShard *gb;
+    BitmapShard **cbm;
+    uint8_t (*cvals)[1024];
+    size_t  *cvl;
+    int      nc;
+    uint8_t (*gvals)[1024];
+    size_t  *gvl;
+    int      gn;
+    unsigned long *count;
+} BmSlotNullWalkCtx;
+
+static int bm_slot_null_walk_cb(uint32_t slot, void *ctx) {
+    BmSlotNullWalkCtx *x = (BmSlotNullWalkCtx *)ctx;
+    for (int i = 1; i < x->nc; i++) {
+        if (!bm_test(x->cbm[i], x->cvals[i], x->cvl[i], slot))
+            return 0;
+    }
+    for (int v = 0; v < x->gn; v++) {
+        if (bm_test(x->gb, x->gvals[v], x->gvl[v], slot))
+            return 0;
+    }
+    (*x->count)++;
+    return 0;
+}
+
+/* Create the tagged NULL group bucket for the bitmap count-only routes.
+   vals[0] must never be NULL (agg_find_or_create calls strlen on every
+   component). The count is assigned, never stored negative. */
+static AggBucket *agg_add_bitmap_null_bucket(AggCtx *ctx, long long count) {
+    if (count <= 0) return NULL;
+    char *empty = "";
+    uint8_t nulls[1] = {1};
+    uint8_t raw_key[AGG_INT_KEY_CAP];
+    int raw_key_len = 0;
+    if (ctx->use_int_keys && ctx->ngroups == 1 && ctx->group_tfs[0]) {
+        int w = typed_field_int_width(ctx->group_tfs[0]->type);
+        if (w > 0 && 1 + w <= AGG_INT_KEY_CAP) {
+            raw_key[0] = 1;
+            memset(raw_key + 1, 0, (size_t)w);
+            raw_key_len = 1 + w;
+        }
+    }
+    AggBucket *b = agg_find_or_create(ctx, &empty, 1,
+                                      raw_key_len ? raw_key : NULL,
+                                      raw_key_len, nulls);
+    if (!b) return NULL;
+    for (int j = 0; j < ctx->nspecs; j++) {
+        if (ctx->specs[j].fn == AGG_COUNT)
+            b->accums[j].count = (int64_t)count;
+    }
+    return b;
+}
+
+static const char *agg_spec_fn_name(enum AggFn fn) {
+    switch (fn) {
+    case AGG_COUNT: return "count";
+    case AGG_SUM:   return "sum";
+    case AGG_AVG:   return "avg";
+    case AGG_MIN:   return "min";
+    case AGG_MAX:   return "max";
+    default:        return "?";
+    }
+}
+
+/* Echo an alias in an error message only when it is short plain ASCII, so
+   truncation in the fixed error buffer can never cut a multibyte character
+   and break the JSON reply. */
+static const char *agg_echo_alias(const char *a, char *buf, size_t bufsz) {
+    size_t n = strlen(a);
+    if (n < bufsz && n <= 100) {
+        int ascii = 1;
+        for (size_t i = 0; i < n; i++)
+            if ((unsigned char)a[i] >= 0x80) { ascii = 0; break; }
+        if (ascii) { memcpy(buf, a, n + 1); return buf; }
+    }
+    return "(non-ASCII or over-long)";
+}
+
+static int agg_shared_precheck(const AggSpec *specs, int nspecs,
+                               const char *group_by_json,
+                               char gb_out[][256], int *ngb_out,
+                               char *err, size_t errsz) {
+    char echo[128];
+    *ngb_out = 0;
+    if (nspecs < 1) { snprintf(err, errsz, "No valid aggregates"); return -1; }
+    if (nspecs > MAX_AGG_SPECS) {
+        snprintf(err, errsz, "too many aggregates (max %d)", MAX_AGG_SPECS);
+        return -1;
+    }
+    if (group_by_json && group_by_json[0]) {
+        const char *gerr = NULL;
+        int n = parse_group_by(group_by_json, gb_out, &gerr);
+        if (n < 0) {
+            snprintf(err, errsz, "%s",
+                     gerr ? gerr : "group_by must be an array of unique field names");
+            return -1;
+        }
+        *ngb_out = n;
+    }
+    /* Field requirements first, then aliases (fixed order after the cap). */
+    for (int i = 0; i < nspecs; i++) {
+        if (specs[i].fn != AGG_COUNT && specs[i].field[0] == '\0') {
+            snprintf(err, errsz, "aggregate %s requires a field",
+                     agg_spec_fn_name(specs[i].fn));
+            return -1;
+        }
+    }
+    for (int i = 0; i < nspecs; i++) {
+        const char *a = specs[i].alias;
+        if (a[0] == '\0') {
+            snprintf(err, errsz, "aggregate alias must not be empty");
+            return -1;
+        }
+        for (const unsigned char *c = (const unsigned char *)a; *c; c++) {
+            if (*c == '"' || *c == '\\' || *c < 0x20 || *c == 0x7f) {
+                snprintf(err, errsz, "alias contains an unsupported character");
+                return -1;
+            }
+        }
+        for (int j = 0; j < i; j++) {
+            if (strcmp(specs[j].alias, a) == 0) {
+                snprintf(err, errsz, "duplicate aggregate alias '%s' (give one of the specs a distinct alias)",
+                         agg_echo_alias(a, echo, sizeof(echo)));
+                return -1;
+            }
+        }
+        for (int g = 0; g < *ngb_out; g++) {
+            if (strcmp(gb_out[g], a) == 0) {
+                snprintf(err, errsz, "alias '%s' collides with a group_by field",
+                         agg_echo_alias(a, echo, sizeof(echo)));
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int cmd_aggregate_do(const char *db_root, const char *object,
                             CriteriaNode *tree,
                             AggSpec *specs, int nspecs,
@@ -4952,6 +5242,20 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
                             const char *order_by, int order_desc, int limit,
                             const char *format, const char *delimiter, int want_total,
                             const Schema *sch_in, const FieldSchema *fs_in) {
+    /* Heap, not stack: 64 KiB that only the pre-dispatch order_by check
+       needs (freed before the first fast path). */
+    char (*pre_gb)[256] = malloc(sizeof(char[MAX_FIELDS][256]));
+    if (!pre_gb) { OUT("{\"error\":\"out of memory\"}\n"); return -1; }
+    int pre_ngb = 0;
+    {
+        char verr[256];
+        if (agg_shared_precheck(specs, nspecs, group_by_json,
+                                pre_gb, &pre_ngb, verr, sizeof(verr)) < 0) {
+            free(pre_gb);
+            OUT("{\"error\":\"%s\"}\n", verr);
+            return -1;
+        }
+    }
     char csv_delim = (format && strcmp(format, "csv") == 0) ? parse_csv_delim(delimiter) : 0;
 
     int topn_cap_fb = 0;   /* set when the streaming top-N hit capacity */
@@ -4962,6 +5266,41 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
         sch = load_schema(db_root, object);
         init_field_schema(&fs, db_root, object);
     }
+
+    /* order_by is validated before the metadata shortcut / top-N / igb
+       dispatch. With group_by it must name a group field or aggregate
+       alias; without group_by it is ignored on every path except that an
+       unknown name is rejected. */
+    if (order_by && order_by[0]) {
+        int is_alias = 0, is_group = 0;
+        int is_field = fs.ts && field_known(fs.ts, order_by);
+        for (int i = 0; i < nspecs; i++)
+            if (strcmp(specs[i].alias, order_by) == 0) { is_alias = 1; break; }
+        for (int i = 0; i < pre_ngb; i++)
+            if (strcmp(pre_gb[i], order_by) == 0) { is_group = 1; break; }
+        if (pre_ngb == 0) {
+            if (!is_field && !is_alias) {
+                free(pre_gb);
+                OUT_ERR_ESC("{\"error\":\"unknown field '%s' in order_by "
+                            "(no matching field, alias, or group_by)\"}\n",
+                            order_by);
+                return -1;
+            }
+        } else if (!is_group && !is_alias) {
+            free(pre_gb);
+            if (is_field)
+                OUT_ERR_ESC("{\"error\":\"order_by '%s' is not a group_by "
+                            "field or aggregate alias\"}\n", order_by);
+            else
+                OUT_ERR_ESC("{\"error\":\"unknown field '%s' in order_by "
+                            "(no matching field, alias, or group_by)\"}\n",
+                            order_by);
+            return -1;
+        }
+    }
+
+    free(pre_gb);
+    pre_gb = NULL;
 
     {
         char verr[256];
@@ -4979,23 +5318,18 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
                 OUT("{\"error\":\"%s\"}\n", verr); return -1;
             }
         }
-        /* order_by validated below after group_by parse — it may reference
-           an aggregate alias or a group_by field, not just a typed field. */
     }
 
     if(compile_criteria_tree_checked(tree,fs.ts,NULL,0)){OUT("{\"error\":\"invalid criteria value\"}\n");return -1;}
 
     /* Fast path: count-only with no criteria and no group_by → metadata.
-       Skip fields whose presence semantics require inspecting the value. */
+       Only bare count(*) can use the live record count: any field-bearing
+       count(field) excludes NULL (every type) plus the listed types'
+       encoded unset markers, so it must take the walk/scan paths. */
     int no_group = (!group_by_json || group_by_json[0] == '\0' || strcmp(group_by_json, "[]") == 0);
     int no_having = !having_tree && (!having_json || having_json[0] == '\0');
     if (!tree && no_group && no_having && nspecs == 1 && specs[0].fn == AGG_COUNT) {
-        int needs_presence_filter = 0;
-        if (specs[0].field[0] && fs.ts && !strchr(specs[0].field, '+')) {
-            int fi = typed_field_index(fs.ts, specs[0].field);
-            if (fi >= 0 && agg_count_inspects_presence(fs.ts->fields[fi].type))
-                needs_presence_filter = 1;
-        }
+        int needs_presence_filter = specs[0].field[0] != '\0';
         if (!needs_presence_filter) {
             long long n = get_live_count_ll(db_root, object);
             if (want_total)
@@ -5110,7 +5444,13 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
         char gb_csv[2048] = {0};
         if (group_by_json && group_by_json[0]) {
             char tmp_fields[MAX_FIELDS][256];
-            int tmp_ng = parse_group_by(group_by_json, tmp_fields);
+            const char *gerr = NULL;
+            int tmp_ng = parse_group_by(group_by_json, tmp_fields, &gerr);
+            if (tmp_ng < 0) {
+                OUT("{\"error\":\"%s\"}\n",
+                    gerr ? gerr : "group_by must be an array of unique field names");
+                return -1;
+            }
             int pos = 0;
             for (int i = 0; i < tmp_ng && pos < (int)sizeof(gb_csv) - 1; i++) {
                 if (i > 0 && pos < (int)sizeof(gb_csv) - 1)
@@ -5185,31 +5525,23 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
     atomic_init(&agg_budget_bytes, 0);
     ctx.shared_buffer_bytes = &agg_budget_bytes;
 
-    /* Parse group_by */
-    if (group_by_json && group_by_json[0])
-        ctx.ngroups = parse_group_by(group_by_json, ctx.group_fields);
+    /* Parse group_by (already validated into the local array at entry). */
+    if (group_by_json && group_by_json[0]) {
+        const char *gerr = NULL;
+        int gn = parse_group_by(group_by_json, ctx.group_fields, &gerr);
+        if (gn < 0) {
+            OUT("{\"error\":\"%s\"}\n",
+                gerr ? gerr : "group_by must be an array of unique field names");
+            return -1;
+        }
+        ctx.ngroups = gn;
+    }
 
     {
         char verr[256];
         for (int i = 0; i < ctx.ngroups; i++) {
             if (validate_field(fs.ts, ctx.group_fields[i], "group_by",
                                verr, sizeof(verr)) < 0) {
-                OUT("{\"error\":\"%s\"}\n", verr);
-                return -1;
-            }
-        }
-        /* order_by in aggregate may name (a) a typed field, (b) an
-           aggregate alias, or (c) a group_by field. Accept any. */
-        if (order_by && order_by[0]) {
-            int ok = field_known(fs.ts, order_by);
-            for (int i = 0; !ok && i < nspecs; i++)
-                if (strcmp(specs[i].alias, order_by) == 0) ok = 1;
-            for (int i = 0; !ok && i < ctx.ngroups; i++)
-                if (strcmp(ctx.group_fields[i], order_by) == 0) ok = 1;
-            if (!ok) {
-                snprintf(verr, sizeof(verr),
-                         "unknown field '%s' in order_by (no matching field, alias, or group_by)",
-                         order_by);
                 OUT("{\"error\":\"%s\"}\n", verr);
                 return -1;
             }
@@ -5769,6 +6101,7 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
     }
 
     int igb_done = 0;
+    uint8_t (*igb_lvals)[1024] = NULL;   /* slot-walk scratch, freed at igb_skip */
 
     /* Fast path: varchar group_by + COUNT / SUM / AVG / MIN / MAX + finite
        limit, no criteria / having / order_by. The IGB path below would walk
@@ -6275,6 +6608,17 @@ vs_skip: ;  /* empty statement: pre-C23, a label cannot be followed
            record-scan executor (exact for every shape here); only
            <=256-distinct objects keep this walk. */
         if (ctx.ngroups == 1 && !igb_needs_hbm && igb_group_uses_bitmap) {
+            /* Route gating: only enum and bool bitmaps have a non-NULL
+               value always setting a bit, so only there is live − Σ buckets
+               a valid NULL remainder. Any other bitmap type (varchar, where
+               NULL and an empty string both set no bit) declines to the
+               exact record scan BEFORE the dictionary is collected. */
+            const TypedField *bm_gtf0 = ctx.group_tfs[0];
+            if (!bm_gtf0 ||
+                (bm_gtf0->type != FT_ENUM && bm_gtf0->type != FT_BOOL)) {
+                igb_done = 0;
+                goto igb_skip;
+            }
             uint8_t  bm_vals[256][1024];
             size_t   bm_vlens[256];
             int      bm_n = 0;
@@ -6313,11 +6657,40 @@ vs_skip: ;  /* empty statement: pre-C23, a label cannot be followed
                    labels — the documented contract). */
                 goto igb_skip;
             }
-            if (bm_n == 0) { igb_done = 1; goto igb_skip; }
+            if (bm_n == 0) {
+                if (tree) goto igb_skip;   /* criteria: exact scan answers */
+                long long live = 0;
+                if (get_live_count_ll_checked(db_root, object, &live) != 0) {
+                    ctx.agg_error = EIO;
+                    goto igb_skip;
+                }
+                if (live > 0 &&
+                    !agg_add_bitmap_null_bucket(&ctx, live))
+                    goto igb_skip;
+                igb_done = 1;
+                goto igb_skip;
+            }
 
             if (!tree) {
+                long long matched_sum = 0;
+                /* Best-effort remainder: the keyfile count and the bitmap
+                   bits are not updated atomically (slotcask bumps the kf
+                   count before it sets/clears bits), so a write racing
+                   this read can add a few records to the NULL group that
+                   were never NULL (bounded by the in-flight records,
+                   transient). Reading live first keeps the window small
+                   but does not close it; documented in aggregate.md. */
+                long long live = 0;
+                if (get_live_count_ll_checked(db_root, object, &live) != 0) {
+                    ctx.agg_error = EIO;
+                    goto igb_skip;
+                }
                 for (int i = 0; i < bm_n; i++) {
-                    if (query_deadline_tick(&dl, &bm_dl)) break;
+                    agg_test_bm_timeout_tick(&dl);
+                    if (query_deadline_tick(&dl, &bm_dl)) {
+                        ctx.agg_error = ETIMEDOUT;
+                        goto igb_skip;
+                    }
                     size_t total = bm_popcount_one_value(
                         db_root, object, ctx.group_fields[0],
                         sch.splits, bm_vals[i], bm_vlens[i]);
@@ -6326,18 +6699,22 @@ vs_skip: ;  /* empty statement: pre-C23, a label cannot be followed
                         goto igb_skip;
                     }
                     if (total == 0) continue;
+                    matched_sum += (long long)total;
                     char display[512];
                     int dlen = agg_index_label(&ctx, 0, bm_vals[i], bm_vlens[i],
                                                display, sizeof(display));
                     if (dlen < 0) { ctx.agg_error = errno ? errno : EILSEQ; goto igb_skip; }
                     char *kvp[1] = { display };
                     AggBucket *b = agg_find_or_create(&ctx, kvp, 1, NULL, 0, NULL);
-                    if (!b) break;
+                    if (!b) goto igb_skip;
                     for (int j = 0; j < ctx.nspecs; j++) {
                         if (ctx.specs[j].fn == AGG_COUNT)
-                            b->accums[j].count = (unsigned long)total;
+                            b->accums[j].count = (int64_t)total;
                     }
                 }
+                long long rem = live - matched_sum;
+                if (rem > 0 && !agg_add_bitmap_null_bucket(&ctx, rem))
+                    goto igb_skip;
                 igb_done = 1;
                 goto igb_skip;
             }
@@ -6381,15 +6758,19 @@ vs_skip: ;  /* empty statement: pre-C23, a label cannot be followed
                     }
                 }
                 if (can_slot) {
+                    igb_lvals = malloc(256 * sizeof(*igb_lvals));
+                    if (!igb_lvals) { ctx.agg_error = ENOMEM; goto igb_skip; }
                     unsigned long counts[256] = {0};
-                    for (int s = 0; s < sch.splits && !dl.timed_out; s++) {
-                        if (query_deadline_tick(&dl, &bm_dl)) break;
+                    unsigned long null_count = 0;
+                    for (int s = 0; s < sch.splits; s++) {
+                        agg_test_bm_timeout_tick(&dl);
+                        if (query_deadline_tick(&dl, &bm_dl)) {
+                            ctx.agg_error = ETIMEDOUT;
+                            goto igb_skip;
+                        }
                         char bp[1024];
                         bm_build_path(bp, sizeof(bp), db_root, object,
                                       ctx.group_fields[0], s);
-                        /* Group bitmap + criteria bitmaps are held together:
-                           canonical lock order (see bm_open_many_ro). */
-                        BitmapShard *held[MAX_INTERSECT_LEAVES + 1];
                         char cps[MAX_INTERSECT_LEAVES][1024];
                         const char *hpaths[MAX_INTERSECT_LEAVES + 1];
                         hpaths[0] = bp;
@@ -6398,17 +6779,67 @@ vs_skip: ;  /* empty statement: pre-C23, a label cannot be followed
                                           igb_crit_fp.source_leaves[ci]->field, s);
                             hpaths[1 + ci] = cps[ci];
                         }
-                        if (bm_open_many_ro(hpaths, 1 + n_crit, held) != 0) {
-                            /* A missing input makes this shard's slot
-                               intersection logically empty; any other
-                               failure is a hard error, never a dropped
-                               shard. */
-                            if (errno == ENOENT) continue;
-                            ctx.agg_error = errno ? errno : EIO;
-                            goto igb_skip;
+                        /* Open group and criteria bitmaps individually (so a
+                           missing group file and a missing criteria file are
+                           distinguished) but still in canonical path order,
+                           deduplicating repeated paths, so multi-bitmap lock
+                           ordering remains the bm_open_many_ro order. */
+                        BitmapShard *held[MAX_INTERSECT_LEAVES + 1] = {0};
+                        int order[MAX_INTERSECT_LEAVES + 1];
+                        for (int i = 0; i < 1 + n_crit; i++) order[i] = i;
+                        for (int i = 1; i < 1 + n_crit; i++) {
+                            int k = order[i], j = i - 1;
+                            while (j >= 0 &&
+                                   strcmp(hpaths[order[j]], hpaths[k]) > 0) {
+                                order[j + 1] = order[j];
+                                j--;
+                            }
+                            order[j + 1] = k;
+                        }
+                        int open_fail = 0;  /* 1=criteria missing, 2=decline */
+                        for (int oi = 0; oi < 1 + n_crit; oi++) {
+                            int idx = order[oi];
+                            BitmapShard *dup = NULL;
+                            for (int oj = 0; oj < oi; oj++) {
+                                if (strcmp(hpaths[order[oj]], hpaths[idx]) == 0) {
+                                    dup = held[order[oj]];
+                                    break;
+                                }
+                            }
+                            if (dup) { held[idx] = dup; continue; }
+                            errno = 0;
+                            BitmapShard *bm = bm_open(hpaths[idx], 0, 0, 0, 0, 0);
+                            if (!bm) {
+                                int e = errno ? errno : EIO;
+                                if (e == ENOENT) {
+                                    open_fail = (idx == 0) ? 2 : 1;
+                                    break;
+                                }
+                                bm_close_many(held, 1 + n_crit);
+                                ctx.agg_error = e;
+                                goto igb_skip;
+                            }
+                            held[idx] = bm;
+                        }
+                        if (open_fail) {
+                            bm_close_many(held, 1 + n_crit);
+                            if (open_fail == 2) goto igb_skip;
+                            continue;
                         }
                         BitmapShard *gb_bm = held[0];
                         BitmapShard **c_bms = &held[1];
+
+                        uint8_t (*lvals)[1024] = igb_lvals;
+                        size_t lvlens[256];
+                        int ln = 0, lover = 0;
+                        BmDictCollectCtx ldc = { .vals = lvals, .vlens = lvlens,
+                                                 .n = &ln, .cap = 256 };
+                        bm_iter_values(gb_bm, bm_collect_uniq_cb, &ldc);
+                        lover |= ldc.overflow;
+                        if (lover) {
+                            bm_close_many(held, 1 + n_crit);
+                            goto igb_skip;
+                        }
 
                         for (int v = 0; v < bm_n; v++) {
                             BmIntersectWalkCtx wc = {
@@ -6422,27 +6853,49 @@ vs_skip: ;  /* empty statement: pre-C23, a label cannot be followed
                                     bm_intersect_walk_cb, &wc);
                         }
 
-                        bm_close_many(held, 1 + n_crit);
-                    }
+                        BmSlotNullWalkCtx nwc = {
+                            .gb = gb_bm,
+                            .cbm = c_bms,
+                            .cvals = cvals,
+                            .cvl = cvlens,
+                            .nc = n_crit,
+                            .gvals = lvals,
+                            .gvl = lvlens,
+                            .gn = ln,
+                            .count = &null_count,
+                        };
+                        bm_walk(c_bms[0], cvals[0], cvlens[0],
+                                bm_slot_null_walk_cb, &nwc);
 
-                    if (!dl.timed_out) {
-                        for (int i = 0; i < bm_n; i++) {
-                            if (counts[i] == 0) continue;
-                            char display[512];
-                            if (agg_index_label(&ctx, 0, bm_vals[i], bm_vlens[i],
-                                                display, sizeof(display)) < 0) {
-                                ctx.agg_error = errno ? errno : EILSEQ;
-                                goto igb_skip;
-                            }
-                            char *kvp[1] = { display };
-                            AggBucket *b = agg_find_or_create(&ctx, kvp, 1, NULL, 0, NULL);
-                            if (!b) break;
-                            for (int j = 0; j < ctx.nspecs; j++) {
-                                if (ctx.specs[j].fn == AGG_COUNT)
-                                    b->accums[j].count = counts[i];
-                            }
+                        bm_close_many(held, 1 + n_crit);
+                        if (dl.timed_out) {
+                            ctx.agg_error = ETIMEDOUT;
+                            goto igb_skip;
                         }
                     }
+                    if (dl.timed_out) {
+                        ctx.agg_error = ETIMEDOUT;
+                        goto igb_skip;
+                    }
+                    for (int i = 0; i < bm_n; i++) {
+                        if (counts[i] == 0) continue;
+                        char display[512];
+                        if (agg_index_label(&ctx, 0, bm_vals[i], bm_vlens[i],
+                                            display, sizeof(display)) < 0) {
+                            ctx.agg_error = errno ? errno : EILSEQ;
+                            goto igb_skip;
+                        }
+                        char *kvp[1] = { display };
+                        AggBucket *b = agg_find_or_create(&ctx, kvp, 1, NULL, 0, NULL);
+                        if (!b) goto igb_skip;
+                        for (int j = 0; j < ctx.nspecs; j++) {
+                            if (ctx.specs[j].fn == AGG_COUNT)
+                                b->accums[j].count = counts[i];
+                        }
+                    }
+                    if (null_count > 0 &&
+                        !agg_add_bitmap_null_bucket(&ctx, (long long)null_count))
+                        goto igb_skip;
                     igb_done = 1;
                     goto igb_skip;
                 }
@@ -6455,142 +6908,13 @@ vs_skip: ;  /* empty statement: pre-C23, a label cannot be followed
                not exist for a bitmap-only field.) */
         }
 
-        /* Phase 1b: bitmap-only group field + hbm (sum/avg/min/max agg specs
-           on indexed non-varchar agg fields).
-
-           Strategy:
-             1. Collect unique bitmap dict values (reuse bm_n / bm_vals /
-                bm_vlens already filled above — we re-run collection if
-                bm_n==0 because this branch is also reached when ngroups==1
-                && igb_needs_hbm even without going through the count-only
-                block).
-             2. Check hbk memory budget; bail to igb_skip if over.
-             3. For each unique value create an AggBucket (count specs
-                populated lazily in the bitmap walk; hbm used by Pass 2).
-             4. Walk each shard's bitmap serially, emitting hash16→bucket
-                into hbk via bm_hbk_insert_cb.
-             5. Set hbk_ready=1 so the shared Pass 2 block (btree agg-field
-                walk) runs normally and accumulates into the right buckets.
-
-           Limit: hbk memory check gates this to ≤ ~6 M records at default
-           QUERY_BUFFER_MB=256. At larger scale the else branch below falls
-           to O_DIRECT as before. */
-        if (igb_group_uses_bitmap && igb_needs_hbm && !tree) {
-            /* Re-collect unique values if not already done by count-only branch. */
-            uint8_t  bm_vals_h[256][1024];
-            size_t   bm_vlens_h[256];
-            int      bm_n_h = 0;
-            int      bm_dl_h = 0;
-            int      bm_over_h = 0;   /* dc.overflow OR-accumulated
-                                         in-loop (dc is per-shard) */
-            for (int s = 0; s < sch.splits; s++) {
-                if (query_deadline_tick(&dl, &bm_dl_h)) goto igb_skip;
-                char bp[1024];
-                bm_build_path(bp, sizeof(bp), db_root, object,
-                              ctx.group_fields[0], s);
-                errno = 0;
-                BitmapShard *bms = bm_open(bp, 0, 0, 0, 0, 0);
-                if (!bms) {
-                    if (errno == ENOENT) continue;
-                    ctx.agg_error = errno ? errno : EIO;
-                    goto igb_skip;
-                }
-                BmDictCollectCtx dc = { .vals = bm_vals_h, .vlens = bm_vlens_h,
-                                        .n = &bm_n_h, .cap = 256 };
-                bm_iter_values(bms, bm_collect_uniq_cb, &dc);
-                bm_over_h |= dc.overflow;
-                bm_close(bms);
-                /* Overflow latched: the shape routes to the record-scan
-                   executor regardless — stop walking remaining shards. */
-                if (bm_over_h) break;
-            }
-            if (bm_over_h) {
-                /* >256 distinct group values, or any dict value longer
-                   than the 1024-byte collection rows — the
-                   hbm buckets below would silently drop the rest. The
-                   record-scan executor is exact. */
-                goto igb_skip;
-            }
-            if (bm_n_h == 0) { igb_done = 1; goto igb_skip; }
-
-            /* hbk memory budget check (same formula as btree IGB path below). */
-            {
-                int live_h = get_live_count(db_root, object);
-                if (live_h <= 0) live_h = 1024;
-                size_t cap_h = 64;
-                while (cap_h * 3 < (size_t)live_h * 4) cap_h <<= 1;
-                size_t hbk_bytes_h = cap_h * sizeof(HashBktEntry);
-                if (hbk_bytes_h > g_query_buffer_max_bytes / 2) goto igb_skip;
-            }
-
-            /* Initialise the shared hbk used by Pass 2. */
-            {
-                int live_h2 = get_live_count(db_root, object);
-                if (live_h2 <= 0) live_h2 = 1024;
-                HashBktMap hbk_bm = {0};
-                if (hbk_init(&hbk_bm, (size_t)live_h2) != 0) goto igb_skip;
-
-                /* Need sdb for kf path inside bitmap_emit_for_shard. */
-                SlotcaskSchemaInfo bm_info = {
-                    .splits   = sch.splits,
-                    .slot_size = sch.slot_size,
-                    .streams  = sch.streams
-                };
-                SlotcaskDb *bm_sdb SDB_REG_REF = slotcask_registry_get(db_root, object,
-                                                             &bm_info);
-                if (!bm_sdb) { hbk_free(&hbk_bm); goto igb_skip; }
-
-                int bm_aborted = 0;
-                for (int v = 0; v < bm_n_h && !bm_aborted; v++) {
-                    /* Decode display string for bucket key (D2 exact label). */
-                    char display_h[512];
-                    if (agg_index_label(&ctx, 0, bm_vals_h[v], bm_vlens_h[v],
-                                        display_h, sizeof(display_h)) < 0) {
-                        ctx.agg_error = errno ? errno : EILSEQ;
-                        goto igb_skip;
-                    }
-                    char *kvp_h[1] = { display_h };
-                    AggBucket *bkt_h = agg_find_or_create(&ctx, kvp_h, 1,
-                                                           NULL, 0, NULL);
-                    if (!bkt_h) { bm_aborted = 1; break;
-                    }
-
-                    /* Walk all bitmap shards for this value; emit hash16 → hbk. */
-                    BmHbkInsertCtx bx = { .hbk = &hbk_bm, .bucket = bkt_h, .actx = &ctx };
-                    for (int s = 0; s < sch.splits && !bm_aborted; s++) {
-                        if (query_deadline_tick(&dl, &bm_dl_h)) {
-                            bm_aborted = 1; break;
-                        }
-                        if (bitmap_emit_for_shard(db_root, object,
-                                                  ctx.group_fields[0], s,
-                                                  bm_vals_h[v], bm_vlens_h[v],
-                                                  bm_hbk_insert_cb, &bx,
-                                                  bm_sdb) < 0) {
-                            /* A shard whose bitmap cannot be read would
-                               under-count its bucket: fail the aggregate
-                               instead of emitting partial groups. */
-                            ctx.agg_error = errno ? errno : EIO;
-                            hbk_free(&hbk_bm);
-                            goto igb_skip;
-                        }
-                    }
-                }
-
-                if (bm_aborted) { hbk_free(&hbk_bm); goto igb_skip; }
-
-                /* Hand the hbk off to Pass 2.  The Pass 2 block below checks
-                   `hbk_ready` and uses the `hbk` local declared at the top of
-                   the btree path.  We need to assign into that variable.
-                   Declare hbk + hbk_ready at the top of the outer igb_eligible
-                   block instead of deep in the btree-only path — see Task 4. */
-                hbk      = hbk_bm;
-                hbk_ready = 1;
-                crit_ks   = NULL;  /* no criteria KeySet for bitmap path */
-                sec_maps  = NULL;  /* single group field, no sec maps */
-                n_sec     = 0;
-                /* Pass 2 runs below; skip btree Pass 1 by jumping past it. */
-                goto igb_pass2;
-            }
+        /* Phase 1b (removed): the bitmap hbm route (sum/avg/min/max on
+           bitmap-only group fields) declines to the exact record scan.
+           A NULL-group remainder cannot produce the non-count aggregates,
+           and the scan path owns those shapes (documented perf change). */
+        if (igb_group_uses_bitmap && igb_needs_hbm) {
+            igb_done = 0;
+            goto igb_skip;
         }
         const TypedField *gtf = ctx.group_tfs[0];
         int n_idx_g = index_splits_for(sch.splits);
@@ -7275,7 +7599,6 @@ sec_aborted_label:
             goto igb_skip;
         }
 
-igb_pass2:
         /* Pass 2 (only when there are non-count specs on indexed agg
            fields): walk each distinct agg field's btree ONCE, even when
            multiple specs target the same field (e.g. min(balance) +
@@ -7379,6 +7702,8 @@ igb_pass2:
         igb_done = 1;
     }
 igb_skip:
+    free(igb_lvals);
+    igb_lvals = NULL;
     if (ctx.agg_error) {
         int e = ctx.agg_error;
         agg_free(&ctx);
@@ -7412,6 +7737,20 @@ igb_skip:
 
     if (ctx.agg_error) { int e = ctx.agg_error; agg_free(&ctx); return agg_report_error(e); }
     if(ctx.predicate_error){int error=ctx.predicate_error;agg_free(&ctx);OUT("{\"error\":\"invalid typed record\"}\n");errno=error;return -1;}
+    /* Whole-table aggregate over zero matching records renders one zero row
+       (count 0, sum 0 at declared scale, avg/min/max null) exactly like the
+       indexed shortcuts. With having and no group_by the existing filter
+       behaviour is unchanged (no zero bucket is fabricated). */
+    if (ctx.ngroups == 0 && no_having && ctx.total_buckets == 0) {
+        char *empty_key = "";
+        AggBucket *zb = agg_find_or_create(&ctx, &empty_key, 1, NULL, 0, NULL);
+        if (!zb) {
+            int e = ctx.budget_exceeded ? ENOBUFS
+                  : (ctx.agg_error ? ctx.agg_error : ENOMEM);
+            agg_free(&ctx);
+            return agg_report_error(e);
+        }
+    }
     /* Collect buckets */
     int nbuckets = 0;
     AggBucket **buckets = agg_collect(&ctx, &nbuckets);
@@ -7456,20 +7795,22 @@ igb_skip:
 
     /* Sort */
     if (order_by && order_by[0]) {
-        /* Validate order_by: must be a group_by field or an aggregate alias */
-        int valid_order = 0;
-        for (int i = 0; i < ctx.ngroups; i++)
-            if (strcmp(ctx.group_fields[i], order_by) == 0) { valid_order = 1; break;
-                    }
-        if (!valid_order)
-            for (int i = 0; i < nspecs; i++)
-                if (strcmp(specs[i].alias, order_by) == 0) { valid_order = 1; break;
-                    }
-        if (!valid_order) {
-            OUT("{\"error\":\"order_by '%s' is not a group_by field or aggregate alias\"}\n",
-                order_by);
-            free(buckets);
-            return -1;
+        if (ctx.ngroups > 0) {
+            /* Validate order_by: must be a group_by field or an aggregate alias */
+            int valid_order = 0;
+            for (int i = 0; i < ctx.ngroups; i++)
+                if (strcmp(ctx.group_fields[i], order_by) == 0) { valid_order = 1; break;
+                        }
+            if (!valid_order)
+                for (int i = 0; i < nspecs; i++)
+                    if (strcmp(specs[i].alias, order_by) == 0) { valid_order = 1; break;
+                        }
+            if (!valid_order) {
+                OUT_ERR_ESC("{\"error\":\"order_by '%s' is not a group_by "
+                            "field or aggregate alias\"}\n", order_by);
+                free(buckets); free_criteria(having, nhaving); agg_free(&ctx);
+                return -1;
+            }
         }
         int eff_limit = limit > 0 ? limit : g_global_limit;
         if (agg_sort_buckets(&ctx, buckets, nbuckets, order_by, order_desc, eff_limit)) {
@@ -7612,7 +7953,13 @@ int cmd_aggregate(const char *db_root, const char *object,
     }
 
     AggSpec *specs = NULL;
-    int nspecs = parse_agg_specs(aggregates_json, &specs);
+    const char *aerr = NULL;
+    int nspecs = parse_agg_specs(aggregates_json, &specs, &aerr);
+    if (nspecs < 0) {
+        OUT("{\"error\":\"%s\"}\n", aerr ? aerr : "invalid aggregates");
+        free(specs);
+        return -1;
+    }
     if (nspecs == 0) {
         OUT("{\"error\":\"No valid aggregates\"}\n");
         free(specs);
@@ -7705,6 +8052,14 @@ int cmd_aggregate_tree(const char *db_root, const char *object,
                        CriteriaNode *having_tree,
                        const char *order_by, int order_desc, int limit,
                        const char *format, const char *delimiter, int want_total) {
+    if (naggs < 1) {
+        OUT("{\"error\":\"No valid aggregates\"}\n");
+        return -1;
+    }
+    if (naggs > MAX_AGG_SPECS) {
+        OUT("{\"error\":\"too many aggregates (max %d)\"}\n", MAX_AGG_SPECS);
+        return -1;
+    }
     /* Convert NqlAggSpec[] to AggSpec[] */
     AggSpec *specs = calloc(naggs, sizeof(AggSpec));
     if (!specs) {
@@ -7725,10 +8080,17 @@ int cmd_aggregate_tree(const char *db_root, const char *object,
             return -1;
         }
         strncpy(specs[i].field, aggs[i].field, sizeof(specs[i].field) - 1);
-        if (aggs[i].field[0])
-            snprintf(specs[i].alias, sizeof(specs[i].alias), "%s_%s", aggs[i].fn, aggs[i].field);
-        else
+        if (aggs[i].field[0]) {
+            int alen = snprintf(specs[i].alias, sizeof(specs[i].alias),
+                                "%s_%s", aggs[i].fn, aggs[i].field);
+            if (alen < 0 || alen >= (int)sizeof(specs[i].alias)) {
+                OUT("{\"error\":\"aggregate alias too long (max 255 bytes)\"}\n");
+                free(specs);
+                return -1;
+            }
+        } else {
             strncpy(specs[i].alias, aggs[i].fn, sizeof(specs[i].alias) - 1);
+        }
     }
 
     /* Convert group_by_csv to group_by_json (JSON array) */
@@ -7755,8 +8117,10 @@ int cmd_aggregate_with_schema_for_test(const char *db_root, const char *object,
         const char *format, const char *delimiter, int want_total) {
     if (!schema || !fields || !fields->ts) { errno = EINVAL; return -1; }
     AggSpec *specs = NULL;
-    int nspecs = parse_agg_specs(aggregates_json, &specs);
-    if (nspecs <= 0) { free(specs); errno = EINVAL; return -1; }
+    const char *aerr = NULL;
+    int nspecs = parse_agg_specs(aggregates_json, &specs, &aerr);
+    if (nspecs < 0) { free(specs); errno = EINVAL; return -1; }
+    if (nspecs == 0) { free(specs); errno = EINVAL; return -1; }
     const char *perr = NULL;
     CriteriaNode *tree = criteria_json && criteria_json[0]
         ? parse_criteria_tree(criteria_json, &perr) : NULL;

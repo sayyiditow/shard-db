@@ -13,7 +13,7 @@ Hard caps and practical bounds. Everything here is enforced at compile time unle
 | `MAX_KEY_CEILING` | 1024 bytes | Hard upper limit on per-object `max_key`. Keys are stored raw inside each segment record (length-prefixed by `klen` in the 24B seg header). |
 | `MAX_FIELDS` | 256 | Max fields per typed schema (bumped from 64 in 2026.04.2). |
 | `MAX_LINE` | 65 536 bytes | Internal buffer size for queries and intermediate strings. |
-| `MAX_AGG_SPECS` | 32 | Max aggregate specs in one `aggregate` query. |
+| `MAX_AGG_SPECS` | 32 | Max aggregate specs in one `aggregate` query; more answers `too many aggregates (max 32)` (JSON and NQL). |
 | `MAX_CRITERIA_DEPTH` | 16 | Maximum nesting depth of AND/OR criteria trees. |
 | `MAX_INTERSECT_LEAVES` | 8 | Maximum number of indexed AND-leaves the planner will intersect via `PRIMARY_INTERSECT`. Trees with more eligible leaves fall back to `PRIMARY_LEAF`. |
 | Per-kf-shard slot growth | 2^31 slots | Auto-resplit doubles a shard's slots at ~75–80 % load up to the ENG-13 growth ceiling of 2^31 slots (≈1.6 billion records per shard at the 75% trigger; at the minimum `splits = 8` an object holds at most ≈12.9 billion records, and the ceiling scales as splits × 1.6 billion). At the cap, request-path writes needing a new slot on the shard are refused until `vacuum --splits=N`: bulk stages fail closed with a rate-limited `KF_SHARD_CAP` log line and a per-record "kf shard full" error; single new-key inserts are refused at ≥75% load; single-write updates of existing keys and marker replay continue (bulk stages refuse every write to the shard, updates included). Below the cap the only transient refusal is a bulk-insert shard stage that fails closed while that shard's growth is temporarily impossible (`BULK_STAGE_UNGROWN`; retry). When the sizing table says the object outgrew its splits, a `RESHARD-HINT` log line fires and the nightly auto-reshard sweep (default on) widens it — at normal sizing the ceiling is never reached. |
@@ -46,7 +46,7 @@ Changing these requires recompiling. Most don't need to change.
 | Thing | Limit | Notes |
 |---|---|---|
 | `limit` per query | `GLOBAL_LIMIT` (default 100 000) | Default applied when `limit` is omitted or ≤ 0. Per-query `limit` overrides without clamp — there is no server-side ceiling. |
-| Aggregates per query | 32 | `MAX_AGG_SPECS`. |
+| Aggregates per query | 32 | `MAX_AGG_SPECS`; above the cap answers `too many aggregates (max 32)`. |
 | `criteria` length | bounded by `MAX_REQUEST_SIZE` | No hard count cap, just the request-size ceiling. |
 | AND/OR criteria depth | 16 | `MAX_CRITERIA_DEPTH`. Empty `or:[]` / `and:[]` rejected. |
 | AND-intersection leaves | 8 | `MAX_INTERSECT_LEAVES` — beyond this the planner picks single-leaf primary. |

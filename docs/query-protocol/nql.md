@@ -73,10 +73,10 @@ No flags (the filter is the only optional argument).
 
 | Flag | Argument | Meaning |
 |---|---|---|
-| `--group-by` | `f1,f2,...` | Grouping keys. |
+| `--group-by` | `f1,f2,...` | Grouping keys (unique, non-empty field names; duplicates are rejected with `group_by must be an array of unique field names`). |
 | `--having` | `filter` | Post-aggregation filter (same grammar as the main filter). |
 | `--filter` | `filter` | Explicit pre-aggregation filter (same grammar as the main filter). Overrides the positional `filter`, if both are given — useful when the filter text itself contains `(` and would otherwise be mis-parsed as `agg-list` (see [Command shapes](#command-shapes)). |
-| `--order-by` | `alias[:dir]` | Sort groups by an aggregate alias or group-by field. |
+| `--order-by` | `alias[:dir]` | Sort groups by an aggregate alias or group-by field. An unknown name errors (including on a no-`group_by` count-only query). |
 | `--limit` | integer | Max groups returned. |
 | `--auth` | token | Auth token for TCP wire use. |
 
@@ -183,7 +183,12 @@ agg-spec = agg-fn "(" [field] ")"
 agg-fn   = "count" | "sum" | "avg" | "min" | "max"
 ```
 
+`count` may omit its field (`count()`); `sum`, `avg`, `min`, and `max`
+require one — `sum()` (or any of them with an empty field) answers
+`{"error":"aggregate sum requires a field"}` (with the actual function name).
+
 Output aliases are auto-generated: `sum(amount)` → alias `sum_amount`, `count()` → alias `count`.
+Aliases must be unique, so duplicate derived aliases such as `count(),count()` are rejected (`duplicate aggregate alias 'count'`); NQL cannot express an explicit alias, so use one `count()` or switch to the JSON wire to alias two specs.
 `--having` and `--order-by` reference these auto-generated names.
 
 ---

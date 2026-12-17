@@ -1489,6 +1489,8 @@ int get_live_count(const char *db_root, const char *object);
    may exceed INT_MAX or is printed, e.g. count / orphaned / vacuum-check /
    auto-reshard's 1B+ bands. */
 long long get_live_count_ll(const char *db_root, const char *object);
+int get_live_count_ll_checked(const char *db_root, const char *object,
+                              long long *out);
 long long get_deleted_count_ll(const char *db_root, const char *object);
 /* Vacuum recommendation (vacuum-check and the auto-vacuum sweep): both
    thresholds must clear — deleted >= min_deleted (absolute floor) and

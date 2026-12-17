@@ -910,6 +910,30 @@ static int json_param_format_valid(const JsonObj *req) {
            (n == 4 && memcmp(v + 1, "dict", 4) == 0);
 }
 
+/* Aggregate format accepts only rows or csv (no dict). */
+static int json_param_agg_format_valid(const JsonObj *req) {
+    const char *v; size_t vl;
+    if (!json_obj_get(req, "format", &v, &vl)) return 1;
+    if (vl < 2 || v[0] != '"' || v[vl - 1] != '"') return 0;
+    size_t n = vl - 2;
+    return (n == 4 && memcmp(v + 1, "rows", 4) == 0) ||
+           (n == 3 && memcmp(v + 1, "csv", 3) == 0);
+}
+
+/* Strict JSON boolean or the strings "true"/"false"; absent is valid and
+   false. Anything else (null, numbers, "yes", arrays) is an error. */
+static int json_param_bool_strict(const JsonObj *req, const char *key,
+                                  int *out) {
+    *out = 0;
+    const char *v; size_t vl;
+    if (!json_obj_get(req, key, &v, &vl)) return 0;
+    if (vl == 4 && memcmp(v, "true", 4) == 0) { *out = 1; return 0; }
+    if (vl == 5 && memcmp(v, "false", 5) == 0) { *out = 0; return 0; }
+    if (vl == 6 && memcmp(v, "\"true\"", 6) == 0) { *out = 1; return 0; }
+    if (vl == 7 && memcmp(v, "\"false\"", 7) == 0) { *out = 0; return 0; }
+    return -1;
+}
+
 /* Decoded single-byte CSV delimiter for find/fetch. NULL output = absent.
    A JSON-decoded "\\t" (two characters backslash+t) maps to TAB. Returns
    0 ok, -1 invalid syntax/value, -2 out of memory. */
@@ -2963,23 +2987,59 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     } else if (strcmp(mode, "aggregate") == 0) {
         char *crit = json_obj_strdup_raw(&req, "criteria");
         char *ob   = json_obj_strdup(&req, "order_by");
-        if (json_obj_is_true(&req, "explain")) {
+        char *delim = NULL;
+        int lim = 0, lim_pres = 0;
+        int want_total = 0, want_explain = 0;
+        int lim_rc = json_param_nonneg_int(&req, "limit", &lim, &lim_pres);
+        int ord_ok = json_param_order_valid(&req);
+        int fmt_ok = json_param_agg_format_valid(&req);
+        int delim_rc = json_param_delimiter(&req, &delim);
+        int total_rc = json_param_bool_strict(&req, "total", &want_total);
+        int explain_rc = json_param_bool_strict(&req, "explain", &want_explain);
+        const char *group_err = NULL;
+        {
+            const char *gv = NULL; size_t gl = 0;
+            if (json_obj_get(&req, "group_by", &gv, &gl)) {
+                char *gdup = malloc(gl + 1);
+                if (!gdup) {
+                    group_err = "out of memory";
+                } else {
+                    memcpy(gdup, gv, gl);
+                    gdup[gl] = '\0';
+                    if (agg_validate_group_by_json(gdup, &group_err) < 0 &&
+                        !group_err)
+                        group_err = "group_by must be an array of unique field names";
+                    free(gdup);
+                }
+            }
+        }
+        const char *param_err = NULL;
+        if (lim_rc == -1) param_err = "limit must be a non-negative integer";
+        else if (lim_rc == -2) param_err = "limit out of range";
+        else if (!ord_ok) param_err = "order must be asc or desc";
+        else if (!fmt_ok) param_err = "format must be rows or csv";
+        else if (delim_rc == -2) param_err = "out of memory";
+        else if (delim_rc < 0) param_err = "delimiter must be a single character";
+        else if (total_rc < 0) param_err = "total must be true or false";
+        else if (explain_rc < 0) param_err = "explain must be true or false";
+        else if (group_err) param_err = group_err;
+        if (param_err) {
+            OUT("{\"error\":\"%s\"}\n", param_err);
+        } else if (want_explain) {
             cmd_explain(db_root, object, crit, ob, 0);
         } else {
-            char *grp   = json_obj_strdup_raw(&req, "group_by");
-            char *aggs  = json_obj_strdup_raw(&req, "aggregates");
-            char *hav   = json_obj_strdup_raw(&req, "having");
-            char *od    = json_obj_strdup(&req, "order");
-            char *lim_s = json_obj_strdup(&req, "limit");
-            char *fmt   = json_obj_strdup(&req, "format");
-            char *delim = json_obj_strdup(&req, "delimiter");
+            char *grp  = json_obj_strdup_raw(&req, "group_by");
+            char *aggs = json_obj_strdup_raw(&req, "aggregates");
+            char *hav  = json_obj_strdup_raw(&req, "having");
+            char *od   = json_obj_strdup(&req, "order");
+            char *fmt  = json_obj_strdup(&req, "format");
             int desc = (od && strcasecmp(od, "desc") == 0);
-            int lim = lim_s ? atoi(lim_s) : 0;
-            int want_total = json_obj_is_true(&req, "total");
-            cmd_aggregate(db_root, object, crit, grp, aggs, hav, ob, desc, lim, fmt, delim, want_total);
+            cmd_aggregate(db_root, object, crit, grp, aggs, hav, ob, desc, lim,
+                          fmt, delim, want_total);
             free(grp); free(aggs); free(hav);
-            free(od); free(lim_s); free(fmt); free(delim);
+            free(od); free(fmt);
         }
+        free(delim);
         free(crit); free(ob);
     } else if (strcmp(mode, "sequence") == 0) {
         char *name = json_obj_strdup(&req, "name");

@@ -36,14 +36,18 @@ Required: `mode`, `dir`, `object`, `aggregates`.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `criteria` | array | `[]` | WHERE — filter records before aggregating. Same shape as [`find`](find.md). |
-| `group_by` | array of field names | none | Grouping keys. Omit for whole-table aggregation. |
-| `aggregates` | array | required | List of aggregate specs (see below). Max 32. |
+| `group_by` | array of field names, or one field name string | none | Grouping keys. Members must be unique, non-empty field names; `[]` means no grouping. Omit for whole-table aggregation. |
+| `aggregates` | array | required | List of aggregate specs (see below). Max 32; more answers `too many aggregates (max 32)`. |
 | `having` | array | none | Filter groups after aggregation. Same shape as `criteria`, but fields are aggregate **aliases** (or group-by fields). |
-| `order_by` | string | none | Sort groups by this alias (or group-by field). Groups with equal sort values are ordered by group value ascending (numeric order for numbers, byte order for text, declaration order for enum, address order for IPs, time order for dates/timestamps), NULL group last, field by field; the direction does not flip this tie order. |
+| `order_by` | string | none | Sort groups by this alias (or group-by field). With `group_by` the name must be a group field or aggregate alias; without `group_by` a known field/alias is ignored (one-row result) and an unknown name is an error. Groups with equal sort values are ordered by group value ascending (numeric order for numbers, byte order for text, declaration order for enum, address order for IPs, time order for dates/timestamps), NULL group last, field by field; the direction does not flip this tie order. |
 | `order` | `"asc"` / `"desc"` | `"asc"` | Sort direction. |
-| `limit` | int | `GLOBAL_LIMIT` | Max groups returned. |
-| `total` | bool | false | Wrap the result as `{"rows":[...],"total":<distinct groups before limit>}`. |
-| `explain` | bool | false | Return the query plan without executing. See [explain](explain.md). |
+| `limit` | non-negative integer | `GLOBAL_LIMIT` | Max groups returned; `0` means the default. |
+| `format` | `"rows"` / `"csv"` | `"rows"` | Output shape (`dict` is rejected). |
+| `delimiter` | one character | `,` | CSV delimiter (for `format:"csv"`). |
+| `total` | bool or `"true"`/`"false"` | false | Wrap the result as `{"rows":[...],"total":<distinct groups before limit>}`. |
+| `explain` | bool or `"true"`/`"false"` | false | Return the query plan without executing. See [explain](explain.md). |
+
+Parameters are validated strictly and **before** the `explain` branch (the same contract as `find`/`count`): invalid `limit` (`-1`, `"x"`, `1.5`, `true`, `null`, arrays, overflow), `order`, `format` (anything other than `rows`/`csv`, including `dict`), `delimiter` (not exactly one valid byte), `group_by` shape/duplicates/empty or ≥256-byte names, and `total`/`explain` values other than a boolean or the strings `"true"`/`"false"` return one error document. `limit:"5"` and `order:"DESC"` remain accepted; `"group_by":"status"` remains accepted.
 
 ## Explain mode
 
@@ -66,7 +70,7 @@ Response is a JSON object with `plan`, `order`, `total_cheap`, `table_rows`, `so
 
 | Function | Needs `field` | Notes |
 |---|---|---|
-| `count` | optional | Without `field`, counts all records. With a concrete field, counts present values; the per-type unset markers (empty varchar, all-zero calendar values, midnight time `00:00:00`, all-zero uuid) are excluded. Numeric zero is a real value and counts. Composite field expressions are rejected. |
+| `count` | optional | Without `field`, counts all records. With a concrete field, counts present values: NULLs are excluded for **every** type (per-record null bitmap), and for varchar/date/datetime/datetimems/time/uuid the per-type unset markers (empty varchar, all-zero calendar values, midnight time `00:00:00`, all-zero uuid) are excluded as well. Numeric zero is a real value and counts. Composite field expressions are rejected. Whole-table `count(field)` is no longer an O(1) metadata shortcut — it walks the index or scans records like a criteria-filtered count. |
 | `sum` | yes | Supports `int`, `long`, `short`, `float`, `double`, `numeric`, `bool`, `byte`, and `timestamp`; integer/decimal results are exact JSON numbers — integer sums stay exact beyond 2⁵³ and decimals keep declared/display scale; float/double retain binary floating-point semantics. |
 | `avg` | yes | Same supported types as `sum`; integer/decimal averages use the PostgreSQL 18 exact result-scale policy (16 significant digits, ties away from zero) and render as an exact JSON number; float averages stay binary floating. No contributing value renders `null` (JSON) on every route, or the CSV cell `0`. |
 | `min` | yes | Numeric types, varchar, and calendar types. Varchar/calendar results are lexicographic text. |
@@ -85,7 +89,7 @@ Calendar result representations are exact strings: `date` is `yyyyMMdd`,
 `timestamp` remains a JSON number containing epoch milliseconds. Empty textual
 `min`/`max` results are JSON `null` and empty CSV cells.
 
-`alias` is **required** — it names the output column. Without it the result would be ambiguous across multiple aggregates on the same field.
+Each spec must carry `fn` (missing `fn` errors: `aggregate spec requires fn`); `sum`, `avg`, `min`, and `max` require a non-empty `field` (`aggregate <fn> requires a field`). `alias` is **optional** — it defaults to `fn` for `count()` and `fn_field` otherwise (for example `sum(amount)` → `sum_amount`). The resolved alias must be non-empty, unique across the aggregate list (`duplicate aggregate alias '<a>'`), at most 255 bytes, free of `"`, `\` and control characters (`alias contains an unsupported character`), and must not equal a `group_by` field (`alias '<a>' collides with a group_by field`). `aggregates` must be a JSON array; a spec object longer than 1023 bytes is an error rather than being silently skipped. Two bare `count` specs therefore collide; alias one explicitly. NQL cannot express aliases, so `count(),count()` (or any two specs with the same derived alias) is rejected. More than 32 specs answer `too many aggregates (max 32)`.
 
 ## Response
 
@@ -96,7 +100,11 @@ all-NULL group renders `null`; `count(field)` counts non-NULL values
 while bare `count` is a row count. `group_by` gives NULL its **own
 group**, rendered as bare JSON `null` — `NULL`, `""`, and the literal
 `"null"` are three distinct buckets, and indexed and scan paths return
-identical buckets. Full semantics:
+identical buckets. Bitmap-indexed enum/bool group-bys also emit the
+NULL group (via a `live − matched` remainder clamped at 0 for the
+no-criteria popcount, and a slot-level remainder walk with criteria);
+bitmap-indexed varchar group-bys decline to the record scan, so both
+`""` and NULL get their own groups. Full semantics:
 [typed-records](../concepts/typed-records.md#null-values-2026102).
 
 ### Whole-table (no `group_by`)
@@ -112,6 +120,15 @@ identical buckets. Full semantics:
 // Response
 {"total": 5000, "revenue": 1250000}
 ```
+
+A whole-table aggregate (no `group_by`, no `having`) over zero matching
+records always emits one row: `count` is `0`, `sum` is `0` at the
+declared/display scale (`0.00` for `numeric(10,2)`), and `avg`/`min`/`max`
+are JSON `null`. CSV emits the header plus one row (`0` for null numeric
+cells, empty for null text cells), and `total:true` wraps it as
+`{"rows":{...},"total":1}`. A `group_by` request over zero matches stays
+`[]`; a `having` with no `group_by` keeps its existing filter behaviour
+(no zero bucket is fabricated).
 
 ### With `group_by`
 
@@ -137,6 +154,11 @@ identical buckets. Full semantics:
   floating point); a `sum` of `long` values may exceed 2⁵³ and still prints
   every digit. Clients must keep the number lexeme intact (a `JSON.parse`
   loses digits above 2⁵³ — see the npm notes).
+- `float`/`double` sums and averages follow binary floating-point summation
+  order, which depends on the execution plan (indexed vs scan vs group
+  route). Results may differ in the last bit between plans (AG-6); they
+  are not guaranteed reproducible across plans. Use `numeric(P,S)` when
+  exact decimal totals are required.
 - Decimal results keep scale: bounded `numeric(P,S)` results render at the
   declared scale (`0.3000`, not `0.3`). An empty group's `sum` is zero at
   that declared scale; an empty group's `min`/`max` render `null`, as `avg`
@@ -196,16 +218,20 @@ and pattern/length/regex operators on aggregate results return
 ## Bitmap-source errors
 
 Aggregate group-by paths that read bitmap sources (dictionary discovery,
-group popcounts, slot intersection, hash-bucket emission) treat a
-never-written shard as logically empty but fail the whole aggregate with a
-single error object when a bitmap file cannot be read, instead of emitting
-buckets that silently miss that shard's records.
+group popcounts, slot intersection) treat a never-written shard as logically
+empty but fail the whole aggregate with a single error object when a bitmap
+file cannot be read, instead of emitting buckets that silently miss that
+shard's records. A deadline observed inside the popcount or slot-walk loop
+answers `{"error":"query_timeout"}` (never a partial result or remainder).
 
 ## Cost
 
 - **Whole-table, no criteria** — O(N) scan of every record. Parallelized across shards.
+- **`count(field)`** — no longer O(1): any field-bearing count excludes NULL (and unset markers) and takes the indexed walk or record scan; only bare `count` reads the live metadata count.
 - **With criteria** — same as [`find`](find.md): indexed candidate scan + per-record typed comparison.
 - **With `group_by`** — accumulates into a hash table keyed by group values; final sort + limit. Per-worker hash tables fold into a global table at the end (lock-free hot path) — except eligible count-ranked top-N requests, which stream (see Streaming top-N).
+- **Bitmap `group_by` routes** — bitmap-indexed enum/bool no-criteria count uses popcounts and bitmap-criteria count uses the slot walk, both now adding the NULL group via a remainder (`live − Σ bucket counts` for popcount, `live` read just before the popcounts; a slot-level walk of the first criteria bitmap for bitmap criteria). That remainder is **not atomic against concurrent writes**: the keyfile count and the bitmap bits are updated at different moments, so while writes to the same object are in flight a transient `null` group of at most the in-flight record count can appear (or be slightly off) even when no NULL rows exist; the next call is correct. It is clamped at 0. Quiet objects are exact, and the record-scan routes never invent a group.
+  Two deliberate perf regressions are part of this audit fix: every bitmap-group `sum`/`avg`/`min`/`max` query (the former hbm route) now runs the exact record scan, and every **varchar** bitmap `group_by` now runs the record scan (so the `""` and NULL groups are exact).
 - **AND of indexed leaves** — uses the same `PRIMARY_INTERSECT` planner branch as `find`/`count`: each leaf's btree walks into a `KeySet`, the sets intersect, and aggregation streams the survivors only. Order-of-magnitude wins when the intersection is far smaller than any single leaf's candidate set. See [find → AND index intersection](find.md#and-index-intersection).
 - **NEQ algebraic shortcut** — `count(neq X)` is rewritten internally as `count(*) - count(eq X)`, turning a near-everything scan into two cheap counts. Applies inside `aggregate` too when the only criterion on an indexed field is `neq`.
 
