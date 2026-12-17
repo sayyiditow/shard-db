@@ -38,6 +38,13 @@ record silently omitted from the index. An index build encountering such a
 live value fails before publishing that shard. The previous complete shard
 remains available, under the publication and durability rules above.
 
+Indexed `double` and `float` values treat `-0.0` as `0.0` (the index-key
+encoder canonicalises negative zero to positive zero), matching record-scan
+comparison: indexed `eq 0`/range counts and cursor walks agree with the scan
+path, and an index-driven `group_by` shows one `0` group. (A scan-path
+`group_by` over a double may still list `-0` as its own group; that is
+unchanged.) `numeric` is unaffected.
+
 Packed numeric keys use exact canonical decimal ordering, independent of
 display scale. Every object is packed (2026.11.3 removed the legacy layout and
 its index interpretation); composite varchar components escape embedded NULs

@@ -1,0 +1,31 @@
+# Phase 3 slice 10: cursor pagination (keyset cursors, composite order_by, resume points)
+
+Status: FIXED ON BRANCH `fix/audit-cursor-pagination` (2026-12-17). Audit complete 2026-12-17 (probes 1-5, plus two incidental probes for IDX-1); fix plan: `docs/plans/2026-12-17-audit-cursor-fixes.md`.
+Probes: `docs/plans/audit-artifacts/AUD-P10-probe1..5.py` (+ `.out`), shared harness `AUD-P10-common.py`, live against scratch daemons (ports 28212-28222 and 49211; ports in the ephemeral range 49152+ can collide with client sockets).
+Numbering note: this is walkthrough-plan slice 9 (cursor pagination); earlier branches used "slice9" for the aggregate slice (plan #11).
+
+## Feature checklist (from find.md "Cursor pagination")
+- [x] probe1: 836 full walks (object c8 splits=8 and c16 splits=16; 3000 rows) of every btree-indexed order field and three composites, ASC/DESC, limits 1/7/64/1000/5000, six criteria shapes: union of pages == matching set, no dup, values ordered, NULL last ASC / first DESC, `total`, termination
+- [x] probe2: token shape/content tampering, cross-order_by tokens, every documented rule (btree only, bitmap-only error, composite exact/varchar/mixed direction/>4 fields), option combinations (offset, formats, join, fields, excludedKeys, limit, explain, total), mutation between pages (delete the cursor row, move a row, insert), NQL `--cursor`
+- [x] probe3: offset, excludedKeys, total on page 2 with eight criteria shapes, join, GLOBAL_LIMIT, 15 concurrent walks against a writer
+- [x] probe4: long/tied/quote-backslash-newline/unicode varchar, numeric(20,6), double extremes, tokens after reindex and vacuum
+- [x] probe5: negative zero in double/float/numeric
+
+## Findings
+
+| ID | Sev | Area | Finding |
+|---|---|---|---|
+| CUR-1 | **major (silent: excluded rows returned)** | `excludedKeys` with `cursor` | LIVE-CONFIRMED (probe3 + follow-up). The cursor walk (`CursorFindCtx`) has no `excluded` field, so `excludedKeys` is silently ignored on every cursor page: a 300-row walk excluding 2 keys returned 300 keys including both excluded ones. The non-cursor ordered find, ordered find with offset and unordered find all honor it. |
+| CUR-2 | **major (silent: rows lost, duplicates, endless loop)** | `double`/`float` order_by containing `-0.0` | LIVE-CONFIRMED (probe1, probe5). `-0.0` and `+0.0` are distinct btree keys but the cursor token (and reads) render both as `"0"`, so resuming from a `-0.0` row seeks to `+0.0`. ASC walks lose the rest of the `-0.0` group (10 of 30 rows missing); DESC walks re-serve `+0.0` rows and never terminate (124 rows served for 30; a client loops forever). Same root cause makes the **indexed** read disagree with a scan: `count d eq 0` is 10 indexed vs 20 unindexed, `gte 0` is 20 vs 30 (silent wrong count on every indexed `double`/`float` range/eq query that includes zero). `numeric` is unaffected. |
+| CUR-3 | minor (loud-ish) | `total` with `cursor` | probe3/exp. `total` is `null` (not a count) for criteria the planner cannot count cheaply, e.g. `not_exists`, although the docs promise "the complete match count" with cursor pages. Plain `count` answers (50 in the probe). |
+| CUR-4 | minor (silent ignore) | `offset` with `cursor` | probe3. `offset` is ignored on both the first and later cursor pages (a request with `offset:3` returns the same page as without). The docs do not say. |
+| CUR-5 | minor | `cursor` token leniency | probe2. The token is stateless and unchecked against the request: a token from `order_by n` is accepted with `order:"desc"` or different criteria (resumes at that position); `key` may be a number/null/unknown string; unknown extra fields are ignored; `tiers` may be omitted. Documented as "hand it back verbatim"; no wrong rows result for a verbatim token. Cross-field tokens are rejected (`cursor missing order_by field value`). |
+| IDX-1 | **major (outside this slice; loud failure of the repair path)** | `reindex` and `add-index` on indexed `varchar` values longer than 255 bytes | LIVE-CONFIRMED (incidental, `ri*.py`, not kept as probes). Values up to 544 bytes can be inserted and indexed (545+ is refused with `invalid NEW index key`), but `reindex` of such an object fails (`spill_run_advance: corrupt spill entry ... vlen=257 exceeds buffer size 256`, the spill reader's `r->value` is 256 bytes) and so does `add-index` on a field already holding such values (`index build failed ... No such file or directory`). `vacuum --splits` only rebuilt the other index in the probe. `reindex` is the documented repair for a damaged index, and the reshard commit also runs a strict reindex. |
+
+## Checked and fine
+- Single-field cursor walks over int, long, float, numeric, date, time, timestamp, uuid, ipv4, varchar (quotes, backslash, newline, tab, unicode, a 520-byte shared prefix, values near the 544-byte limit, empty string), ASC and DESC, limits 1 to 5000, six criteria shapes (btree range/eq/neq, bitmap eq, AND of two, no criteria): exact key set, no duplicates, correct order, NULL last ASC / first DESC, `total` equal to the match count, termination, on both `splits=8` and `splits=16` objects (the double-field failures aside).
+- Composite cursors `n+dt`, `h+n`, `n+h+dt` (including NULL parts): same invariants.
+- `numeric(20,6)` extremes and `-0.00` tie correctly; cursor order equals buffered order for varchar and numeric; doubles other than `-0.0` (denormals, 1e-300, 1e300, 1/3, 0.1+0.2) round-trip through the token exactly.
+- Mutation between pages: deleting the cursor row resumes correctly; a row moved before the cursor is not re-served and one inserted after it appears (documented keyset behaviour); 15 full walks against a concurrent insert/update/delete writer saw no duplicate and no missing stable key.
+- A token taken before `reindex` or `vacuum` resumes at the same position afterwards.
+- Documented rules all enforce with explicit messages: btree-only (bitmap-only field names the problem), exact composite, no varchar in a non-final part, mixed directions, >4 fields, `format:"csv"`, `join`, non-object tokens, bad `tiers`, unparseable order values, over-long keys. `cursor:{}` equals `cursor:null`. `GLOBAL_LIMIT` is only the default for an absent/0 limit (not a maximum), consistent with non-cursor find. NQL `--cursor null`/JSON token both work. `fields`, `format:"rows"` and `format:"dict"` work with cursors.

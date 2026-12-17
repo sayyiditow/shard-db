@@ -58,7 +58,7 @@ positional filter the parser guessed.
 |---|---|---|
 | `--order-by` | `field[:dir]` | Sort by `field`; `dir` is `asc` (default) or `desc`. |
 | `--limit` | integer | Max records returned (default: `GLOBAL_LIMIT`). |
-| `--offset` | integer | Skip the first N matches. |
+| `--offset` | integer | Skip the first N matches. Not allowed together with `--cursor` (error `offset cannot be combined with cursor`). |
 | `--fields` | `f1,f2,...` | Comma-separated field projection. |
 | `--format` | `json\|rows\|csv\|dict` | Output shape (default: JSON array). |
 | `--cursor` | JSON value | Opt into keyset cursor pagination. Pass `null` for page 1, or a JSON cursor object for subsequent pages. Requires indexed `order_by`. |

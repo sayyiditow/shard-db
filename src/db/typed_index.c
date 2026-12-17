@@ -106,6 +106,7 @@ static int fixed_payload(const TypedField *f, const uint8_t *src, size_t n,
   case FT_DOUBLE: {
     uint64_t u;
     memcpy(&u, src, 8);
+    if (u == UINT64_C(0x8000000000000000)) u = 0;  /* canonicalise -0.0 */
     u = (u >> 63) ? ~u : u ^ UINT64_C(0x8000000000000000);
     for (size_t j = 0; j < 8; j++)
       out[j] = (uint8_t)(u >> (56 - 8 * j));
@@ -114,6 +115,7 @@ static int fixed_payload(const TypedField *f, const uint8_t *src, size_t n,
   case FT_FLOAT: {
     uint32_t u;
     memcpy(&u, src, 4);
+    if (u == UINT32_C(0x80000000)) u = 0;  /* canonicalise -0.0 */
     u = (u >> 31) ? ~u : u ^ UINT32_C(0x80000000);
     for (size_t j = 0; j < 4; j++)
       out[j] = (uint8_t)(u >> (24 - 8 * j));

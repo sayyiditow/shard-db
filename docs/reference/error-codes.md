@@ -73,6 +73,7 @@ clean-open evidence.
 | `Invalid field name: <name>` | Same, from `remove-field`. | Fix the name. |
 | `key must not be empty` | `insert`, `update` or `delete` with `"key":""`. | Supply a non-empty key. |
 | `key exceeds max_key (N)` | `insert` key longer than the object's `max_key`. (`update`/`delete` of an oversize key report the key as not found.) | Use a shorter key. |
+| `invalid NEW index key: Argument list too long` (bulk: `indexed value exceeds the ordered-index key limit`) | An indexed ordered key exceeds 544 encoded bytes (including tier components; a standalone varchar content is capped at 543 bytes). Nothing is written for that record. | Shorten the indexed value or stop indexing that field. |
 | `unknown field '<name>'` | `insert`/`update` `value` has a member that matches no live field (typo, or a removed field). Nothing is written. `unknown field (name too long)` when the name exceeds 1530 encoded bytes. | Fix the name; drop members for removed fields. |
 | `cannot render record` | `delete` with `return_record:true` could not render the record before committing (memory limit). The delete did not happen. | Retry, or delete without `return_record`. |
 | `max_key N exceeds ceiling 1024` | `create-object` with a too-large `max_key`. | Use ≤ 1024 (UUIDs fit in 36B). |
@@ -374,6 +375,7 @@ Complements the table above for bulk modes.
 | `error` | Cause | Recovery |
 |---|---|---|
 | `offset must be a non-negative integer` / `offset out of range` | `offset` is not a non-negative JSON integer or decimal string, or exceeds `INT_MAX`. | Pass a valid offset. |
+| `offset cannot be combined with cursor` | `find` with both `cursor` and a positive `offset` (`offset:0` or absent is allowed). | Drop `offset` (use the cursor token to resume) or use offset paging without `cursor`. |
 | `limit must be a non-negative integer` / `limit out of range` | `limit` is not a non-negative JSON integer or decimal string, or exceeds `INT_MAX`. `limit:0` still means the default. | Pass a valid limit. |
 | `order must be asc or desc` | `order` is not `asc`/`desc` (case-insensitive). | Use `asc` or `desc`. |
 | `format must be rows, csv, or dict` | Find/fetch `format` is not one of those values. | Use a supported format or omit it. |

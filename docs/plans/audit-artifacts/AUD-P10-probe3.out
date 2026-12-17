@@ -1,0 +1,27 @@
+{"status":"created","object":"t","dir":"a","splits":8,"max_key":16,"value_size":35,"fields":5,"storage_version":2,"streams":8}
+
+{"status":"created","object":"u","dir":"a","splits":8,"max_key":16,"value_size":22,"fields":1,"storage_version":2,"streams":8}
+
+{"inserted":300}
+
+A offset ignored on page1: True ['k250', 'k190', 'k020', 'k110', 'k260']
+A offset on page 2 ignored: True
+B excluded present in page: ['k250', 'k190'] len 5
+B walk excluded leaked: ['k250', 'k190'] count 300 expect 298
+C total none count 300 page1 300 page2 300
+C total h=1 count 100 page1 100 page2 100
+C total or count 200 page1 200 page2 200
+C total bitmap e=a count 100 page1 100 page2 100
+C total n>3 count 150 page1 150 page2 150
+C total h=1 & e=b count 100 page1 100 page2 100
+C total contains count 60 page1 60 page2 60
+C total nexists n count 50 page1 None page2 None
+D join: {'error': 'cursor with join is not supported'}
+D join NQL: {"error":"cursor with join is not supported"}
+
+E limit None rows 50 cursor True
+E limit 0 rows 50 cursor True
+E limit 50 rows 50 cursor True
+E limit 51 rows 51 cursor True
+E limit 1000 rows 300 cursor False
+F concurrent walks: dup keys 0 missing stable keys 0 writer ops 233

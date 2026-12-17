@@ -2334,7 +2334,7 @@ typedef struct {
     size_t    buf_used;
     size_t    buf_off;
     /* Peeked entry. */
-    uint8_t   value[256];
+    uint8_t   value[BT_MAX_VAL_LEN];
     size_t    vlen;
     uint8_t   hash[BT_HASH_SIZE];
     int       has_entry;

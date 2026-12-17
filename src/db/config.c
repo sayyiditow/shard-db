@@ -3650,6 +3650,7 @@ void encode_field_text_for_index(const TypedField *f, const char *val, size_t vl
         double v = strtod(val, NULL);
         uint64_t bits;
         memcpy(&bits, &v, 8);
+        if (bits == (1ULL << 63)) bits = 0;  /* canonicalise -0.0 to +0.0 */
         /* IEEE-754 total order: if sign bit set (negative), flip all bits;
            else flip just the sign bit. Maps all doubles to a monotonic
            unsigned key under memcmp. */
@@ -3667,6 +3668,7 @@ void encode_field_text_for_index(const TypedField *f, const char *val, size_t vl
         float v = strtof(val, NULL);
         uint32_t bits;
         memcpy(&bits, &v, 4);
+        if (bits == 0x80000000u) bits = 0;  /* canonicalise -0.0 to +0.0 */
         /* IEEE-754 total order: if sign bit set (negative), flip all bits;
            else flip just the sign bit. Maps all floats to a monotonic
            unsigned key under memcmp. */
@@ -3935,6 +3937,7 @@ void typed_field_to_index_key(const TypedSchema *ts, const uint8_t *data,
         memcpy(&v, src, 8);
         uint64_t bits;
         memcpy(&bits, &v, 8);
+        if (bits == (1ULL << 63)) bits = 0;  /* canonicalise -0.0 to +0.0 */
         if (bits & (1ULL << 63)) bits = ~bits;
         else bits ^= (1ULL << 63);
         out[0] = (bits >> 56) & 0xFF; out[1] = (bits >> 48) & 0xFF;
@@ -3952,6 +3955,7 @@ void typed_field_to_index_key(const TypedSchema *ts, const uint8_t *data,
         memcpy(&v, src, 4);
         uint32_t bits;
         memcpy(&bits, &v, 4);
+        if (bits == 0x80000000u) bits = 0;  /* canonicalise -0.0 to +0.0 */
         if (bits & 0x80000000u) bits = ~bits;
         else bits ^= 0x80000000u;
         out[0] = (bits >> 24) & 0xFF; out[1] = (bits >> 16) & 0xFF;

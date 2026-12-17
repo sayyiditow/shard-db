@@ -1,0 +1,13 @@
+{"inserted":30}
+
+{"inserted":30}
+
+d asc pages 6 seen 20 uniq 20 missing 10 tokens ['0', '0', '1', '1', '1']
+d desc pages 31 seen 124 uniq 24 missing 6 tokens ['1', '1', '0', '0', '0', '0', '0', '0']
+f asc pages 6 seen 20 uniq 20 missing 10 tokens ['0', '0', '1', '1', '1']
+f desc pages 31 seen 124 uniq 24 missing 6 tokens ['1', '1', '0', '0', '0', '0', '0', '0']
+m asc pages 8 seen 30 uniq 30 missing 0 tokens ['0.00', '0.00', '0.00', '0.00', '0.00', '1.00', '1.00']
+m desc pages 8 seen 30 uniq 30 missing 0 tokens ['1.00', '1.00', '0.00', '0.00', '0.00', '0.00', '0.00']
+read back -0.0 via get: {"d":0,"f":0,"m":0.00}
+t count d eq 0: 10 eq -0: 10 lte 0: 20 gte 0: 20
+nx count d eq 0: 20 eq -0: 20 lte 0: 20 gte 0: 30

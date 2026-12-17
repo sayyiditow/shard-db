@@ -262,6 +262,10 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_index_oversized_varchar_packed.c \
     src/test/cases/test_odirect_single_shot.c \
     src/test/cases/test_cursor_with_total.c \
+    src/test/cases/test_reindex_long_varchar.c \
+    src/test/cases/test_cursor_signed_zero.c \
+    src/test/cases/test_cursor_excluded_keys.c \
+    src/test/cases/test_cursor_total_and_offset.c \
     src/test/cases/test_small_prefilter_orderby.c \
     src/test/cases/test_cursor_bitmap_intersect.c \
     src/test/cases/test_float_field_type.c \

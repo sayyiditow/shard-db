@@ -1,0 +1,41 @@
+{"status":"created","object":"c8","dir":"a","splits":8,"max_key":12,"value_size":137,"fields":15,"storage_version":2,"streams":8}
+
+{"status":"created","object":"c16","dir":"a","splits":16,"max_key":12,"value_size":137,"fields":15,"storage_version":2,"streams":8}
+
+SET ('c8', 'd', 'asc', 7, '[]') got 2685 want 3000 miss 315 extra 0
+SET ('c8', 'd', 'asc', 7, '[{"field": "h", "op": "gt", "value": "1"}]') got 1717 want 1911 miss 194 extra 0
+SET ('c8', 'd', 'asc', 7, '[{"field": "e", "op": "eq", "value": "red"}]') got 795 want 881 miss 86 extra 0
+SET ('c8', 'd', 'asc', 7, '[{"field": "n", "op": "gte", "value": "0"}]') got 1544 want 1722 miss 178 extra 0
+SET ('c8', 'd', 'asc', 7, '[{"field": "g", "op": "neq", "value": "a"}]') got 2068 want 2307 miss 239 extra 0
+SET ('c8', 'd', 'asc', 7, '[{"field": "b", "op": "eq", "value": "true"}, {"field": "h",') got 755 want 837 miss 82 extra 0
+SET ('c8', 'd', 'asc', 64, '[]') got 2682 want 3000 miss 318 extra 0
+SET ('c8', 'd', 'asc', 64, '[{"field": "h", "op": "gt", "value": "1"}]') got 1712 want 1911 miss 199 extra 0
+SET ('c8', 'd', 'asc', 64, '[{"field": "e", "op": "eq", "value": "red"}]') got 801 want 881 miss 80 extra 0
+SET ('c8', 'd', 'asc', 64, '[{"field": "n", "op": "gte", "value": "0"}]') got 1544 want 1722 miss 178 extra 0
+SET ('c8', 'd', 'asc', 64, '[{"field": "g", "op": "neq", "value": "a"}]') got 2057 want 2307 miss 250 extra 0
+SET ('c8', 'd', 'asc', 64, '[{"field": "b", "op": "eq", "value": "true"}, {"field": "h",') got 744 want 837 miss 93 extra 0
+LOOP c8 d desc 7
+LOOP c8 d desc 7
+LOOP c8 d desc 7
+LOOP c8 d desc 7
+LOOP c8 d desc 7
+LOOP c8 d desc 7
+LOOP c8 d desc 64
+LOOP c8 d desc 64
+LOOP c8 d desc 64
+LOOP c8 d desc 64
+LOOP c8 d desc 64
+LOOP c8 d desc 64
+SET ('c16', 'd', 'asc', 7, '[]') got 2685 want 3000 miss 315 extra 0
+SET ('c16', 'd', 'asc', 7, '[{"field": "h", "op": "gt", "value": "1"}]') got 1717 want 1911 miss 194 extra 0
+SET ('c16', 'd', 'asc', 7, '[{"field": "e", "op": "eq", "value": "red"}]') got 795 want 881 miss 86 extra 0
+SET ('c16', 'd', 'asc', 7, '[{"field": "n", "op": "gte", "value": "0"}]') got 1544 want 1722 miss 178 extra 0
+SET ('c16', 'd', 'asc', 7, '[{"field": "g", "op": "neq", "value": "a"}]') got 2068 want 2307 miss 239 extra 0
+SET ('c16', 'd', 'asc', 7, '[{"field": "b", "op": "eq", "value": "true"}, {"field": "h",') got 755 want 837 miss 82 extra 0
+LOOP c16 d desc 7
+LOOP c16 d desc 7
+LOOP c16 d desc 7
+LOOP c16 d desc 7
+LOOP c16 d desc 7
+LOOP c16 d desc 7
+walks 836 bad 36
