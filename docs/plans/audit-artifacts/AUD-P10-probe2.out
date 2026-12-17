@@ -1,0 +1,101 @@
+{"status":"created","object":"t","dir":"a","splits":8,"max_key":16,"value_size":118,"fields":9,"storage_version":2,"streams":8}
+
+{"inserted":60}
+
+page1 n                                              {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+tok string                                           {"error": "cursor must be a JSON object"}
+tok number                                           {"error": "cursor must be a JSON object"}
+tok array                                            {"error": "cursor must be a JSON object"}
+tok true                                             {"error": "cursor must be a JSON object"}
+tok empty obj                                        {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+tok no key                                           {"error": "cursor missing 'key' field"}
+tok no n                                             {"error": "cursor missing order_by field value"}
+tok no tiers                                         {"rows": [{"key": "k001", "value": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\01 \u00e9", "m": "1.01", "dt": "20200102", "e": "b", "b": true, "x": 1}}, {"key": "k011", "value": {"n": 1, "h": 2, "g": "g1", "s": "s\"q\\04 \u00e9", "m":
+tok tiers []                                         {"error": "cursor 'tiers' arity mismatch"}
+tok tiers [2]                                        {"error": "cursor 'tiers' entries must be 0 or 1"}
+tok tiers [-1]                                       {"error": "cursor 'tiers' entries must be 0 or 1"}
+tok tiers ['x']                                      {"error": "cursor 'tiers' entries must be 0 or 1"}
+tok tiers [0,0]                                      {"error": "cursor 'tiers' arity mismatch"}
+tok tiers 1 (not array)                              {"error": "cursor malformed 'tiers' array"}
+tok n unparseable                                    {"error": "invalid cursor value for order_by field 'n'"}
+tok n float                                          {"error": "invalid cursor value for order_by field 'n'"}
+tok n huge                                           {"error": "invalid cursor value for order_by field 'n'"}
+tok n number type                                    {"rows": [{"key": "k023", "value": {"n": 3, "h": 2, "g": "g3", "s": "s\"q\\02 \u00e9", "m": "5.23", "dt": "20200104", "e": "c", "b": true, "x": 23}}, {"key": "k003", "value": {"n": 3, "h": 0, "g": "g3", "s": "s\"q\\03 \u00e9", "m"
+tok n null                                           {"error": "invalid cursor value for order_by field 'n'"}
+tok n obj                                            {"error": "invalid cursor value for order_by field 'n'"}
+tok key unknown                                      {"rows": [{"key": "k021", "value": {"n": 1, "h": 0, "g": "g1", "s": "s\"q\\00 \u00e9", "m": "3.21", "dt": "20200102", "e": "a", "b": true, "x": 21}}, {"key": "k001", "value": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\01 \u00e9", "m"
+tok key empty                                        {"error": "cursor missing 'key' field"}
+tok key number                                       {"rows": [{"key": "k051", "value": {"n": 1, "h": 0, "g": "g1", "s": "s\"q\\02 \u00e9", "m": "6.51", "dt": "20200102", "e": "a", "b": true, "x": 51}}, {"key": "k031", "value": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\03 \u00e9", "m"
+tok key null                                         {"rows": [{"key": "k041", "value": {"n": 1, "h": 2, "g": "g1", "s": "s\"q\\06 \u00e9", "m": "5.41", "dt": "20200102", "e": "c", "b": true, "x": 41}}, {"key": "k032", "value": {"n": 2, "h": 2, "g": "g2", "s": "s\"q\\04 \u00e9", "m"
+tok key too long                                     {"error": "cursor key too long"}
+tok extra field                                      {"rows": [{"key": "k001", "value": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\01 \u00e9", "m": "1.01", "dt": "20200102", "e": "b", "b": true, "x": 1}}, {"key": "k011", "value": {"n": 1, "h": 2, "g": "g1", "s": "s\"q\\04 \u00e9", "m":
+tok wrong field name                                 {"error": "cursor missing order_by field value"}
+tok tiers=1 resume at null                           {"rows": [{"key": "k054", "value": {"n": null, "h": 0, "g": "g4", "s": "s\"q\\05 \u00e9", "m": "0.54", "dt": "20200105", "e": "a", "b": false, "x": 54}}, {"key": "k030", "value": {"n": null, "h": 0, "g": "g0", "s": "s\"q\\02 \u00e
+tok tiers=0 with n empty                             {"rows": [{"key": "k040", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\05 \u00e9", "m": "4.40", "dt": "20200101", "e": "b", "b": false, "x": 40}}, {"key": "k021", "value": {"n": 1, "h": 0, "g": "g1", "s": "s\"q\\00 \u00e9", "m
+tok n used with order_by h                           {"error": "cursor missing order_by field value"}
+tok n used with desc                                 {"rows": [{"key": "k040", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\05 \u00e9", "m": "4.40", "dt": "20200101", "e": "b", "b": false, "x": 40}}, {"key": "k010", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\03 \u00e9", "m
+tok n used with composite n,h                        {"error": "cursor missing order_by field value"}
+tok n used w/ different criteria                     {"rows": [{"key": "k001", "value": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\01 \u00e9", "m": "1.01", "dt": "20200102", "e": "b", "b": true, "x": 1}}, {"key": "k031", "value": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\03 \u00e9", "m":
+cursor, order_by missing                             {"error": "cursor requires order_by"}
+cursor, order_by non-indexed (x)                     {"error": "cursor requires order_by field to be indexed", "field": "x"}
+cursor, order_by bitmap-only (e)                     {"error": "cursor requires a btree index on the order_by field (this field has a bitmap index)"}
+cursor, order_by bitmap-only (b)                     {"error": "cursor requires a btree index on the order_by field (this field has a bitmap index)"}
+cursor, order_by key                                 {"error": "unknown field 'key' in order_by"}
+cursor, order_by unknown                             {"error": "unknown field 'zz' in order_by"}
+cursor, composite exact n,h                          {"rows": [{"key": "k010", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\03 \u00e9", "m": "1.10", "dt": "20200101", "e": "b", "b": false, "x": 10}}, {"key": "k040", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\05 \u00e9", "m
+cursor, composite CSV 'n,h'                          {"rows": [{"key": "k010", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\03 \u00e9", "m": "1.10", "dt": "20200101", "e": "b", "b": false, "x": 10}}, {"key": "k040", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\05 \u00e9", "m
+cursor, composite h,n                                {"rows": [{"key": "k021", "value": {"n": 1, "h": 0, "g": "g1", "s": "s\"q\\00 \u00e9", "m": "3.21", "dt": "20200102", "e": "a", "b": true, "x": 21}}, {"key": "k051", "value": {"n": 1, "h": 0, "g": "g1", "s": "s\"q\\02 \u00e9", "m"
+cursor, composite varchar non-final g,n              {"error": "multi-field order_by requires all but the last field to be fixed-width (non-varchar)", "order_by": "g,n"}
+cursor, composite w/o index n,dt                     {"error": "multi-field order_by requires a composite index", "index": "n+dt"}
+cursor, 5 fields                                     {"error": "order_by supports at most 4 fields"}
+cursor, mixed dirs n:asc,h:desc                      {"error": "cursor pagination requires one shared order direction across all order_by fields", "order_by": "n:asc,h:desc"}
+cursor, per-field same dir n:desc,h:desc             {"rows": [{"key": "k036", "value": {"n": null, "h": 0, "g": "g1", "s": "s\"q\\01 \u00e9", "m": "0.36", "dt": "20200102", "e": "a", "b": false, "x": 36}}, {"key": "k030", "value": {"n": null, "h": 0, "g": "g0", "s": "s\"q\\02 \u00e
+cursor, order_by n:desc + order asc                  {"rows": [{"key": "k036", "value": {"n": null, "h": 0, "g": "g1", "s": "s\"q\\01 \u00e9", "m": "0.36", "dt": "20200102", "e": "a", "b": false, "x": 36}}, {"key": "k030", "value": {"n": null, "h": 0, "g": "g0", "s": "s\"q\\02 \u00e
+cursor + offset                                      {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+cursor + offset on page 2                            {"rows": [{"key": "k001", "value": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\01 \u00e9", "m": "1.01", "dt": "20200102", "e": "b", "b": true, "x": 1}}, {"key": "k011", "value": {"n": 1, "h": 2, "g": "g1", "s": "s\"q\\04 \u00e9", "m":
+cursor + format csv                                  {"error": "cursor with format=csv is not supported"}
+cursor + format rows                                 {"rows": [["k020", 0, 2, "g0", "s\"q\\06 \u00e9", "2.20", "20200101", "c", "false", 20], ["k050", 0, 2, "g0", "s\"q\\01 \u00e9", "5.50", "20200101", "c", "false", 50], ["k010", 0, 1, "g0", "s\"q\\03 \u00e9", "1.10", "20200101", "b
+cursor + format dict                                 {"rows": {"k020": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}, "k050": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m": "5.50", "dt": "20200101", "e": "
+cursor + format dict page2                           {"rows": {"k001": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\01 \u00e9", "m": "1.01", "dt": "20200102", "e": "b", "b": true, "x": 1}, "k011": {"n": 1, "h": 2, "g": "g1", "s": "s\"q\\04 \u00e9", "m": "2.11", "dt": "20200102", "e": "c"
+cursor + join                                        {"error": "join 'as' [t] collides with driver object name"}
+cursor + fields                                      {"rows": [{"key": "k020", "value": {"n": 0, "g": "g0"}}, {"key": "k050", "value": {"n": 0, "g": "g0"}}, {"key": "k010", "value": {"n": 0, "g": "g0"}}, {"key": "k040", "value": {"n": 0, "g": "g0"}}, {"key": "k021", "value": {"n": 1
+cursor + fields (no n)                               {"rows": [{"key": "k020", "value": {"g": "g0"}}, {"key": "k050", "value": {"g": "g0"}}, {"key": "k010", "value": {"g": "g0"}}, {"key": "k040", "value": {"g": "g0"}}, {"key": "k021", "value": {"g": "g1"}}], "cursor": {"n": "1", "ti
+cursor + excludedKeys                                {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+cursor + limit 0                                     {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+cursor + no limit                                    {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+cursor + limit 1                                     {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}], "cursor": {"n": "0", "tiers": [0], "key": "k020"}}
+cursor + explain                                     {"plan": "scan", "order": "none", "total_cheap": false, "table_rows": 60, "source": [], "postfilter": [], "hints": []}
+cursor + total string true                           {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+cursor + total on page2                              {"rows": [{"key": "k001", "value": {"n": 1, "h": 1, "g": "g1", "s": "s\"q\\01 \u00e9", "m": "1.01", "dt": "20200102", "e": "b", "b": true, "x": 1}}, {"key": "k011", "value": {"n": 1, "h": 2, "g": "g1", "s": "s\"q\\04 \u00e9", "m":
+cursor + total w/ criteria                           {"rows": [{"key": "k010", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\03 \u00e9", "m": "1.10", "dt": "20200101", "e": "b", "b": false, "x": 10}}, {"key": "k040", "value": {"n": 0, "h": 1, "g": "g0", "s": "s\"q\\05 \u00e9", "m
+cursor + criteria OR + total                         {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+cursor + bitmap criteria                             {"rows": [{"key": "k021", "value": {"n": 1, "h": 0, "g": "g1", "s": "s\"q\\00 \u00e9", "m": "3.21", "dt": "20200102", "e": "a", "b": true, "x": 21}}, {"key": "k051", "value": {"n": 1, "h": 0, "g": "g1", "s": "s\"q\\02 \u00e9", "m"
+cursor + criteria on order field range               {"rows": [{"key": "k034", "value": {"n": 4, "h": 1, "g": "g4", "s": "s\"q\\06 \u00e9", "m": "7.34", "dt": "20200105", "e": "b", "b": false, "x": 34}}, {"key": "k044", "value": {"n": 4, "h": 2, "g": "g4", "s": "s\"q\\02 \u00e9", "m
+cursor + criteria no matches                         {"rows": [], "cursor": null, "total": 0}
+cursor + criteria no matches page2                   {"rows": [], "cursor": null, "total": 0}
+cursor {} equals null?                               {"rows": [{"key": "k020", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\06 \u00e9", "m": "2.20", "dt": "20200101", "e": "c", "b": false, "x": 20}}, {"key": "k050", "value": {"n": 0, "h": 2, "g": "g0", "s": "s\"q\\01 \u00e9", "m
+cursor key as string 'null'                          {"error": "cursor must be a JSON object"}
+cursor false                                         {"error": "cursor must be a JSON object"}
+cursor 0                                             {"error": "cursor must be a JSON object"}
+s page1 (quotes,backslash,é)                         {"rows": [{"key": "k042", "value": {"n": null, "h": 0, "g": "g2", "s": "s\"q\\00 \u00e9", "m": "6.42", "dt": "20200103", "e": "a", "b": false, "x": 42}}, {"key": "k021", "value": {"n": 1, "h": 0, "g": "g1", "s": "s\"q\\00 \u00e9",
+s walk pages 16 keys 60 uniq 60
+m walk pages 16 keys 60 uniq 60
+dt walk pages 16 keys 60 uniq 60
+g walk pages 16 keys 60 uniq 60
+page1 last key k041 {'n': '1', 'tiers': [0], 'key': 'k041'}
+{"status":"deleted","key":"k041"}
+
+page2 after deleting cursor row                      {"rows": [{"key": "k032", "value": {"n": 2, "h": 2, "g": "g2", "s": "s\"q\\04 \u00e9", "m": "5.32", "dt": "20200103", "e": "c", "b": false, "x": 32}}, {"key": "k022", "value": {"n": 2, "h": 1, "g": "g2", "s": "s\"q\\01 \u00e9", "m
+{"status":"updated","key":"k005"}
+
+page2 after moving k005 to n=0                       ["k032", "k022", "k002", "k052", "k033", "k053", "k013", "k023", "k003", "k043"]
+{"status":"inserted","key":"knew"}
+
+after insert: rows with n==3 present?                true
+NQL find a t "h > 0" --order-by n --limit 3 --cu     {"rows":[{"key":"k020","value":{"n":0,"h":2,"g":"g0","s":"s\"q\\06 é","m":2.20,"dt":"20200101","e":"c","b":false,"x":20}},{"key":"k005","value":{"n":0,"h":2,"g":"g0","s":"s\"q\\05 é","m":5.05,"dt":"20200101","e":"c","b":true,"x":5
+NQL find a t --order-by n --limit 3 --cursor nul     {"rows":[{"key":"k020","value":{"n":0,"h":2,"g":"g0","s":"s\"q\\06 é","m":2.20,"dt":"20200101","e":"c","b":false,"x":20}},{"key":"k005","value":{"n":0,"h":2,"g":"g0","s":"s\"q\\05 é","m":5.05,"dt":"20200101","e":"c","b":true,"x":5
+NQL find a t --order-by n --limit 3 --cursor {"n     {"rows":[{"key":"k043","value":{"n":3,"h":1,"g":"g3","s":"s\"q\\01 é","m":7.43,"dt":"20200104","e":"b","b":true,"x":43}},{"key":"k034","value":{"n":4,"h":1,"g":"g4","s":"s\"q\\06 é","m":7.34,"dt":"20200105","e":"b","b":false,"x":3
+NQL find a t --order-by n --limit 3 --cursor abc     {"error":"cursor must be a JSON object"}
+
+NQL find a t --limit 3 --cursor null                 {"error":"cursor requires order_by"}
+

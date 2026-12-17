@@ -1,0 +1,15 @@
+{"status":"created","object":"t","dir":"a","splits":8,"max_key":24,"value_size":
+{"inserted":400}
+
+walks done bad 0
+cursor vs buffered value sequence s asc equal
+cursor vs buffered value sequence s desc equal
+cursor vs buffered value sequence m asc equal
+cursor vs buffered value sequence m desc equal
+cursor vs buffered value sequence d asc equal
+cursor vs buffered value sequence d desc equal
+reindex: {"error":"reindex failed","objects":0,"failed":1,"skipped":0,"indexes":0,"durati
+token after reindex ok: True 10
+vacuum: {"status":"vacuumed","cleaned":0}
+
+token after vacuum ok: True True

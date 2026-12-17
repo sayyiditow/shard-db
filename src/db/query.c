@@ -8479,6 +8479,7 @@ typedef struct {
     FILE          *parent_out;
     int predicate_error;
     FindEnvelope *env;
+    ExcludedKeys *excluded;
 } CursorFindCtx;
 
 static int cursor_capture(CursorFindCtx *c,const uint8_t *raw,size_t len,
@@ -8610,6 +8611,18 @@ static int cursor_find_cb(const char *val, size_t vlen,
     const uint8_t *key_start = rr.key;
     const uint8_t *raw       = rr.val;
     uint32_t       value_len = (uint32_t)rr.vlen;
+
+    /* Excluded-keys check: same wire-key comparison as the non-cursor
+       ordered callback, before criteria/offset/capture/emit so an
+       excluded row neither counts toward limit nor becomes the cursor. */
+    if (c->excluded && c->excluded->count > 0) {
+        char keybuf[1100];
+        format_query_wire_key(c->fs, key_start, rr.klen, keybuf);
+        if (is_excluded(c->excluded, keybuf)) {
+            release_record_ref(&rr);
+            return 0;
+        }
+    }
 
     /* Remaining criteria (full tree). Order_by leaf still gets checked — it
        stays correct because the btree walk only visits entries that would
@@ -10236,6 +10249,11 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
        If the request carries "cursor": {...}, drive the walk off the
        order_by field's btree directly, skipping the buffer-sort path. */
     if (cursor_json && cursor_json[0]) {
+        if (offset > 0) {
+            find_write_error("{\"error\":\"offset cannot be combined with cursor\"}\n");
+            free_joins(joins, njoins); free_excluded(&excluded);
+            return -1;
+        }
         const char *cerr = NULL;
         FindCursor cur __attribute__((cleanup(find_cursor_release)))={0};
         int cr = parse_cursor_object(cursor_json, order_by, &cur, &cerr);
@@ -10417,29 +10435,71 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             }
         }
 
-        /* A requested total whose count plan reads bitmap sources is
-           computed before any cursor response byte: a hard bitmap error is
-           reported as one error object, never after the page. */
-        int cursor_total_ready = 0, cursor_total_null = 1;
+        /* A requested cursor total is computed before any response byte,
+           for every plan: cheap index/KeySet totals first, then a full
+           counting pass when the cheap total is unavailable. */
         size_t cursor_total = 0;
         if (want_total) {
             FilterPlan pre_fp = plan_filter(tree, db_root, object, &driver_fs,
                                             sch.splits, cursor_N_live,
                                             NULL, 0 /*fetching*/, 0 /*limit*/);
-            if (find_plan_reads_bitmap(&pre_fp, db_root, object)) {
-                cursor_total = fp_compute_total(&pre_fp, tree, db_root, object,
-                                                &sch, &driver_fs, &cdl,
-                                                &cursor_total_null,
-                                                cursor_prefilter_ks);
-                if (cursor_total == SIZE_MAX) {
-                    int err = errno ? errno : EIO;
-                    keyset_free(cursor_prefilter_ks);
+            int tnull = 1;
+            errno = 0;
+            cursor_total = fp_compute_total(&pre_fp, tree, db_root, object,
+                                            &sch, &driver_fs, &cdl,
+                                            &tnull, cursor_prefilter_ks);
+            if (cursor_total == SIZE_MAX) {
+                int err = errno ? errno : EIO;
+                if (find_plan_reads_bitmap(&pre_fp, db_root, object))
                     prepared_find_report(err);
+                else
+                    sort_request_error(err);
+                if (cursor_prefilter_ks) keyset_free(cursor_prefilter_ks);
+                free_joins(joins, njoins); free_excluded(&excluded);
+                errno = err;
+                return -1;
+            }
+            if (tnull) {
+                if (tree == NULL) {
+                    cursor_total = cursor_N_live;
+                } else {
+                    size_t full = 0;
+                    if (count_full_record_checked(db_root, object, tree,
+                                                  &driver_fs, &sch, &cdl,
+                                                  &full) != 0) {
+                        int err = errno ? errno : EIO;
+                        sort_request_error(err);
+                        if (cursor_prefilter_ks) keyset_free(cursor_prefilter_ks);
+                        free_joins(joins, njoins); free_excluded(&excluded);
+                        errno = err;
+                        return -1;
+                    }
+                    cursor_total = full;
+                }
+            }
+            if (cdl.timed_out) {
+                if (cursor_prefilter_ks) keyset_free(cursor_prefilter_ks);
+                free_joins(joins, njoins); free_excluded(&excluded);
+                return find_timeout_finish(env, 0);
+            }
+            if (excluded.count > 0) {
+                size_t adjusted = cursor_total;
+                int cerr = 0;
+                count_excluded_adjust(db_root, object, &sch, tree,
+                                      &driver_fs, &excluded, cursor_total,
+                                      &adjusted, &cerr);
+                if (cerr == ETIMEDOUT)
+                    find_write_error("{\"error\":\"query_timeout\"}\n");
+                else if (cerr == ENOMEM)
+                    find_write_error("{\"error\":\"out of memory\"}\n");
+                else if (cerr)
+                    find_write_error("{\"error\":\"invalid typed record\"}\n");
+                if (cerr) {
+                    if (cursor_prefilter_ks) keyset_free(cursor_prefilter_ks);
                     free_joins(joins, njoins); free_excluded(&excluded);
-                    errno = err;
                     return -1;
                 }
-                cursor_total_ready = 1;
+                cursor_total = adjusted;
             }
         }
 
@@ -10686,6 +10746,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                 cc.prefilter_ks    = NULL;
                 cc.parent_out      = g_out;
                 cc.env             = env;
+                cc.excluded        = &excluded;
                 for (int i = 0; i < n_kept; i++) {
                     if (cursor_find_cb((const char *)small_row_key(&sp_rows[i]),
                                        sp_rows[i].sort_key_len,
@@ -10733,21 +10794,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                 } else {
                     OUT(",\"cursor\":null");
                 }
-                if (want_total) {
-                    FilterPlan count_fp = plan_filter(tree, db_root, object,
-                        &driver_fs, sch.splits, cursor_N_live,
-                        NULL, 0 /*fetching*/, 0 /*limit*/);
-                    int tnull = 1;
-                    size_t ctotal = cursor_total_ready ? cursor_total
-                        : fp_compute_total(&count_fp, tree, db_root,
-                                           object, &sch, &driver_fs,
-                                           &cdl, &tnull,
-                                           cursor_prefilter_ks);
-                    if (cursor_total_ready) tnull = cursor_total_null;
-                    if (tnull && tree == NULL) { ctotal = cursor_N_live; tnull = 0; }
-                    if (tnull) OUT(",\"total\":null");
-                    else       OUT(",\"total\":%zu", ctotal);
-                }
+                if (want_total) OUT(",\"total\":%zu", cursor_total);
                 OUT("}\n");
                 sort_array_free(sp_rows,n_pre,n_pre,&sort_owned_bytes);
                 for (int i = 0; i < MAX_ORDER_FIELDS; i++) free(cc.last_value[i]);
@@ -10788,6 +10835,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         cc.prefilter_ks = cursor_prefilter_ks;
         cc.parent_out   = g_out;
         cc.env          = env;
+        cc.excluded     = &excluded;
 
         /* Cursor response always uses the {rows:..., cursor:...} wrapper so
            clients get a single stable shape regardless of format. dict_fmt
@@ -10895,21 +10943,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         } else {
             OUT(",\"cursor\":null");
         }
-        if (want_total) {
-            FilterPlan count_fp = plan_filter(tree, db_root, object,
-                &driver_fs, sch.splits, cursor_N_live,
-                NULL, 0 /*fetching*/, 0 /*limit*/);
-            int tnull = 1;
-            size_t ctotal = cursor_total_ready ? cursor_total
-                : fp_compute_total(&count_fp, tree, db_root,
-                                   object, &sch, &driver_fs,
-                                   &cdl, &tnull,
-                                   cursor_prefilter_ks);
-            if (cursor_total_ready) tnull = cursor_total_null;
-            if (tnull && tree == NULL) { ctotal = cursor_N_live; tnull = 0; }
-            if (tnull) OUT(",\"total\":null");
-            else       OUT(",\"total\":%zu", ctotal);
-        }
+        if (want_total) OUT(",\"total\":%zu", cursor_total);
         OUT("}\n");
 
         if (cursor_prefilter_ks) keyset_free(cursor_prefilter_ks);

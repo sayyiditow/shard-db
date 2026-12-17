@@ -230,6 +230,7 @@ declare namespace ShardDb {
         dir: string; object: string
         criteria?: Criteria
         limit?: number
+        /** Not allowed with `cursor` (must be absent or 0). */
         offset?: number
         fields?: Fields
         /** Skip these keys from results. Comma-separated string or array. */
