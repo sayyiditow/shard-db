@@ -1,0 +1,43 @@
+ix bulk {"inserted":100}
+nx bulk {"inserted":100}
+expected non-NULL per field = 40 (k=100)
+nx n whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx sh whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx l whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx f whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx d whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx m whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx b whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx by whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx dt whole 40 grouped 40 criteria 40 count-exists 40 
+nx dtt whole 40 grouped 40 criteria 40 count-exists 40 
+nx dtm whole 40 grouped 40 criteria 40 count-exists 40 
+nx tm whole 40 grouped 40 criteria 40 count-exists 40 
+nx u whole 40 grouped 40 criteria 40 count-exists 40 
+nx e whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx ip whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx ip6 whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx ts whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+nx s whole 40 grouped 40 criteria 40 count-exists 40 
+nx g whole 40 grouped 40 criteria 40 count-exists 40 
+nx k whole 100 grouped 100 criteria 100 count-exists 100 <-- DIFF
+ix n whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix sh whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix l whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix f whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix d whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix m whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix b whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix by whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix dt whole 40 grouped 40 criteria 40 count-exists 40 
+ix dtt whole 40 grouped 40 criteria 40 count-exists 40 
+ix dtm whole 40 grouped 40 criteria 40 count-exists 40 
+ix tm whole 40 grouped 40 criteria 40 count-exists 40 
+ix u whole 40 grouped 40 criteria 40 count-exists 40 
+ix e whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix ip whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix ip6 whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix ts whole 100 grouped 40 criteria 40 count-exists 40 <-- DIFF
+ix s whole 40 grouped 40 criteria 40 count-exists 40 
+ix g whole 40 grouped 40 criteria 40 count-exists 40 
+ix k whole 100 grouped 100 criteria 100 count-exists 100 <-- DIFF

@@ -179,6 +179,9 @@ int test_env_ctl_set_restore_fault(TestEnv *env, int mask, int swap_index);
    Requires a test-server daemon (test_control_fd >= 0). */
 int test_env_ctl_set_find_timeout_after_row(TestEnv *env, int on);
 int test_env_ctl_set_defer_budget(TestEnv *env, size_t budget);
+/* One-shot aggregate bitmap-group deadline seam (TEST_BUILD only): arms
+   the next popcount/slot-walk deadline observation. */
+int test_env_ctl_set_agg_bitmap_timeout(TestEnv *env, int on);
 int test_env_ctl_reset_pathlog(TestEnv *env);
 int test_env_ctl_get_pathlog_count(TestEnv *env);
 int test_env_ctl_get_pathlog_hash(TestEnv *env, int i, unsigned long long *out);

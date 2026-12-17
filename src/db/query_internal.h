@@ -22,6 +22,9 @@ int count_excluded_adjust(const char *db_root, const char *object,
                           const Schema *sch, CriteriaNode *tree,
                           FieldSchema *fs, const ExcludedKeys *excluded,
                           size_t base, size_t *out, int *err_out);
+/* Validate an aggregate group_by JSON value (array of unique non-empty
+   names, or a single non-empty string). 0 valid, -1 invalid with *err. */
+int agg_validate_group_by_json(const char *json, const char **err);
 
 #ifdef TEST_BUILD
 typedef void (*order_walk_test_pause_fn)(void *ctx);
@@ -687,10 +690,12 @@ void find_write_error(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 void find_test_arm_timeout_after_row(int on);
 void find_test_note_row(QueryDeadline *dl, int printed);
 void find_test_set_defer_budget(size_t v);
+void agg_test_arm_bitmap_timeout(int on);
 #else
 static inline void find_test_arm_timeout_after_row(int on) { (void)on; }
 static inline void find_test_note_row(QueryDeadline *dl, int printed) { (void)dl; (void)printed; }
 static inline void find_test_set_defer_budget(size_t v) { (void)v; }
+static inline void agg_test_arm_bitmap_timeout(int on) { (void)on; }
 #endif
 int buf_driver_values(const uint8_t *driver_raw, size_t driver_len, FieldSchema *driver_fs,
                       const char **driver_proj, int driver_proj_count,

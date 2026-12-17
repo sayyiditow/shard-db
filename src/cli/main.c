@@ -703,7 +703,7 @@ static int prompt_one_agg(const ObjectInfo *oi, AggRow *out) {
              editing && out->field[0] ? out->field : "(none)");
     fs[2].label = "alias";    fs[2].kind = FF_TEXT;
     snprintf(fs[2].value, sizeof(fs[2].value), "%s",
-             editing ? out->alias : "n");
+             editing ? out->alias : "");
 
     const char *title = editing
         ? "edit aggregate (sum/avg/min/max need field; count is optional)"
@@ -711,7 +711,14 @@ static int prompt_one_agg(const ObjectInfo *oi, AggRow *out) {
     if (tui_form(title, fs, 3) != 0) return -1;
     snprintf(out->fn,    sizeof(out->fn),    "%s", fs[0].value);
     snprintf(out->field, sizeof(out->field), "%s", fs[1].value);
-    snprintf(out->alias, sizeof(out->alias), "%s", fs[2].value[0] ? fs[2].value : "n");
+    if (fs[2].value[0]) {
+        snprintf(out->alias, sizeof(out->alias), "%s", fs[2].value);
+    } else if (fs[1].value[0] && strcmp(fs[1].value, "(none)") != 0) {
+        snprintf(out->alias, sizeof(out->alias), "%s_%s",
+                 fs[0].value, fs[1].value);
+    } else {
+        snprintf(out->alias, sizeof(out->alias), "%s", fs[0].value);
+    }
     return 0;
 }
 

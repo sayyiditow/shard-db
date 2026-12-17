@@ -1,0 +1,55 @@
+OK  ix aggregate a ix count()
+OK  ix aggregate a ix sum(n),avg(n)
+OK  ix aggregate a ix 'k > 2' count()
+OK  ix aggregate a ix count(),sum(n) --group-by k --order-by k
+OK  ix aggregate a ix count() --group-by e --order-by count:desc --limit 1
+OK  ix aggregate a ix count() --group-by k --having 'count > 15' --order-by k
+OK  ix aggregate a ix min(s),max(s),min(m) --group-by k --order-by k
+OK  ix aggregate a ix count(n) --group-by k --order-by k
+OK  nx aggregate a nx count()
+OK  nx aggregate a nx sum(n),avg(n)
+OK  nx aggregate a nx 'k > 2' count()
+OK  nx aggregate a nx count(),sum(n) --group-by k --order-by k
+OK  nx aggregate a nx count() --group-by e --order-by count:desc --limit 1
+OK  nx aggregate a nx count() --group-by k --having 'count > 15' --order-by k
+OK  nx aggregate a nx min(s),max(s),min(m) --group-by k --order-by k
+OK  nx aggregate a nx count(n) --group-by k --order-by k
+## aggregate a ix count() --group-by zz
+  -> {"error":"unknown field 'zz' in group_by"}
+
+## aggregate a ix median(n)
+  -> {"error":"unknown aggregate function 'median'; use count, sum, avg, min, or max"}
+
+## aggregate a ix sum()
+  -> {"sum":0}
+
+## aggregate a ix count(n,k)
+  -> {"error":"unknown field 'n,k' in aggregate"}
+
+## aggregate a ix count() --limit abc
+  -> {"error":"--limit must be a non-negative integer, got 'abc'"}
+
+## aggregate a ix count() --limit -1
+  -> {"error":"--limit must be a non-negative integer, got '-1'"}
+
+## aggregate a ix count() --order-by zz
+  -> {"count":100}
+
+## aggregate a ix 'k >' count()
+  -> {"error":"expected value, got ''"}
+
+## aggregate a ix count() --having 'x'
+  -> {"error":"expected operator after field 'x'"}
+
+## aggregate a ix
+  -> {}
+
+## aggregate a ix count() extra
+  -> {"error":"NQL: unknown flag 'extra'"}
+
+## aggregate a ix 'e = a' count() --filter 'k = 1'
+  -> {"count":20}
+
+## aggregate a ix count() as c
+  -> {"error":"NQL: unknown flag 'as'"}
+

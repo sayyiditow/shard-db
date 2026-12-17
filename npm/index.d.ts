@@ -81,6 +81,7 @@ declare namespace ShardDb {
     fn: 'sum' | 'avg' | 'min' | 'max' | 'count'
     /** Required for sum/avg/min/max; omit for count() over all rows. */
     field?: string
+    /** Optional; defaults to the function name (or `fn_field` when field is set). Must be unique and not equal a group_by field. */
     alias?: string
   }
 
@@ -260,14 +261,18 @@ declare namespace ShardDb {
     | { mode: 'aggregate'
         dir: string; object: string
         aggregates: Aggregate[]
-        group_by?: string[]
+        /** Array of unique non-empty field names, or a single field-name string. */
+        group_by?: string[] | string
         criteria?: Criteria
         /** Same shape as criteria, but fields are aggregate aliases (or group-by fields). */
         having?: Criteria
         order_by?: string
         order?: 'asc' | 'desc'
         limit?: number
-        explain?: boolean }
+        format?: 'rows' | 'csv'
+        delimiter?: string
+        total?: boolean | 'true' | 'false'
+        explain?: boolean | 'true' | 'false' }
 
     | { mode: 'keys'
         dir: string; object: string

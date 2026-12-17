@@ -242,6 +242,11 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_indexed_zero_exists.c \
     src/test/cases/test_agg_exact_routes.c \
     src/test/cases/test_agg_empty_avg_order.c \
+    src/test/cases/test_agg_spec_cap.c \
+    src/test/cases/test_agg_count_field_null.c \
+    src/test/cases/test_agg_empty_whole_table.c \
+    src/test/cases/test_agg_bitmap_null_group.c \
+    src/test/cases/test_agg_param_validation.c \
     src/test/cases/test_agg_ht_resize.c \
     src/test/cases/test_agg_ht_budget.c \
     src/test/cases/test_agg_packed_routes.c \

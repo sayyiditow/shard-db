@@ -1,0 +1,131 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_key":12,"value_size":102,"fields":10,"storage_version":2,"streams":8}
+
+{"status":"created","object":"nx","dir":"a","splits":8,"max_key":12,"value_size":102,"fields":10,"storage_version":2,"streams":8}
+
+bulk ix {"inserted":600}
+
+bulk nx {"inserted":600}
+
+MISMATCH count(None) gb=['e'] {"aggregates": [{"fn": "count", "alias": "a0"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'green', 'a0': 174}, {'e': 'red', 'a0': 183}, {'e': 'blue', 'a0': 184}] 
+  nx: [{'e': 'green', 'a0': 174}, {'e': 'red', 'a0': 183}, {'e': 'blue', 'a0': 184}, {'e': None, 'a0': 59}]
+MISMATCH count(None) gb=['e'] {"aggregates": [{"fn": "count", "alias": "a0"}], "criteria": [{"field": "b", "op": "eq", "value": "true"}], "group_by": ["e"]} 
+  ix: [{'e': 'green', 'a0': 75}, {'e': 'blue', 'a0': 80}, {'e': 'red', 'a0': 83}] 
+  nx: [{'e': None, 'a0': 21}, {'e': 'green', 'a0': 75}, {'e': 'blue', 'a0': 80}, {'e': 'red', 'a0': 83}]
+MISMATCH count(None) gb=['b'] {"aggregates": [{"fn": "count", "alias": "a0"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'true', 'a0': 259}, {'b': 'false', 'a0': 269}] 
+  nx: [{'b': 'true', 'a0': 259}, {'b': 'false', 'a0': 269}, {'b': None, 'a0': 72}]
+MISMATCH count(None) gb=['b'] {"aggregates": [{"fn": "count", "alias": "a0"}], "criteria": [{"field": "e", "op": "eq", "value": "red"}], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': 77}, {'b': 'true', 'a0': 83}] 
+  nx: [{'b': None, 'a0': 23}, {'b': 'false', 'a0': 77}, {'b': 'true', 'a0': 83}]
+MISMATCH sum(n) gb=['e'] {"aggregates": [{"fn": "sum", "alias": "a0", "field": "n"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'blue', 'a0': -10737415016}, {'e': 'green', 'a0': -32212252026}, {'e': 'red', 'a0': -4294965038}] 
+  nx: [{'e': 'blue', 'a0': -10737415016}, {'e': 'green', 'a0': -32212252026}, {'e': 'red', 'a0': -4294965038}, {'e': None, 'a0': 6442451672}]
+MISMATCH sum(n) gb=['b'] {"aggregates": [{"fn": "sum", "alias": "a0", "field": "n"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'true', 'a0': -49392119439}, {'b': 'false', 'a0': 2147486872}] 
+  nx: [{'b': 'true', 'a0': -49392119439}, {'b': 'false', 'a0': 2147486872}, {'b': None, 'a0': 6442452159}]
+MISMATCH sum(d) gb=['e'] {"aggregates": [{"fn": "sum", "alias": "a0", "field": "d"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'green', 'a0': Decimal('310000000036.25')}, {'e': 'blue', 'a0': Decimal('400000000046.75')}, {'e': 'red', 'a0': 340000000064}] 
+  nx: [{'e': None, 'a0': Decimal('130000000010.75')}, {'e': 'green', 'a0': Decimal('310000000036.25')}, {'e': 'blue', 'a0': Decimal('400000000046.75')}, {'e': 'red', 'a0': 340000000064}]
+MISMATCH sum(d) gb=['b'] {"aggregates": [{"fn": "sum", "alias": "a0", "field": "d"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'true', 'a0': Decimal('580000000055.75')}, {'b': 'false', 'a0': 450000000085}] 
+  nx: [{'b': 'true', 'a0': Decimal('580000000055.75')}, {'b': None, 'a0': 150000000017}, {'b': 'false', 'a0': 450000000085}]
+MISMATCH sum(m) gb=['e'] {"aggregates": [{"fn": "sum", "alias": "a0", "field": "m"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'red', 'a0': Decimal('2600000365.24')}, {'e': 'green', 'a0': Decimal('3000000212.20')}, {'e': 'blue', 'a0': Decimal('3400000196.66')}] 
+  nx: [{'e': None, 'a0': Decimal('1400000130.61')}, {'e': 'red', 'a0': Decimal('2600000365.24')}, {'e': 'green', 'a0': Decimal('3000000212.20')}, {'e': 'blue', 'a0': Decimal('3400000196.66')}]
+MISMATCH sum(m) gb=['b'] {"aggregates": [{"fn": "sum", "alias": "a0", "field": "m"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': Decimal('4100000444.59')}, {'b': 'true', 'a0': Decimal('5100000411.24')}] 
+  nx: [{'b': None, 'a0': Decimal('1200000048.88')}, {'b': 'false', 'a0': Decimal('4100000444.59')}, {'b': 'true', 'a0': Decimal('5100000411.24')}]
+MISMATCH avg(n) gb=['e'] {"aggregates": [{"fn": "avg", "alias": "a0", "field": "n"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'green', 'a0': Decimal('-203875012.82278481')}, {'e': 'red', 'a0': Decimal('-26843531.487500000000')}, {'e': 'blue', 'a0': Decimal('-63913184.619047619048')}] 
+  nx: [{'e': 'green', 'a0': Decimal('-203875012.82278481')}, {'e': 'red', 'a0': Decimal('-26843531.487500000000')}, {'e': 'blue', 'a0': Decimal('-63913184.619047619048')}, {'e': None, 'a0': Decimal('126322581.80392157')}]
+MISMATCH avg(n) gb=['b'] {"aggregates": [{"fn": "avg", "alias": "a0", "field": "n"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'true', 'a0': Decimal('-220500533.20982143')}, {'b': 'false', 'a0': Decimal('8659221.258064516129')}] 
+  nx: [{'b': 'true', 'a0': Decimal('-220500533.20982143')}, {'b': 'false', 'a0': Decimal('8659221.258064516129')}, {'b': None, 'a0': Decimal('99114648.600000000000')}]
+MISMATCH avg(m) gb=['e'] {"aggregates": [{"fn": "avg", "alias": "a0", "field": "m"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'red', 'a0': Decimal('15568864.462514970060')}, {'e': 'green', 'a0': Decimal('19480520.858441558442')}, {'e': 'blue', 'a0': Decimal('21794873.055512820513')}] 
+  nx: [{'e': 'red', 'a0': Decimal('15568864.462514970060')}, {'e': 'green', 'a0': Decimal('19480520.858441558442')}, {'e': 'blue', 'a0': Decimal('21794873.055512820513')}, {'e': None, 'a0': Decimal('25925928.344629629630')}]
+MISMATCH avg(m) gb=['b'] {"aggregates": [{"fn": "avg", "alias": "a0", "field": "m"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': Decimal('17372883.239788135593')}, {'b': 'true', 'a0': Decimal('22173914.831478260870')}] 
+  nx: [{'b': 'false', 'a0': Decimal('17372883.239788135593')}, {'b': None, 'a0': Decimal('18461539.213538461538')}, {'b': 'true', 'a0': Decimal('22173914.831478260870')}]
+MISMATCH avg(d) gb=['e'] {"aggregates": [{"fn": "avg", "alias": "a0", "field": "d"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'green', 'a0': Decimal('1925465838.734472')}, {'e': 'red', 'a0': Decimal('2060606060.9939394')}, {'e': 'blue', 'a0': Decimal('2424242424.525758')}] 
+  nx: [{'e': 'green', 'a0': Decimal('1925465838.734472')}, {'e': 'red', 'a0': Decimal('2060606060.9939394')}, {'e': 'blue', 'a0': Decimal('2424242424.525758')}, {'e': None, 'a0': Decimal('2549019608.0539217')}]
+MISMATCH avg(d) gb=['b'] {"aggregates": [{"fn": "avg", "alias": "a0", "field": "d"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': Decimal('1829268293.0284553')}, {'b': 'true', 'a0': Decimal('2468085106.6202126')}] 
+  nx: [{'b': 'false', 'a0': Decimal('1829268293.0284553')}, {'b': None, 'a0': Decimal('2459016393.7213116')}, {'b': 'true', 'a0': Decimal('2468085106.6202126')}]
+MISMATCH min(n) gb=['e'] {"aggregates": [{"fn": "min", "alias": "a0", "field": "n"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'blue', 'a0': -2147483648}, {'e': 'green', 'a0': -2147483648}, {'e': 'red', 'a0': -2147483648}] 
+  nx: [{'e': 'blue', 'a0': -2147483648}, {'e': 'green', 'a0': -2147483648}, {'e': 'red', 'a0': -2147483648}, {'e': None, 'a0': -2147483648}]
+MISMATCH min(n) gb=['b'] {"aggregates": [{"fn": "min", "alias": "a0", "field": "n"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': -2147483648}, {'b': 'true', 'a0': -2147483648}] 
+  nx: [{'b': 'false', 'a0': -2147483648}, {'b': 'true', 'a0': -2147483648}, {'b': None, 'a0': -2147483648}]
+MISMATCH max(n) gb=['e'] {"aggregates": [{"fn": "max", "alias": "a0", "field": "n"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'blue', 'a0': 2147483647}, {'e': 'green', 'a0': 2147483647}, {'e': 'red', 'a0': 2147483647}] 
+  nx: [{'e': 'blue', 'a0': 2147483647}, {'e': 'green', 'a0': 2147483647}, {'e': 'red', 'a0': 2147483647}, {'e': None, 'a0': 2147483647}]
+MISMATCH max(n) gb=['b'] {"aggregates": [{"fn": "max", "alias": "a0", "field": "n"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': 2147483647}, {'b': 'true', 'a0': 2147483647}] 
+  nx: [{'b': 'false', 'a0': 2147483647}, {'b': 'true', 'a0': 2147483647}, {'b': None, 'a0': 2147483647}]
+MISMATCH min(m) gb=['e'] {"aggregates": [{"fn": "min", "alias": "a0", "field": "m"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'blue', 'a0': Decimal('-3.25')}, {'e': 'green', 'a0': Decimal('-3.25')}, {'e': 'red', 'a0': Decimal('-3.25')}] 
+  nx: [{'e': 'blue', 'a0': Decimal('-3.25')}, {'e': 'green', 'a0': Decimal('-3.25')}, {'e': 'red', 'a0': Decimal('-3.25')}, {'e': None, 'a0': Decimal('-3.25')}]
+MISMATCH min(m) gb=['b'] {"aggregates": [{"fn": "min", "alias": "a0", "field": "m"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': Decimal('-3.25')}, {'b': 'true', 'a0': Decimal('-3.25')}] 
+  nx: [{'b': 'false', 'a0': Decimal('-3.25')}, {'b': 'true', 'a0': Decimal('-3.25')}, {'b': None, 'a0': Decimal('-3.25')}]
+MISMATCH max(m) gb=['e'] {"aggregates": [{"fn": "max", "alias": "a0", "field": "m"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'blue', 'a0': Decimal('99999999.99')}, {'e': 'green', 'a0': Decimal('99999999.99')}, {'e': 'red', 'a0': Decimal('99999999.99')}] 
+  nx: [{'e': 'blue', 'a0': Decimal('99999999.99')}, {'e': 'green', 'a0': Decimal('99999999.99')}, {'e': 'red', 'a0': Decimal('99999999.99')}, {'e': None, 'a0': Decimal('99999999.99')}]
+MISMATCH max(m) gb=['b'] {"aggregates": [{"fn": "max", "alias": "a0", "field": "m"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': Decimal('99999999.99')}, {'b': 'true', 'a0': Decimal('99999999.99')}] 
+  nx: [{'b': 'false', 'a0': Decimal('99999999.99')}, {'b': 'true', 'a0': Decimal('99999999.99')}, {'b': None, 'a0': Decimal('99999999.99')}]
+MISMATCH min(d) gb=['e'] {"aggregates": [{"fn": "min", "alias": "a0", "field": "d"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'blue', 'a0': Decimal('-1.5')}, {'e': 'green', 'a0': Decimal('-1.5')}, {'e': 'red', 'a0': Decimal('-1.5')}] 
+  nx: [{'e': 'blue', 'a0': Decimal('-1.5')}, {'e': 'green', 'a0': Decimal('-1.5')}, {'e': 'red', 'a0': Decimal('-1.5')}, {'e': None, 'a0': Decimal('-1.5')}]
+MISMATCH min(d) gb=['b'] {"aggregates": [{"fn": "min", "alias": "a0", "field": "d"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': Decimal('-1.5')}, {'b': 'true', 'a0': Decimal('-1.5')}] 
+  nx: [{'b': 'false', 'a0': Decimal('-1.5')}, {'b': 'true', 'a0': Decimal('-1.5')}, {'b': None, 'a0': Decimal('-1.5')}]
+MISMATCH max(d) gb=['e'] {"aggregates": [{"fn": "max", "alias": "a0", "field": "d"}], "criteria": [], "group_by": ["e"]} 
+  ix: [{'e': 'blue', 'a0': 10000000000}, {'e': 'green', 'a0': 10000000000}, {'e': 'red', 'a0': 10000000000}] 
+  nx: [{'e': 'blue', 'a0': 10000000000}, {'e': 'green', 'a0': 10000000000}, {'e': 'red', 'a0': 10000000000}, {'e': None, 'a0': 10000000000}]
+MISMATCH max(d) gb=['b'] {"aggregates": [{"fn": "max", "alias": "a0", "field": "d"}], "criteria": [], "group_by": ["b"]} 
+  ix: [{'b': 'false', 'a0': 10000000000}, {'b': 'true', 'a0': 10000000000}] 
+  nx: [{'b': 'false', 'a0': 10000000000}, {'b': 'true', 'a0': 10000000000}, {'b': None, 'a0': 10000000000}]
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "asc", " 
+  ix: [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}] 
+  nx: [{'e': None, 'a0': 59, 'a1': 6442451672, 'a2': Decimal('25925928.344629629630')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "asc", " 
+  ix: {'rows': [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}], 'total': 3} 
+  nx: {'rows': [{'e': None, 'a0': 59, 'a1': 6442451672, 'a2': Decimal('25925928.344629629630')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'blue', 'a0': 184, 'a1': -107374
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "asc", " 
+  ix: [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}] 
+  nx: [{'e': None, 'a0': 59, 'a1': 6442451672, 'a2': Decimal('25925928.344629629630')}]
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "asc", " 
+  ix: {'rows': [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}], 'total': 3} 
+  nx: {'rows': [{'e': None, 'a0': 59, 'a1': 6442451672, 'a2': Decimal('25925928.344629629630')}], 'total': 4}
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "asc", " 
+  ix: [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}] 
+  nx: [{'e': None, 'a0': 59, 'a1': 6442451672, 'a2': Decimal('25925928.344629629630')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}]
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "asc", " 
+  ix: {'rows': [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}], 'total': 3} 
+  nx: {'rows': [{'e': None, 'a0': 59, 'a1': 6442451672, 'a2': Decimal('25925928.344629629630')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}], 'total': 4}
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "desc",  
+  ix: [{'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}] 
+  nx: [{'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': None, 'a0': 59, 'a1': 6442451672, 'a
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "desc",  
+  ix: {'rows': [{'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}], 'total': 3} 
+  nx: {'rows': [{'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': None, 'a0': 59, 'a1': 64424
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "desc",  
+  ix: {'rows': [{'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}], 'total': 3} 
+  nx: {'rows': [{'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}], 'total': 4}
+MISMATCH having ob=a0 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a0", "order": "desc",  
+  ix: {'rows': [{'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}], 'total': 3} 
+  nx: {'rows': [{'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}], 'total': 4}
+MISMATCH having ob=a1 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a1", "order": "asc", " 
+  ix: [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}] 
+  nx: [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': None, 'a0': 59, 'a1': 6442451672, 'a
+MISMATCH having ob=a1 {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "sum", "alias": "a1", "field": "n"}, {"fn": "avg", "alias": "a2", "field": "m"}], "group_by": ["e"], "having": [{"or": [{"field": "a0", "op": "lt", "value": "40"}, {"field": "a2", "op": "gt", "value": "0"}]}], "order_by": "a1", "order": "asc", " 
+  ix: {'rows': [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}], 'total': 3} 
+  nx: {'rows': [{'e': 'green', 'a0': 174, 'a1': -32212252026, 'a2': Decimal('19480520.858441558442')}, {'e': 'blue', 'a0': 184, 'a1': -10737415016, 'a2': Decimal('21794873.055512820513')}, {'e': 'red', 'a0': 183, 'a1': -4294965038, 'a2': Decimal('15568864.462514970060')}, {'e': None, 'a0': 59, 'a1': 64424
+MODEL MISMATCH count group e {'red': 183, 'green': 174, 'blue': 184} {'blue': 184, 'green': 174, 'red': 183, None: 59}
+MODEL MISMATCH count group b {'true': 259, 'false': 269} {'false': 269, None: 72, 'true': 259}
+cases 2578 mismatches 70

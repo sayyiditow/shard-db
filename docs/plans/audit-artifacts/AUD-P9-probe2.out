@@ -1,0 +1,728 @@
+{"status":"created","object":"ix","dir":"a","splits":8,"max_key":12,"value_size":74492,"fields":18,"storage_version":2,"streams":8}
+
+{"status":"created","object":"nx","dir":"a","splits":8,"max_key":12,"value_size":74492,"fields":18,"storage_version":2,"streams":8}
+
+bulk ix {"inserted":5}
+
+bulk nx {"inserted":5}
+
+## sum long overflow | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "l"}]}
+  -> {"r":1}
+
+## sum long 2^53+ | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "l"}], "criteria": [{"field": "n", "op": "eq", "value": "1"}]}
+  -> {"r":1}
+
+## sum int | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "n"}]}
+  -> {"r":2147483652}
+
+## sum short | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "sh"}]}
+  -> {"r":32767}
+
+## sum byte | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "by"}]}
+  -> {"r":256}
+
+## sum bool | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "b"}]}
+  -> {"r":2}
+
+## sum float | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "f"}]}
+  -> {"r":3}
+
+## sum double 0.1+0.2+0.3 | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "d"}]}
+  -> {"r":0.6}
+
+## avg double | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "d"}]}
+  -> {"r":0.19999999999999998}
+
+## sum numeric | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "m"}]}
+  -> {"r":0.60}
+
+## avg numeric | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "m"}]}
+  -> {"r":0.20000000000000000000}
+
+## sum bare numeric | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "bn"}]}
+  -> {"r":4.00}
+
+## avg int | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "n"}]}
+  -> {"r":536870913.00000000}
+
+## avg long | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "l"}]}
+  -> {"r":0.33333333333333333333}
+
+## sum ts | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "ts"}]}
+  -> {"r":3400000000001}
+
+## min/max ts | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "ts"}, {"fn": "max", "field": "ts", "alias": "r2"}]}
+  -> {"r":1700000000000,"r2":1700000000001}
+
+## empty set sums | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "n"}, {"fn": "avg", "field": "n", "alias": "a"}, {"fn": "min", "field": "n", "alias": "mi"}, {"fn": "count", "alias": "c"}], "criteria": [{"field":
+  -> []
+
+## empty grouped | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "criteria": [{"field": "n", "op": "eq", "value": "12345"}]}
+  -> []
+
+## sum(dt) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "dt"}]}
+  -> {"error":"aggregate sum unsupported for field type date"}
+
+## sum(dtt) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "dtt"}]}
+  -> {"error":"aggregate sum unsupported for field type datetime"}
+
+## sum(tm) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "tm"}]}
+  -> {"error":"aggregate sum unsupported for field type time"}
+
+## sum(u) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "u"}]}
+  -> {"error":"aggregate sum unsupported for field type uuid"}
+
+## sum(e) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "e"}]}
+  -> {"error":"aggregate sum unsupported for field type enum"}
+
+## sum(ip) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "ip"}]}
+  -> {"error":"aggregate sum unsupported for field type ipv4"}
+
+## sum(b) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "b"}]}
+  -> {"r":2}
+
+## sum(s) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "s"}]}
+  -> {"error":"aggregate sum unsupported for field type varchar"}
+
+## sum(g) | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "g"}]}
+  -> {"error":"aggregate sum unsupported for field type varchar"}
+
+## avg(dt) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "dt"}]}
+  -> {"error":"aggregate avg unsupported for field type date"}
+
+## avg(dtt) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "dtt"}]}
+  -> {"error":"aggregate avg unsupported for field type datetime"}
+
+## avg(tm) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "tm"}]}
+  -> {"error":"aggregate avg unsupported for field type time"}
+
+## avg(u) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "u"}]}
+  -> {"error":"aggregate avg unsupported for field type uuid"}
+
+## avg(e) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "e"}]}
+  -> {"error":"aggregate avg unsupported for field type enum"}
+
+## avg(ip) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "ip"}]}
+  -> {"error":"aggregate avg unsupported for field type ipv4"}
+
+## avg(b) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "b"}]}
+  -> {"r":0.66666666666666666667}
+
+## avg(s) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "s"}]}
+  -> {"error":"aggregate avg unsupported for field type varchar"}
+
+## avg(g) | nx {"aggregates": [{"fn": "avg", "alias": "r", "field": "g"}]}
+  -> {"error":"aggregate avg unsupported for field type varchar"}
+
+## min(dt) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "dt"}]}
+  -> {"r":"20240101"}
+
+## min(dtt) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "dtt"}]}
+  -> {"r":"20240101120000"}
+
+## min(tm) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "tm"}]}
+  -> {"error":"aggregate min unsupported for field type time"}
+
+## min(u) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "u"}]}
+  -> {"error":"aggregate min unsupported for field type uuid"}
+
+## min(e) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "e"}]}
+  -> {"error":"aggregate min unsupported for field type enum"}
+
+## min(ip) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "ip"}]}
+  -> {"error":"aggregate min unsupported for field type ipv4"}
+
+## min(b) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "b"}]}
+  -> {"r":0}
+
+## min(s) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "s"}]}
+  -> {"r":"A"}
+
+## min(g) | nx {"aggregates": [{"fn": "min", "alias": "r", "field": "g"}]}
+  -> {"r":"x"}
+
+## max(dt) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "dt"}]}
+  -> {"r":"20240102"}
+
+## max(dtt) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "dtt"}]}
+  -> {"r":"20240102120000"}
+
+## max(tm) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "tm"}]}
+  -> {"error":"aggregate max unsupported for field type time"}
+
+## max(u) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "u"}]}
+  -> {"error":"aggregate max unsupported for field type uuid"}
+
+## max(e) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "e"}]}
+  -> {"error":"aggregate max unsupported for field type enum"}
+
+## max(ip) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "ip"}]}
+  -> {"error":"aggregate max unsupported for field type ipv4"}
+
+## max(b) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "b"}]}
+  -> {"r":1}
+
+## max(s) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "s"}]}
+  -> {"r":"b"}
+
+## max(g) | nx {"aggregates": [{"fn": "max", "alias": "r", "field": "g"}]}
+  -> {"r":"y"}
+
+## count(dt) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "dt"}]}
+  -> {"r":2}
+
+## count(dtt) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "dtt"}]}
+  -> {"r":2}
+
+## count(tm) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "tm"}]}
+  -> {"r":1}
+
+## count(u) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "u"}]}
+  -> {"r":1}
+
+## count(e) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "e"}]}
+  -> {"r":5}
+
+## count(ip) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "ip"}]}
+  -> {"r":5}
+
+## count(b) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "b"}]}
+  -> {"r":5}
+
+## count(s) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "s"}]}
+  -> {"r":3}
+
+## count(g) | nx {"aggregates": [{"fn": "count", "alias": "r", "field": "g"}]}
+  -> {"r":3}
+
+## no aggregates | nx {}
+  -> {"error":"Missing aggregates"}
+
+## empty aggregates | nx {"aggregates": []}
+  -> {"error":"No valid aggregates"}
+
+## aggregates not array | nx {"aggregates": "count"}
+  -> {"error":"No valid aggregates"}
+
+## missing alias | nx {"aggregates": [{"fn": "count"}]}
+  -> {"count":5}
+
+## dup alias | nx {"aggregates": [{"fn": "count", "alias": "r"}, {"fn": "count", "alias": "r"}]}
+  -> {"r":5,"r":5}
+
+## alias empty | nx {"aggregates": [{"fn": "count", "alias": ""}]}
+  -> {"":5}
+
+## alias special | nx {"aggregates": [{"fn": "count", "alias": "a\"b\\c"}]}
+  -> {"a\"b\\c":5}
+
+## alias = group field | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "g"}]}
+  -> [{"g":"","g":1},{"g":"x","g":2},{"g":"y","g":1},{"g":null,"g":1}]
+
+## unknown fn | nx {"aggregates": [{"fn": "median", "field": "n", "alias": "r"}]}
+  -> {"error":"No valid aggregates"}
+
+## sum no field | nx {"aggregates": [{"fn": "sum", "alias": "r"}]}
+  -> {"r":0}
+
+## unknown field | nx {"aggregates": [{"fn": "sum", "alias": "r", "field": "zz"}]}
+  -> {"error":"unknown field 'zz' in aggregate"}
+
+## 33 aggregates | nx {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "count", "alias": "a1"}, {"fn": "count", "alias": "a2"}, {"fn": "count", "alias": "a3"}, {"fn": "count", "alias": "a4"}, {"fn": "count", "alias":
+  -> {"a0":5,"a1":5,"a2":5,"a3":5,"a4":5,"a5":5,"a6":5,"a7":5,"a8":5,"a9":5,"a10":5,"a11":5,"a12":5,"a13":5,"a14":5,"a15":5,"a16":5,"a17":5,"a18":5,"a19":5,"a20":5,"a21":5,"a22":5,"a23":5,"a24":5,"a25":5,"a26":5,"a27":5,"a28":5,"a29":5,"a30":5,"a31":5,"a32":5}
+
+## 32 aggregates | nx {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "count", "alias": "a1"}, {"fn": "count", "alias": "a2"}, {"fn": "count", "alias": "a3"}, {"fn": "count", "alias": "a4"}, {"fn": "count", "alias":
+  -> {"a0":5,"a1":5,"a2":5,"a3":5,"a4":5,"a5":5,"a6":5,"a7":5,"a8":5,"a9":5,"a10":5,"a11":5,"a12":5,"a13":5,"a14":5,"a15":5,"a16":5,"a17":5,"a18":5,"a19":5,"a20":5,"a21":5,"a22":5,"a23":5,"a24":5,"a25":5,"a26":5,"a27":5,"a28":5,"a29":5,"a30":5,"a31":5}
+
+## group_by unknown | nx {"group_by": ["zz"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"error":"unknown field 'zz' in group_by"}
+
+## group_by string | nx {"group_by": "g", "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## group_by empty | nx {"group_by": [], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"r":5}
+
+## group_by dup | nx {"group_by": ["g", "g"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> [{"g":null,"g":null,"r":1},{"g":"","g":"","r":1},{"g":"y","g":"y","r":1},{"g":"x","g":"x","r":2}]
+
+## group_by 17 fields | nx {"group_by": ["g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> [{"g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","r":1},{"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"r":1},{"g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x
+## limit 0 | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": 0}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit -1 | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": -1}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit 'x' | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": "x"}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit None | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": null}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit 1.5 | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": 1.5}
+  -> [{"g":"","r":1}]
+
+## limit [1] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": [1]}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit True | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": true}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit 3000000000 | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": 3000000000}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## order 'sideways' | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "r", "order": "sideways"}
+  -> [{"g":"","r":1},{"g":"y","r":1},{"g":null,"r":1},{"g":"x","r":2}]
+
+## order 5 | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "r", "order": 5}
+  -> [{"g":"","r":1},{"g":"y","r":1},{"g":null,"r":1},{"g":"x","r":2}]
+
+## order None | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "r", "order": null}
+  -> [{"g":"","r":1},{"g":"y","r":1},{"g":null,"r":1},{"g":"x","r":2}]
+
+## order '' | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "r", "order": ""}
+  -> [{"g":"","r":1},{"g":"y","r":1},{"g":null,"r":1},{"g":"x","r":2}]
+
+## order_by unknown | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "zz"}
+  -> {"error":"unknown field 'zz' in order_by (no matching field, alias, or group_by)"}
+
+## order_by non-grouped field | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "n"}
+  -> {"error":"order_by 'n' is not a group_by field or aggregate alias"}
+
+## total not bool | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "total": "yes"}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## total whole table | nx {"aggregates": [{"fn": "count", "alias": "r"}], "total": true}
+  -> {"rows":{"r":5},"total":1}
+
+## criteria null | nx {"aggregates": [{"fn": "count", "alias": "r"}], "criteria": null}
+  -> {"error":"bad criteria: criteria must be array or object"}
+
+## criteria bad op | nx {"aggregates": [{"fn": "count", "alias": "r"}], "criteria": [{"field": "n", "op": "zz", "value": "1"}]}
+  -> {"error":"bad criteria: unknown operator 'zz'"}
+
+## criteria unknown field | nx {"aggregates": [{"fn": "count", "alias": "r"}], "criteria": [{"field": "zz", "op": "eq", "value": "1"}]}
+  -> {"error":"unknown field 'zz' in criteria"}
+
+## having [{"field": "r", "op": "gt", "value": "abc"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "gt", "value": "abc"}]}
+  -> {"error":"invalid numeric value 'abc' for having on 'r'"}
+
+## having [{"field": "zz", "op": "gt", "value": "1"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "zz", "op": "gt", "value": "1"}]}
+  -> {"error":"unknown field 'zz' in having (no matching field, alias, or group_by)"}
+
+## having [{"field": "r", "op": "regex", "value": "1"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "regex", "value": "1"}]}
+  -> {"error":"aggregate having unsupported for field type number"}
+
+## having [{"field": "r", "op": "like", "value": "1%"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "like", "value": "1%"}]}
+  -> {"error":"invalid numeric value '1%' for having on 'r'"}
+
+## having [{"field": "r", "op": "gt"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "gt"}]}
+  -> {"error":"bad having: criterion value missing"}
+
+## having [{"field": "r", "op": "in", "value": "1,2"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "in", "value": "1,2"}]}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## having [{"field": "r", "op": "between", "value": "1"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "between", "value": "1"}]}
+  -> {"error":"bad having: criterion value missing"}
+
+## having [] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": []}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## having null | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": null}
+  -> {"error":"bad having: criteria must be array or object"}
+
+## having "x" | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": "x"}
+  -> {"error":"bad having: criteria must be array or object"}
+
+## having [{"field": "g", "op": "eq", "value": "x"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "g", "op": "eq", "value": "x"}]}
+  -> [{"g":"x","r":2}]
+
+## having [{"field": "g", "op": "contains", "value": "x"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "g", "op": "contains", "value": "x"}]}
+  -> {"error":"aggregate having unsupported for field type varchar"}
+
+## having [{"field": "r", "op": "gt", "value": ""}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "gt", "value": ""}]}
+  -> {"error":"invalid numeric value '' for having on 'r'"}
+
+## having [{"field": "r", "op": "eq", "value": "1e400"}] | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "eq", "value": "1e400"}]}
+  -> []
+
+## group long value ok 511 | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "criteria": [{"field": "n", "op": "eq", "value": "-1"}]}
+  -> [{"g":"y","r":1}]
+
+{"status":"inserted","key":"L1"}
+
+{"status":"inserted","key":"L2"}
+
+{"status":"inserted","key":"L3"}
+
+## group 512/600 bytes | nx {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"error":"group_by value exceeds aggregate key limit (511 bytes per value, 4096 bytes per composite key) or contains NUL"}
+
+## group by g,s composite | nx {"group_by": ["g", "s"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"error":"group_by value exceeds aggregate key limit (511 bytes per value, 4096 bytes per composite key) or contains NUL"}
+
+## unknown object | zz {"aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"error":"Object [zz] not found. Use create-object first."}
+
+## sum long overflow | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "l"}]}
+  -> {"r":1}
+
+## sum long 2^53+ | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "l"}], "criteria": [{"field": "n", "op": "eq", "value": "1"}]}
+  -> {"r":1}
+
+## sum int | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "n"}]}
+  -> {"r":2147483652}
+
+## sum short | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "sh"}]}
+  -> {"r":32767}
+
+## sum byte | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "by"}]}
+  -> {"r":256}
+
+## sum bool | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "b"}]}
+  -> {"r":2}
+
+## sum float | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "f"}]}
+  -> {"r":3}
+
+## sum double 0.1+0.2+0.3 | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "d"}]}
+  -> {"r":0.6000000000000001}
+
+## avg double | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "d"}]}
+  -> {"r":0.20000000000000004}
+
+## sum numeric | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "m"}]}
+  -> {"r":0.60}
+
+## avg numeric | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "m"}]}
+  -> {"r":0.20000000000000000000}
+
+## sum bare numeric | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "bn"}]}
+  -> {"r":4.00}
+
+## avg int | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "n"}]}
+  -> {"r":536870913.00000000}
+
+## avg long | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "l"}]}
+  -> {"r":0.33333333333333333333}
+
+## sum ts | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "ts"}]}
+  -> {"r":3400000000001}
+
+## min/max ts | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "ts"}, {"fn": "max", "field": "ts", "alias": "r2"}]}
+  -> {"r":1700000000000,"r2":1700000000001}
+
+## empty set sums | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "n"}, {"fn": "avg", "field": "n", "alias": "a"}, {"fn": "min", "field": "n", "alias": "mi"}, {"fn": "count", "alias": "c"}], "criteria": [{"field":
+  -> {"r":0,"a":null,"mi":null,"c":0}
+
+## empty grouped | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "criteria": [{"field": "n", "op": "eq", "value": "12345"}]}
+  -> []
+
+## sum(dt) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "dt"}]}
+  -> {"error":"aggregate sum unsupported for field type date"}
+
+## sum(dtt) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "dtt"}]}
+  -> {"error":"aggregate sum unsupported for field type datetime"}
+
+## sum(tm) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "tm"}]}
+  -> {"error":"aggregate sum unsupported for field type time"}
+
+## sum(u) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "u"}]}
+  -> {"error":"aggregate sum unsupported for field type uuid"}
+
+## sum(e) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "e"}]}
+  -> {"error":"aggregate sum unsupported for field type enum"}
+
+## sum(ip) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "ip"}]}
+  -> {"error":"aggregate sum unsupported for field type ipv4"}
+
+## sum(b) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "b"}]}
+  -> {"r":2}
+
+## sum(s) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "s"}]}
+  -> {"error":"aggregate sum unsupported for field type varchar"}
+
+## sum(g) | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "g"}]}
+  -> {"error":"aggregate sum unsupported for field type varchar"}
+
+## avg(dt) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "dt"}]}
+  -> {"error":"aggregate avg unsupported for field type date"}
+
+## avg(dtt) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "dtt"}]}
+  -> {"error":"aggregate avg unsupported for field type datetime"}
+
+## avg(tm) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "tm"}]}
+  -> {"error":"aggregate avg unsupported for field type time"}
+
+## avg(u) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "u"}]}
+  -> {"error":"aggregate avg unsupported for field type uuid"}
+
+## avg(e) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "e"}]}
+  -> {"error":"aggregate avg unsupported for field type enum"}
+
+## avg(ip) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "ip"}]}
+  -> {"error":"aggregate avg unsupported for field type ipv4"}
+
+## avg(b) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "b"}]}
+  -> {"r":0.66666666666666666667}
+
+## avg(s) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "s"}]}
+  -> {"error":"aggregate avg unsupported for field type varchar"}
+
+## avg(g) | ix {"aggregates": [{"fn": "avg", "alias": "r", "field": "g"}]}
+  -> {"error":"aggregate avg unsupported for field type varchar"}
+
+## min(dt) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "dt"}]}
+  -> {"r":"20240101"}
+
+## min(dtt) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "dtt"}]}
+  -> {"r":"20240101120000"}
+
+## min(tm) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "tm"}]}
+  -> {"error":"aggregate min unsupported for field type time"}
+
+## min(u) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "u"}]}
+  -> {"error":"aggregate min unsupported for field type uuid"}
+
+## min(e) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "e"}]}
+  -> {"error":"aggregate min unsupported for field type enum"}
+
+## min(ip) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "ip"}]}
+  -> {"error":"aggregate min unsupported for field type ipv4"}
+
+## min(b) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "b"}]}
+  -> {"r":0}
+
+## min(s) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "s"}]}
+  -> {"r":"A"}
+
+## min(g) | ix {"aggregates": [{"fn": "min", "alias": "r", "field": "g"}]}
+  -> {"r":"x"}
+
+## max(dt) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "dt"}]}
+  -> {"r":"20240102"}
+
+## max(dtt) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "dtt"}]}
+  -> {"r":"20240102120000"}
+
+## max(tm) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "tm"}]}
+  -> {"error":"aggregate max unsupported for field type time"}
+
+## max(u) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "u"}]}
+  -> {"error":"aggregate max unsupported for field type uuid"}
+
+## max(e) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "e"}]}
+  -> {"error":"aggregate max unsupported for field type enum"}
+
+## max(ip) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "ip"}]}
+  -> {"error":"aggregate max unsupported for field type ipv4"}
+
+## max(b) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "b"}]}
+  -> {"r":1}
+
+## max(s) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "s"}]}
+  -> {"r":"b"}
+
+## max(g) | ix {"aggregates": [{"fn": "max", "alias": "r", "field": "g"}]}
+  -> {"r":"y"}
+
+## count(dt) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "dt"}]}
+  -> {"r":2}
+
+## count(dtt) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "dtt"}]}
+  -> {"r":2}
+
+## count(tm) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "tm"}]}
+  -> {"r":1}
+
+## count(u) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "u"}]}
+  -> {"r":1}
+
+## count(e) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "e"}]}
+  -> {"r":5}
+
+## count(ip) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "ip"}]}
+  -> {"r":5}
+
+## count(b) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "b"}]}
+  -> {"r":5}
+
+## count(s) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "s"}]}
+  -> {"r":3}
+
+## count(g) | ix {"aggregates": [{"fn": "count", "alias": "r", "field": "g"}]}
+  -> {"r":3}
+
+## no aggregates | ix {}
+  -> {"error":"Missing aggregates"}
+
+## empty aggregates | ix {"aggregates": []}
+  -> {"error":"No valid aggregates"}
+
+## aggregates not array | ix {"aggregates": "count"}
+  -> {"error":"No valid aggregates"}
+
+## missing alias | ix {"aggregates": [{"fn": "count"}]}
+  -> {"count":5}
+
+## dup alias | ix {"aggregates": [{"fn": "count", "alias": "r"}, {"fn": "count", "alias": "r"}]}
+  -> {"r":5,"r":5}
+
+## alias empty | ix {"aggregates": [{"fn": "count", "alias": ""}]}
+  -> {"":5}
+
+## alias special | ix {"aggregates": [{"fn": "count", "alias": "a\"b\\c"}]}
+  -> {"a\"b\\c":5}
+
+## alias = group field | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "g"}]}
+  -> [{"g":"","g":1},{"g":"x","g":2},{"g":"y","g":1},{"g":null,"g":1}]
+
+## unknown fn | ix {"aggregates": [{"fn": "median", "field": "n", "alias": "r"}]}
+  -> {"error":"No valid aggregates"}
+
+## sum no field | ix {"aggregates": [{"fn": "sum", "alias": "r"}]}
+  -> {"r":0}
+
+## unknown field | ix {"aggregates": [{"fn": "sum", "alias": "r", "field": "zz"}]}
+  -> {"error":"unknown field 'zz' in aggregate"}
+
+## 33 aggregates | ix {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "count", "alias": "a1"}, {"fn": "count", "alias": "a2"}, {"fn": "count", "alias": "a3"}, {"fn": "count", "alias": "a4"}, {"fn": "count", "alias":
+  -> {"a0":5,"a1":5,"a2":5,"a3":5,"a4":5,"a5":5,"a6":5,"a7":5,"a8":5,"a9":5,"a10":5,"a11":5,"a12":5,"a13":5,"a14":5,"a15":5,"a16":5,"a17":5,"a18":5,"a19":5,"a20":5,"a21":5,"a22":5,"a23":5,"a24":5,"a25":5,"a26":5,"a27":5,"a28":5,"a29":5,"a30":5,"a31":5,"a32":5}
+
+## 32 aggregates | ix {"aggregates": [{"fn": "count", "alias": "a0"}, {"fn": "count", "alias": "a1"}, {"fn": "count", "alias": "a2"}, {"fn": "count", "alias": "a3"}, {"fn": "count", "alias": "a4"}, {"fn": "count", "alias":
+  -> {"a0":5,"a1":5,"a2":5,"a3":5,"a4":5,"a5":5,"a6":5,"a7":5,"a8":5,"a9":5,"a10":5,"a11":5,"a12":5,"a13":5,"a14":5,"a15":5,"a16":5,"a17":5,"a18":5,"a19":5,"a20":5,"a21":5,"a22":5,"a23":5,"a24":5,"a25":5,"a26":5,"a27":5,"a28":5,"a29":5,"a30":5,"a31":5}
+
+## group_by unknown | ix {"group_by": ["zz"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"error":"unknown field 'zz' in group_by"}
+
+## group_by string | ix {"group_by": "g", "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## group_by empty | ix {"group_by": [], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"r":5}
+
+## group_by dup | ix {"group_by": ["g", "g"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> [{"g":null,"g":null,"r":1},{"g":"","g":"","r":1},{"g":"y","g":"y","r":1},{"g":"x","g":"x","r":2}]
+
+## group_by 17 fields | ix {"group_by": ["g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g", "g"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> [{"g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","g":"","r":1},{"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"g":null,"r":1},{"g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x","g":"x
+## limit 0 | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": 0}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit -1 | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": -1}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit 'x' | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": "x"}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit None | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": null}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit 1.5 | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": 1.5}
+  -> [{"g":"","r":1}]
+
+## limit [1] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": [1]}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit True | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": true}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## limit 3000000000 | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "limit": 3000000000}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## order 'sideways' | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "r", "order": "sideways"}
+  -> [{"g":"","r":1},{"g":"y","r":1},{"g":null,"r":1},{"g":"x","r":2}]
+
+## order 5 | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "r", "order": 5}
+  -> [{"g":"","r":1},{"g":"y","r":1},{"g":null,"r":1},{"g":"x","r":2}]
+
+## order None | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "r", "order": null}
+  -> [{"g":"","r":1},{"g":"y","r":1},{"g":null,"r":1},{"g":"x","r":2}]
+
+## order '' | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "r", "order": ""}
+  -> [{"g":"","r":1},{"g":"y","r":1},{"g":null,"r":1},{"g":"x","r":2}]
+
+## order_by unknown | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "zz"}
+  -> {"error":"unknown field 'zz' in order_by (no matching field, alias, or group_by)"}
+
+## order_by non-grouped field | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "order_by": "n"}
+  -> {"error":"order_by 'n' is not a group_by field or aggregate alias"}
+
+## total not bool | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "total": "yes"}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## total whole table | ix {"aggregates": [{"fn": "count", "alias": "r"}], "total": true}
+  -> {"rows":{"r":5},"total":1}
+
+## criteria null | ix {"aggregates": [{"fn": "count", "alias": "r"}], "criteria": null}
+  -> {"error":"bad criteria: criteria must be array or object"}
+
+## criteria bad op | ix {"aggregates": [{"fn": "count", "alias": "r"}], "criteria": [{"field": "n", "op": "zz", "value": "1"}]}
+  -> {"error":"bad criteria: unknown operator 'zz'"}
+
+## criteria unknown field | ix {"aggregates": [{"fn": "count", "alias": "r"}], "criteria": [{"field": "zz", "op": "eq", "value": "1"}]}
+  -> {"error":"unknown field 'zz' in criteria"}
+
+## having [{"field": "r", "op": "gt", "value": "abc"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "gt", "value": "abc"}]}
+  -> {"error":"invalid numeric value 'abc' for having on 'r'"}
+
+## having [{"field": "zz", "op": "gt", "value": "1"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "zz", "op": "gt", "value": "1"}]}
+  -> {"error":"unknown field 'zz' in having (no matching field, alias, or group_by)"}
+
+## having [{"field": "r", "op": "regex", "value": "1"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "regex", "value": "1"}]}
+  -> {"error":"aggregate having unsupported for field type number"}
+
+## having [{"field": "r", "op": "like", "value": "1%"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "like", "value": "1%"}]}
+  -> {"error":"invalid numeric value '1%' for having on 'r'"}
+
+## having [{"field": "r", "op": "gt"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "gt"}]}
+  -> {"error":"bad having: criterion value missing"}
+
+## having [{"field": "r", "op": "in", "value": "1,2"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "in", "value": "1,2"}]}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## having [{"field": "r", "op": "between", "value": "1"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "between", "value": "1"}]}
+  -> {"error":"bad having: criterion value missing"}
+
+## having [] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": []}
+  -> [{"g":"","r":1},{"g":"x","r":2},{"g":"y","r":1},{"g":null,"r":1}]
+
+## having null | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": null}
+  -> {"error":"bad having: criteria must be array or object"}
+
+## having "x" | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": "x"}
+  -> {"error":"bad having: criteria must be array or object"}
+
+## having [{"field": "g", "op": "eq", "value": "x"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "g", "op": "eq", "value": "x"}]}
+  -> [{"g":"x","r":2}]
+
+## having [{"field": "g", "op": "contains", "value": "x"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "g", "op": "contains", "value": "x"}]}
+  -> {"error":"aggregate having unsupported for field type varchar"}
+
+## having [{"field": "r", "op": "gt", "value": ""}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "gt", "value": ""}]}
+  -> {"error":"invalid numeric value '' for having on 'r'"}
+
+## having [{"field": "r", "op": "eq", "value": "1e400"}] | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "having": [{"field": "r", "op": "eq", "value": "1e400"}]}
+  -> []
+
+## group long value ok 511 | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}], "criteria": [{"field": "n", "op": "eq", "value": "-1"}]}
+  -> [{"g":"y","r":1}]
+
+{"status":"inserted","key":"L1"}
+
+{"status":"inserted","key":"L2"}
+
+{"error":"invalid NEW index key: Argument list too long"}
+
+## group 512/600 bytes | ix {"group_by": ["g"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"error":"group_by value exceeds aggregate key limit (511 bytes per value, 4096 bytes per composite key) or contains NUL"}
+
+## group by g,s composite | ix {"group_by": ["g", "s"], "aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"error":"group_by value exceeds aggregate key limit (511 bytes per value, 4096 bytes per composite key) or contains NUL"}
+
+## unknown object | zz {"aggregates": [{"fn": "count", "alias": "r"}]}
+  -> {"error":"Object [zz] not found. Use create-object first."}
+
+{"error":"Unknown dir: nope"}
+

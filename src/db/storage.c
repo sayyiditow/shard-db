@@ -373,6 +373,19 @@ long long get_live_count_ll(const char *db_root, const char *object) {
     return live > (uint64_t)LLONG_MAX ? LLONG_MAX : (long long)live;
 }
 
+/* Error-propagating sibling of get_live_count_ll(): 0 on success (*out set),
+   -1 when the counts could not be read (*out = 0). The plain getter folds
+   a read failure into 0, which a caller deriving a remainder from the
+   count (aggregate NULL group) would misreport as "no rows". */
+int get_live_count_ll_checked(const char *db_root, const char *object,
+                              long long *out) {
+    uint64_t live = 0, del = 0;
+    *out = 0;
+    if (resolve_counts(db_root, object, &live, &del) != 0) return -1;
+    *out = live > (uint64_t)LLONG_MAX ? LLONG_MAX : (long long)live;
+    return 0;
+}
+
 long long get_deleted_count_ll(const char *db_root, const char *object) {
     uint64_t live = 0, del = 0;
     resolve_counts(db_root, object, &live, &del);
