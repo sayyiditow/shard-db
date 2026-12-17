@@ -63,7 +63,7 @@ static void build_records(char **out) {
     char *buf = malloc(cap);
     if (!buf) { *out = NULL; return; }
     size_t off = 0;
-    off += (size_t)snprintf(buf + off, cap - off, "[");
+    (void)tu_appendf(buf, cap, &off, "[");
     for (int i = 0; i < 100; i++) {
         if (i < 40) {
             const char *vals;
@@ -84,16 +84,16 @@ static void build_records(char **out) {
                        "\"e\":\"a\",\"ip\":\"1.2.3.4\",\"ip6\":\"::1\","
                        "\"ts\":1700000000000,\"s\":\"v\",\"g\":\"gg\"";
             }
-            off += (size_t)snprintf(buf + off, cap - off,
+            (void)tu_appendf(buf, cap, &off,
                 "%s{\"key\":\"r%03d\",\"value\":{\"k\":%d,%s}}",
                 i ? "," : "", i, i % 7, vals);
         } else {
-            off += (size_t)snprintf(buf + off, cap - off,
+            (void)tu_appendf(buf, cap, &off,
                 "%s{\"key\":\"r%03d\",\"value\":{\"k\":%d}}",
                 i ? "," : "", i, i % 7);
         }
     }
-    snprintf(buf + off, cap - off, "]");
+    (void)tu_appendf(buf, cap, &off, "]");
     *out = buf;
 }
 
