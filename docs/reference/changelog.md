@@ -6,6 +6,8 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**NQL missing driver object.** NQL `find`/`count`/`aggregate` on an object that does not exist now answers `Object [<name>] not found. Use create-object first.` (same text as the JSON path) before any lock is taken; previously the daemon created a permanent per-object lock entry for every name queried, so a client could grow the lock table without bound.
+
 **Join audit slice 12 (JN-1..JN-17).** `find` + `join` hardening (JSON and NQL):
 - **Breaking: strict `join` grammar.** Every deviation is now an error instead of being silently dropped/reinterpreted: entries must be objects; `object`/`local`/`remote` are required non-empty valid names; `type` is exactly `inner`/`left` (absent = inner); explicit `as` must match `[A-Za-z0-9_-]{1,64}`; `fields` is a non-empty array of unique non-empty strings (1-255 bytes, no control chars, max 256 incl. `key`); unknown keys, trailing garbage, unterminated arrays, `join:[]`/`null`/`{}`/`""`, and entries >= `MAX_LINE` are rejected; malformed error text is JSON-escaped. Errors answer a valid `{"error":"..."}` containing the cause (see `error-codes.md` Joins).
 - **Breaking: join count cap 16** (JSON and NQL `--join`): 17+ answer `too many joins (max 16)`; previously there was no cap and an allocation failure could return success with a NULL spec array.

@@ -1835,6 +1835,19 @@ static int jn_modes_nql_run(void) {
     if (resp) ASSERT_CONTAINS(resp, "rv1", "NQL find join returns joined row");
     free(resp); resp = NULL;
 
+    jn_expect_err_exact(tc,
+        "find default m_nodriver",
+        "Object [m_nodriver] not found. Use create-object first.",
+        "NQL find on missing driver not found");
+    jn_expect_err_exact(tc,
+        "count default m_nodriver",
+        "Object [m_nodriver] not found. Use create-object first.",
+        "NQL count on missing driver not found");
+    jn_expect_err_exact(tc,
+        "find default m_d --join m_norem ref=key fields v",
+        "join remote object [m_norem] not found",
+        "NQL join on missing remote not found");
+
     jn_close(&env, tc);
     return t_ctx->failed > 0 ? 1 : 0;
 }

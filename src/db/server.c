@@ -780,6 +780,14 @@ static void dispatch_nql_query(const char *raw_db_root, const char *line,
        trade-off; NQL reads now pay the same (small, shared-lock) cost JSON
        reads do. If NQL ever grows a write mode, that mode's case still needs
        nothing extra here — this now covers all of them uniformly. */
+    /* Objlock entries are immortal: never lock a driver that does not exist,
+       or a client querying made-up names grows the table without bound.
+       Same message as the JSON and text paths. */
+    if (!join_remote_exists(db_root, cmd.obj)) {
+        OUT("{\"error\":\"Object [%s] not found. Use create-object first.\"}\n", cmd.obj);
+        nql_free_command(&cmd);
+        return;
+    }
     int use_many = (cmd.njoins > 0);
     char lock_names[17][256];
     const char *lock_objs[17];
