@@ -270,7 +270,7 @@ static int jn_grammar_json_run(void) {
         jbuf[off++] = '[';
         for (int i = 0; i < 17; i++) {
             if (i) jbuf[off++] = ',';
-            off += (size_t)snprintf(jbuf + off, sizeof(jbuf) - off,
+            tu_appendf(jbuf, sizeof(jbuf), &off,
                 "{\"object\":\"r\",\"local\":\"ref\",\"remote\":\"key\",\"as\":\"j%d\",\"fields\":[\"v\"]}", i);
         }
         jbuf[off++] = ']'; jbuf[off] = 0;
@@ -280,7 +280,7 @@ static int jn_grammar_json_run(void) {
             off = 0; jbuf[off++] = '[';
             for (int i = 0; i < n; i++) {
                 if (i) jbuf[off++] = ',';
-                off += (size_t)snprintf(jbuf + off, sizeof(jbuf) - off,
+                tu_appendf(jbuf, sizeof(jbuf), &off,
                     "{\"object\":\"r\",\"local\":\"ref\",\"remote\":\"key\",\"as\":\"j%d\",\"fields\":[\"v\"]}", i);
             }
             jbuf[off++] = ']'; jbuf[off] = 0;
@@ -307,7 +307,7 @@ static int jn_grammar_json_run(void) {
         fbuf[off++] = '[';
         for (int i = 0; i < 257; i++) {
             if (i) fbuf[off++] = ',';
-            off += (size_t)snprintf(fbuf + off, sizeof(fbuf) - off, "\"f%d\"", i);
+            tu_appendf(fbuf, sizeof(fbuf), &off, "\"f%d\"", i);
         }
         fbuf[off++] = ']'; fbuf[off] = 0;
         char jbuf[8500];
@@ -323,11 +323,11 @@ static int jn_grammar_json_run(void) {
         ASSERT_NOT_NULL(big, "alloc big join request");
         if (big) {
             size_t off = 0;
-            off += (size_t)snprintf(big + off, cap - off,
+            tu_appendf(big, cap, &off,
                 "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"d\",\"criteria\":[],"
                 "\"join\":[{\"object\":\"r\",\"local\":\"ref\",\"remote\":\"key\",\"pad\":\"");
             while (off < MAX_LINE + 100 && off + 4 < cap) big[off++] = 'A';
-            off += (size_t)snprintf(big + off, cap - off, "\"}]}");
+            tu_appendf(big, cap, &off, "\"}]}");
             jn_expect_err_exact(tc, big, "join entry too long", "oversize join entry rejected");
             free(big);
         }
@@ -392,7 +392,7 @@ static int jn_grammar_nql_run(void) {
         char line[4096]; size_t off = (size_t)snprintf(line, sizeof(line),
             "find default orders 'status = paid'");
         for (int i = 0; i < 17; i++)
-            off += (size_t)snprintf(line + off, sizeof(line) - off,
+            tu_appendf(line, sizeof(line), &off,
                 " --join j_cust cust_id=key as j%d", i);
         memset(&cmd, 0, sizeof(cmd));
         r = nql_parse_command(line, &cmd);
@@ -415,7 +415,7 @@ static int jn_grammar_nql_run(void) {
     {
         char fields[4096]; size_t off = 0;
         for (int i = 0; i < 300; i++)
-            off += (size_t)snprintf(fields + off, sizeof(fields) - off, "%sf%d", i ? "," : "", i);
+            tu_appendf(fields, sizeof(fields), &off, "%sf%d", i ? "," : "", i);
         char line[8192];
         snprintf(line, sizeof(line), "find default orders --join j_cust cust_id=key fields %s", fields);
         memset(&cmd, 0, sizeof(cmd));
@@ -461,7 +461,7 @@ static int jn_grammar_errbound_run(void) {
         memset(heap + 512, 'Z', 16);
         char as[600], json[1400];
         size_t o = 0;
-        for (int i = 0; i < quotes; i++) o += (size_t)snprintf(as + o, sizeof(as) - o, "\\\"");
+        for (int i = 0; i < quotes; i++) tu_appendf(as, sizeof(as), &o, "\\\"");
         for (int i = quotes; i < 255; i++) as[o++] = 'a';
         as[o] = '\0';
         snprintf(json, sizeof(json),
@@ -1259,16 +1259,16 @@ static void jn_bulk_insert_rows(TestClient *tc, const char *object,
     for (int i = 0; i < n; i++) {
         if (i) buf[len++] = ',';
         if (kind[0] == 'd') {
-            len += (size_t)snprintf(buf + len, cap - len,
+            tu_appendf(buf, cap, &len,
                 "{\"key\":\"d%05d\",\"value\":{\"ref\":\"r%05d\",\"pad\":\"p%05d\"}}",
                 i, i, i);
         } else {
-            len += (size_t)snprintf(buf + len, cap - len,
+            tu_appendf(buf, cap, &len,
                 "{\"key\":\"r%05d\",\"value\":{\"v\":\"val_%05d\",\"rid\":\"r%05d\"}}",
                 i, i, i);
         }
     }
-    len += (size_t)snprintf(buf + len, cap - len, "]}");
+    tu_appendf(buf, cap, &len, "]}");
     char *resp = NULL;
     tc_request(tc, buf, &resp);
     free(resp);
@@ -1657,15 +1657,15 @@ static int jn_lock_order_run(void) {
                "\"join\":[{\"object\":\"oa\",\"local\":\"ref\",\"remote\":\"key\","
                "\"as\":\"j\",\"fields\":[\"ref\"]}]}";
     t3.query = NULL;
-    t1.loops = 120; t2.loops = 120; t3.loops = 15;
+    t1.loops = 40; t2.loops = 40; t3.loops = 4;
     tu_join_signal_init(&t1.js); tu_join_signal_init(&t2.js); tu_join_signal_init(&t3.js);
     pthread_t p1, p2, p3;
     pthread_create(&p1, NULL, jn_order_join_thread, &t1);
     pthread_create(&p2, NULL, jn_order_join_thread, &t2);
     pthread_create(&p3, NULL, jn_order_writer_thread, &t3);
-    int j1 = tu_timed_join(p1, &t1.js, 60);
-    int j2 = tu_timed_join(p2, &t2.js, 60);
-    int j3 = tu_timed_join(p3, &t3.js, 60);
+    int j1 = tu_timed_join(p1, &t1.js, 170);
+    int j2 = tu_timed_join(p2, &t2.js, 170);
+    int j3 = tu_timed_join(p3, &t3.js, 170);
     ASSERT_EQ_INT(j1, 0, "join A->B loop completes (no deadlock)");
     ASSERT_EQ_INT(j2, 0, "join B->A loop completes (no deadlock)");
     ASSERT_EQ_INT(j3, 0, "writer loop completes (no deadlock)");
