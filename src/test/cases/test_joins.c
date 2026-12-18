@@ -100,7 +100,7 @@ static int test_joins_run(void) {
         "\"criteria\":[{\"field\":\"status\",\"op\":\"eq\",\"value\":\"paid\"}],"
         "\"join\":[{\"object\":\"j_cust\",\"local\":\"cust_id\",\"remote\":\"name\","
                    "\"as\":\"c\",\"fields\":[\"city\"]}]}", &resp);
-    ASSERT_CONTAINS(resp, "must be 'key' or indexed", "remote field not indexed error");
+    ASSERT_CONTAINS(resp, "must be 'key' or have a btree index", "remote field not indexed error");
     free(resp); resp = NULL;
 
     tc_request(tc,

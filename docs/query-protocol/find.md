@@ -35,12 +35,12 @@ Required: `mode`, `dir`, `object`, `criteria`.
 | `limit` | non-negative integer (JSON number or decimal string) | `GLOBAL_LIMIT` | Max records to return; `0` means the default. Invalid values answer `limit must be a non-negative integer` / `limit out of range`. |
 | `fields` | string OR array | all | Projection. `"name,email"` or `["name","email"]`; `""` or `[]` means all fields. |
 | `excludedKeys` | string OR array of strings | none | Skip these keys from results. Comma-separated string or array. Each piece is JSON-decoded like any key (a comma inside a key is written `\u002c` in the string form); a non-string/array value answers `excludedKeys must be a string or array of strings`, and an undecodable piece (bad escape, NUL) answers `{"error":"invalid key"}`. |
-| `order_by` | string (CSV) or array of strings | — | Sort by one or more fields (`"a,b"` or `["a","b"]`, max 4, shared direction). Each part may carry its own `:asc`/`:desc` suffix. No empty part and no duplicate field (answers `order_by must not contain duplicate or empty fields`). Without `cursor`, matches are buffered and sorted before pagination. Multi-field cursor pagination requires the exact composite index (see [Cursor rules](#cursor-rules)). |
+| `order_by` | string (CSV) or array of strings | — | Sort by one or more fields (`"a,b"` or `["a","b"]`, max 4, shared direction). Each part may carry its own `:asc`/`:desc` suffix. No empty part and no duplicate field (answers `order_by must not contain duplicate or empty fields`). Rejected with `join` (`order_by is not supported with join`). Without `cursor`, matches are buffered and sorted before pagination. Multi-field cursor pagination requires the exact composite index (see [Cursor rules](#cursor-rules)). |
 | `order` | `"asc"` or `"desc"` (any case) | `"asc"` | Shared sort direction when `order_by` is set; per-field suffixes override it per part. Anything else answers `order must be asc or desc`. |
 | `total` | bool | false | With `cursor` pagination, also return the total match count in a single round-trip; for `find` + `cursor` it is always numeric (falls back to a full count when no cheap count is available). In non-cursor finds it requests a total field (`rows`/dict envelope) where the plan can compute one. `mode:"fetch"` `total:true` adds the numeric live record count and keeps `cursor` (see [fetch](#fetch-full-object-streaming)). |
-| `format` | `"rows"` / `"csv"` / `"dict"` or absent | JSON array | See response shapes below. Ignored when `join` is present (always tabular). Unknown values answer `format must be rows, csv, or dict`. |
+| `format` | `"rows"` / `"csv"` / `"dict"` or absent | JSON array | See response shapes below. With `join`, output is always the tabular `{"columns":[...],"rows":[...]}` shape (the default/`rows` are equivalent); `csv` is honored; `dict` is rejected with `format=dict is not supported with join`. Unknown values answer `format must be rows, csv, or dict`. |
 | `delimiter` | one byte after JSON decoding (`\t` also accepts the two-character text `\t`) | `,` | CSV separator. `"` / CR / LF / empty / multi-byte values answer `delimiter must be a single character`. |
-| `join` | array | none | See [joins](joins.md). |
+| `join` | array (max 16 entries) | none | Join other objects in the same `dir`; only on `find`. See [joins](joins.md). Every joined object must be readable by the caller's token. |
 | `explain` | bool | false | Return the query plan without executing. See [explain](explain.md). |
 
 Parameters are validated strictly: `limit:"5"` and `offset:"2"` are accepted
@@ -276,7 +276,7 @@ Types are enforced: passing a non-numeric string to `gt` on an `int` field retur
 - `varchar` sorts lexicographically.
 - `order: "asc"` is the default; `"desc"` flips.
 - Equal sort keys are tie-broken deterministically on the record's key hash (16-byte hash order) and then the primary key bytes, following the sort direction; mixed-direction multi-field sorts tie-break ascending.
-- Not compatible with `join` — tabular join output doesn't sort.
+- Rejected with `join` (`order_by is not supported with join`) — join paging is unordered `offset`/`limit`; narrow the driver criteria or sort client-side.
 
 **Without `order_by` (or `cursor`), find order is unspecified** and can differ
 between requests (parallel scans emit in arrival order). Offset paging is
@@ -422,7 +422,7 @@ direction across all fields.
 - Cursor tie-breaks on `hash16(primary_key)` when multiple rows share the same `order_by` value, so pagination is stable across ties.
 - `cursor:null` or `cursor:{}` in the request opts into cursor mode (page 1, walks from start/end).
 - Omitting `cursor` entirely keeps backward-compat behaviour (unwrapped array, buffer-sort for `order_by`).
-- `format:"csv"` and `join` are not supported with cursor — use the non-cursor `find` path for those.
+- `format:"csv"` and `join` are not supported with cursor — use the non-cursor `find` path for those. Precedence: a cursor request with `join` answers `cursor with join is not supported` before the `order_by` + `join` check.
 - `offset` is not allowed with `cursor`: a positive `offset` is rejected with `offset cannot be combined with cursor` (`offset:0` or omitting it is unchanged).
 - `excludedKeys` is honored on every cursor page: excluded rows are skipped before criteria/offset/limit handling, so they neither count toward `limit` nor become the cursor resume point. They are also subtracted from a cursor `total`.
 - Cursor tokens are opaque and stateless: hand them back verbatim. They are not validated against the request (a token from another criteria/order direction is not rejected); cross-field tokens and malformed token shapes are rejected.

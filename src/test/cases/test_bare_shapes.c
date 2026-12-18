@@ -170,13 +170,14 @@ static int test_bare_shapes_run(void) {
     tc_request(tc, "{\"mode\":\"drop-object\",\"dir\":\"default\",\"object\":\"shape_idx\"}", &resp);
     free(resp); resp = NULL;
 
-    /* find format:dict + join → REJECTED */
+    /* find format:dict + join → REJECTED (valid self-join so the format
+       check, not a join resolution error, is what answers). */
     tc_request(tc,
         "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"shape_t\","
         "\"criteria\":[],\"format\":\"dict\","
-        "\"join\":[{\"object\":\"x\",\"local\":\"name\",\"remote\":\"key\",\"as\":\"y\"}]}",
+        "\"join\":[{\"object\":\"shape_t\",\"local\":\"name\",\"remote\":\"key\",\"as\":\"y\"}]}",
         &resp);
-    ASSERT_CONTAINS(resp, "dict", "dict + join → error");
+    ASSERT_CONTAINS(resp, "format=dict is not supported with join", "dict + join → error");
     free(resp); resp = NULL;
 
     tc_close(tc);

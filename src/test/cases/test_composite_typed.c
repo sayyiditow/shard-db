@@ -134,7 +134,7 @@ static int test_composite_join(void) {
     char *r1 = NULL;
     tc_request(tc, "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"cj_driver\","
                     "\"criteria\":[{\"field\":\"score\",\"op\":\"eq\",\"value\":\"100\"}],"
-                    "\"order_by\":\"time\",\"order\":\"asc\",\"limit\":10,"
+                    "\"limit\":10,"
                     "\"fields\":[\"time\"],"
                     "\"join\":[{\"as\":\"r\",\"object\":\"cj_remote\","
                     "\"local\":\"score+time\",\"remote\":\"score+time\","

@@ -2033,6 +2033,8 @@ void schema_caches_shutdown(void);
 void objlock_init(void);
 void objlock_shutdown(void);
 int objlock_rdlock(const char *db_root, const char *object);   /* 0 ok, -1 alloc failure */
+int objlock_rdlock_many(const char *db_root, const char *const *objects, int n);
+void objlock_rdunlock_many(const char *db_root, const char *const *objects, int n);
 int objlock_try_rdlock(const char *db_root, const char *object); /* 0 ok, 1 not acquired (writer active), -1 alloc failure */
 void objlock_rdunlock(const char *db_root, const char *object);
 int objlock_wrlock(const char *db_root, const char *object);   /* 0 ok, -1 alloc failure */

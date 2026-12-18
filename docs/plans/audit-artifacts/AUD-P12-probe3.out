@@ -1,0 +1,273 @@
+create drv {"status":"created","object":"drv","dir":"a","splits":8,"max_key":64,"value_size":442,"fields":20,"storage_version":2,"streams":8}
+
+create rem {"status":"created","object":"rem","dir":"a","splits":8,"max_key":64,"value_size":370,"fields":19,"storage_version":2,"streams":8}
+
+ins rem r0 {"error":"value for field 'b' is not a valid byte: out of byte range (0..255)"}
+
+ins drv d0 {"error":"value for field 'b' is not a valid byte: out of byte range (0..255)"}
+
+ins rem r1 {"status":"inserted","key":"r1"}
+
+ins drv d1 {"status":"inserted","key":"d1"}
+
+ins rem r2 {"status":"inserted","key":"r2"}
+
+ins drv d2 {"status":"inserted","key":"d2"}
+
+ins rem r3 {"status":"inserted","key":"r3"}
+
+ins drv d3 {"status":"inserted","key":"d3"}
+
+ins rem weird 'k,comma' {"status":"inserted","key":"k,comma"}
+
+ins drv weird 'k,comma' {"status":"inserted","key":"Dk,comma"}
+
+ins rem weird 'k"q' {"status":"inserted","key":"k\"q"}
+
+ins drv weird 'k"q' {"status":"inserted","key":"Dk\"q"}
+
+ins rem weird 'k\nnl' {"error":"invalid key"}
+
+ins drv weird 'k\nnl' {"error":"invalid key"}
+
+ins rem weird 'k\\bs' {"status":"inserted","key":"k\\bs"}
+
+ins drv weird 'k\\bs' {"status":"inserted","key":"Dk\\bs"}
+
+ins rem weird 'ké😀' {"status":"inserted","key":"ké😀"}
+
+ins drv weird 'ké😀' {"status":"inserted","key":"Dké😀"}
+
+ins rem weird 'k|pipe' {"status":"inserted","key":"k|pipe"}
+
+ins drv weird 'k|pipe' {"status":"inserted","key":"Dk|pipe"}
+
+ins rem weird 'k\ttab' {"error":"invalid key"}
+
+ins drv weird 'k\ttab' {"error":"invalid key"}
+
+
+== 1. JSON join vs get, driver+remote all types (key join) ==
+ncols 41 nrows 8
+cols ['drv.key', 'drv.i', 'drv.l', 'drv.s', 'drv.b', 'drv.f', 'drv.d', 'drv.n', 'drv.c', 'drv.bo', 'drv.dt', 'drv.dtt', 'drv.dms', 'drv.tm', 'drv.ts', 'drv.u', 'drv.ip4', 'drv.ip6', 'drv.e', 'drv.v', 'drv.rk', 'R.key', 'R.i', 'R.l', 'R.s', 'R.b', 'R.f', 'R.d', 'R.n', 'R.c', 'R.bo', 'R.dt', 'R.dtt', 'R.dms', 'R.tm', 'R.ts', 'R.u', 'R.ip4', 'R.ip6', 'R.e', 'R.v']
+row widths {41} OK
+  RKEY MISMATCH None 'r1'
+  RKEY MISMATCH None 'r2'
+  RKEY MISMATCH None 'ké😀'
+  RKEY MISMATCH None 'r3'
+  RKEY MISMATCH None 'k"q'
+  RKEY MISMATCH None 'k\\bs'
+  RKEY MISMATCH None 'k|pipe'
+  RKEY MISMATCH None 'k,comma'
+mismatches 8
+raw join row text (d1): {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.f","R.d","R.n","R.c","R.l"],"rows":[["d1",2147483647,9223372036854775807,32767,127,3.40282347e+38,1e-300,0.01,-0.0001,false,"20991231","19700101000000","19700101000000000","00:00:00",253402300799000,"ffffffff-ffff-ffff-ffff-ffffffffffff","0.0.0.0","2001:db8::ff00:42:8329","blue","q\"uote,comma\nnl\\bs\ttab|pipe\r\u0001\u001fé日😀 end","r1",3.40282347e+38,1e-300,0.01,-0.0001,9223372036854775807]]}
+
+raw get text (d1): {"i":2147483647,"l":9223372036854775807,"s":32767,"b":127,"f":3.40282347e+38,"d":1e-300,"n":0.01,"c":-0.0001,"bo":false,"dt":"20991231","dtt":"19700101000000","dms":"19700101000000000","tm":"00:00:00","ts":253402300799000,"u":"ffffffff-ffff-ffff-ffff-ffffffffffff","ip4":"0.0.0.0","ip6":"2001:db8::ff00:42:8329","e":"blue","v":"q\"uote,comma\nnl\\bs\ttab|pipe\r\u0001\u001fé日😀 end","rk":"r1"}
+
+raw find text (d1): [{"key":"d1","value":{"f":3.40282347e+38,"d":1e-300,"n":0.01,"c":-0.0001,"l":9223372036854775807}}]
+
+raw join (d3): {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.f","R.d","R.n"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,null,null,null,null,"green","   lead/trail   ","r3",-1.40129846e-45,1e+308,99999999.99]]}
+
+raw get (d3): {"i":7,"l":null,"s":null,"b":null,"f":-1.40129846e-45,"d":1e+308,"n":99999999.99,"c":null,"bo":null,"dt":null,"dtt":null,"dms":null,"tm":null,"ts":null,"u":null,"ip4":null,"ip6":null,"e":"green","v":"   lead/trail   ","rk":"r3"}
+
+
+== 2. CSV join vs plain find CSV, delimiters ==
+delim None hdr ['drv.key', 'drv.i', 'drv.l'] ... nrows 8 widths {40}
+  csv mismatches 0
+delim '|' hdr ['drv.key', 'drv.i', 'drv.l'] ... nrows 8 widths {40}
+  csv mismatches 0
+delim '\t' hdr ['drv.key', 'drv.i', 'drv.l'] ... nrows 8 widths {40}
+  csv mismatches 0
+delim '\\t' hdr ['drv.key', 'drv.i', 'drv.l'] ... nrows 8 widths {40}
+  csv mismatches 0
+delim ';' hdr ['drv.key', 'drv.i', 'drv.l'] ... nrows 8 widths {40}
+  csv mismatches 0
+raw csv d1 row: 'drv.key,drv.i,drv.l,drv.s,drv.b,drv.f,drv.d,drv.n,drv.c,drv.bo,drv.dt,drv.dtt,drv.dms,drv.tm,drv.ts,drv.u,drv.ip4,drv.ip6,drv.e,drv.v,drv.rk,R.v,R.f,R.bo\nd1,2147483647,9223372036854775807,32767,127,3.40282347e+38,1e-300,0.01,-0.0001,false,20991231,19700101000000,19700101000000000,00:00:00,253402300799000,ffffffff-ffff-ffff-ffff-ffffffffffff,0.0.0.0,2001:db8::ff00:42:8329,blue,"q""uote,comma\\u000anl\\\\bs\\u0009tab|pipe\\u000d\\u0001\\u001f\\u007fé日😀 end",r1,"q""uote,comma\\u000anl\\\\bs\\u0009tab|pipe\\u000d\\u0001\\u001f\\u007fé日😀 end",3.40282347e+38,false\n'
+raw csv d2 (NULLs + empty varchar): 'drv.key,drv.v,drv.d,R.v,R.d\nd2,,,,\n'
+raw csv plain d2: 'key,v,d\nd2,,\n'
+raw json d2: {"columns":["drv.key","drv.v","drv.d","R.v","R.d"],"rows":[["d2","",null,"",null]]}
+
+delimiter '' -> '{"error":"delimiter must be a single character"}\n' | plain: '{"error":"delimiter must be a single character"}\n'
+delimiter 'ab' -> '{"error":"delimiter must be a single character"}\n' | plain: '{"error":"delimiter must be a single character"}\n'
+delimiter '\\n' -> '{"error":"delimiter must be a single character"}\n' | plain: '{"error":"delimiter must be a single character"}\n'
+delimiter '\n' -> '{"error":"delimiter must be a single character"}\n' | plain: '{"error":"delimiter must be a single character"}\n'
+delimiter '"' -> '{"error":"delimiter must be a single character"}\n' | plain: '{"error":"delimiter must be a single character"}\n'
+delimiter '\r' -> '{"error":"delimiter must be a single character"}\n' | plain: '{"error":"delimiter must be a single character"}\n'
+delimiter 'é' -> '{"error":"delimiter must be a single character"}\n' | plain: '{"error":"delimiter must be a single character"}\n'
+delimiter ',' -> 'drv.key,drv.v,R.v\nd2,,\n' | plain: 'key,v\nd2,\n'
+delimiter None -> '{"error":"delimiter must be a single character"}\n' | plain: '{"error":"delimiter must be a single character"}\n'
+delimiter 5 (number): '{"error":"delimiter must be a single character"}\n'
+delimiter without csv: '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","rem
+
+== 3. weird keys (driver + remote key column) ==
+json: [('Dk"q', 43, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, 'wd', 'k"q', None, 42), ('Dk,comma', 43, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, 'wd', 'k,comma', None, 42), ('Dk\\bs', 43, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, 'wd', 'k\\bs', None, 42), ('Dk|pipe', 43, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, 'wd', 'k|pipe', None, 42), ('Dké😀', 43, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, 'wd', 'ké😀', None, 42)]
+csv rows parsed: [['drv.key', 'drv.i', 'drv.l', 'drv.s', 'drv.b', 'drv.f', 'drv.d', 'drv.n', 'drv.c', 'drv.bo', 'drv.dt', 'drv.dtt', 'drv.dms', 'drv.tm', 'drv.ts', 'drv.u', 'drv.ip4', 'drv.ip6', 'drv.e', 'drv.v', 'drv.rk', 'R.key', 'R.i'], ['Dk,comma', '43', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 'wd', 'k,comma', '', '42'], ['Dké😀', '43', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 'wd', 'ké😀', '', '42'], ['Dk|pipe', '43', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 'wd', 'k|pipe', '', '42'], ['Dk"q', '43', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 'wd', 'k"q', '', '42'], ['Dk\\\\bs', '43', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 'wd', 'k\\\\bs', '', '42']]
+csv raw: 'drv.key,drv.i,drv.l,drv.s,drv.b,drv.f,drv.d,drv.n,drv.c,drv.bo,drv.dt,drv.dtt,drv.dms,drv.tm,drv.ts,drv.u,drv.ip4,drv.ip6,drv.e,drv.v,drv.rk,R.key,R.i\n"Dk,comma",43,,,,,,,,,,,,,,,,,,wd,"k,comma",,42\nDké😀,43,,,,,,,,,,,,,,,,,,wd,ké😀,,42\nDk|pipe,43,,,,,,,,,,,,,,,,,,wd,k|pipe,,42\n"Dk""q",43,,,,,,,,,,,,,,,,,,wd,"k""q",,42\nDk\\\\bs,43,,,,,,,,,,,,,,,,,,wd,k\\\\bs,,42\n'
+
+== 4. formats with join ==
+format 'dict' -> {"error":"format=dict is not supported with join"}
+
+format 'rows' -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"
+format 'json' -> {"error":"format must be rows, csv, or dict"}
+
+format 'array' -> {"error":"format must be rows, csv, or dict"}
+
+format 'xml' -> {"error":"format must be rows, csv, or dict"}
+
+format 'CSV' -> {"error":"format must be rows, csv, or dict"}
+
+format '' -> {"error":"format must be rows, csv, or dict"}
+
+format ' csv' -> {"error":"format must be rows, csv, or dict"}
+
+format None -> {"error":"format must be rows, csv, or dict"}
+
+format 1 -> {"error":"format must be rows, csv, or dict"}
+
+no format -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"
+
+== 5. cursor / total / order_by / fields / offset / limit with join ==
+{"cursor": null} -> {"error":"cursor requires order_by"}
+
+{"cursor": {}} -> {"error":"cursor requires order_by"}
+
+{"cursor": "abc"} -> {"error":"cursor must be a JSON object"}
+
+{"total": true} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"total": true, "format": "csv"} -> {"error":"\"total\" with format=csv is not supported"}
+
+{"total": true, "limit": 1} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"order_by": "i"} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"order_by": "i", "order": "desc"} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"order_by": "i", "limit": 2} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"order_by": "nosuch"} -> {"error":"unknown field 'nosuch' in order_by"}
+
+{"order": "desc"} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"fields": "i"} -> {"columns":["drv.key","drv.i","R.i"],"rows":[["d3",7,7],["Dké😀",43,42],["Dk,comma",43,42],["Dk|pipe",43,42],["Dk\"q",43,42],["d2",0,0],["Dk\\bs",43,42],["d1",2147483647,2147483647]]}
+
+{"fields": ["i", "v"]} -> {"columns":["drv.key","drv.i","drv.v","R.i"],"rows":[["d3",7,"   lead/trail   ",7],["Dké😀",43,"wd",42],["Dk,comma",43,"wd",42],["Dk|pipe",43,"wd",42],["Dk\"q",43,"wd",42],["d2",0,"",0],["Dk\\bs",43,"wd",42],["d1",2147483647,"q\"uote,comma\nnl\\bs\ttab|pipe\r\u0001\u001fé日😀 end",2147483647]]}
+
+{"fields": "nosuch"} -> {"error":"unknown field 'nosuch' in projection"}
+
+{"fields": "key"} -> {"error":"unknown field 'key' in projection"}
+
+{"fields": "i,i"} -> {"columns":["drv.key","drv.i","drv.i","R.i"],"rows":[["d3",7,7,7],["Dké😀",43,43,42],["Dk,comma",43,43,42],["Dk|pipe",43,43,42],["Dk\"q",43,43,42],["d2",0,0,0],["Dk\\bs",43,43,42],["d1",2147483647,2147483647,2147483647]]}
+
+{"fields": []} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"fields": ""} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"offset": 1, "limit": 1} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["Dké😀",43,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null
+{"limit": 0} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+{"offset": 1000} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[]}
+
+{"limit": -1} -> {"error":"limit must be a non-negative integer"}
+
+{"limit": "2"} -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,nu
+order_by i desc w/o join (reference): [{"key":"d1","value":{"i":2147483647}},{"key":"Dk|pipe","value":{"i":43}},{"key":"Dk\"q","value":{"i":43}},{"key":"Dk,comma","value":{"i":43}},{"key":"Dk\\bs","value":{"i":43}},{"key":"Dké😀","value":{"i":43}},{"key":"d3","value":{"i":7}},{"key":"d2","value":{"i":0}}]
+
+
+== 6. join on other modes ==
+count {"criteria": []} -> 8
+
+aggregate {"aggregates": [{"fn": "count", "alias": "n"}]} -> {"n":8}
+
+fetch {} -> {"error":"fetch does not support join; use find"}
+
+get {"key": "d0"} -> {"error":"Not found"}
+
+get {"keys": ["d0", "d1"]} -> {"d0":null,"d1":{"i":2147483647,"l":9223372036854775807,"s":32767,"b":127,"f":3.40282347e+38,"d":1e-300,"n":0.01,"c":-0.0001,"bo":false,"dt":"20991231","dtt":"19700101000000","dms":"19700101000000000"
+exists {"key": "d0"} -> false
+
+keys {} -> ["d1","Dk\\bs","Dké😀","d2","d3","Dk\"q","Dk|pipe","Dk,comma"]
+
+bulk-delete {"criteria": [{"field": "i", "op": "eq", "value": "999"}]} -> {"matched":0,"deleted":0,"skipped":0}
+
+explain {"criteria": []} -> {"error":"Unknown mode: explain"}
+
+find {"criteria": [], "explain": true} -> {"plan":"scan","order":"none","total_cheap":false,"table_rows":8,"source":[],"postfilter":[],"hints":[]}
+
+find w/o criteria w/ join -> {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"
+
+== 7. header escaping: weird as / field names ==
+as 'a"b' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|a\\"b.i\nd3|7||||-
+as 'a\\b' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|a\\\\b.i\nd3|7||||
+as 'a,b' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|a,b.i\nd3|7||||-1.
+as 'a\nb' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|a\\nb.i\nd3|7||||-
+as 'a|b' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|a|b.i\nd3|7||||-1.
+as 'é' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|\\u00e9.i\nd3|7|||
+as 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|xxxxxxxxxxxxxxxxxx
+as '' valid-json '[{"key":"d3","value":{"i":7,"l":null,"s":null,"b":null,"f":-1.40129846e-45,"d":1e+308,"n":99999999.99,"c":null,"bo":null,"dt":null,"dtt":null,"dms":null,"tm":n  | csv: 'key|i|l|s|b|f|d|n|c|bo|dt|dtt|dms|tm|ts|u|ip4|ip6|e|v|rk\nd3|7||||-1.40129846e-45|1e+308|99999999.99|||||||||||green|   lead/trail   |r3\n'
+as ' ' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk| .i\nd3|7||||-1.40
+as 'drv' valid-json '{"error":"join \'as\' [drv] collides with driver object name"}\n'  | csv: '{"error":"join \'as\' [drv] collides with driver object name"}\n'
+as 'R.x' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|R.x.i\nd3|7||||-1.
+as 'key' valid-json '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4"  | csv: 'drv.key|drv.i|drv.l|drv.s|drv.b|drv.f|drv.d|drv.n|drv.c|drv.bo|drv.dt|drv.dtt|drv.dms|drv.tm|drv.ts|drv.u|drv.ip4|drv.ip6|drv.e|drv.v|drv.rk|key.i\nd3|7||||-1.
+fields ["i\"x"] INVALID-JSON {"error":"join field [rem.i\] not found"}
+
+fields ["key", "key"] valid-json {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.key","R.i","R.l","R.s"
+fields ["i", "i"] valid-json {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i","R.i"],"rows":[["d3
+fields ["KEY"] valid-json {"error":"join field [rem.KEY] not found"}
+
+fields ["key"] valid-json {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.key","R.i","R.l","R.s"
+fields [1, 2] valid-json {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i","R.l","R.s","R.b","
+fields "i" valid-json {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,nu
+fields ["i", null] valid-json {"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,nu
+fields ["i\\u0041"] valid-json {"error":"join field [rem.i\\u0041] not found"}
+
+fields ["  i"] valid-json {"error":"join field [rem.  i] not found"}
+
+fields ["v+i"] valid-json {"error":"composite projection field [v+i] not supported"}
+
+fields {"a": "i"} valid-json {"error":"join field [rem.a] not found"}
+
+
+== 8. empty result shapes ==
+empty driver None inner -> '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[]}\n'
+empty driver None left -> '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[]}\n'
+inner-all-dropped None -> '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[]}\n'
+left-null None -> '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,null,null,null,null,"green","   lead/trail   ","r3",null]]}\n'
+empty driver csv inner -> 'drv.key,drv.i,drv.l,drv.s,drv.b,drv.f,drv.d,drv.n,drv.c,drv.bo,drv.dt,drv.dtt,drv.dms,drv.tm,drv.ts,drv.u,drv.ip4,drv.ip6,drv.e,drv.v,drv.rk,R.i\n'
+empty driver csv left -> 'drv.key,drv.i,drv.l,drv.s,drv.b,drv.f,drv.d,drv.n,drv.c,drv.bo,drv.dt,drv.dtt,drv.dms,drv.tm,drv.ts,drv.u,drv.ip4,drv.ip6,drv.e,drv.v,drv.rk,R.i\n'
+inner-all-dropped csv -> 'drv.key,drv.i,drv.l,drv.s,drv.b,drv.f,drv.d,drv.n,drv.c,drv.bo,drv.dt,drv.dtt,drv.dms,drv.tm,drv.ts,drv.u,drv.ip4,drv.ip6,drv.e,drv.v,drv.rk,R.i\n'
+left-null csv -> 'drv.key,drv.i,drv.l,drv.s,drv.b,drv.f,drv.d,drv.n,drv.c,drv.bo,drv.dt,drv.dtt,drv.dms,drv.tm,drv.ts,drv.u,drv.ip4,drv.ip6,drv.e,drv.v,drv.rk,R.i\nd3,7,,,,-1.40129846e-45,1e+308,99999999.99,,,,,,,,,,,green,   lead/trail   ,r3,\n'
+empty driver rows inner -> '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[]}\n'
+empty driver rows left -> '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[]}\n'
+inner-all-dropped rows -> '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[]}\n'
+left-null rows -> '{"columns":["drv.key","drv.i","drv.l","drv.s","drv.b","drv.f","drv.d","drv.n","drv.c","drv.bo","drv.dt","drv.dtt","drv.dms","drv.tm","drv.ts","drv.u","drv.ip4","drv.ip6","drv.e","drv.v","drv.rk","R.i"],"rows":[["d3",7,null,null,null,-1.40129846e-45,1e+308,99999999.99,null,null,null,null,null,null,null,null,null,null,"green","   lead/trail   ","r3",null]]}\n'
+
+== 9. column order stability / column count vs row width over many variants ==
+UNSTABLE None None None
+UNSTABLE None None rows
+UNSTABLE None None csv
+UNSTABLE None v None
+UNSTABLE None v rows
+UNSTABLE None v csv
+UNSTABLE None i,v,rk None
+UNSTABLE None i,v,rk rows
+UNSTABLE None i,v,rk csv
+UNSTABLE ['i'] None None
+UNSTABLE ['i'] None rows
+UNSTABLE ['i'] None csv
+UNSTABLE ['i'] v None
+UNSTABLE ['i'] v rows
+UNSTABLE ['i'] v csv
+UNSTABLE ['i'] i,v,rk None
+UNSTABLE ['i'] i,v,rk rows
+UNSTABLE ['i'] i,v,rk csv
+UNSTABLE ['v', 'i', 'key'] None None
+UNSTABLE ['v', 'i', 'key'] None rows
+UNSTABLE ['v', 'i', 'key'] None csv
+UNSTABLE ['v', 'i', 'key'] v None
+UNSTABLE ['v', 'i', 'key'] v rows
+UNSTABLE ['v', 'i', 'key'] v csv
+UNSTABLE ['v', 'i', 'key'] i,v,rk None
+UNSTABLE ['v', 'i', 'key'] i,v,rk rows
+UNSTABLE ['v', 'i', 'key'] i,v,rk csv
+UNSTABLE ['key'] None None
+UNSTABLE ['key'] None rows
+UNSTABLE ['key'] None csv
+UNSTABLE ['key'] v None
+UNSTABLE ['key'] v rows
+UNSTABLE ['key'] v csv
+UNSTABLE ['key'] i,v,rk None
+UNSTABLE ['key'] i,v,rk rows
+UNSTABLE ['key'] i,v,rk csv
+variant issues 36

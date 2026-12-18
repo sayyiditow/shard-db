@@ -718,6 +718,7 @@ static int auto_key_generate(const Schema *sc, const char *db_root,
 
 /* ========== NQL DISPATCH ========== */
 
+static int join_remote_exists(const char *db_root, const char *name);
 static void dispatch_nql_query(const char *raw_db_root, const char *line,
                                 const char *client_ip) {
     NqlCommand cmd;
@@ -735,8 +736,22 @@ static void dispatch_nql_query(const char *raw_db_root, const char *line,
             nql_free_command(&cmd);
             return;
         }
+        for (int ji = 0; ji < cmd.njoins; ji++) {
+            if (!is_authorized(cmd.auth, cmd.dir, cmd.joins[ji].object, "find")) {
+                LOG_AUDIT(LOG_SUB_AUTH, "AUTH failed: ip=%s nql_mode=%d remote=%s",
+                          client_ip, cmd.mode, cmd.joins[ji].object);
+                OUT("{\"error\":\"auth failed\"}\n");
+                nql_free_command(&cmd);
+                return;
+            }
+        }
     }
 
+    if (cmd.njoins > 0 && (cmd.mode != NQL_FIND || cmd.explain)) {
+        OUT("{\"error\":\"join is only supported with find\"}\n");
+        nql_free_command(&cmd);
+        return;
+    }
     if (!is_valid_dir(cmd.dir)) {
         OUT("{\"error\":\"Unknown dir: %s\"}\n", cmd.dir);
         nql_free_command(&cmd);
@@ -765,7 +780,31 @@ static void dispatch_nql_query(const char *raw_db_root, const char *line,
        trade-off; NQL reads now pay the same (small, shared-lock) cost JSON
        reads do. If NQL ever grows a write mode, that mode's case still needs
        nothing extra here — this now covers all of them uniformly. */
-    if (objlock_rdlock(db_root, cmd.obj) != 0) {
+    int use_many = (cmd.njoins > 0);
+    char lock_names[17][256];
+    const char *lock_objs[17];
+    int nlock = 0;
+    if (use_many) {
+        snprintf(lock_names[0], sizeof(lock_names[0]), "%s", cmd.obj);
+        lock_objs[nlock++] = lock_names[0];
+        for (int ji = 0; ji < cmd.njoins && nlock < 17; ji++) {
+            if (!join_remote_exists(db_root, cmd.joins[ji].object)) {
+                char jerr[512];
+                join_errf(jerr, sizeof(jerr), "join remote object [%s] not found",
+                          cmd.joins[ji].object);
+                OUT("{\"error\":\"%s\"}\n", jerr);
+                nql_free_command(&cmd);
+                return;
+            }
+            snprintf(lock_names[nlock], sizeof(lock_names[nlock]), "%s",
+                     cmd.joins[ji].object);
+            lock_objs[nlock] = lock_names[nlock];
+            nlock++;
+        }
+    }
+    int lock_rc = use_many ? objlock_rdlock_many(db_root, lock_objs, nlock)
+                           : objlock_rdlock(db_root, cmd.obj);
+    if (lock_rc != 0) {
         OUT("{\"error\":\"object lock unavailable\"}\n");
         nql_free_command(&cmd);
         return;
@@ -817,7 +856,8 @@ static void dispatch_nql_query(const char *raw_db_root, const char *line,
                            0);
         break;
     }
-    objlock_rdunlock(db_root, cmd.obj);
+    if (use_many) objlock_rdunlock_many(db_root, lock_objs, nlock);
+    else objlock_rdunlock(db_root, cmd.obj);
 
     nql_free_command(&cmd);
 }
@@ -1273,6 +1313,25 @@ static int vacuum_parse_compact(const JsonObj *req, int *out) {
     return 1;
 }
 
+/* Only lock join remotes that exist: objlock entries are immortal, so
+   locking attacker-chosen names would grow the table without bound. A
+   missing remote is reported as not found before any lock is taken. */
+static int join_remote_exists(const char *db_root, const char *name) {
+    char path[PATH_MAX];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/%s/fields.conf", db_root, name);
+    return stat(path, &st) == 0;
+}
+
+static void dispatch_release_objlocks(const char *db_root, const char *object,
+                                      int took_wrlock, int took_rdlock,
+                                      int use_many, const char *const *objs,
+                                      int n) {
+    if (use_many) objlock_rdunlock_many(db_root, objs, n);
+    else if (took_wrlock) objlock_wrunlock(db_root, object);
+    else if (took_rdlock) objlock_rdunlock(db_root, object);
+}
+
 void dispatch_json_query(const char *raw_db_root, const char *json, const char *client_ip) {
     /* Concurrency cap: take a slot up-front; release on any return path
        via the cleanup attribute. Bounds peak query-buffer RAM at
@@ -1299,6 +1358,14 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     json_parse_object(json, strlen(json), &req);
 
     char *mode = json_obj_strdup(&req, "mode");
+    const char *join_span = NULL; size_t join_span_len = 0;
+    int join_present = json_obj_get(&req, "join", &join_span, &join_span_len) ? 1 : 0;
+    char join_collect_names[16][256];
+    int join_collect_count = 0;
+    int join_find_many = 0;
+    int join_use_many = 0;
+    const char *join_lock_objs[17];
+    int join_lock_n = 0;
 
     /* Per-request statement timeout. Set unconditionally at the start of every
        dispatch so the next request on this worker thread never inherits a
@@ -1667,13 +1734,74 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         char *req_dir = json_obj_strdup(&req, "dir");
         char *req_obj = json_obj_strdup(&req, "object");
         int ok = auth && is_authorized(auth, req_dir, req_obj, mode);
-        free(auth); free(req_dir); free(req_obj);
         if (!ok) {
+            free(auth); free(req_dir); free(req_obj);
             LOG_AUDIT(LOG_SUB_AUTH, "AUTH failed: ip=%s mode=%s", client_ip, mode ? mode : "");
             free(mode);
             OUT("{\"error\":\"auth failed\"}\n");
             return;
         }
+        if (join_present && mode && strcmp(mode, "find") == 0 &&
+            json_obj_is_true(&req, "explain")) {
+            free(auth); free(req_dir); free(req_obj); free(mode);
+            OUT("{\"error\":\"join is only supported with find\"}\n");
+            return;
+        }
+        if (mode && strcmp(mode, "find") == 0 && join_present) {
+            char *jraw = json_obj_strdup_raw(&req, "join");
+            if (!jraw) {
+                free(auth); free(req_dir); free(req_obj); free(mode);
+                OUT("{\"error\":\"out of memory\"}\n");
+                return;
+            }
+            char jerr[512];
+            if (join_collect_objects(jraw, join_collect_names, 16,
+                                     &join_collect_count, jerr, sizeof(jerr)) < 0) {
+                OUT("{\"error\":\"%s\"}\n", jerr);
+                free(jraw); free(auth); free(req_dir); free(req_obj); free(mode);
+                return;
+            }
+            free(jraw);
+            for (int ji = 0; ji < join_collect_count; ji++) {
+                if (!is_authorized(auth, req_dir, join_collect_names[ji], "find")) {
+                    LOG_AUDIT(LOG_SUB_AUTH, "AUTH failed: ip=%s mode=%s remote=%s",
+                              client_ip, mode, join_collect_names[ji]);
+                    free(auth); free(req_dir); free(req_obj); free(mode);
+                    OUT("{\"error\":\"auth failed\"}\n");
+                    return;
+                }
+            }
+            join_find_many = 1;
+        }
+        free(auth); free(req_dir); free(req_obj);
+    } else if (join_present && mode && strcmp(mode, "find") == 0 &&
+               json_obj_is_true(&req, "explain")) {
+        free(mode);
+        OUT("{\"error\":\"join is only supported with find\"}\n");
+        return;
+    } else if (mode && strcmp(mode, "find") == 0 && join_present) {
+        char *jraw = json_obj_strdup_raw(&req, "join");
+        if (!jraw) {
+            free(mode);
+            OUT("{\"error\":\"out of memory\"}\n");
+            return;
+        }
+        char jerr[512];
+        if (join_collect_objects(jraw, join_collect_names, 16,
+                                 &join_collect_count, jerr, sizeof(jerr)) < 0) {
+            OUT("{\"error\":\"%s\"}\n", jerr);
+            free(jraw); free(mode);
+            return;
+        }
+        free(jraw);
+        join_find_many = 1;
+    }
+
+    if (join_present &&
+        (!mode || (strcmp(mode, "find") != 0 && strcmp(mode, "fetch") != 0))) {
+        free(mode);
+        OUT("{\"error\":\"join is only supported with find\"}\n");
+        return;
     }
 
     /* Slice 2: single-key modes decode `key` as JSON. An undecodable key is a
@@ -2301,6 +2429,25 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     SlotcaskDb *guard_sdb SDB_REG_REF = NULL;
     int took_wrlock = mode_is_schema(mode);
     int took_rdlock = !took_wrlock;
+    if (join_find_many) {
+        join_use_many = 1;
+        join_lock_n = 0;
+        join_lock_objs[join_lock_n++] = object;
+        for (int ji = 0; ji < join_collect_count && join_lock_n < 17; ji++) {
+            if (!join_remote_exists(db_root, join_collect_names[ji])) {
+                /* Never run a join over a remote we did not lock: report
+                   it missing here instead of racing a concurrent create. */
+                char jerr[512];
+                join_errf(jerr, sizeof(jerr), "join remote object [%s] not found",
+                          join_collect_names[ji]);
+                OUT("{\"error\":\"%s\"}\n", jerr);
+                free(guard_json);
+                free(mode); free(dir); free(object);
+                return;
+            }
+            join_lock_objs[join_lock_n++] = join_collect_names[ji];
+        }
+    }
     if (took_wrlock) {
         if (objlock_wrlock(db_root, object) != 0) {
             OUT("{\"error\":\"objlock_wrlock failed for %s\"}\n", mode);
@@ -2309,7 +2456,11 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             return;
         }
     } else if (took_rdlock) {
-        if (objlock_rdlock(db_root, object) != 0) {
+        int lrc = join_use_many
+                ? objlock_rdlock_many(db_root, join_lock_objs, join_lock_n)
+                : objlock_rdlock(db_root, object);
+        if (lrc != 0) {
+            join_use_many = 0;
             OUT("{\"error\":\"objlock_rdlock failed for %s\"}\n", mode);
             free(guard_json);
             free(mode); free(dir); free(object);
@@ -2330,8 +2481,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         strcasecmp(mode, "backup") != 0 &&
         slotcask_bmfix_object_disabled(db_root, object)) {
         OUT("{\"error\":\"object writes disabled: bitmap repair failed at startup; run reindex\"}\n");
-        if (took_wrlock) objlock_wrunlock(db_root, object);
-        else objlock_rdunlock(db_root, object);
+        dispatch_release_objlocks(db_root, object, took_wrlock, took_rdlock,
+                                  join_use_many, join_lock_objs, join_lock_n);
         free(guard_json);
         free(mode); free(dir); free(object);
         return;
@@ -2366,8 +2517,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             free(guard_json);
             guard_json = NULL;
             slotcask_write_reservation_end(&guard_res);
-            if (took_wrlock) objlock_wrunlock(db_root, object);
-            else objlock_rdunlock(db_root, object);
+            dispatch_release_objlocks(db_root, object, took_wrlock, took_rdlock,
+                                      join_use_many, join_lock_objs, join_lock_n);
             free(mode); free(dir); free(object);
             return;
         } else if (is_write_mode) {
@@ -2426,8 +2577,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             guard_json = NULL;
             if (reject) {
                 slotcask_write_reservation_end(&guard_res);
-                if (took_wrlock) objlock_wrunlock(db_root, object);
-                else objlock_rdunlock(db_root, object);
+                dispatch_release_objlocks(db_root, object, took_wrlock, took_rdlock,
+                                          join_use_many, join_lock_objs, join_lock_n);
                 free(mode); free(dir); free(object);
                 return;
             }
@@ -2698,8 +2849,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                                : "order_by must not contain duplicate or empty fields";
         if (param_err) {
             OUT("{\"error\":\"%s\"}\n", param_err);
-            if (took_wrlock) objlock_wrunlock(db_root, object);
-            else if (took_rdlock) objlock_rdunlock(db_root, object);
+            dispatch_release_objlocks(db_root, object, took_wrlock, took_rdlock,
+                                      join_use_many, join_lock_objs, join_lock_n);
             free(criteria); free(fields); free(excl); free(fmt); free(delim);
             free(join); free(ob); free(od); free(cur);
             free(mode); free(dir); free(object);
@@ -3184,8 +3335,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     }
 
     slotcask_write_reservation_end(&guard_res);
-    if (took_wrlock) objlock_wrunlock(db_root, object);
-    else if (took_rdlock) objlock_rdunlock(db_root, object);
+    dispatch_release_objlocks(db_root, object, took_wrlock, took_rdlock,
+                              join_use_many, join_lock_objs, join_lock_n);
 
     free(mode); free(dir); free(object);
 }

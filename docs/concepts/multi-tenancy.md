@@ -120,6 +120,8 @@ Every query that takes a `dir` parameter (all data CRUD + queries + schema mutat
 
 Nothing automatic. **Joins** (`find` with `join`) are same-dir only — a driver object can only join to objects in the same `dir`. Cross-tenant data needs two queries and an app-side merge.
 
+**Join authorization:** for non-trusted callers, `is_authorized(token, dir, remote, "find")` must pass for **every** distinct joined object (object/tenant/global scope and at least `r` permission) before any remote schema lookup or lock is taken. A token scoped to the driver object cannot join into another object in the same `dir`, even one with its own `tokens.conf`; an unauthorized or unknown remote answers the same `auth failed` (no existence leak). Trusted IPs bypass tokens as for direct reads. All joined objects are also read-locked together with the driver for the whole response.
+
 ## What still doesn't isolate
 
 - **CPU / memory** — all tenants share the same worker pool and caches. A tenant with a heavy scan affects others. The `TIMEOUT` / per-request `timeout_ms` and `QUERY_BUFFER_MB` are the main levers; `SLOW_QUERY_MS` log surfaces offenders.

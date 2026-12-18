@@ -423,14 +423,54 @@ Complements the table above for bulk modes.
 
 ### Joins
 
+Precedence: join grammar validation and the remote-object existence check run at
+dispatch, after the mode/auth checks and before the find parameter errors
+(offset, limit, order, format, `excludedKeys`, `order_by` syntax), so a missing
+remote answers `join remote object [x] not found` ahead of those; inside `cmd_find_do_impl` schema resolution runs before the
+cursor branch, so an invalid join answers its join error first, then
+`cursor with join is not supported`, then `order_by is not supported with join`
+(or `format=dict is not supported with join`). A cursor request with `join`
+still gets `cursor with join is not supported`.
+
 | `error` | Cause | Recovery |
 |---|---|---|
+| `join is only supported with find` | A `join` member (any value, including `null`) is present on a JSON mode other than `find`/`fetch`, or on NQL count/aggregate/`--explain`; JSON `find` with `explain:true` too. | Use `join` only on `find` (drop `explain` for joined queries). |
+| `fetch does not support join; use find` | `fetch` carried `join`. | Use `find` or drop `join`. |
+| `order_by is not supported with join` | `order_by` (string, array or with `order`) combined with `join` (JSON or NQL). | Drop `order_by`; join paging is unordered `offset`/`limit`. |
+| `format=dict is not supported with join` | `format:dict` with `join` (JSON or NQL). | Use the default/`rows`/`csv` format. |
+| `cursor with join is not supported` | Cursor pagination combined with `join`. | Drop one. |
+| `join must be a non-empty array` | `join` is `[]`, `null`, `{}`, `""` or not an array. | Send a non-empty array of join objects (or omit `join`). |
+| `join entries must be objects` | A join array element is not a JSON object. | Fix the entry. |
+| `invalid join entry` | A join object is malformed/unterminated. | Fix the JSON. |
+| `invalid join array` | Missing/extra comma or malformed separator between join entries. | Fix the array. |
+| `unterminated join array` | The join array is not closed. | Fix the JSON. |
+| `trailing garbage after join array` | Data follows the closing `]` of the join value. | Remove it. |
+| `too many joins (max 16)` | More than 16 join entries (JSON or NQL). | Split into multiple queries or drop joins. |
+| `join entry too long` | One JSON join entry is at least `MAX_LINE` (65536) bytes. | Shorten the entry. |
+| `join token too long` | An object/local/remote/`as` token or NQL field name exceeds 255 bytes. | Shorten it. |
+| `too many fields` | A join's `fields` has more than 256 entries (including `key`) or an NQL field list exceeds 1023 bytes. | Project fewer fields. |
+| `join entry requires object, local, and remote` | A required key is missing or empty. | Provide all three. |
+| `invalid join object` / `invalid join object [<name>]` | `object` is not a string, empty, too long, or fails `is_valid_object` (no `/`, `\`, `:`, leading dot, control chars; <=255 bytes). | Use a valid object name. |
+| `invalid join local field` / `join local field [<name>] not found` | `local` is not a string, empty, or not a live driver field (or a composite part is unknown/empty; `"key"` is not a field). | Fix the driver field name(s). |
+| `invalid join remote field` / `join remote field [<name>] invalid` | `remote` is not a string, empty, or has an empty composite part. | Fix the remote field name. |
+| `invalid join 'as'` / `invalid join 'as' [<name>]` | Explicit `as` is not a string, empty, longer than 64 chars, or contains characters outside `[A-Za-z0-9_-]`. | Use `[A-Za-z0-9_-]{1,64}`. |
+| `invalid join type` | `type` is not the exact string `inner` or `left` (absent defaults to inner; `null`/other values rejected). | Use `inner` or `left`. |
+| `unknown key in join entry` | A join object contains a key other than `object`/`local`/`remote`/`as`/`type`/`fields` (e.g. `typ`, `feilds`, nested `join`/`criteria`). | Remove/fix the key. |
+| `join fields must be an array` | `fields` is not a JSON array (string, number, object, null). | Send an array of strings. |
+| `join fields must be a non-empty array` | `fields:[]`. | List at least one field/`key` or omit `fields`. |
+| `join field must be a string` / `join field must be a non-empty string` | A `fields` element is not a string / is `""`. | Use unique non-empty field-name strings. |
+| `join field too long` / `invalid join field` | A `fields` name is longer than 255 bytes or contains a control character. | Use a valid field name (1-255 bytes, no control chars). |
+| `invalid join fields array` | Malformed array separators/unterminated element in `fields`. | Fix the array. |
+| `duplicate join field [<name>]` | The same field appears twice in `fields` (including `["key","key"]`, JSON or NQL). | Remove the duplicate. |
+| `join composite field arity mismatch` | Composite `local` and `remote` have different `+` part counts. | Match the arities. |
+| `composite local field cannot join remote 'key'` | Composite `local` paired with `remote:"key"`. | Use a single driver field for key joins or a composite remote field. |
 | `join 'as' [<as>] collides with driver object name` | A join alias equals the driver object's name. | Rename the alias. |
 | `duplicate join 'as' [<as>]` | Two joins share an alias. | Use distinct aliases. |
-| `join remote object [<obj>] not found` | The joined object does not exist. | Fix the name. |
-| `join remote field [<obj.field>] must be 'key' or indexed` | The remote join field is neither the key nor indexed. | Index it. |
-| `join field [<obj.field>] not found` | The join's driver field does not exist. | Fix the name. |
+| `join remote object [<obj>] not found` | The joined object does not exist in the same `dir`. | Fix the name or create it. |
+| `join remote field [<obj>.<field>] must be 'key' or have a btree index` | The remote join field is neither `key` nor declared as a btree index (bitmap-only, trigram-only, unindexed, or after `remove-index`). Unreadable `index.conf` fails closed with this error. A btree index with zero records is valid and matches nothing. | Use `key` or add a btree index (`add-index <field>`). |
+| `join field [<obj>.<field>] not found` | A projected remote field does not exist (or the quoted name is not found in the remote schema). | Fix the projection. |
 | `composite projection field [<name>] not supported` | A composite-index field was named in the join projection. | Project the plain fields. |
+| `invalid join specification` | Fallback when an escaped join error fragment does not fit its buffer. | Shorten the offending name. |
 
 ### Aggregate
 

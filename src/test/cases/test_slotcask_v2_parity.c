@@ -63,6 +63,57 @@ static int request_pair(TestClient *tc, const char *templ,
     return eq;
 }
 
+/* Compare two {"columns":...,"rows":[...]} responses as unordered row
+   multisets (no order_by is allowed with join). */
+static int parity_row_sets_equal(const char *r1, const char *r2) {
+    if (!r1 || !r2 || strstr(r1, "\"error\"") || strstr(r2, "\"error\""))
+        return 0;
+    const char *p1 = strstr(r1, "\"rows\":[");
+    const char *p2 = strstr(r2, "\"rows\":[");
+    if (!p1 || !p2) return 0;
+    p1 += strlen("\"rows\":[");
+    p2 += strlen("\"rows\":[");
+    char *rows1[128]; char *rows2[128];
+    int n1 = 0, n2 = 0;
+    while (*p1 && *p1 != ']' && n1 < 128) {
+        if (*p1 != '[') { p1++; continue; }
+        const char *e = strchr(p1, ']');
+        if (!e) break;
+        size_t l = (size_t)(e - p1 + 1);
+        rows1[n1] = malloc(l + 1);
+        if (!rows1[n1]) break;
+        memcpy(rows1[n1], p1, l); rows1[n1][l] = '\0';
+        n1++;
+        p1 = e + 1;
+    }
+    while (*p2 && *p2 != ']' && n2 < 128) {
+        if (*p2 != '[') { p2++; continue; }
+        const char *e = strchr(p2, ']');
+        if (!e) break;
+        size_t l = (size_t)(e - p2 + 1);
+        rows2[n2] = malloc(l + 1);
+        if (!rows2[n2]) break;
+        memcpy(rows2[n2], p2, l); rows2[n2][l] = '\0';
+        n2++;
+        p2 = e + 1;
+    }
+    int equal = n1 == n2 && n1 > 0;
+    int *used = calloc((size_t)(n2 > 0 ? n2 : 1), sizeof(int));
+    for (int i = 0; equal && i < n1; i++) {
+        int match = 0;
+        for (int j = 0; j < n2; j++) {
+            if (!used[j] && strcmp(rows1[i], rows2[j]) == 0) {
+                used[j] = 1; match = 1; break;
+            }
+        }
+        if (!match) equal = 0;
+    }
+    free(used);
+    for (int i = 0; i < n1; i++) free(rows1[i]);
+    for (int i = 0; i < n2; i++) free(rows2[i]);
+    return equal && n1 == 12;
+}
+
 #define ASSERT_PAIR_EQ(tc, templ, name) do { \
     char *r1 = NULL, *r2 = NULL; \
     int eq = request_pair(tc, templ, V1, V2, &r1, &r2); \
@@ -319,14 +370,14 @@ static int test_slotcask_v2_parity_run(void) {
     {
         char *r1 = NULL, *r2 = NULL;
         tc_request(tc, "{\"mode\":\"find\",\"dir\":\"" DIR "\",\"object\":\"" V1Q "\","
-                       "\"criteria\":[],\"order_by\":\"buyer\","
-                       "\"join\":[{\"object\":\"" V1 "\",\"on\":{\"buyer\":\"_key\"},"
+                       "\"criteria\":[],"
+                       "\"join\":[{\"object\":\"" V1 "\",\"local\":\"buyer\",\"remote\":\"key\","
                                   "\"as\":\"u\",\"fields\":[\"name\",\"age\"]}]}", &r1);
         tc_request(tc, "{\"mode\":\"find\",\"dir\":\"" DIR "\",\"object\":\"" V2Q "\","
-                       "\"criteria\":[],\"order_by\":\"buyer\","
-                       "\"join\":[{\"object\":\"" V2 "\",\"on\":{\"buyer\":\"_key\"},"
+                       "\"criteria\":[],"
+                       "\"join\":[{\"object\":\"" V2 "\",\"local\":\"buyer\",\"remote\":\"key\","
                                   "\"as\":\"u\",\"fields\":[\"name\",\"age\"]}]}", &r2);
-        int eq = (r1 && r2 && strcmp(r1, r2) == 0);
+        int eq = parity_row_sets_equal(r1, r2);
         if (!eq) fprintf(stderr, "PARITY FAIL [join inner]\n  v1=%s\n  v2=%s\n", r1?r1:"(null)", r2?r2:"(null)");
         ASSERT_TRUE(eq, "join inner pk parity");
         free(r1); free(r2);
@@ -334,14 +385,14 @@ static int test_slotcask_v2_parity_run(void) {
     {
         char *r1 = NULL, *r2 = NULL;
         tc_request(tc, "{\"mode\":\"find\",\"dir\":\"" DIR "\",\"object\":\"" V1Q "\","
-                       "\"criteria\":[],\"order_by\":\"buyer\","
-                       "\"join\":[{\"object\":\"" V1 "\",\"on\":{\"buyer\":\"_key\"},"
+                       "\"criteria\":[],"
+                       "\"join\":[{\"object\":\"" V1 "\",\"local\":\"buyer\",\"remote\":\"key\","
                                   "\"type\":\"left\",\"as\":\"u\",\"fields\":[\"city\"]}]}", &r1);
         tc_request(tc, "{\"mode\":\"find\",\"dir\":\"" DIR "\",\"object\":\"" V2Q "\","
-                       "\"criteria\":[],\"order_by\":\"buyer\","
-                       "\"join\":[{\"object\":\"" V2 "\",\"on\":{\"buyer\":\"_key\"},"
+                       "\"criteria\":[],"
+                       "\"join\":[{\"object\":\"" V2 "\",\"local\":\"buyer\",\"remote\":\"key\","
                                   "\"type\":\"left\",\"as\":\"u\",\"fields\":[\"city\"]}]}", &r2);
-        int eq = (r1 && r2 && strcmp(r1, r2) == 0);
+        int eq = parity_row_sets_equal(r1, r2);
         if (!eq) fprintf(stderr, "PARITY FAIL [join left]\n  v1=%s\n  v2=%s\n", r1?r1:"(null)", r2?r2:"(null)");
         ASSERT_TRUE(eq, "join left pk parity");
         free(r1); free(r2);

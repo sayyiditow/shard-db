@@ -232,6 +232,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_varchar_overflow.c \
     src/test/cases/test_bulk_upsert.c \
     src/test/cases/test_joins.c \
+    src/test/cases/test_join_hardening.c \
     src/test/cases/test_describe.c \
     src/test/cases/test_tenant_mgmt.c \
     src/test/cases/test_regex_packed.c \

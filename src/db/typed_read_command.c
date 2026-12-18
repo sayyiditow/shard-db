@@ -785,12 +785,34 @@ int typed_query_emit_row(FILE *out,const char *wire,size_t wirelen,
     for(int i=0;!rc&&i<njoins;i++){
         c.fs=&joins[i].remote_fs;
         char separator[2]={csv?csv:',',0};
-        if(joins[i].include_remote_key)
-            rc=read_literal(&c,separator)||(!csv&&read_literal(&c,"null"));
+        if(joins[i].include_remote_key){
+            rc=read_literal(&c,separator);
+            if(rc)break;
+            if(jrefs[i].key){
+                char keybuf[1100];
+                const Schema *sc=joins[i].remote_fs.auto_key!=AK_NONE?
+                    &joins[i].remote_fs.auto_key_schema_snapshot:NULL;
+                int kn=format_wire_key(sc,(const char*)jrefs[i].key,jrefs[i].klen,
+                                       keybuf,sizeof(keybuf));
+                if(kn<0){c.error=EILSEQ;rc=-1;break;}
+                if(csv){
+                    size_t used=0;
+                    char *cell=typed_csv_cell_text(keybuf,(size_t)kn,csv,
+                                                   read_available(&c),&used);
+                    if(!cell){c.error=c.error?c.error:(errno?errno:ENOBUFS);rc=-1;break;}
+                    rc=read_owned(&c,cell,used);
+                }else{
+                    rc=read_quote(&c,keybuf,(size_t)kn);
+                }
+            }else if(!csv){
+                rc=read_literal(&c,"null");
+            }
+        }
         const char *names[MAX_FIELDS];
         for(int k=0;k<joins[i].proj_count;k++)names[k]=joins[i].proj_fields[k];
-        if(!rc)rc=query_columns(&c,jrefs[i].val,jrefs[i].vlen,jrefs[i].hdr2,
-                               names,joins[i].proj_count,csv!=0,1);
+        if(!rc&&joins[i].proj_count>0)
+            rc=query_columns(&c,jrefs[i].val,jrefs[i].vlen,jrefs[i].hdr2,
+                             names,joins[i].proj_count,csv!=0,1);
     }
     if(!rc)rc=read_literal(&c,csv?"\n":rows||njoins?"]":dict?"":"}");
     if(rc||c.error){int code=c.error?c.error:errno?errno:EILSEQ;read_free(&c);errno=code;return -1;}

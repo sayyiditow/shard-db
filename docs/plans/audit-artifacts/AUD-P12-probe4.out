@@ -1,0 +1,226 @@
+{"status":"created","object":"drv","dir":"a","splits":8,"max_key":32,"value_size":4058,"fields":4,"storage_version":2,"streams":8}
+
+{"status":"created","object":"rem","dir":"a","splits":8,"max_key":32,"value_size":4018,"fields":3,"storage_version":2,"streams":8}
+
+
+== A. join value shapes ==
+join= null -> {"error":"invalid 'join' array"}
+join= {} -> {"error":"invalid 'join' array"}
+join= "rem" -> {"error":"invalid 'join' array"}
+join= 1 -> {"error":"invalid 'join' array"}
+join= true -> {"error":"invalid 'join' array"}
+join= [] -> PLAIN-ARRAY nrows=10
+join= [1,2] -> PLAIN-ARRAY nrows=10
+join= [null] -> PLAIN-ARRAY nrows=10
+join= [[]] -> PLAIN-ARRAY nrows=10
+join= [{}] -> PLAIN-ARRAY nrows=10
+join= [{"object":"rem"}] -> PLAIN-ARRAY nrows=10
+join= {"object":"rem","local":"rk","remote":"key"} -> {"error":"invalid 'join' array"}
+join= [{"object":"rem","local":"rk","remote":"key"}, 5] -> TABULAR cols=['drv.g', 'drv.w', 'rem.i', 'rem.g', 'rem.w'] nrows=5
+join= [{"object":"rem","local":"rk","remote":"key"},{}] -> TABULAR cols=['drv.g', 'drv.w', 'rem.i', 'rem.g', 'rem.w'] nrows=5
+join= [{"object":"rem","local":"rk","remote":"key"} -> TABULAR cols=['drv.g', 'drv.w', 'rem.i', 'rem.g', 'rem.w'] nrows=5
+join= [{"object":"rem","local":"rk","remote":"key"}]x -> TABULAR cols=['drv.g', 'drv.w', 'rem.i', 'rem.g', 'rem.w'] nrows=5
+
+== B. join entry: missing / empty / wrong-type keys ==
+missing object -> PLAIN-ARRAY nrows=10
+empty object -> PLAIN-ARRAY nrows=10
+type object 1 -> {"error":"join remote object [1] not found"}
+type object null -> {"error":"join remote object [null] not found"}
+type object ["rem"] -> INVALID-JSON: {"error":"join remote object [["rem"]] not found"}
+type object {"x": 1} -> INVALID-JSON: {"error":"join remote object [{"x": 1}] not found"}
+type object true -> {"error":"join remote object [true] not found"}
+missing local -> PLAIN-ARRAY nrows=10
+empty local -> PLAIN-ARRAY nrows=10
+type local 1 -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+type local null -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+type local ["rem"] -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+type local {"x": 1} -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+type local true -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+missing remote -> PLAIN-ARRAY nrows=10
+empty remote -> PLAIN-ARRAY nrows=10
+type remote 1 -> {"error":"join remote field [rem.1] must be 'key' or indexed"}
+type remote null -> {"error":"join remote field [rem.null] must be 'key' or indexed"}
+type remote ["rem"] -> INVALID-JSON: {"error":"join remote field [rem.["rem"]] must be 'key' or indexed"}
+type remote {"x": 1} -> INVALID-JSON: {"error":"join remote field [rem.{"x": 1}] must be 'key' or indexed"}
+type remote true -> {"error":"join remote field [rem.true] must be 'key' or indexed"}
+entry as="" -> PLAIN-ARRAY nrows=10
+entry as=1 -> TABULAR cols=['drv.g', 'drv.w', '1.i'] nrows=5
+entry as=null -> TABULAR cols=['drv.g', 'drv.w', 'null.i'] nrows=5
+entry as=["x"] -> INVALID-JSON: {"columns":["drv.key","drv.i","drv.rk","drv.g","drv.w","["x"].i"],"rows":[["d2",2,"r2",0,null,2],["d4",4,"r4",0,null,4],["d0",0,"r0",0,null,0],["d6",6,"r6",0,null,6],["d8",8,"r8",0,null,8]]}
+entry type="LEFT" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry type="right" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry type="outer" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry type="full" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry type=1 -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry type=null -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry type="" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry typ="left" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry Type="left" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry feilds=["i"] -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry join=[{"object": "rem", "local": "rk", "remote": "key"}] -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry where=[{"field": "i", "op": "eq", "value": "1"}] -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry criteria=[{"field": "i", "op": "eq", "value": "999"}] -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry local="nosuch" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+entry local="rk+nosuch" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+entry local="KEY" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+entry local="key" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+entry remote="KEY" -> {"error":"join remote field [rem.KEY] must be 'key' or indexed"}
+entry remote="i" -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=0
+entry remote="w" -> {"error":"join remote field [rem.w] must be 'key' or indexed"}
+entry remote="nosuch" -> {"error":"join remote field [rem.nosuch] must be 'key' or indexed"}
+valid + invalid entry mixed -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+valid + empty-as entry (as R2 expected col) -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+two entries no as same object -> {"error":"duplicate join 'as' [rem]"}
+dup entries distinct as -> TABULAR cols=['drv.g', 'drv.w', 'A.i', 'B.i'] nrows=5
+as == other join's object name -> TABULAR cols=['drv.g', 'drv.w', 'x.i', 'rem.i'] nrows=5
+join to self (driver as remote) -> TABULAR cols=['drv.g', 'drv.w', 'me.i'] nrows=0
+join to other dir path object ../ -> {"error":"join remote object [../b/rem] not found"}
+join object with slash -> {"error":"join remote object [a/rem] not found"}
+entry > MAX_LINE (fields pad) -> PLAIN-ARRAY nrows=10
+entry > MAX_LINE (unknown key padding) -> PLAIN-ARRAY nrows=10
+fields 300 valid-name dups (cap MAX_FIELDS=256) -> TABULAR cols=['drv.g', 'drv.w', 'rem.i', 'rem.i', 'rem.i', 'rem.i', 'rem.i', 'rem.i', 'rem.i', 'rem.i', 'rem.i', 'rem.i'
+very long as (1000) -> TABULAR cols=['drv.g', 'drv.w', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+long as 256 vs 257 differing only after 255 -> {"error":"duplicate join 'as' [AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+long object 300 -> {"error":"join remote object [remxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+== C. fan-out on indexed remote field (rem.g has 5 records per value) ==
+driver rows=10, remote matches per row=5 -> rows: 10 sample [['d8', 0, None, 4], ['d7', 1, None, 1], ['d0', 0, None, 4], ['d1', 1, None, 1]]
+d0 joined remote i across 20 runs (should be stable / all 5): [(('d0', 0, 4),)]
+
+== D. limit/offset boundaries ==
+inner off 0 lim 1 -> 1 ['d0']
+inner off 0 lim 3 -> 3 ['d0', 'd2', 'd6']
+inner off 0 lim 5 -> 5 ['d0', 'd2', 'd4', 'd6', 'd8']
+inner off 0 lim 6 -> 5 ['d0', 'd2', 'd4', 'd6', 'd8']
+inner off 0 lim 10 -> 5 ['d0', 'd2', 'd4', 'd6', 'd8']
+inner off 0 lim 11 -> 5 ['d0', 'd2', 'd4', 'd6', 'd8']
+inner off 3 lim 3 -> 2 ['d2', 'd4']
+inner off 4 lim 5 -> 1 ['d8']
+inner off 5 lim 5 -> 0 []
+inner off 9 lim 1 -> 0 []
+inner off 10 lim 1 -> 0 []
+inner off 0 lim 0 -> 5 ['d0', 'd2', 'd4', 'd6', 'd8']
+inner off 2 lim 0 -> 3 ['d0', 'd6', 'd8']
+inner limit 1000000000 -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=5
+inner limit 2147483648 -> {"error":"limit out of range"}
+left off 0 lim 1 -> 1 ['d0']
+left off 0 lim 3 -> 3 ['d1', 'd2', 'd5']
+left off 0 lim 5 -> 5 ['d1', 'd2', 'd3', 'd4', 'd9']
+left off 0 lim 6 -> 6 ['d1', 'd2', 'd3', 'd5', 'd6', 'd9']
+left off 0 lim 10 -> 10 ['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8', 'd9']
+left off 0 lim 11 -> 10 ['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8', 'd9']
+left off 3 lim 3 -> 3 ['d3', 'd5', 'd6']
+left off 4 lim 5 -> 5 ['d0', 'd1', 'd5', 'd6', 'd8']
+left off 5 lim 5 -> 5 ['d1', 'd5', 'd6', 'd7', 'd8']
+left off 9 lim 1 -> 1 ['d1']
+left off 10 lim 1 -> 0 []
+left off 0 lim 0 -> 10 ['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8', 'd9']
+left off 2 lim 0 -> 8 ['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd9']
+left limit 1000000000 -> TABULAR cols=['drv.g', 'drv.w', 'rem.i'] nrows=10
+left limit 2147483648 -> {"error":"limit out of range"}
+inner pages of 2 union: ['d2', 'd4', 'd6', 'd6', 'd8'] dups
+indexed gte inner lim 1 -> ['d8']
+indexed gte inner lim 2 -> ['d2', 'd8']
+indexed gte inner lim 3 -> ['d2', 'd4', 'd8']
+indexed gte inner lim 4 -> ['d0', 'd2', 'd4', 'd8']
+indexed in inner lim 1 -> ['d2']
+indexed in inner lim 2 -> ['d2', 'd4']
+indexed in inner lim 3 -> ['d0', 'd2', 'd4']
+indexed in inner lim 4 -> ['d0', 'd2', 'd4']
+indexed lt inner lim 1 -> ['d2']
+indexed lt inner lim 2 -> ['d2', 'd4']
+indexed lt inner lim 3 -> ['d0', 'd2', 'd4']
+indexed lt inner lim 4 -> ['d0', 'd2', 'd4']
+
+== E. number of joins ==
+N=1 0.00s bytes=173 TABULAR ncols=3 nrows=10
+N=8 0.00s bytes=467 TABULAR ncols=10 nrows=10
+N=9 0.01s bytes=509 TABULAR ncols=11 nrows=10
+N=16 0.01s bytes=809 TABULAR ncols=18 nrows=10
+N=32 0.01s bytes=1497 TABULAR ncols=34 nrows=10
+N=64 0.01s bytes=2873 TABULAR ncols=66 nrows=10
+N=128 0.01s bytes=5653 TABULAR ncols=130 nrows=10
+N=256 0.02s bytes=11285 TABULAR ncols=258 nrows=10
+N=512 0.03s bytes=22549 TABULAR ncols=514 nrows=10
+N=1000 0.04s bytes=44021 TABULAR ncols=1002 nrows=10
+N=2000 0.07s bytes=89021 TABULAR ncols=2002 nrows=10
+    VmHWM:	  774064 kB
+    VmRSS:	  495520 kB
+alive True
+
+== F. QUERY_BUFFER_MB / big output ==
+crit=[] fmt=None 0.12s bytes=17133860 framed=True OK rows=1501
+  +limit 100 0.01s bytes=902241 framed=True OK rows=100
+crit=[] fmt=csv 0.15s bytes=17118817 framed=True csv rows=1501 widths={5} endsNL=True
+  +limit 100 0.01s bytes=901230 framed=True csv rows=100 widths={5} endsNL=True
+crit=[] fmt=rows 0.12s bytes=17133860 framed=True OK rows=1501
+  +limit 100 0.01s bytes=902243 framed=True OK rows=100
+crit=[{"field": "i", "op": "gte", "value": "0 fmt=None 0.10s bytes=13533839 framed=True OK rows=1500
+  +limit 100 0.01s bytes=902311 framed=True OK rows=100
+crit=[{"field": "i", "op": "gte", "value": "0 fmt=csv 0.11s bytes=13518806 framed=True csv rows=1500 widths={5} endsNL=True
+  +limit 100 0.01s bytes=901278 framed=True csv rows=100 widths={5} endsNL=True
+crit=[{"field": "i", "op": "gte", "value": "0 fmt=rows 0.10s bytes=13533839 framed=True OK rows=1500
+  +limit 100 0.01s bytes=902311 framed=True OK rows=100
+crit=[{"field": "i", "op": "eq", "value": "-1 fmt=None 0.02s bytes=3600080 framed=True OK rows=1
+  +limit 100 0.02s bytes=3600080 framed=True OK rows=1
+crit=[{"field": "i", "op": "eq", "value": "-1 fmt=csv 0.03s bytes=3600037 framed=True csv rows=1 widths={5} endsNL=True
+  +limit 100 0.03s bytes=3600037 framed=True csv rows=1 widths={5} endsNL=True
+crit=[{"field": "i", "op": "eq", "value": "-1 fmt=rows 0.02s bytes=3600080 framed=True OK rows=1
+  +limit 100 0.02s bytes=3600080 framed=True OK rows=1
+plain find bigd (no join) 0.01s bytes=1200036 framed=True OK array/dict
+plain get big 0.01s bytes=1200029 framed=True OK array/dict
+alive True
+-- restarted with export QUERY_BUFFER_MB=1
+crit=[] fmt=None 0.09s bytes=11693244 framed=True MALFORMED (JSONDecodeError) tail=b'\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9",1414]'
+  +limit 100 0.01s bytes=902251 framed=True OK rows=100
+crit=[] fmt=csv 0.12s bytes=13329542 framed=False csv rows=1479 widths={5} endsNL=True
+  +limit 100 0.01s bytes=901216 framed=True csv rows=100 widths={5} endsNL=True
+crit=[] fmt=rows 0.09s bytes=11521822 framed=True MALFORMED (JSONDecodeError) tail=b'\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9",1495]'
+  +limit 100 0.01s bytes=902291 framed=True OK rows=100
+crit=[{"field": "i", "op": "gte", "value": "0 fmt=None 0.09s bytes=13533839 framed=True OK rows=1500
+  +limit 100 0.01s bytes=902311 framed=True OK rows=100
+crit=[{"field": "i", "op": "gte", "value": "0 fmt=csv 0.12s bytes=13518806 framed=True csv rows=1500 widths={5} endsNL=True
+  +limit 100 0.01s bytes=901278 framed=True csv rows=100 widths={5} endsNL=True
+crit=[{"field": "i", "op": "gte", "value": "0 fmt=rows 0.09s bytes=13533839 framed=True OK rows=1500
+  +limit 100 0.01s bytes=902311 framed=True OK rows=100
+crit=[{"field": "i", "op": "eq", "value": "-1 fmt=None 0.00s bytes=106 framed=True error query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor
+  +limit 100 0.00s bytes=106 framed=True error query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor
+crit=[{"field": "i", "op": "eq", "value": "-1 fmt=csv 0.00s bytes=106 framed=True error {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"}
+  +limit 100 0.00s bytes=106 framed=True error {"error":"query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor"}
+crit=[{"field": "i", "op": "eq", "value": "-1 fmt=rows 0.00s bytes=106 framed=True error query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor
+  +limit 100 0.00s bytes=106 framed=True error query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor
+plain find bigd (no join) 0.00s bytes=106 framed=True error query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor
+plain get big 0.00s bytes=64 framed=True error query memory buffer exceeded or allocation failed
+alive True
+
+== G. timeout_ms on large join ==
+timeout_ms=1 fmt=None 0.04s bytes=187113 framed=True MALFORMED (JSONDecodeError) tail=b'758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758,758]'
+  indexed timeout_ms=1 fmt=None 0.11s bytes=187827 framed=True MALFORMED (JSONDecodeError) tail=b'357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357]'
+timeout_ms=1 fmt=csv 0.04s bytes=183293 framed=False csv rows=1023 widths={42} endsNL=True
+  indexed timeout_ms=1 fmt=csv 0.11s bytes=183629 framed=False csv rows=1023 widths={42} endsNL=True
+timeout_ms=5 fmt=None 0.03s bytes=187827 framed=True MALFORMED (JSONDecodeError) tail=b'1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453,1453]'
+  indexed timeout_ms=5 fmt=None 0.10s bytes=187827 framed=True MALFORMED (JSONDecodeError) tail=b'357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357]'
+timeout_ms=5 fmt=csv 0.03s bytes=183041 framed=False csv rows=1023 widths={42} endsNL=True
+  indexed timeout_ms=5 fmt=csv 0.10s bytes=183629 framed=False csv rows=1023 widths={42} endsNL=True
+timeout_ms=20 fmt=None 0.03s bytes=187449 framed=True MALFORMED (JSONDecodeError) tail=b'1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221,1221]'
+  indexed timeout_ms=20 fmt=None 0.10s bytes=187827 framed=True MALFORMED (JSONDecodeError) tail=b'357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357,357]'
+timeout_ms=20 fmt=csv 0.03s bytes=183713 framed=False csv rows=1023 widths={42} endsNL=True
+  indexed timeout_ms=20 fmt=csv 0.10s bytes=183629 framed=False csv rows=1023 widths={42} endsNL=True
+timeout_ms=100 fmt=None 0.05s bytes=276363 framed=True OK rows=1501
+  indexed timeout_ms=100 fmt=None 0.15s bytes=276231 framed=True OK rows=1500
+timeout_ms=100 fmt=csv 0.06s bytes=270252 framed=True csv rows=1501 widths={42} endsNL=True
+  indexed timeout_ms=100 fmt=csv 0.15s bytes=270124 framed=True csv rows=1500 widths={42} endsNL=True
+timeout_ms=0 fmt=None 0.06s bytes=276363 framed=True OK rows=1501
+  indexed timeout_ms=0 fmt=None 0.15s bytes=276231 framed=True OK rows=1500
+timeout_ms=0 fmt=csv 0.06s bytes=270252 framed=True csv rows=1501 widths={42} endsNL=True
+  indexed timeout_ms=0 fmt=csv 0.15s bytes=270124 framed=True csv rows=1500 widths={42} endsNL=True
+alive True
+
+== H. parse_joins_json allocation failure (daemon under 7 GiB address-space (idle daemon VmSize ~4.4 GiB) limit) ==
+baseline {"columns":["drv.key","drv.i","drv.rk","rem.i"],"rows":[["d0",0,"r0",null]]}
+
+N=2000 resp: b'{"columns":["drv.key","drv.i","drv.rk","j0.i","j1.i","j2.i","j3.i","j4.i","j5.i","j6.i","j7.i","j8.i","j9.i","j10.i","j11.i","j12.i","j13.i","j14.i","j15.i","j16.i","j17.i","j18.i","j19.i","j20.i","j2' len 18943 daemon alive: True exit: None
+N=20000 resp: b'' len 0 daemon alive: False exit: -11
+tail out.txt: shard-db listening on port 28534 (pid=3494886, workers=16, timeout=0s, tls=off)
+
+rc=0
