@@ -249,12 +249,14 @@ static void r_fetch_skip_layout(void) {
     off_t first_at = memcmp(ea.hash, eb.hash, 16) < 0 ? ea_at : eb_at;
     const char *survivor = memcmp(ea.hash, eb.hash, 16) < 0 ? "b" : "a";
     char cursor_first[128], cursor_last[128];
-    int n1 = snprintf(cursor_first, sizeof(cursor_first), "k1:1:0:");
+    size_t n1 = 0, n2 = 0;
+    cursor_first[0] = cursor_last[0] = '\0';
+    tu_appendf(cursor_first, sizeof(cursor_first), &n1, "k1:1:0:");
     for (int i = 0; i < 16; i++)
-        n1 += snprintf(cursor_first + n1, sizeof(cursor_first) - (size_t)n1, "%02x", first.hash[i]);
-    int n2 = snprintf(cursor_last, sizeof(cursor_last), "k1:1:0:");
+        tu_appendf(cursor_first, sizeof(cursor_first), &n1, "%02x", first.hash[i]);
+    tu_appendf(cursor_last, sizeof(cursor_last), &n2, "k1:1:0:");
     for (int i = 0; i < 16; i++)
-        n2 += snprintf(cursor_last + n2, sizeof(cursor_last) - (size_t)n2, "%02x", last.hash[i]);
+        tu_appendf(cursor_last, sizeof(cursor_last), &n2, "%02x", last.hash[i]);
     uint32_t unavailable = UINT32_MAX;
     off_t offset_at = first_at + offsetof(SlotcaskKfEntry, offset);
     ssize_t written = pwrite(fd, &unavailable, sizeof(unavailable), offset_at);
