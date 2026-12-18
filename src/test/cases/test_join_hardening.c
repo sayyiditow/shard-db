@@ -1576,6 +1576,7 @@ typedef struct {
     int loops;
     TuJoinSignal js;
     int failures;
+    char first_err[300];
 } JnOrderThread;
 
 static void *jn_order_join_thread(void *arg) {
@@ -1585,8 +1586,10 @@ static void *jn_order_join_thread(void *arg) {
     if (!tc) { o->failures++; tu_join_signal_mark_done(&o->js); return NULL; }
     for (int i = 0; i < o->loops; i++) {
         char *resp = NULL;
-        if (tc_request(tc, o->query, &resp) != 0 || !resp || strstr(resp, "\"error\""))
+        if (tc_request(tc, o->query, &resp) != 0 || !resp || strstr(resp, "\"error\"")) {
+            if (!o->failures) snprintf(o->first_err, sizeof(o->first_err), "iter %d: %.200s", i, resp ? resp : "(no response)");
             o->failures++;
+        }
         free(resp);
     }
     tc_close(tc);
@@ -1607,8 +1610,10 @@ static void *jn_order_writer_thread(void *arg) {
                 "{\"mode\":\"vacuum\",\"compact\":true,\"dir\":\"default\",\"object\":\"%s\"}",
                 objs[k]);
             char *resp = NULL;
-            if (tc_request(tc, req, &resp) != 0 || !resp || strstr(resp, "\"error\""))
+            if (tc_request(tc, req, &resp) != 0 || !resp || strstr(resp, "\"error\"")) {
+                if (!o->failures) snprintf(o->first_err, sizeof(o->first_err), "loop %d %s: %.200s", i, objs[k], resp ? resp : "(no response)");
                 o->failures++;
+            }
             free(resp);
         }
     }
@@ -1666,6 +1671,12 @@ static int jn_lock_order_run(void) {
     int j1 = tu_timed_join(p1, &t1.js, 170);
     int j2 = tu_timed_join(p2, &t2.js, 170);
     int j3 = tu_timed_join(p3, &t3.js, 170);
+    if (j1 != 0 || j2 != 0 || j3 != 0 || t3.failures) {
+        fprintf(stderr, "jn_lock_order diag: j1=%d j2=%d j3=%d f1=%d f2=%d f3=%d\n  t1: %s\n  t2: %s\n  t3: %s\n",
+                j1, j2, j3, t1.failures, t2.failures, t3.failures, t1.first_err, t2.first_err, t3.first_err);
+        tu_dump_hung_process(env.daemon_pid, 0);
+        tu_run_cmd("tail -n 60 %s/../logs/* 1>&2 2>/dev/null", env.db_root);
+    }
     ASSERT_EQ_INT(j1, 0, "join A->B loop completes (no deadlock)");
     ASSERT_EQ_INT(j2, 0, "join B->A loop completes (no deadlock)");
     ASSERT_EQ_INT(j3, 0, "writer loop completes (no deadlock)");
