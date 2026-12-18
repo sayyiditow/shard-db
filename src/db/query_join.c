@@ -538,6 +538,26 @@ int resolve_joins(JoinSpec *joins, int n, const char *db_root,
         }
         init_field_schema(&j->remote_fs, db_root, j->object);
 
+        /* Open the remote's registry entry here, on the request thread,
+           before any scan starts. Left lazy, the first lookup happens inside
+           an IO-pool scan callback: every pool thread can then park in the
+           registry's single-flight wait while the opener (a request thread)
+           needs those same pool threads to finish slotcask_open — a pool
+           starvation deadlock after a vacuum invalidated the entry. The
+           caller's object read locks keep the entry from being invalidated
+           again until the query ends. */
+        {
+            SlotcaskSchemaInfo winfo = {
+                .splits = j->remote_sch.splits, .slot_size = j->remote_sch.slot_size,
+                .streams = j->remote_sch.streams,
+            };
+            SlotcaskDb *wdb SDB_REG_REF = slotcask_registry_get(db_root, j->object, &winfo);
+            if (!wdb) {
+                join_emit_error("join remote object [%s] could not be opened", j->object);
+                return -1;
+            }
+        }
+
         const TypedSchema *dts = driver_fs ? driver_fs->ts : NULL;
         j->local_is_composite = (strchr(j->local_field, '+') != NULL);
         j->local_tf = NULL;
