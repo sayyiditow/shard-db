@@ -263,6 +263,7 @@ typedef struct JoinSpec {
     char proj_fields[MAX_FIELDS][256];
     int  proj_count;              /* 0 filled by resolver if no explicit fields list */
     int  include_remote_key;      /* user requested "key" in fields array */
+    int  as_explicit;             /* user supplied `as` (charset-restricted) */
 
     /* Resolved at parse time */
     Schema       remote_sch;
@@ -678,10 +679,18 @@ int idx_candidate_admits(const TypedField *tf, const char *payload,
                          size_t plen, const SearchCriterion *c);
 
 /* query_join.c — join helpers (used by query.c find paths) */
-int parse_joins_json(const char *json, JoinSpec **out, int *count);
+int parse_joins_json(const char *json, JoinSpec **out, int *count,
+                     char *err, size_t errcap);
+void join_errf(char *buf, size_t cap, const char *fmt, const char *name);
+int join_specs_validate(const JoinSpec *specs, int n, char *err, size_t errcap);
+int join_collect_objects(const char *join_json, char names[][256], int cap,
+                         int *n, char *err, size_t errcap);
 void free_joins(JoinSpec *arr, int n);
 int resolve_joins(JoinSpec *joins, int n, const char *db_root,
                   const char *driver_object, FieldSchema *driver_fs);
+#ifdef TEST_BUILD
+void join_test_set_fail_alloc(int fail_n);
+#endif
 /* Number of rows emitted on the current find sub-path (and the shared
    error-document writer used by find code). */
 extern __thread long t_find_rows_emitted;

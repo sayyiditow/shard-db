@@ -1,0 +1,424 @@
+     54 2026-12-18 08:00:40 ERROR [config] /tmp/claude-1000/c12/p6/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+     40 2026-12-18 08:00:41 ERROR [config] /tmp/claude-1000/c12/p6/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+     40 2026-12-18 08:00:39 ERROR [config] /tmp/claude-1000/c12/p6/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+     27 2026-12-18 08:00:38 ERROR [config] /tmp/claude-1000/c12/p6/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+     22 2026-12-18 08:00:42 ERROR [config] /tmp/claude-1000/c12/p6/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+      1 2026-12-18 08:00:47 ERROR [config] /tmp/claude-1000/c12/p6/db/default/nope: schema.conf has no layout=packed token — typed schema load refused
+      1 2026-12-18 08:00:41 ERROR [config] DROP-OBJECT default/rem: tree not fully removed; keeping intent /tmp/claude-1000/c12/p6/db/.trash/356c45-18f2300edaad7461-2d.drop for startup replay
+      1 2026-12-18 08:00:41 ERROR [config] DROP-OBJECT default/rem: tree not fully removed; keeping intent /tmp/claude-1000/c12/p6/db/.trash/356c45-18f2300ecdc890d3-2a.drop for startup replay
+      1 2026-12-18 08:00:40 ERROR [config] DROP-OBJECT default/rem: tree not fully removed; keeping intent /tmp/claude-1000/c12/p6/db/.trash/356c45-18f2300ea4eddb75-22.drop for startup replay
+      1 2026-12-18 08:00:40 ERROR [config] DROP-OBJECT default/rem: tree not fully removed; keeping intent /tmp/claude-1000/c12/p6/db/.trash/356c45-18f2300e7def8914-18.drop for startup replay
+      1 2026-12-18 08:00:39 ERROR [config] DROP-OBJECT default/rem: tree not fully removed; keeping intent /tmp/claude-1000/c12/p6/db/.trash/356c45-18f2300e5c1616c4-f.drop for startup replay
+      1 2026-12-18 08:00:39 ERROR [config] DROP-OBJECT default/rem: tree not fully removed; keeping intent /tmp/claude-1000/c12/p6/db/.trash/356c45-18f2300e4ba9ee7d-b.drop for startup replay
+     12 WARN [slotcask] read_record_ref: slotcask_registry_get failed for /tmp/claude-1000/c12/p6f/db/default/rem
+      5 ERROR [config] /tmp/claude-1000/c12/p6f/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+      2 ERROR [config] DROP-OBJECT default/rem: tree not fully removed; keeping intent /tmp/claude-1000/c12/p6f/db/.trash/<n>.drop for startup replay
+      1 WARN [reindex] BUILD-SEQ /tmp/claude-1000/c12/p6f/db/default/rem: 1 fields, 8 segments, 8 workers, slot_size=152, per-field budget=64 MB
+      1 WARN [config] DROP-RECOVER default/rem: stale drop intent for an older object; newer object left untouched
+2026-12-18 08:01:28 ERROR [config] /tmp/claude-1000/c12/p6g/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+2026-12-18 08:01:29 ERROR [config] /tmp/claude-1000/c12/p6g/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+2026-12-18 08:01:29 ERROR [config] /tmp/claude-1000/c12/p6g/db/default/rem: schema.conf has no layout=packed token — typed schema load refused
+create drv {"status":"created","object":"drv","dir":"default","splits":8,"max_key":16,"value_size":54,"fields":3,"storage_version":
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"error":"cannot clear a stale drop intent for this object; a previous drop did not finish removing its tree, re-run dro
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"error":"cannot clear a stale drop intent for this object; a previous drop did not finish removing its tree, re-run dro
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"error":"cannot clear a stale drop intent for this object; a previous drop did not finish removing its tree, re-run dro
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"error":"cannot clear a stale drop intent for this object; a previous drop did not finish removing its tree, re-run dro
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"error":"cannot clear a stale drop intent for this object; a previous drop did not finish removing its tree, re-run dro
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+create rem {"error":"cannot clear a stale drop intent for this object; a previous drop did not finish removing its tree, re-run dro
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+fill_remote err {"error":"Object [rem] not found. Use create-object first."}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+fill_remote err {"error":"invalid packed bulk input"}
+
+fill_remote err {"error":"invalid packed bulk input"}
+
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+
+== per-phase results ==
+idle/settle {'ok_tag': 14, 'ok_key': 14}
+idle {'ok_key': 225, 'ok_tag': 223}
+bulk_upd_ins_remote/settle {'ok_tag': 17, 'ok_key': 16}
+bulk_upd_ins_remote {'ok_key': 192, 'ok_tag': 187, 'mut_ok:bupd_rem': 310, 'mut_ok:bins_rem': 310}
+bulk_del_reins_remote/settle {'ok_tag': 17, 'ok_key': 17}
+bulk_del_reins_remote {'ok_tag': 162, 'ok_key': 169, 'mut_ok:bdel_rem': 368, 'mut_ok:bins_rem': 368}
+bulk_driver/settle {'ok_key': 17, 'ok_tag': 17}
+bulk_driver {'ok_key': 265, 'ok_tag': 268, 'mut_ok:bupd_drv': 20, 'mut_ok:bdel_drv': 20, 'mut_ok:bins_drv': 20}
+vacuum_remote/settle {'ok_tag': 16, 'ok_key': 17}
+vacuum_remote {'mut_ok:vac_rem_{}': 2919, 'ok_tag': 217, 'ok_key': 217}
+vacuum_compact_remote/settle {'ok_tag': 17, 'ok_key': 18}
+vacuum_compact_remote {'SHORT_KEYJOIN_COMPLETE': 379, 'ok_key': 379, 'TAGJOIN_COMPLETE_MISMATCH': 170, 'ok_tag': 170, "mut_ok:vac_rem_{'compact': True}": 10}
+reshard_remote/settle {'ok_tag': 16, 'ok_key': 16}
+reshard_remote {'TAGJOIN_COMPLETE_MISMATCH': 172, 'ok_tag': 172, 'SHORT_KEYJOIN_COMPLETE': 411, 'ok_key': 411, 'mut_ok:reshard_rem': 8}
+reshard_driver/settle {'ok_tag': 17, 'ok_key': 17}
+reshard_driver {'ok_tag': 64, 'ok_key': 64, 'mut_ok:reshard_drv': 20}
+vacuum_compact_driver/settle {'ok_key': 15, 'ok_tag': 14}
+vacuum_compact_driver {'ok_tag': 53, 'ok_key': 53, "mut_ok:vac_drv_{'compact': True}": 25}
+idx_remove_add_remote_tag/settle {'ok_key': 15, 'ok_tag': 13}
+idx_remove_add_remote_tag {'ok_tag': 57, 'mut_ok:rmidx': 29, 'ok_key': 219, "err:join remote field [rem.tag] must be 'key' or indexed": 6400, 'mut_ok:addidx': 29}
+field_add_edit_remove_remote/settle {'ok_key': 15, 'ok_tag': 15}
+field_add_edit_remove_remote {'SHORT_KEYJOIN_COMPLETE': 103, 'ok_key': 103, 'TAGJOIN_COMPLETE_MISMATCH': 48, 'ok_tag': 48, 'MALFORMED': 757, 'mut_ok:addfield': 3, 'mut_ok:editfield': 3, 'mut_ok:rmfield': 3}
+reindex/settle {'ok_tag': 16, 'ok_key': 15}
+reindex {'ok_key': 205, 'ok_tag': 197, 'mut_ok:reindex_rem': 11, 'mut_ok:reindex_drv': 11}
+truncate_remote/settle {'ok_key': 16, 'ok_tag': 15}
+truncate_remote {'ok_key': 473, 'ok_tag': 139, 'mut_ok:truncate': 17}
+drop_recreate_remote/settle {'ok_tag': 15, 'ok_key': 16}
+drop_recreate_remote {'mut_ok:drop': 59, 'ok_key': 76, 'err:join remote object [rem] not found': 25260, 'ok_tag': 18, "err:join remote field [rem.tag] must be 'key' or indexed": 285}
+idle_after/settle {'ok_key': 15, 'ok_tag': 15}
+idle_after {'ok_key': 209, 'ok_tag': 207}
+
+== samples of anomalies ==
+vacuum_compact_remote SHORT_KEYJOIN_COMPLETE ['652', '86', '0']
+vacuum_compact_remote TAGJOIN_COMPLETE_MISMATCH ['(2000, 1406)', '(2000, 1504)', '(2000, 1901)']
+reshard_remote TAGJOIN_COMPLETE_MISMATCH ['(2000, 25)', '(2000, 2000)', '(2000, 1985)']
+reshard_remote SHORT_KEYJOIN_COMPLETE ['1508', '677', '0']
+field_add_edit_remove_remote SHORT_KEYJOIN_COMPLETE ['147', '260', '0']
+field_add_edit_remove_remote TAGJOIN_COMPLETE_MISMATCH ['(2000, 1839)', '(2000, 1886)', '(2000, 195)']
+field_add_edit_remove_remote MALFORMED ['{"columns":["drv.key","drv.rk","drv.rtag","drv.dv","t.self","t.tag","t.ver","t.chk"],"rows":[["d791","r791","t791",791,n ... ll,null],["d1891","r1891","t1891",7,null,null,null,null],["d1111","r1111","t1111",9,null,null,null,null],["d1711","r1711","t1711",9,null,null,null,null],["d1914","r1914","t191', '{"columns":["drv.key","drv.rk","drv.rtag","drv.dv","u.self","u.tag","u.ver","u.chk"],"rows":[ ... {"columns":["drv.key","drv.rk","drv.rtag","drv.dv","u.self","u.tag","u.ver","u.chk"],"rows":[', '{"columns":["drv.key","drv.rk","drv.rtag","drv.dv","u.self","u.tag","u.ver","u.chk"],"rows":[ ... {"columns":["drv.key","drv.rk","drv.rtag","drv.dv","u.self","u.tag","u.ver","u.chk"],"rows":[']
+
+== post-checks: daemon alive, no leaked locks ==
+alive: True
+rem exists after phases? find: [{"key":"r9","value":{"self":"r9","tag":"t9","ver":0,"chk":"r9:0"}}]  count: 2000
+insert rem: b'{"status":"inserted","key":"zz"}\n\x00\n'
+insert drv: b'{"status":"inserted","key":"zz"}\n\x00\n'
+vacuum compact rem: b'{"status":"rebuilt","live":2001,"splits":8,"streams":8,"slot_size":136,"compact":true,"indexes_rebuilt":0}\n\x00\n'
+add-index drv rk: b'{"status":"indexed","field":"rk","records":2001,"duration_ms":42}\n\x00\n'
+join key count: 2001 tag count: 2001
+
+== remove-index between resolve and lookup (single shot; idx removed, then join) ==
+rmidx: {"status":"removed","field":"tag"}
+
+join tag after rmidx: {"error":"join remote field [rem.tag] must be 'key' or indexed"}
+
+re-add: {"status":"indexed","field":"tag","records":2001,"duration_ms":55}
+
+tag idx files: ['000.idx', '001.idx']
+join tag with one idx shard missing: {"columns":["drv.key","drv.rk","drv.rtag","drv.dv","t.self","t.tag","t.ver","t.chk"],"rows":[["d8","r8","t8",8,null,null,null,null],["d791","r791","t791",791,null,null,null,null],["d36","r36","t36",36,null,null,null,null],["d1888","r1888","t1888",2,"
+
+== RSS leak check (2000 joins: key + tag, csv, error paths) ==
+VmRSS kB: warm=883796 after2000=883796 after4000=883796 delta1=0 delta2=0
+daemon exit code: 0
+
+
+######## FOCUSED REPROS ########
+create drv {"status":"created","object":"drv","dir":"default","splits":
+create rem {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":
+
+-- F1: silent short/empty inner join while remote is vacuum-compacted (single joiner) --
+ vacuum compact: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot_size":136,"compact"
+ vacuum compact: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot_size":136,"compact"
+ vacuum compact: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot_size":136,"compact"
+ vacuum compact: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot_size":136,"compact"
+ vacuum compact: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot_size":136,"compact"
+ vacuum compact: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot_size":136,"compact"
+ join outcomes: {'rows=0 nulls=0': 32, 'rows=2 nulls=0': 1, 'rows=58 nulls=0': 1, 'rows=105 nulls=0': 1, 'rows=173 nulls=0': 1, 'rows=220 nulls=0': 1, 'rows=285 nulls=0': 1, 'rows=355 nulls=0': 1, 'rows=427 nulls=0': 1, 'rows=496 nulls=0': 1, 'rows=544 nulls=0': 1, 'rows=643 nulls=0': 1, 'rows=728 nulls=0': 2, 'rows=823 nulls=0': 1, 'rows=968 nulls=0': 1, 'rows=1087 nulls=0': 1, 'rows=1258 nulls=0': 1, 'rows=1428 nulls=0': 1, 'rows=1638 nulls=0': 1, 'rows=1844 nulls=0': 1, 'rows=161 nulls=0': 1, 'rows=4 nulls=0': 1, 'rows=53 nulls=0': 1, 'rows=99 nulls=0': 1, 'rows=147 nulls=0': 1, 'rows=195 nulls=0': 1, 'rows=245 nulls=0': 1, 'rows=286 nulls=0': 1, 'rows=356 nulls=0': 1, 'rows=411 nulls=0': 1, 'rows=498 nulls=0': 1, 'rows=576 nulls=0': 1, 'rows=674 nulls=0': 1, 'rows=755 nulls=0': 1, 'rows=854 nulls=0': 1, 'rows=993 nulls=0': 1, 'rows=1154 nulls=0': 1, 'rows=1301 nulls=0': 1, 'rows=1523 nulls=0': 1, 'rows=1730 nulls=0': 1, 'rows=1147 nulls=0': 1, 'rows=41 nulls=0': 1, 'rows=98 nulls=0': 1, 'rows=160 nulls=0': 1, 'rows=224 nulls=0': 1, 'rows=265 nulls=0': 1, 'rows=324 nulls=0': 1, 'rows=391 nulls=0': 1, 'rows=474 nulls=0': 1, 'rows=539 nulls=0': 1, 'rows=624 nulls=0': 1, 'rows=818 nulls=0': 1, 'rows=977 nulls=0': 1, 'rows=1118 nulls=0': 1, 'rows=1270 nulls=0': 1, 'rows=1442 nulls=0': 1, 'rows=1606 nulls=0': 1, 'rows=1833 nulls=0': 1, 'rows=232 nulls=0': 1, 'rows=16 nulls=0': 1, 'rows=60 nulls=0': 1, 'rows=101 nulls=0': 1, 'rows=159 nulls=0': 1, 'rows=219 nulls=0': 1, 'rows=268 nulls=0': 1, 'rows=335 nulls=0': 1, 'rows=412 nulls=0': 1, 'rows=486 nulls=0': 1, 'rows=550 nulls=0': 1, 'rows=655 nulls=0': 1, 'rows=754 nulls=0': 1, 'rows=860 nulls=0': 1, 'rows=982 nulls=0': 1, 'rows=1115 nulls=0': 1, 'rows=1286 nulls=0': 1, 'rows=1451 nulls=0': 1, 'rows=1637 nulls=0': 1, 'rows=1859 nulls=0': 2, 'rows=5 nulls=0': 1, 'rows=33 nulls=0': 1, 'rows=87 nulls=0': 1, 'rows=133 nulls=0': 1, 'rows=178 nulls=0': 1, 'rows=240 nulls=0': 1, 'rows=291 nulls=0': 1, 'rows=339 nulls=0': 1, 'rows=418 nulls=0': 1, 'rows=505 nulls=0': 1, 'rows=565 nulls=0': 1, 'rows=648 nulls=0': 1, 'rows=741 nulls=0': 1, 'rows=837 nulls=0': 1, 'rows=976 nulls=0': 1, 'rows=1131 nulls=0': 1, 'rows=1277 nulls=0': 1, 'rows=1458 nulls=0': 1, 'rows=1642 nulls=0': 1, 'rows=3 nulls=0': 1, 'rows=89 nulls=0': 1, 'rows=128 nulls=0': 1, 'rows=182 nulls=0': 1, 'rows=221 nulls=0': 1, 'rows=264 nulls=0': 1, 'rows=305 nulls=0': 1, 'rows=377 nulls=0': 1, 'rows=445 nulls=0': 1, 'rows=510 nulls=0': 1, 'rows=601 nulls=0': 1, 'rows=710 nulls=0': 1, 'rows=806 nulls=0': 1, 'rows=949 nulls=0': 1, 'rows=1109 nulls=0': 1, 'rows=1292 nulls=0': 1, 'rows=1503 nulls=0': 1, 'rows=1707 nulls=0': 1, 'rows=1915 nulls=0': 1}
+
+-- F2: malformed/partial bodies while remote fields are edited --
+ add-field: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot  edit: {"status":"edited","fields":1,"rebuilt":true,"slot_size":152
+ add-field: {"error":"Failed to open slotcask handles for rebuild; origi  edit: {"status":"edited","fields":1,"rebuilt":true,"slot_size":144
+ add-field: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot  edit: {"status":"edited","fields":1,"rebuilt":true,"slot_size":152
+ add-field: {"status":"rebuilt","live":2000,"splits":8,"streams":8,"slot  edit: {"status":"edited","fields":1,"rebuilt":true,"slot_size":152
+ join outcomes: {'rows=0 nulls=0': 37, 'rows=2000 nulls=2000': 4, 'malformed': 451, 'rows=2000 nulls=0': 4, 'rows=1930 nulls=0': 1, 'rows=16 nulls=0': 1, 'rows=74 nulls=0': 1, 'rows=111 nulls=0': 1, 'rows=174 nulls=0': 1, 'rows=2000 nulls=1882': 1, 'rows=234 nulls=0': 1, 'rows=273 nulls=0': 1, 'rows=352 nulls=0': 1, 'rows=2000 nulls=1676': 1, 'rows=426 nulls=0': 1, 'rows=495 nulls=0': 1, 'rows=561 nulls=0': 1, 'rows=2000 nulls=1444': 1, 'rows=668 nulls=0': 1, 'rows=762 nulls=0': 1, 'rows=2000 nulls=1246': 1, 'rows=878 nulls=0': 1, 'rows=1015 nulls=0': 1, 'rows=2000 nulls=1018': 1, 'rows=1179 nulls=0': 1, 'rows=2000 nulls=759': 1, 'rows=1352 nulls=0': 1, 'rows=2000 nulls=512': 1, 'rows=1549 nulls=0': 1, 'rows=2000 nulls=289': 1, 'rows=1783 nulls=0': 1, 'rows=2000 nulls=73': 1, 'rows=1960 nulls=0': 1, 'rows=2000 nulls=343': 1, 'rows=1440 nulls=0': 1, 'rows=2000 nulls=1999': 1, 'rows=22 nulls=0': 1, 'rows=82 nulls=0': 1, 'rows=119 nulls=0': 1, 'rows=160 nulls=0': 1, 'rows=2000 nulls=1857': 1, 'rows=206 nulls=0': 1, 'rows=263 nulls=0': 2, 'rows=309 nulls=0': 1, 'rows=383 nulls=0': 1, 'rows=2000 nulls=1672': 2, 'rows=450 nulls=0': 1, 'rows=516 nulls=0': 1, 'rows=2000 nulls=1469': 1, 'rows=578 nulls=0': 1, 'rows=680 nulls=0': 1, 'rows=2000 nulls=1279': 1, 'rows=782 nulls=0': 1, 'rows=905 nulls=0': 1, 'rows=2000 nulls=1060': 1, 'rows=1036 nulls=0': 1, 'rows=1202 nulls=0': 1, 'rows=2000 nulls=818': 1, 'rows=1366 nulls=0': 1, 'rows=2000 nulls=574': 1, 'rows=1551 nulls=0': 1, 'rows=2000 nulls=363': 1, 'rows=1771 nulls=0': 1, 'rows=2000 nulls=135': 1, 'rows=769 nulls=0': 1, 'rows=2000 nulls=1968': 1, 'rows=1992 nulls=0': 1, 'rows=2000 nulls=47': 1, 'rows=4 nulls=0': 1, 'rows=56 nulls=0': 1, 'rows=110 nulls=0': 1, 'rows=153 nulls=0': 1, 'rows=194 nulls=0': 1, 'rows=2000 nulls=1872': 1, 'rows=254 nulls=0': 1, 'rows=299 nulls=0': 1, 'rows=357 nulls=0': 1, 'rows=431 nulls=0': 1, 'rows=497 nulls=0': 1, 'rows=573 nulls=0': 1, 'rows=2000 nulls=1485': 1, 'rows=666 nulls=0': 1, 'rows=773 nulls=0': 1, 'rows=2000 nulls=1278': 1, 'rows=902 nulls=0': 1, 'rows=2000 nulls=1046': 1, 'rows=1048 nulls=0': 1, 'rows=1220 nulls=0': 1, 'rows=2000 nulls=799': 1, 'rows=1391 nulls=0': 1, 'rows=2000 nulls=548': 1, 'rows=1580 nulls=0': 1, 'rows=2000 nulls=316': 1, 'rows=1797 nulls=0': 1, 'rows=556 nulls=0': 1, 'rows=2000 nulls=539': 1, 'rows=1998 nulls=0': 1, 'rows=18 nulls=0': 1, 'rows=67 nulls=0': 1, 'rows=107 nulls=0': 1, 'rows=167 nulls=0': 1, 'rows=2000 nulls=1896': 1, 'rows=219 nulls=0': 1, 'rows=311 nulls=0': 1, 'rows=2000 nulls=1697': 1, 'rows=374 nulls=0': 1, 'rows=469 nulls=0': 1, 'rows=547 nulls=0': 1, 'rows=2000 nulls=1498': 1, 'rows=635 nulls=0': 1, 'rows=738 nulls=0': 1, 'rows=2000 nulls=1293': 1, 'rows=858 nulls=0': 1, 'rows=2000 nulls=1072': 1, 'rows=996 nulls=0': 1, 'rows=1181 nulls=0': 1, 'rows=2000 nulls=793': 1, 'rows=1353 nulls=0': 1, 'rows=2000 nulls=538': 1, 'rows=1550 nulls=0': 1, 'rows=2000 nulls=303': 1, 'rows=1773 nulls=0': 1, 'rows=2000 nulls=54': 1, 'rows=1985 nulls=0': 1}
+ first malformed: len=10141 envelopes=1 error_in_body=False tail='l,null],["d1964","r1964","t1964",1964,null,null,null,null],["d1979","r1979","t1979",1979,null,null,null,null],["d1999","r1999","t1999",1999,null,null,null,null]'
+  sample: len=10141 envelopes=1 err_at=-1 err=''
+  sample: len=93 envelopes=1 err_at=-1 err=''
+  sample: len=93 envelopes=1 err_at=-1 err=''
+  sample: len=5821 envelopes=1 err_at=-1 err=''
+  sample: len=93 envelopes=1 err_at=-1 err=''
+
+-- F3: drop-object of remote while joins run: tree resurrection / stale drop intent --
+ attempt 0: drop={"status":"dropped","dir":"default","object":"rem" objdir_exists=True left=[] trash=[]
+    create={"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":2,"streams":8}
+    bulk-insert-after-create={"inserted":1}
+ attempt 1: drop={"status":"dropped","dir":"default","object":"rem" objdir_exists=True left=['data', 'data/kf', 'data/streams', 'data/kf/007.kf', 'data/kf/006.kf', 'data/kf/005.kf', 'data/kf/004.kf', 'data/kf/003.kf'] trash=['356fb5-18f23014e2daf3cd-1.drop']
+    create={"error":"cannot clear a stale drop intent for this object; a previous drop did not finish removing its tree, re-run drop-object or restart 
+    bulk-insert-after-create={"error":"Object [rem] not found. Use create-object first."}
+    quiescent retry drop: {"status":"dropped","dir":"default","object":"rem"}
+    quiescent retry create: {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":4,"storage_version":2,"streams":8}
+    quiescent retry bulk: {"inserted":1}
+    insert single: {"status":"inserted","key":"r2"}
+    find: [{"key":"r2","value":{"self":"r2","tag":"t2","ver":0,"chk":"r2:0"}},{"key":"r1","value":{"self":"r1","tag":"t1","ver":0,"chk":"r1:0"}}]
+
+-- F4: no concurrency: drop, then ONE join on the missing object, then create + bulk --
+ join on missing: {"error":"join remote object [rem] not found"}
+ create: {"status":"created","object":"rem","dir":"default","splits":8,"max_key":16,"value_size":94,"fields":
+ bulk: {"inserted":1}
+ F4b same but recreate with DIFFERENT splits/fields after a join warmed the old one:
+  join warm: rows=2000 nulls=0
+  drop: {"status":"dropped","dir":"default","object":"rem"}
+  create splits16 + extra field: {"status":"created","object":"rem","dir":"default","splits":16,"max_key":16,"value_size":166,"fields
+  bulk: {"inserted":1}
+  join: rows=1 nulls=0
+
+-- F6: drop+recreate with a DIFFERENT slot_size while joins run (stale cached handle/schema) --
+ attempt 0: drop={"status":"dropped","dir":"def create={"error":"cannot clear a stale drop intent for this object;  bulk={"error":"Object [rem] not found. Use create-object first."} single={"error":"Object [rem] not found. Use create-object first."} get={"error":"Object [rem] not found. Use create-object first."} count={"error":"Object [rem] not found. Use create-object first."}
+   quiescent bulk: {"error":"Object [rem] not found. Use create-object first."}
+   quiescent get r5: {"error":"Object [rem] not found. Use create-object first."}
+   join: error:join remote object [rem] not found
+   resurrected tree: ['data/kf/000.kf', 'data/kf/001.kf', 'data/kf/002.kf', 'data/kf/003.kf', 'data/kf/004.kf', 'data/kf/005.kf', 'data/kf/006.kf', 'data/kf/007.kf', 'data/streams/000/000000.dat', 'data/streams/001/000000.dat', 'data/streams/002/000000.dat', 'data/streams/003/000000.dat', 'data/streams/004/000000.dat', 'data/streams/005/000000.dat', 'data/streams/006/000000.dat', 'data/streams/007/000000.dat']
+   .trash: ['356fb5-18f2301524cad3c1-7.drop'] schema.conf rem line: []
+   RESTART REFUSED, exit 1 ; out.txt tail:
+   shard-db stopped (pid=3502005)
+   2026-12-18 08:01:09 WARN [config] DROP-RECOVER default/rem: stale drop intent for an older object; newer object left untouched
+   shard-db: refusing to start: metadata validation failed
+   
+   manual fix: rm -rf resurrected tree then start again
+   alive after manual cleanup: True
+   after restart get single: {"error":"Object [rem] not found. Use create-object first."} count: {"error":"Object [rem] not found. Use create-object first."}
+   after restart bulk: {"error":"Object [rem] not found. Use create-object first."}
+
+-- F5: restart clears? --
+ bulk after restart: {"error":"Object [rem] not found. Use create-object first."}
+ alive: True
+
+-- F7: drop-object under concurrent joins, NO recreate, then restart --
+ attempt 0: drop={"status":"dropped","dir":"default","obj objdir_exists=False intents=[]
+ attempt 1: drop={"status":"dropped","dir":"default","obj objdir_exists=True intents=['357116-18f23019f1cf49f5-1.drop']
+ schema.conf rem line: []
+ RESTART REFUSED exit 1 out.txt tail: 2026-12-18 08:01:29 WARN [config] DROP-RECOVER default/rem: stale drop intent for an older object; newer object left untouched
+shard-db: refusing to start: metadata validation failed

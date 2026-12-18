@@ -1,0 +1,139 @@
+
+=== auto_key uuid / seq remotes ===
+create ru {"status":"created","object":"ru","dir":"a","splits":8,"max_key":16,"value_size":20,"fields":1,"storage_version":2,"streams":8}
+create rs {"status":"created","object":"rs","dir":"a","splits":8,"max_key":8,"value_size":20,"fields":1,"storage_version":2,"streams":8}
+ru insert {'status': 'inserted', 'key': '793ff59b-691b-4ef8-8fef-f097b2eb98de'}
+rs inserts {'status': 'inserted', 'key': '1'} {'status': 'inserted', 'key': '2'}
+create drv {"status":"created","object":"drv","dir":"a","splits":8,"max_key":40,"value_size":106,"fields":5,"storage_version":2,"streams":8}
+ins d1 {'status': 'inserted', 'key': 'd1'}
+ins d2 {'status': 'inserted', 'key': 'd2'}
+ins d3 {'status': 'inserted', 'key': 'd3'}
+ins d4 {'status': 'inserted', 'key': 'd4'}
+ins d5 {'status': 'inserted', 'key': 'd5'}
+ins d6 {'status': 'inserted', 'key': 'd6'}
+lu ->ru.key [['d2', '793FF59B-691B-4EF8-8FEF-F097B2EB98DE', None, 'U-A'], ['d3', '{793ff59b-691b-4ef8-8fef-f097b2eb98de}', None, None], ['d4', '793ff59b691b4ef88feff097b2eb98de', None, None], ['d5', 'not-a-uuid', None, None], ['d6', None, None, None], ['d1', '793ff59b-691b-4ef8-8fef-f097b2eb98de', None, 'U-A']]
+lut ->ru.key [['d5', 'not-a-uuid', None, None], ['d6', None, None, None], ['d2', '793FF59B-691B-4EF8-8FEF-F097B2EB98DE', None, None], ['d1', '793ff59b-691b-4ef8-8fef-f097b2eb98de', None, 'U-A'], ['d3', '{793ff59b-691b-4ef8-8fef-f097b2eb98de}', None, None], ['d4', '793ff59b691b4ef88feff097b2eb98de', None, None]]
+ls ->rs.key [['d5', '-1', None], ['d6', '99999999999999999999', None], ['d1', '1', 'S-1'], ['d2', '01', None], ['d3', '+1', None], ['d4', ' 1', None]]
+lsi ->rs.key [['d2', '01', None], ['d3', '+1', None], ['d4', ' 1', None], ['d5', '-1', None], ['d6', '99999999999999999999', None], ['d1', '1', 'S-1']]
+li ->rs.key [['d5', '-1', None], ['d6', '99999999999999999999', None], ['d2', '01', None], ['d3', '+1', None], ['d4', ' 1', None], ['d1', '1', 'S-1']]
+## get rs with key '0'+sk
+   {"error":"Invalid key for auto_key=seq(...): must be strict decimal int64"}\n
+## get ru with upper key
+   {"name":"U-A"}\n
+
+=== remote 'key' column in output ===
+create users {"status":"created","object":"users","dir":"a","splits":8,"max_key":40,"value_size":62,"fields":3,"storage_version":2,"streams":8}
+create orders {"status":"created","object":"orders","dir":"a","splits":8,"max_key":40,"value_size":82,"fields":5,"storage_version":2,"streams":8}
+## pk join fields [key,name]
+   {"columns":["orders.key","orders.uid","orders.city","orders.code","orders.st","orders.n","u.key","u.name"],"rows":[["o2","u2","Paris",2,"paid",2,null,"Bob"],["o1","u1","Berlin",1,"paid",1,null,"Ana"]]}\n
+## idx join fields [key,name]
+   {"columns":["orders.key","orders.uid","orders.city","orders.code","orders.st","orders.n","u.key","u.name"],"rows":[["o2","u2","Paris",2,"paid",2,null,"Bob"],["o1","u1","Berlin",1,"paid",1,null,"Ana"]]}\n
+## csv pk join fields [key,name]
+   orders.key,orders.uid,orders.city,orders.code,orders.st,orders.n,u.key,u.name\no2,u2,Paris,2,paid,2,,Bob\no1,u1,Berlin,1,paid,1,,Ana\n
+## describe orders (index kinds)
+   {"dir":"a","object":"orders","splits":8,"max_key":40,"max_value":82,"slot_size":152,"fields":[{"name":"uid","type":"varchar","size":8,"spec":"uid:varchar:20","capacity":20,"bare":false},{"name":"city","type":"varchar","size":8,"spec":"city:varchar:20","capacity":20,"bare":false},{"name":"code","type":"int","size":4,"spec":"code:int"},{"name":"st","type":"varchar","size":8,"spec":"st:varchar:8","ca
+
+=== OR + inner join + limit (candidate pushdown) ===
+oracle inner rows (scan): ['o1', 'o2', 'o6']
+OK OR btree int n lim 1 got ['o1'] exp count 1
+OK OR btree int n lim 2 got ['o2', 'o1'] exp count 2
+!! OR btree int n lim 3 got ['o2', 'o1'] exp count 3
+OK OR btree int n lim 4 got ['o2', 'o1', 'o6'] exp count 3
+OK OR btree int n lim 6 got ['o2', 'o1', 'o6'] exp count 3
+   offset1 lim2: ['o1']
+OK OR st varchar lim 1 got ['o6'] exp count 1
+!! OR st varchar lim 2 got ['o6'] exp count 2
+!! OR st varchar lim 3 got ['o6'] exp count 3
+!! OR st varchar lim 4 got ['o6'] exp count 3
+OK OR st varchar lim 6 got ['o2', 'o1', 'o6'] exp count 3
+   offset1 lim2: []
+OK OR bare (no AND wrapper) lim 1 got ['o1'] exp count 1
+OK OR bare (no AND wrapper) lim 2 got ['o2', 'o1'] exp count 2
+!! OR bare (no AND wrapper) lim 3 got ['o2', 'o1'] exp count 3
+OK OR bare (no AND wrapper) lim 4 got ['o2', 'o1', 'o6'] exp count 3
+OK OR bare (no AND wrapper) lim 6 got ['o2', 'o1', 'o6'] exp count 3
+   offset1 lim2: ['o1']
+-- same OR shape, no join, excluded keys (adjacent check):
+## OR st lim2 excluded o3,o4
+   [{"key":"o5","value":{"n":5}},{"key":"o4","value":{"n":4}}]\n
+## OR st lim2 exclude o3,o4,o5 (exclude param name)
+   [{"key":"o5","value":{"n":5}},{"key":"o4","value":{"n":4}}]\n
+
+=== order_by with join ===
+## order_by n desc + join
+   {"columns":["orders.key","orders.n","u.name"],"rows":[["o2",2,"Bob"],["o1",1,"Ana"],["o6",6,"Cy"]]}\n
+## order_by unindexed city + join
+   {"columns":["orders.key","orders.city","u.name"],"rows":[["o2","Paris","Bob"],["o1","Berlin","Ana"],["o6","Berlin","Cy"]]}\n
+
+=== pagination stability (offset paging) with and without join ===
+  join pages: ['o6', 'o4', 'o2', 'o6', 'o4', 'o1'] dups/missing: 2 2
+  plain pages: ['o6', 'o5', 'o2', 'o4', 'o5', 'o3'] dups/missing: 1 1
+  join pages: ['o6', 'o2', 'o4', 'o3', 'o1', 'o5'] dups/missing: 0 0
+  plain pages: ['o6', 'o1', 'o3', 'o2', 'o3', 'o1'] dups/missing: 2 2
+  join pages: ['o5', 'o5', 'o2', 'o5', 'o2', 'o5'] dups/missing: 4 4
+  plain pages: ['o4', 'o4', 'o6', 'o4', 'o1', 'o1'] dups/missing: 3 3
+
+=== remote mutations: delete / update indexed field / reinsert ===
+  [initial (Berlin has u1,u3)] [('o1', 'Berlin', None, 'Ana', 'Berlin'), ('o2', 'Paris', None, 'Bob', 'Paris'), ('o3', 'X', None, None, None), ('o4', 'X', None, None, None), ('o5', 'X', None, None, None), ('o6', 'Berlin', None, 'Ana', 'Berlin')]
+  delete u1 {"status":"deleted","key":"u1"}
+  [after delete u1 -> Berlin rows must show Cy] [('o1', 'Berlin', None, 'Cy', 'Berlin'), ('o2', 'Paris', None, 'Bob', 'Paris'), ('o3', 'X', None, None, None), ('o4', 'X', None, None, None), ('o5', 'X', None, None, None), ('o6', 'Berlin', None, 'Cy', 'Berlin')]
+  update u3 city->Paris {"status":"updated","key":"u3"}
+  [after u3 moved to Paris -> Berlin rows null; Paris matches Bob or Cy] [('o1', 'Berlin', None, None, None), ('o2', 'Paris', None, 'Bob', 'Paris'), ('o3', 'X', None, None, None), ('o4', 'X', None, None, None), ('o5', 'X', None, None, None), ('o6', 'Berlin', None, None, None)]
+  reinsert u1 Berlin {"status":"inserted","key":"u1"}
+  [after reinsert u1 -> Berlin rows Ana2] [('o1', 'Berlin', None, 'Ana2', 'Berlin'), ('o2', 'Paris', None, 'Bob', 'Paris'), ('o3', 'X', None, None, None), ('o4', 'X', None, None, None), ('o5', 'X', None, None, None), ('o6', 'Berlin', None, 'Ana2', 'Berlin')]
+  pk join after delete u2: {"status":"deleted","key":"u2"}
+   [['o2', 'u2', None], ['o1', 'u1', 'Ana2']]
+  bulk-delete all users then idx join (index dir exists, zero records)
+   {"deleted":2}
+   {"columns":["orders.key","orders.city","u.key","u.name","u.city"],"rows":[["o2","Paris",null,null,null],["o1","Berlin",null,null,null]]}
+  truncate users then idx join
+   {"status":"truncated","object":"users"}
+   {"columns":["orders.key","orders.city","u.key","u.name","u.city"],"rows":[["o2","Paris",null,null,null],["o1","Berlin",null,null,null]]}
+
+=== remote mutation between two paged calls ===
+  page0 [['o2', 'u2', 'Bob']]
+  delete u2 {"status":"deleted","key":"u2"}
+  page1 [['o6', 'u3', 'Cy']] (inner set shrank; offset semantics re-evaluated per call — expected, documents drift)
+
+=== remote schema mutations: remove-field / rename-field / remove-index ===
+## remove-field users.code
+   {"error":"Missing 'fields' array"}\n
+## remove-field users.code (fields list form)
+   {"status":"removed","fields":1,"indexes_dropped":1}\n
+## join fields [code] after removal
+   {"error":"join field [users.code] not found"}\n
+## join default fields after removal
+   {"columns":["orders.key","orders.uid","orders.city","orders.code","orders.st","orders.n","u.name","u.city"],"rows":[["o2","u2","Paris",2,"paid",2,"Bob","Paris"],["o1","u1","Berlin",1,"paid",1,"Ana","Berlin"]]}\n
+## join remote=code (removed, was indexed)
+   {"error":"join remote field [users.code] must be 'key' or indexed"}\n
+## remove-index users.city
+   {"status":"removed","field":"city"}\n
+## join remote=city after remove-index
+   {"error":"join remote field [users.city] must be 'key' or indexed"}\n
+## driver local = removed field? remove orders.code then join local code
+   {"error":"Missing 'fields' array"}\n
+## join local=code (removed on driver)
+   {"columns":["orders.key","orders.uid","orders.city","orders.code","orders.st","orders.n","u.name"],"rows":[["o2","u2","Paris",2,"paid",2,null],["o1","u1","Berlin",1,"paid",1,null]]}\n
+
+=== many duplicates on indexed remote field: which row wins, is it stable? ===
+create dup {"status":"created","object":"dup","dir":"a","splits":64,"max_key":40,"value_size":36,"fields":2,"storage_version":2,"streams":8}
+create dd {"status":"created","object":"dd","dir":"a","splits":8,"max_key":40,"value_size":18,"fields":1,"storage_version":2,"streams":8}
+  winners over 40 identical queries: {'n37': 40} (rows per driver: 1 )
+
+=== typed mismatches on indexed remote ===
+create rem {"status":"created","object":"rem","dir":"a","splits":8,"max_key":40,"value_size":62,"fields":7,"storage_version":2,"streams":8}
+create loc {"status":"created","object":"loc","dir":"a","splits":8,"max_key":40,"value_size":138,"fields":7,"storage_version":2,"streams":8}
+  vc->iv: [('a', '042', '42'), ('b', '42.0', 'None')]
+  iv->vc: [('a', '42', '42'), ('b', '42', '42')]
+  dv->iv: [('a', '42', '42'), ('b', '42.5', 'None')]
+  iv->dv: [('a', '42', '42'), ('b', '42', '42')]
+  vc->dv: [('a', '042', '42'), ('b', '42.0', '42')]
+  dts->dt: [('a', '2024-01-01', '20240101'), ('b', '20240101', '20240101')]
+  ipv->ip: [('a', '10.0.0.1', '10.0.0.1'), ('b', '010.0.0.1', 'None')]
+  uuv->uu: [('a', '7FFFFFFF-0000-0000-0000-000000000001', '7fffffff-0000-0000-0000-000000000001'), ('b', '7fffffff-0000-0000-0000-000000000001', '7fffffff-0000-0000-0000-000000000001')]
+  lng->iv: [('a', '42', '42'), ('b', '4294967338', 'None')]
+  iv->ts: [('a', '42', 'None'), ('b', '42', 'None')]
+## find rem iv eq '042' (driver criteria comparison baseline)
+   [{"key":"r1","value":{"iv":42}}]\n
+## find rem iv eq 4294967338 (overflow baseline)
+   {"error":"invalid criteria value"}\n

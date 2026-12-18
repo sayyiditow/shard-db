@@ -481,7 +481,7 @@ static void sg_join(void) {
     r = sg_req("{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"sgj\","
                "\"join\":[{\"object\":\"sg\",\"local\":\"s\",\"remote\":\"b\",\"as\":\"jb\"}],"
                "\"criteria\":[{\"field\":\"s\",\"op\":\"eq\",\"value\":\"true\"}],\"limit\":10}");
-    ASSERT_TRUE(sg_is_err(r) && strstr(r, "must be 'key' or indexed"),
+    ASSERT_TRUE(sg_is_err(r) && strstr(r, "must be 'key' or have a btree index"),
                 "varchar→bool join refused (bitmap index cannot drive joins)");
     sg_free(r);
     r = sg_req("{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"sgj\","

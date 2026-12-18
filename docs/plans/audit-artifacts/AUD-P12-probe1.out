@@ -1,0 +1,219 @@
+create users {"status":"created","object":"users","dir":"a","splits":8,"max_key":40,"value_size":96,"fields":7,"storage_version":2,"streams":8}
+create orders {"status":"created","object":"orders","dir":"a","splits":8,"max_key":40,"value_size":178,"fields":11,"storage_version":2,"streams":8}
+ins user u1 {"status":"inserted","key":"u1"}
+ins user u2 {"status":"inserted","key":"u2"}
+ins user u3 {"status":"inserted","key":"u3"}
+ins user U1 {"status":"inserted","key":"U1"}
+ins user 42 {"status":"inserted","key":"42"}
+ins order o1 {"status":"inserted","key":"o1"}
+ins order o2 {"status":"inserted","key":"o2"}
+ins order o3 {"status":"inserted","key":"o3"}
+ins order o4 {"status":"inserted","key":"o4"}
+ins order o5 {"status":"inserted","key":"o5"}
+ins order o6 {"status":"inserted","key":"o6"}
+ins order o7 {"status":"inserted","key":"o7"}
+ins order o8 {"status":"inserted","key":"o8"}
+ins order o9 {"status":"inserted","key":"o9"}
+
+=== raw dump of driver (to learn rendering) ===
+## find orders all
+   {"error":"Missing criteria"}\n
+## find users all
+   {"error":"Missing criteria"}\n
+
+=== PK join inner/left, varchar local ===
+  columns ['orders.key', 'orders.uid', 'orders.uidint', 'orders.amount', 'orders.status', 'orders.city', 'orders.code', 'orders.tier', 'orders.active', 'orders.born', 'orders.score', 'orders.born_s', 'u.name']
+OK pk inner uid (4 rows)
+OK pk left uid (9 rows)
+
+=== PK join, int local -> varchar remote key ===
+OK pk left uidint (9 rows)
+
+=== indexed-field joins on typed remote fields (left) ===
+!! MISMATCH idx inner city->city (oracle=fan-out): got 4 exp 5
+    missing ('o1', 'u1', '42', '10', 'paid', 'Berlin', '1', 'gold', 'True', '20000101', '1.50', '20000101', 'Cy')
+   -> server emits <=1 row per driver row
+!! MISMATCH idx left city->city (oracle=fan-out): got 9 exp 10
+    missing ('o1', 'u1', '42', '10', 'paid', 'Berlin', '1', 'gold', 'True', '20000101', '1.50', '20000101', 'Cy')
+   -> server emits <=1 row per driver row
+OK idx inner code->code (oracle=fan-out) (5 rows)
+   -> server emits <=1 row per driver row
+OK idx left code->code (oracle=fan-out) (9 rows)
+   -> server emits <=1 row per driver row
+!! idx inner tier->tier (oracle=fan-out): non-table response {'error': "join remote field [users.tier] must be 'key' or indexed"}
+!! idx left tier->tier (oracle=fan-out): non-table response {'error': "join remote field [users.tier] must be 'key' or indexed"}
+!! idx inner active->active (oracle=fan-out): non-table response {'error': "join remote field [users.active] must be 'key' or indexed"}
+!! idx left active->active (oracle=fan-out): non-table response {'error': "join remote field [users.active] must be 'key' or indexed"}
+!! MISMATCH idx inner born->born (oracle=fan-out): got 2 exp 3
+    missing ('o1', 'u1', '42', '10', 'paid', 'Berlin', '1', 'gold', 'True', '20000101', '1.50', '20000101', 'Cy')
+   -> server emits <=1 row per driver row
+!! MISMATCH idx left born->born (oracle=fan-out): got 9 exp 10
+    missing ('o1', 'u1', '42', '10', 'paid', 'Berlin', '1', 'gold', 'True', '20000101', '1.50', '20000101', 'Cy')
+   -> server emits <=1 row per driver row
+!! MISMATCH idx inner score->score (oracle=fan-out): got 2 exp 3
+    missing ('o1', 'u1', '42', '10', 'paid', 'Berlin', '1', 'gold', 'True', '20000101', '1.50', '20000101', 'Cy')
+   -> server emits <=1 row per driver row
+!! MISMATCH idx left score->score (oracle=fan-out): got 9 exp 10
+    missing ('o1', 'u1', '42', '10', 'paid', 'Berlin', '1', 'gold', 'True', '20000101', '1.50', '20000101', 'Cy')
+   -> server emits <=1 row per driver row
+!! MISMATCH idx inner born_s->born (oracle=fan-out): got 2 exp 3
+    missing ('o1', 'u1', '42', '10', 'paid', 'Berlin', '1', 'gold', 'True', '20000101', '1.50', '20000101', 'Cy')
+   -> server emits <=1 row per driver row
+!! MISMATCH idx left born_s->born (oracle=fan-out): got 9 exp 10
+    missing ('o1', 'u1', '42', '10', 'paid', 'Berlin', '1', 'gold', 'True', '20000101', '1.50', '20000101', 'Cy')
+   -> server emits <=1 row per driver row
+
+=== one-to-many determinism: repeat city join 20x, track chosen remote for o1 ===
+  o1 matched names across runs: {'Ana'}
+
+=== composite ===
+OK composite city+code left (9 rows)
+## composite local, non-composite remote
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[]}\n
+## non-composite local, composite remote
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[]}\n
+## composite remote not indexed (code+city)
+   {"error":"join remote field [users.code+city] must be 'key' or indexed"}\n
+
+=== validation: missing/unknown pieces ===
+## unknown local field
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[]}\n
+## unknown local field, indexed
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[]}\n
+## unknown local left
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202",null],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101",null],["o9","u1 ",null,90,"paid","Berl
+## missing remote
+   [{"key":"o8","value":{"uid":"42","uidint":42,"amount":80,"status":"paid","city":"Rome","code":42,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o6","value":{"uid":"","uidint":null,"amount":60,"status":"paid","city":"","code":null,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o4","value":{"uid":"U1","uidint":null,"amount":40,"status":"paid","
+## missing local
+   [{"key":"o4","value":{"uid":"U1","uidint":null,"amount":40,"status":"paid","city":"berlin","code":4,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o9","value":{"uid":"u1 ","uidint":null,"amount":90,"status":"paid","city":"Berlin ","code":1,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o8","value":{"uid":"42","uidint":42,"amount":80,"status":
+## missing object
+   [{"key":"o4","value":{"uid":"U1","uidint":null,"amount":40,"status":"paid","city":"berlin","code":4,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o8","value":{"uid":"42","uidint":42,"amount":80,"status":"paid","city":"Rome","code":42,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o9","value":{"uid":"u1 ","uidint":null,"amount":90,"status":"p
+## unindexed remote
+   {"error":"join remote field [users.name] must be 'key' or indexed"}\n
+## remote obj missing
+   {"error":"join remote object [nousers] not found"}\n
+## type RIGHT
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"],["o4","U1",null,40,"paid","ber
+## type LEFT uppercase
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"],["o4","U1",null,40,"paid","ber
+## type outer
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"],["o4","U1",null,40,"paid","ber
+## as empty
+   [{"key":"o8","value":{"uid":"42","uidint":42,"amount":80,"status":"paid","city":"Rome","code":42,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o4","value":{"uid":"U1","uidint":null,"amount":40,"status":"paid","city":"berlin","code":4,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o9","value":{"uid":"u1 ","uidint":null,"amount":90,"status":"p
+## as == driver
+   {"error":"join 'as' [orders] collides with driver object name"}\n
+## as with dot
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.x.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"],["o4","U1",null,40,"paid","b
+## as with quote
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u\"x.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"],["o4","U1",null,40,"paid","
+## as with comma csv
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u,x.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"],["o4","U1",null,40,"paid","b
+## fields []
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name","u.city","u.code","u.tier","u.active","u.born","u.score"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob","Paris",2,"silver",false,"19990202",2.00],["o1","u1",42
+## fields [key]
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.key","u.name","u.city","u.code","u.tier","u.active","u.born","u.score"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202",null,"Bob","Paris",2,"silver",false,"19990202",2.00],
+## fields [key,name]
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.key","u.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202",null,"Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101",null,"Ana"],["o4","U1",n
+## fields dup
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name","u.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana","Ana"],["o4","U1
+## fields unknown
+   {"error":"join field [users.zzz] not found"}\n
+## fields string
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"],["o4","U1",null,40,"paid","ber
+## fields number
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","u.name","u.city","u.code","u.tier","u.active","u.born","u.score"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob","Paris",2,"silver",false,"19990202",2.00],["o1","u1",42
+## fields escaped quote
+   {"error":"join field [users.na\] not found"}\n
+## object number
+   {"error":"join remote object [5] not found"}\n
+## join not array (object)
+   {"error":"invalid 'join' array"}\n
+## join empty array
+   [{"key":"o7","value":{"uid":null,"uidint":null,"amount":70,"status":"open","city":null,"code":null,"tier":null,"active":null,"born":null,"score":null,"born_s":null}},{"key":"o9","value":{"uid":"u1 ","uidint":null,"amount":90,"status":"paid","city":"Berlin ","code":1,"tier":null,"active":null,"born":null,"score":null,"born_s":null}}]\n
+## join array of non-objects
+   [{"key":"o2","value":{"uid":"u2","uidint":7,"amount":20,"status":"paid","city":"Paris","code":2,"tier":"silver","active":false,"born":"19990202","score":2.00,"born_s":"19990202"}},{"key":"o1","value":{"uid":"u1","uidint":42,"amount":10,"status":"paid","city":"Berlin","code":1,"tier":"gold","active":true,"born":"20000101","score":1.50,"born_s":"20000101"}}]\n
+## dup as
+   {"error":"duplicate join 'as' [users]"}\n
+## as collides w/ other as by default name
+   {"error":"duplicate join 'as' [users]"}\n
+## as = driver field name 'uid'
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","uid.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"]]}\n
+## as making column collide: as='orders.uid'?
+   {"error":"join 'as' [orders] collides with driver object name"}\n
+## dict + join
+   {"error":"format=dict is not supported with join"}\n
+## cursor + join
+   {"error":"cursor with join is not supported"}\n
+## order_by + join
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","users.name"],"rows":[["o4","U1",null,40,"paid","berlin",4,null,null,null,null,null,"UpperAna"],["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o8","42",42,80,"paid","Rome",42,null,null,null,null,null,"Num"]]}\n
+## csv + join
+   orders.key,orders.uid,orders.uidint,orders.amount,orders.status,orders.city,orders.code,orders.tier,orders.active,orders.born,orders.score,orders.born_s,u.name\no2,u2,7,20,paid,Paris,2,silver,false,19990202,2.00,19990202,Bob\no1,u1,42,10,paid,Berlin,1,gold,true,20000101,1.50,20000101,Ana\no9,u1 ,,90,paid,Berlin ,1,,,,,,\n
+## csv + join, as with comma
+   orders.key,orders.uid,u,x.name\no4,U1,UpperAna\no8,42,Num\n
+## rows format + join
+   {"columns":["orders.key","orders.uid","orders.uidint","orders.amount","orders.status","orders.city","orders.code","orders.tier","orders.active","orders.born","orders.score","orders.born_s","users.name"],"rows":[["o2","u2",7,20,"paid","Paris",2,"silver",false,"19990202",2.00,"19990202","Bob"],["o1","u1",42,10,"paid","Berlin",1,"gold",true,"20000101",1.50,"20000101","Ana"]]}\n
+## driver fields + join
+   {"columns":["orders.key","orders.amount","users.name"],"rows":[["o4",40,"UpperAna"],["o8",80,"Num"]]}\n
+## driver fields key + join
+   {"error":"unknown field 'key' in projection"}\n
+## driver fields excludes local field
+   {"columns":["orders.key","orders.amount","users.name"],"rows":[["o2",20,"Bob"],["o1",10,"Ana"],["o4",40,"UpperAna"]]}\n
+
+=== self join ===
+   {'columns': ['users.key', 'users.name', 'same.name'], 'rows': [['U1', 'UpperAna', 'UpperAna'], ['u1', 'Ana', 'Ana'], ['u3', 'Cy', 'Ana'], ['u2', 'Bob', 'Bob'], ['42', 'Num', 'Num']]}
+  self pk (no order key == uid): {'columns': ['orders.key', 'orders.uid', 'self.amount'], 'rows': [['o7', None, None], ['o5', None, None], ['o2', 'u2', None], ['o3', 'zz', None], ['o1', 'u1', None], ['o4', 'U1', None], ['o8', '42', None], ['o9', 'u1 ', None], ['o6', '', None]]}
+
+=== zero-record remote ===
+create empty {"status":"created","object":"empty","dir":"a","splits":8,"max_key":40,"value_size":20,"fields":1,"storage_version":2,"streams":8}
+OK inner vs empty (pk) (0 rows)
+!! left vs empty (idx): non-table response {'error': "join remote field [empty.x] must be 'key' or indexed"}
+
+=== chained ===
+OK chained 4 (b uses first-sorted match; city is many) (5 rows)
+
+=== limit/offset semantics ===
+OK lim=1 off=0 inner: got 1 rows, exp 1, subset=True
+OK lim=1 off=0 left: got 1 rows, exp 1, subset=True
+OK lim=2 off=0 inner: got 2 rows, exp 2, subset=True
+OK lim=2 off=0 left: got 2 rows, exp 2, subset=True
+OK lim=2 off=1 inner: got 2 rows, exp 2, subset=True
+OK lim=2 off=1 left: got 2 rows, exp 2, subset=True
+OK lim=3 off=2 inner: got 2 rows, exp 2, subset=True
+OK lim=3 off=2 left: got 3 rows, exp 3, subset=True
+OK lim=1 off=4 inner: got 0 rows, exp 0, subset=True
+OK lim=1 off=4 left: got 1 rows, exp 1, subset=True
+OK lim=100 off=0 inner: got 4 rows, exp 4, subset=True
+OK lim=100 off=0 left: got 9 rows, exp 9, subset=True
+OK lim=0 off=0 inner: got 4 rows, exp 4, subset=True
+OK lim=0 off=0 left: got 9 rows, exp 9, subset=True
+OK lim=2 off=10 inner: got 0 rows, exp 0, subset=True
+OK lim=2 off=10 left: got 0 rows, exp 0, subset=True
+!! lim=-1 off=0 inner: {'error': 'limit must be a non-negative integer'}
+!! lim=-1 off=0 left: {'error': 'limit must be a non-negative integer'}
+!! paged inner (limit 1) union == full: 4 4
+
+=== driver criteria + join (planner paths) ===
+OK indexed eq inner lim=0: got 4 exp 4
+OK indexed eq inner lim=2: got 2 exp 2
+OK indexed eq left lim=0: got 6 exp 6
+OK indexed eq left lim=2: got 2 exp 2
+OK unindexed gt inner lim=0: got 2 exp 2
+OK unindexed gt inner lim=2: got 2 exp 2
+OK unindexed gt left lim=0: got 6 exp 6
+OK unindexed gt left lim=2: got 2 exp 2
+OK indexed+unindexed AND inner lim=0: got 3 exp 3
+OK indexed+unindexed AND inner lim=2: got 2 exp 2
+OK indexed+unindexed AND left lim=0: got 3 exp 3
+OK indexed+unindexed AND left lim=2: got 2 exp 2
+OK OR indexed inner lim=0: got 4 exp 4
+!! OR indexed inner lim=2: got 0 exp 2
+OK OR indexed left lim=0: got 9 exp 9
+OK OR indexed left lim=2: got 2 exp 2
+OK OR mixed inner lim=0: got 1 exp 1
+OK OR mixed inner lim=2: got 1 exp 1
+OK OR mixed left lim=0: got 4 exp 4
+OK OR mixed left lim=2: got 2 exp 2
+OK in indexed inner lim=0: got 0 exp 0
+OK in indexed inner lim=2: got 0 exp 0
+OK in indexed left lim=0: got 3 exp 3
+OK in indexed left lim=2: got 2 exp 2

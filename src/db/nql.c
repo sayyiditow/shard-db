@@ -593,27 +593,42 @@ int nql_parse_command(const char *src, NqlCommand *out) {
             /* --join object local=remote [as alias] [fields f1,f2] [left] */
             i++;
             if (i >= argc) { snprintf(out->err,sizeof out->err,"NQL: --join requires arguments"); return -1; }
+            if (out->njoins >= 16) { join_errf(out->err,sizeof out->err,"too many joins (max 16)",NULL); return -1; }
             const char *object = argv[i++];
+            if (strlen(object) > 255) { join_errf(out->err,sizeof out->err,"join token too long",NULL); return -1; }
             if (i >= argc) { snprintf(out->err,sizeof out->err,"NQL: --join requires local=remote"); return -1; }
             const char *local_eq_remote = argv[i++];
             const char *eq = strchr(local_eq_remote, '=');
-            if (!eq) { snprintf(out->err,sizeof out->err,"NQL: --join expected local=remote, got '%s'",local_eq_remote); return -1; }
-            char local[256] = {0}, remote[256] = {0};
-            int llen = (int)(eq - local_eq_remote);
-            if (llen > 255) llen = 255;
-            memcpy(local, local_eq_remote, (size_t)llen);
-            strncpy(remote, eq + 1, 255);
+            if (!eq) {
+                join_errf(out->err,sizeof out->err,"NQL: --join expected local=remote, got '%s'",local_eq_remote);
+                return -1;
+            }
+            size_t llen = (size_t)(eq - local_eq_remote);
+            size_t rlen = strlen(eq + 1);
+            if (llen == 0 || rlen == 0) {
+                join_errf(out->err,sizeof out->err,"join entry requires object, local, and remote",NULL);
+                return -1;
+            }
+            if (llen > 255 || rlen > 255) {
+                join_errf(out->err,sizeof out->err,"join token too long",NULL);
+                return -1;
+            }
             char as_name[256] = {0};
             char fields[1024] = {0};
+            int as_explicit = 0;
             int left_join = 0;
-            /* Consume optional tokens. Stop at anything that looks like a
-               flag (-), a quote ('), or end of args. */
             while (i < argc && argv[i][0] != '-' && argv[i][0] != '\'') {
                 if (!strcmp(argv[i],"as") && i+2<=argc) {
-                    strncpy(as_name, argv[i+1], 255);
+                    const char *a = argv[i+1];
+                    if (strlen(a) > 255) { join_errf(out->err,sizeof out->err,"join token too long",NULL); return -1; }
+                    if (a[0] == '\0') { join_errf(out->err,sizeof out->err,"invalid join 'as'",NULL); return -1; }
+                    snprintf(as_name, sizeof(as_name), "%s", a);
+                    as_explicit = 1;
                     i += 2;
                 } else if (!strcmp(argv[i],"fields") && i+2<=argc) {
-                    strncpy(fields, argv[i+1], 1023);
+                    const char *f = argv[i+1];
+                    if (strlen(f) > 1023) { join_errf(out->err,sizeof out->err,"too many fields",NULL); return -1; }
+                    snprintf(fields, sizeof(fields), "%s", f);
                     i += 2;
                 } else if (!strcmp(argv[i],"left")) {
                     left_join = 1;
@@ -622,35 +637,66 @@ int nql_parse_command(const char *src, NqlCommand *out) {
                     break;
                 }
             }
-            /* Grow joins array and populate the new slot */
-            int idx = out->njoins;
-            JoinSpec *tmp = realloc(out->joins, (size_t)(idx + 1) * sizeof(JoinSpec));
-            if (!tmp) { snprintf(out->err,sizeof out->err,"NQL: join alloc failed"); return -1; }
-            out->joins = tmp;
-            JoinSpec *j = &out->joins[idx];
-            memset(j, 0, sizeof(*j));
-            strncpy(j->object, object, 255);
-            strncpy(j->local_field, local, 255);
-            strncpy(j->remote_field, remote, 255);
-            if (as_name[0]) strncpy(j->as_name, as_name, 255);
-            else            strncpy(j->as_name, object, 255);
-            j->type = left_join ? JOIN_LEFT : JOIN_INNER;
-            /* Parse fields CSV into proj_fields[] */
+            JoinSpec tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            memcpy(tmp.object, object, strlen(object) + 1);
+            memcpy(tmp.local_field, local_eq_remote, llen);
+            tmp.local_field[llen] = '\0';
+            memcpy(tmp.remote_field, eq + 1, rlen + 1);
+            if (as_explicit) {
+                memcpy(tmp.as_name, as_name, strlen(as_name) + 1);
+                tmp.as_explicit = 1;
+            } else {
+                memcpy(tmp.as_name, tmp.object, strlen(tmp.object) + 1);
+            }
+            tmp.type = left_join ? JOIN_LEFT : JOIN_INNER;
             if (fields[0]) {
                 const char *fp = fields;
-                while (*fp && j->proj_count < MAX_FIELDS) {
+                int entries = 0;
+                while (*fp) {
                     while (*fp == ' ' || *fp == '\t') fp++;
                     if (!*fp) break;
                     const char *fstart = fp;
                     while (*fp && *fp != ',') fp++;
-                    int flen = (int)(fp - fstart);
-                    if (flen > 255) flen = 255;
-                    memcpy(j->proj_fields[j->proj_count], fstart, (size_t)flen);
-                    j->proj_fields[j->proj_count][flen] = '\0';
-                    j->proj_count++;
+                    size_t flen = (size_t)(fp - fstart);
+                    if (flen == 0) { join_errf(out->err,sizeof out->err,"invalid join field",NULL); return -1; }
+                    if (flen > 255) { join_errf(out->err,sizeof out->err,"join token too long",NULL); return -1; }
+                    char fbuf[256];
+                    memcpy(fbuf, fstart, flen);
+                    fbuf[flen] = '\0';
+                    if (strcmp(fbuf, "key") == 0) {
+                        if (tmp.include_remote_key) {
+                            join_errf(out->err,sizeof out->err,"duplicate join field [%s]","key");
+                            return -1;
+                        }
+                        tmp.include_remote_key = 1;
+                    } else {
+                        for (int k = 0; k < tmp.proj_count; k++) {
+                            if (strcmp(tmp.proj_fields[k], fbuf) == 0) {
+                                join_errf(out->err,sizeof out->err,"duplicate join field [%s]",fbuf);
+                                return -1;
+                            }
+                        }
+                        if (tmp.proj_count + (tmp.include_remote_key ? 1 : 0) >= MAX_FIELDS) {
+                            join_errf(out->err,sizeof out->err,"too many fields",NULL);
+                            return -1;
+                        }
+                        memcpy(tmp.proj_fields[tmp.proj_count], fbuf, flen + 1);
+                        tmp.proj_count++;
+                    }
+                    entries++;
                     if (*fp == ',') fp++;
                 }
+                if (entries == 0) {
+                    join_errf(out->err,sizeof out->err,"join fields must be a non-empty array",NULL);
+                    return -1;
+                }
             }
+            int idx = out->njoins;
+            JoinSpec *njs = realloc(out->joins, (size_t)(idx + 1) * sizeof(JoinSpec));
+            if (!njs) { snprintf(out->err,sizeof out->err,"NQL: join alloc failed"); return -1; }
+            out->joins = njs;
+            out->joins[idx] = tmp;
             out->njoins++;
         }
         else if (out->mode == NQL_AGGREGATE && out->naggs == 0 && argv[i][0] != '-') {
@@ -659,6 +705,14 @@ int nql_parse_command(const char *src, NqlCommand *out) {
             out->naggs = n; i++;
         }
         else { snprintf(out->err,sizeof out->err,"NQL: unknown flag '%s'",argv[i]); return -1; }
+    }
+    if (out->njoins > 0) {
+        if (join_specs_validate(out->joins, out->njoins, out->err, sizeof out->err) < 0) {
+            free_joins(out->joins, out->njoins);
+            out->joins = NULL;
+            out->njoins = 0;
+            return -1;
+        }
     }
     return 0;
 }

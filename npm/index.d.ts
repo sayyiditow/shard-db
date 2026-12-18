@@ -86,13 +86,17 @@ declare namespace ShardDb {
   }
 
   interface Join {
+    /** Remote object in the same dir; must be readable by the caller's token. Max 16 joins per find. */
     object: string
+    /** Live driver field (composite a+b with matching remote composite arity); not "key". */
     local: string
-    /** "key" for a primary-key lookup, or any indexed field on the remote object. */
+    /** "key" for a primary-key lookup, or a btree-indexed field on the remote object. */
     remote: string
-    /** Column prefix in the output. Defaults to the remote object name. */
+    /** Explicit column prefix [A-Za-z0-9_-]{1,64}; defaults to the remote object name. Must be unique. */
     as?: string
+    /** Defaults to "inner". */
     type?: 'inner' | 'left'
+    /** Projected remote fields (non-empty unique array, max 256 incl. "key"); "key" emits <as>.key first. Omit for all live fields. */
     fields?: string[]
   }
 
@@ -250,8 +254,9 @@ declare namespace ShardDb {
         cursor?: Record<string, unknown> | null
         /** Return full match count alongside the page. */
         total?: boolean
-        /** Response format — 'dict' returns a {key: value} object instead of an array. Ignored (forced tabular) when `join` is present. */
-        format?: 'rows' | 'dict'
+        /** Response format — 'dict' returns a {key: value} object instead of an array. With `join`, rows is tabular, csv honored, dict rejected. */
+        format?: 'rows' | 'csv' | 'dict'
+        /** Max 16 entries; only on find (rejected on other modes). order_by is not supported with join. */
         join?: Join[]
         explain?: boolean }
 

@@ -6686,9 +6686,15 @@ int keyset_emit_find_for_test(const char *eff_root, const char *object, KeySet *
         }
     }
     JoinSpec *joins = NULL; int njoins = 0;
-    if (join_json && (parse_joins_json(join_json, &joins, &njoins) < 0 ||
-                      resolve_joins(joins, njoins, eff_root, object, &fs) < 0)) {
-        free_joins(joins, njoins); free_criteria_tree(tree); g_out = saved; errno = EINVAL; return -1;
+    if (join_json) {
+        char jerr[512];
+        if (parse_joins_json(join_json, &joins, &njoins, jerr, sizeof(jerr)) < 0) {
+            OUT("{\"error\":\"%s\"}\n", jerr);
+            free_joins(joins, njoins); free_criteria_tree(tree); g_out = saved; errno = EINVAL; return -1;
+        }
+        if (resolve_joins(joins, njoins, eff_root, object, &fs) < 0) {
+            free_joins(joins, njoins); free_criteria_tree(tree); g_out = saved; errno = EINVAL; return -1;
+        }
     }
     ExcludedKeys excluded = parse_excluded_keys(excluded_csv);
     if (excluded.invalid) {
@@ -6740,9 +6746,19 @@ static int keyset_find_from_or(const char *db_root, const char *object,
          tree->children[0] == or_node);
     int need_rematch = !rematch_unnecessary;
 
-    /* When out_total is requested, build the full union (no short-circuit)
-       so |KeySet| reflects every match, not just the first offset+limit. */
-    int target = (out_total == NULL && !need_rematch && limit > 0) ? offset + limit : 0;
+    /* When out_total is requested, or a post-filter (excludedKeys / any
+       inner join) can drop candidates, build the full union (no
+       short-circuit). A left join never drops a driver row, so the old
+       fast path is kept for all-left joins. */
+    int all_left = (njoins == 0);
+    if (njoins > 0) {
+        all_left = (joins != NULL);
+        for (int i = 0; i < njoins && all_left; i++)
+            if (joins[i].type != JOIN_LEFT) all_left = 0;
+    }
+    int excluded_count = excluded ? excluded->count : 0;
+    int target = (out_total == NULL && !need_rematch && limit > 0 &&
+                  excluded_count == 0 && all_left) ? offset + limit : 0;
 
     KeySet *ks = build_or_keyset(db_root, object, sch->splits, or_node, dl,
                                  out_budget_exceeded, target);
@@ -9967,7 +9983,8 @@ static int prepared_find_prepare(PreparedBitmapFind *p, const FilterPlan *fp,
                                  int has_order, int has_joins, int rows_fmt,
                                  int csv_delim, int njoins, int offset,
                                  int limit, int want_total,
-                                 const char *order_by) {
+                                 const char *order_by,
+                                 int excluded_count, const JoinSpec *joins) {
     if (!find_plan_reads_bitmap(fp, db_root, object)) return 0;
     if (!has_order && fp->order == FP_ORDER_NONE) {
         int is_leafish = fp->kind == FP_PRIMARY_LEAF ||
@@ -10021,7 +10038,14 @@ static int prepared_find_prepare(PreparedBitmapFind *p, const FilterPlan *fp,
                 (tree && tree->kind == CNODE_AND && tree->n_children == 1 &&
                  tree->children[0] == or_node);
             int need_rematch = !rematch_unnecessary;
-            int target = (!want_total && !need_rematch && limit > 0)
+            int all_left = (njoins == 0);
+            if (njoins > 0) {
+                all_left = (joins != NULL);
+                for (int i = 0; i < njoins && all_left; i++)
+                    if (joins[i].type != JOIN_LEFT) all_left = 0;
+            }
+            int target = (!want_total && !need_rematch && limit > 0 &&
+                          excluded_count == 0 && all_left)
                          ? offset + limit : 0;
             int budget_exceeded = 0;
             CandidateBuildOut cb;
@@ -10954,6 +10978,20 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         return 0;
     }
 
+    /* order_by and format:dict are rejected with joins after resolve_joins
+       and the cursor-with-join check (precedence: join schema errors, then
+       cursor, then these). */
+    if (has_joins && order_by && order_by[0]) {
+        find_write_error("{\"error\":\"order_by is not supported with join\"}\n");
+        free_joins(joins, njoins); free_excluded(&excluded);
+        return -1;
+    }
+    if (has_joins && dict_fmt) {
+        find_write_error("{\"error\":\"format=dict is not supported with join\"}\n");
+        free_joins(joins, njoins); free_excluded(&excluded);
+        return -1;
+    }
+
     /* Phase 1c.2/1c.6: plan_filter is the single planner. FP_ORDER_COMPOSITE
      * and FP_ORDER_INDEX_WALK are handled by D1/D3 executors; remaining
      * ordered paths sort in-memory via the ordered-collect path.
@@ -11006,7 +11044,8 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                               (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
                               &dl, (order_by && order_by[0] && !has_joins),
                               has_joins, rows_fmt, csv_delim != 0, njoins,
-                              offset, limit, want_total, order_by) != 0) {
+                              offset, limit, want_total, order_by,
+                              excluded.count, joins) != 0) {
         int err = errno ? errno : EIO;
         prepared_find_destroy(&prep);
         bm_find_candidates_disabled = prep.record_fallback;
@@ -12148,22 +12187,15 @@ int cmd_find(const char *db_root, const char *object,
                     const char *join_json,
                     const char *order_by, const char *order_dir,
                     const char *cursor_json, int want_total) {
-    int dict_fmt = (format && strcmp(format, "dict") == 0);
-
     /* Parse joins (if any) — forces tabular output irrespective of `format`. */
     JoinSpec *joins = NULL;
     int njoins = 0;
     if (join_json && join_json[0]) {
-        if (parse_joins_json(join_json, &joins, &njoins) < 0) {
-            find_write_error("{\"error\":\"invalid 'join' array\"}\n");
+        char jerr[512];
+        if (parse_joins_json(join_json, &joins, &njoins, jerr, sizeof(jerr)) < 0) {
+            find_write_error("{\"error\":\"%s\"}\n", jerr);
             return -1;
         }
-    }
-
-    if (dict_fmt && njoins > 0) {
-        find_write_error("{\"error\":\"format=dict is not supported with join\"}\n");
-        free_joins(joins, njoins);
-        return -1;
     }
 
     /* Parse criteria into a tree (AND/OR supported). Empty/absent → no criteria. */

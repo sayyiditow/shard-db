@@ -227,6 +227,48 @@ int objlock_rdlock(const char *db_root, const char *object) {
     return 0;
 }
 
+static int objlock_name_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+#define OBJLOCK_MANY_MAX 32
+
+/* Sort and de-duplicate the caller's names into a fixed on-stack pointer
+   array (no allocation: unlock must not be able to fail). Returns the
+   unique count, or -1 when n exceeds OBJLOCK_MANY_MAX. */
+static int objlock_sorted_names(const char *const *objects, int n,
+                                const char **arr) {
+    if (n <= 0 || !objects) return 0;
+    if (n > OBJLOCK_MANY_MAX) return -1;
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (objects[i]) arr[m++] = objects[i];
+    if (m > 1) qsort(arr, (size_t)m, sizeof(*arr), objlock_name_cmp);
+    int u = 0;
+    for (int i = 0; i < m; i++)
+        if (u == 0 || strcmp(arr[i], arr[u - 1]) != 0) arr[u++] = arr[i];
+    return u;
+}
+
+int objlock_rdlock_many(const char *db_root, const char *const *objects, int n) {
+    const char *names[OBJLOCK_MANY_MAX];
+    int m = objlock_sorted_names(objects, n, names);
+    if (m < 0) return -1;
+    for (int i = 0; i < m; i++) {
+        if (objlock_rdlock(db_root, names[i]) != 0) {
+            for (int k = i - 1; k >= 0; k--) objlock_rdunlock(db_root, names[k]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void objlock_rdunlock_many(const char *db_root, const char *const *objects, int n) {
+    const char *names[OBJLOCK_MANY_MAX];
+    int m = objlock_sorted_names(objects, n, names);
+    for (int i = m - 1; i >= 0; i--) objlock_rdunlock(db_root, names[i]);
+}
+
 /* Non-blocking read lock: 0 = acquired (pair with objlock_rdunlock),
    1 = not acquired without blocking, typically because a writer is active
    (held; also queued on macOS, which prefers writers) — nothing acquired,

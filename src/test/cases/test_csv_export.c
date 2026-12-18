@@ -132,6 +132,15 @@ static int test_csv_export_run(void) {
                     "csv+join header has driver columns");
         ASSERT_TRUE(strstr(header, "x.amount") != NULL,
                     "csv+join header has joined column");
+        /* D1 deterministic match: among remote rows with status=paid
+           (o1 hash ef99..., o2 hash 97c2...), the smallest hash16 is o2,
+           so both paid driver rows join to o2's amount (50). */
+        ASSERT_CONTAINS(resp, "o1,paid,100,vip,50\n",
+                        "csv+join o1 joins deterministic smallest-hash row o2");
+        ASSERT_CONTAINS(resp, "o2,paid,50,\"a,comma,here\",50\n",
+                        "csv+join o2 joins deterministic smallest-hash row o2");
+        ASSERT_CONTAINS(resp, "o3,void,0,multi line note,0\n",
+                        "csv+join void row matches itself");
     }
     free(resp); resp = NULL;
 

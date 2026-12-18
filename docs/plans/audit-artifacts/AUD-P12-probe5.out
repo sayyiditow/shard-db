@@ -1,0 +1,142 @@
+2026-12-18 07:49:12 INFO [auth] AUTH failed: ip=127.0.0.1 mode=get
+2026-12-18 07:49:12 INFO [auth] AUTH failed: ip=127.0.0.1 mode=find
+2026-12-18 07:49:12 INFO [auth] AUTH failed: ip=127.0.0.1 mode=find
+2026-12-18 07:49:12 INFO [auth] AUTH failed: ip=127.0.0.1 mode=find
+2026-12-18 07:49:12 INFO [auth] AUTH failed: ip=127.0.0.1 mode=find
+orders default {"status":"created","object":"orders","dir":"default","splits":8,"max_key":16,"value_size":54,"fields":3,"storage_version":2,"streams":8}
+
+users default {"status":"created","object":"users","dir":"default","splits":8,"max_key":16,"value_size":66,"fields":2,"storage_version":2,"streams":8}
+
+secrets default {"status":"created","object":"secrets","dir":"default","splits":8,"max_key":16,"value_size":50,"fields":2,"storage_version":2,"streams":8}
+
+users acme {"status":"created","object":"users","dir":"acme","splits":8,"max_key":16,"value_size":66,"fields":2,"storage_version":2,"streams":8}
+
+{"inserted":2}
+
+{"inserted":2}
+
+{"inserted":2}
+
+{"inserted":1}
+
+G {"status":"token_added","scope":"global","perm":"rwx"}
+
+OBJ_ORD_RW {"status":"token_added","scope":"default/orders","perm":"rw"}
+
+OBJ_ORD_R {"status":"token_added","scope":"default/orders","perm":"r"}
+
+TEN_DEF_R {"status":"token_added","scope":"default","perm":"r"}
+
+OBJ_SEC {"status":"token_added","scope":"default/secrets","perm":"rw"}
+
+TEN_ACME {"status":"token_added","scope":"acme","perm":"rw"}
+
+
+== sanity: trust disabled ==
+[no-token get users] {"error":"auth failed"}
+
+[OBJ_ORD_RW get users (expect auth failed)] {"error":"auth failed"}
+
+[OBJ_ORD_RW find secrets (expect auth failed)] {"error":"auth failed"}
+
+[OBJ_ORD_RW find orders (ok)] {"error":"Missing criteria"}
+
+
+== Q1: object-scoped driver token reads remote objects via join ==
+[OBJ_ORD_RW join users by key] {"columns":["orders.key","orders.amount","orders.user_id","orders.sec_id","u.email","u.name"],"rows":[["o2",20,"u2","s2","bob@default","Bob"],["o1",10,"u1","s1","alice@default","Alice"]]}
+
+[OBJ_ORD_R join secrets by key] {"columns":["orders.key","orders.amount","orders.user_id","orders.sec_id","s.ssn","s.owner"],"rows":[["o2",20,"u2","s2","222-22-2222","u2"],["o1",10,"u1","s1","111-11-1111","u1"]]}
+
+[OBJ_ORD_R join secrets by indexed owner] {"columns":["orders.key","orders.amount","orders.user_id","orders.sec_id","s.key","s.ssn"],"rows":[["o2",20,"u2","s2",null,"222-22-2222"],["o1",10,"u1","s1",null,"111-11-1111"]]}
+
+[OBJ_ORD_R join secrets csv] orders.key,orders.amount,orders.user_id,orders.sec_id,s.ssn,s.owner
+o2,20,u2,s2,222-22-2222,u2
+o1,10,u1,s1,111-11-1111,u1
+
+-- a token scoped to SECRETS (secrets has its own tokens.conf) cannot read orders directly, but secrets->orders join? --
+[OBJ_SEC join orders (driver secrets)] {"columns":["secrets.key","secrets.ssn","secrets.owner","o.amount","o.user_id","o.sec_id"],"rows":[]}
+
+-- secrets/tokens.conf on disk: tokOBJ_SEC:rw
+
+== Q2: cross-tenant object naming in join.object (tenant token for default) ==
+[TEN_DEF_R join 'acme/users'] {"error":"join remote object [acme/users] not found"}
+
+[TEN_DEF_R join '../acme/users'] {"error":"join remote object [../acme/users] not found"}
+
+[TEN_DEF_R join './users'] {"error":"join remote object [./users] not found"}
+
+[TEN_DEF_R join 'users/'] {"error":"join remote object [users/] not found"}
+
+[TEN_DEF_R join 'users/../users'] {"error":"join remote object [users/../users] not found"}
+
+[TEN_DEF_R join '/tmp/claude-1000/c12/p5/db/acme/users'] {"error":"join remote object [/tmp/claude-1000/c12/p5/db/acme/users] not found"}
+
+[TEN_DEF_R join '.'] {"error":"join remote object [.] not found"}
+
+[TEN_DEF_R join '..'] {"error":"join remote object [..] not found"}
+
+[TEN_DEF_R join ''] [{"key":"o2","value":{"amount":20,"user_id":"u2","sec_id":"s2"}},{"key":"o1","value":{"amount":10,"user_id":"u1","sec_id":"s1"}}]
+
+[TEN_DEF_R join 'USERS'] {"error":"join remote object [USERS] not found"}
+
+[TEN_DEF_R join 'Users'] {"error":"join remote object [Users] not found"}
+
+[TEN_DEF_R join 'users\x00x'] {"error":"join remote object [users\u0000x] not found"}
+
+[TEN_DEF_R join 'usérs'] {"error":"join remote object [us\u00e9rs] not found"}
+
+[TEN_DEF_R join 'users:8'] {"error":"join remote object [users:8] not found"}
+
+[TEN_DEF_R join 'acme:users'] {"error":"join remote object [acme:users] not found"}
+
+[TEN_DEF_R join 'default:users'] {"error":"join remote object [default:users] not found"}
+
+[TEN_DEF_R join 'users '] {"error":"join remote object [users ] not found"}
+
+[TEN_DEF_R join '%2e%2e/acme/users'] {"error":"join remote object [%2e%2e/acme/users] not found"}
+
+-- tenant acme token driving default (expect auth failed) --
+[TEN_ACME dir=default] {"error":"auth failed"}
+
+-- TEN_ACME on acme/users joining ../default/secrets --
+[TEN_ACME join ../default/secrets] {"error":"join remote object [../default/secrets] not found"}
+
+
+== Q3: existence / schema oracle for unauthorized remote objects ==
+[OBJ_ORD_R join nonexistent] {"error":"join remote object [nope] not found"}
+
+[OBJ_ORD_R join secrets bad field] {"error":"join field [secrets.guess] not found"}
+
+[OBJ_ORD_R join secrets unindexed remote] {"error":"join remote field [secrets.ssn] must be 'key' or indexed"}
+
+[OBJ_ORD_R join secrets indexed remote ok] {"columns":["orders.key","orders.amount","orders.user_id","orders.sec_id","x.owner"],"rows":[["o2",20,"u2","s2","u2"],["o1",10,"u1","s1","u1"]]}
+
+
+== Q4: duplicate top-level keys (auth vs dispatch parse) ==
+[dup object (auth=orders, 2nd=secrets)] {"error":"Missing criteria"}
+
+[dup dir (acme token)] {"error":"Missing criteria"}
+
+[dup join keys] {"columns":["orders.key","orders.amount","orders.user_id","orders.sec_id","z.email","z.name"],"rows":[]}
+
+
+== Q5: no token / bad token / r token write ==
+[no auth join] {"error":"auth failed"}
+
+[bad token join] {"error":"auth failed"}
+
+log AUTH lines:
+
+== Q4b: duplicate keys, criteria present ==
+[dup object] [{"key":"k1","value":{"v":"default/orders"}}]
+
+[dup dir] {"error":"Object [secrets] not found. Use create-object first."}
+
+[dup auth] {"error":"auth failed"}
+
+[empty join object -> silently dropped?] [{"key":"k1","value":{"v":"default/orders"}}]
+
+[join missing local -> silently dropped?] [{"key":"k1","value":{"v":"default/orders"}}]
+
+[join not array] {"error":"invalid 'join' array"}
+

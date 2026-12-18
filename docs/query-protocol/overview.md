@@ -116,7 +116,7 @@ partial buffer (see [embedded mode](../getting-started/embedded-mode.md)).
 
 ### Aggregation and joins
 - [`aggregate`](aggregate.md) — count/sum/avg/min/max with group_by + having
-- [Joins in `find`](joins.md) — inner/left, by PK or indexed field
+- [Joins in `find`](joins.md) — inner/left, by PK or btree-indexed field; max 16; only on `find`; every joined object needs read access; `order_by` rejected with join; deterministic smallest-hash16 match
 
 ### Bulk
 - [`bulk-insert`](bulk.md), `bulk-insert-delimited`, [`bulk-delete`](bulk.md), [`bulk-update`](bulk.md) — all with optional `dry_run`
