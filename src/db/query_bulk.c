@@ -1980,7 +1980,7 @@ static int bulk_upd_delim_run(const char *db_root, const char *object,
     }
     Schema sc = load_schema(db_root, object);
     return typed_bulk_update_command_ex(db_root, object, &sc, ts, NULL, data, size,
-                                        1, delimiter, NULL, dry);
+                                        1, delimiter, NULL, NULL, dry);
 }
 
 int cmd_bulk_update_delimited_ex(const char *db_root, const char *object,
@@ -2050,7 +2050,7 @@ int cmd_bulk_update_delimited_string(const char *db_root, const char *object,
 
 static int bulk_upd_json_run(const char *db_root, const char *object,
                               const char *input, int input_is_file,
-                              const char *if_json, int dry) {
+                              const char *if_json, const char *if_by_key, int dry) {
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {
         OUT("{\"error\":\"bulk-update-json requires typed fields (fields.conf)\"}\n");
@@ -2058,23 +2058,23 @@ static int bulk_upd_json_run(const char *db_root, const char *object,
     }
     Schema sc = load_schema(db_root, object);
     return typed_bulk_update_source_ex(db_root, object, &sc, ts, NULL, input,
-                                       input_is_file, if_json, dry);
+                                       input_is_file, if_json, if_by_key, dry);
 }
 
 int cmd_bulk_update_json_ex(const char *db_root, const char *object, const char *input,
-                            const char *if_json, int dry) {
-    return bulk_upd_json_run(db_root, object, input, 1, if_json, dry);
+                            const char *if_json, const char *if_by_key, int dry) {
+    return bulk_upd_json_run(db_root, object, input, 1, if_json, if_by_key, dry);
 }
 int cmd_bulk_update_json_string_ex(const char *db_root, const char *object, char *json_str,
-                                    const char *if_json, int dry) {
-    return bulk_upd_json_run(db_root, object, json_str, 0, if_json, dry);
+                                    const char *if_json, const char *if_by_key, int dry) {
+    return bulk_upd_json_run(db_root, object, json_str, 0, if_json, if_by_key, dry);
 }
 int cmd_bulk_update_json(const char *db_root, const char *object, const char *input) {
-    return bulk_upd_json_run(db_root, object, input, 1, NULL, 0);
+    return bulk_upd_json_run(db_root, object, input, 1, NULL, NULL, 0);
 }
 
 int cmd_bulk_update_json_string(const char *db_root, const char *object, char *json_str) {
-    return bulk_upd_json_run(db_root, object, json_str, 0, NULL, 0);
+    return bulk_upd_json_run(db_root, object, json_str, 0, NULL, NULL, 0);
 }
 
 /* === v2 bulk-delete-criteria parallel-shard infrastructure ===

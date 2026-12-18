@@ -263,7 +263,10 @@ Some responses look error-ish but are normal:
 | Error | Cause | Fix |
 |---|---|---|
 | `conflicting selectors` | More than one of `keys`/`file`/`criteria` (bulk-delete), `records`/`file`/`criteria` (bulk-update) or `data`/`file` (bulk-update-delimited) is present (a `null` counts). | Send exactly one selector. |
-| `unexpected member '<name>'` | A member that does not belong to the chosen form (`limit`/`if`/`value` without `criteria`, `data` on bulk-delete, ...). | Remove it. |
+| `unexpected member '<name>'` | A member that does not belong to the chosen form (`limit`/`if`/`value` without `criteria`, `if_by_key` on a criteria update, `bulk-delete` or `bulk-update-delimited`, `data` on bulk-delete, ...). | Remove it. |
+| `if_by_key must be an object` / `if_by_key is not valid JSON` / `duplicate key in if_by_key` / `invalid key in if_by_key` | bulk-update `if_by_key` is not a JSON object, is malformed, repeats a key, or has an empty/invalid key. | Send `{"<key>":[<if>],...}` with distinct keys. |
+| `if_by_key key not in records: <key>` | An `if_by_key` entry names a key that is not in the dict-form `records`. | Fix the key or drop the entry. |
+| `if_by_key requires the dict form of records` | `if_by_key` sent with array-form `records` (or an array `file`). | Use the array form's per-record `if`, or send dict-form records. |
 | `invalid limit` | `limit` is not an integer / digit string in `[0, 2147483647]`. | Fix or drop it (absent = unlimited). |
 | `keys must be an array` | Inline `keys` is not a JSON array. | Send `["k1","k2"]`. |
 | `invalid key` | A key-list element is not a string, is empty, has control bytes, or an `auto_key` object key does not parse. | Fix the element. |

@@ -1200,7 +1200,7 @@ static int parse_nonneg_int(const char *v, size_t vl, int *out) {
 
 /* Returns 0 and fills criteria, limit and dry, or prints the request error and returns 1. */
 static int bulk_req_check(const JsonObj *req, int kind, int *criteria, int *limit, int *dry) {
-    static const char *const universe[] = { "criteria", "keys", "file", "records", "data", "value", "if", "limit" };
+    static const char *const universe[] = { "criteria", "keys", "file", "records", "data", "value", "if", "if_by_key", "limit" };
     const char *sel[3]; int nsel = 0;
     if (kind == BK_DELETE)      { sel[0] = "criteria"; sel[1] = "keys";    sel[2] = "file"; nsel = 3; }
     else if (kind == BK_UPDATE) { sel[0] = "criteria"; sel[1] = "records"; sel[2] = "file"; nsel = 3; }
@@ -1215,6 +1215,7 @@ static int bulk_req_check(const JsonObj *req, int kind, int *criteria, int *limi
         int ok = 0;
         for (int i = 0; i < nsel; i++) if (!strcmp(sel[i], n)) ok = 1;
         if (!strcmp(n, "if")) ok = kind == BK_UPDATE || (kind == BK_DELETE && *criteria);
+        else if (!strcmp(n, "if_by_key")) ok = kind == BK_UPDATE && !*criteria;
         else if (!strcmp(n, "limit")) ok = *criteria;
         else if (!strcmp(n, "value")) ok = kind == BK_UPDATE && *criteria;
         if (!ok) { OUT("{\"error\":\"unexpected member '%s'\"}\n", n); return 1; }
@@ -3071,15 +3072,16 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             char *records = json_obj_strdup_raw(&req, "records");
             char *file = json_obj_strdup(&req, "file");
             char *if_json = json_obj_strdup_raw(&req, "if");
+            char *if_by_key = json_obj_strdup_raw(&req, "if_by_key");
             if (records)
-                cmd_bulk_update_json_string_ex(db_root, object, records, if_json, dry);
+                cmd_bulk_update_json_string_ex(db_root, object, records, if_json, if_by_key, dry);
             else if (file && !server_paths_allowed(client_ip, &req))
                 OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
             else if (file)
-                cmd_bulk_update_json_ex(db_root, object, file, if_json, dry);
+                cmd_bulk_update_json_ex(db_root, object, file, if_json, if_by_key, dry);
             else
                 OUT("{\"error\":\"bulk-update requires criteria+value, records, or file\"}\n");
-            free(records); free(file); free(if_json);
+            free(records); free(file); free(if_json); free(if_by_key);
         }
     } else if (strcmp(mode, "bulk-update-delimited") == 0) {
         int crit = 0, lim = 0, dry = 0;

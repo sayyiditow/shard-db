@@ -229,6 +229,10 @@ declare namespace ShardDb {
         /** Per-key partial update — dict or array form. Mutually exclusive with criteria/value. */
         records?: Record<string, Record<string, unknown>> | BulkUpdateRecord[]
         file?: string
+        /** Applies to every record (ANDed with a record's own `if`). */
+        if?: Criteria
+        /** Per-key CAS for the dict form of `records` or a dict `file`: key -> `if` condition. */
+        if_by_key?: Record<string, Criteria>
         limit?: number
         dry_run?: boolean }
 

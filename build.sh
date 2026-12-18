@@ -391,6 +391,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_slotcask_v2_wire.c \
     src/test/cases/test_slotcask_v2_query.c \
     src/test/cases/test_bulk_update_criteria.c \
+    src/test/cases/test_bulk_update_if_by_key.c \
     src/test/cases/test_bulk_delete_slice3.c \
     src/test/cases/test_bulk_update_slice3.c \
     src/test/cases/test_bulk_update_chunking.c \

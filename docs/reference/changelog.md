@@ -6,6 +6,8 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**Per-key `if_by_key` on dict-form `bulk-update`.** The dict form can now carry per-key CAS: an optional top-level `if_by_key` maps a record key to an `if` condition (same grammar as the array form's per-record `if`; a top-level `if` still ANDs in). Additive: requests without `if_by_key` behave as before; a daemon older than this release ignores the member and updates unconditionally. Errors are request-level and write nothing (see error-codes.md). The array form's per-record `if` is unchanged. Also: two test-only CodeQL `cpp/overflowing-snprintf` alerts in `test_r1_routes.c` fixed.
+
 **NQL missing driver object.** NQL `find`/`count`/`aggregate` on an object that does not exist now answers `Object [<name>] not found. Use create-object first.` (same text as the JSON path) before any lock is taken; previously the daemon created a permanent per-object lock entry for every name queried, so a client could grow the lock table without bound.
 
 **Join audit slice 12 (JN-1..JN-17).** `find` + `join` hardening (JSON and NQL):

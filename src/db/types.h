@@ -1877,9 +1877,9 @@ int cmd_bulk_update_json(const char *db_root, const char *object,
 int cmd_bulk_update_json_string(const char *db_root, const char *object,
                                  char *json_str);
 int cmd_bulk_update_json_ex(const char *db_root, const char *object, const char *input,
-                            const char *if_json, int dry);
+                            const char *if_json, const char *if_by_key, int dry);
 int cmd_bulk_update_json_string_ex(const char *db_root, const char *object, char *json_str,
-                                    const char *if_json, int dry);
+                                    const char *if_json, const char *if_by_key, int dry);
 int cmd_bulk_update_delimited_ex(const char *db_root, const char *object,
                                   const char *filepath, char delimiter, int dry);
 int cmd_bulk_update_delimited_string_ex(const char *db_root, const char *object,

@@ -69,6 +69,9 @@ typedef struct {
 typedef struct {size_t ordinal;char *key;size_t klen;const char *text;} BulkUpdReject;
 #define BULK_CAS_CHARGE 4096
 typedef struct {char *key;size_t len;} BulkKey;
+/* One `if_by_key` entry: the decoded record key and the raw `if` span (it points
+ * into the request text, which outlives the call). */
+typedef struct BulkIfEnt {char *key;size_t kn;const char *ifs,*ife;int used;} BulkIfEnt;
 typedef struct {
     BulkRow *rows;size_t count,cap,errors,skipped;
     BulkKey *keys;size_t nkeys,key_cap;
@@ -80,6 +83,7 @@ typedef struct {
     size_t cas_charge;             /* budget taken for the `if` tree being added (released on reject) */
     size_t *dropped,ndropped,dropped_cap; /* ordinals rejected before the engine */
     BulkErrGroup groups[BULK_GROUPS];size_t ngroups;int groups_truncated;
+    struct BulkIfEnt *ifm;size_t nifm;   /* dict-form `if_by_key`, sorted by key */
 } BulkRows;
 static const char *bulk_space(const char *p){
     while(*p==' '||*p=='\t'||*p=='\r'||*p=='\n')p++;
@@ -97,6 +101,8 @@ static void bulk_free(BulkRows *b){
     free(b->urej);free_criteria_tree(b->top_cas);
     for(size_t g=0;g<b->ngroups;g++)for(size_t k=0;k<BULK_GROUP_KEYS&&k<b->groups[g].n;k++)free(b->groups[g].keys[k]);
     free(b->dropped);
+    for(size_t i=0;i<b->nifm;i++)free(b->ifm[i].key);
+    free(b->ifm);
     for(size_t i=0;i<b->nkeys;i++)free(b->keys[i].key);
     free(b->keys);free(b->rows);memset(b,0,sizeof(*b));
 }
@@ -272,6 +278,40 @@ static int bulk_key_bytes_valid(const char *p,size_t n){
 static int bulk_expired(const QueryDeadline *d){
     return d->timeout_ms&&now_ms_coarse()-d->t0_ms>(uint64_t)d->timeout_ms;
 }
+static int bulk_ifent_order(const void *a,const void *b){
+    const BulkIfEnt *x=a,*y=b;size_t n=x->kn<y->kn?x->kn:y->kn;
+    int c=memcmp(x->key,y->key,n);return c?c:x->kn<y->kn?-1:x->kn>y->kn;
+}
+/* Parse the dict-form `if_by_key` object into b->ifm (sorted by decoded key).
+ * 0 ok, -1 allocation/budget failure (errno set), else a request error:
+ * 1 not an object, 2 duplicate key, 3 invalid key. */
+static int bulk_ifmap_parse(BulkRows *b,const char *text){
+    const char *p=bulk_space(text);
+    if(*p!='{')return 1;
+    size_t cap=0;
+    p=bulk_space(p+1);
+    while(*p!='}'){
+        const char *ke=json_skip_value(p);char *k=NULL;size_t kn=0;int inv=0;
+        if(bulk_key(b,p,ke,&k,&kn,1,&inv))return -1;
+        if(inv||!k){free(k);return 3;}
+        const char *x=bulk_space(bulk_space(ke)+1),*xe=json_skip_value(x);
+        if(b->nifm==cap){
+            size_t nc=cap?cap*2:16;
+            if(nc<cap||nc>SIZE_MAX/sizeof(*b->ifm)){free(k);return bulk_fail(EOVERFLOW);}
+            if(bulk_take(&b->memory,nc*sizeof(*b->ifm))){free(k);return -1;}
+            BulkIfEnt *e=realloc(b->ifm,nc*sizeof(*e));if(!e){free(k);errno=ENOMEM;return -1;}
+            b->ifm=e;cap=nc;
+        }
+        b->ifm[b->nifm++]=(BulkIfEnt){.key=k,.kn=kn,.ifs=x,.ife=xe};
+        p=bulk_space(xe);if(*p==',')p=bulk_space(p+1);
+    }
+    if(b->nifm>1){
+        qsort(b->ifm,b->nifm,sizeof(*b->ifm),bulk_ifent_order);
+        for(size_t i=1;i<b->nifm;i++)
+            if(!bulk_ifent_order(&b->ifm[i-1],&b->ifm[i]))return 2;
+    }
+    return 0;
+}
 /* Whole-document validation happens before this collector; skip_value never
  * sees malformed input. Non-object values are row errors, not partial JSON. */
 static int bulk_json(BulkRows *b,const char *text,const Schema *sc,const TypedSchema *ts,QueryDeadline *dl){
@@ -287,6 +327,11 @@ static int bulk_json(BulkRows *b,const char *text,const Schema *sc,const TypedSc
             end=json_skip_value(p);
             if(bulk_key(b,p,end,&key,&kn,1,&invalid))return -1;
             v=bulk_space(bulk_space(end)+1);ve=json_skip_value(v);p=ve;
+            if(b->nifm&&key){
+                BulkIfEnt probe={.key=key,.kn=kn};
+                BulkIfEnt *hit=bsearch(&probe,b->ifm,b->nifm,sizeof(*b->ifm),bulk_ifent_order);
+                if(hit){hit->used=1;ifs=hit->ifs;ife=hit->ife;}
+            }
         }else{
             end=json_skip_value(p);
             if(*p=='{'){
@@ -837,6 +882,7 @@ done:
 typedef struct {
     int if_not_exists,update,dry;
     const char *if_json;                 /* top-level `if` (raw array), update only */
+    const char *if_by_key;               /* dict-form per-key `if` (raw object), update only */
     char **mkeys;const size_t *mklens;size_t nm;   /* matched mode: stored key bytes */
     const char *patch;
     CriteriaNode *crit;FieldSchema *crit_fs;
@@ -909,7 +955,33 @@ static int typed_bulk_command(const char *root,const char *object,
         if(!format){
             if(memchr(data,0,len)){errno=EINVAL;goto fail;}
             json=bulk_copy_b(&b,data,len);if(!json)goto fail;
+            if(o->if_by_key){
+                /* bulk_json validates the records text before walking it; the map text
+                 * gets the same check, or json_skip_value would run past a truncated one. */
+                int pr=typed_json_validate(o->if_by_key)?5:
+                    *bulk_space(json)=='{'?bulk_ifmap_parse(&b,o->if_by_key):4;
+                if(pr<0)goto fail;
+                if(pr>0){
+                    OUT("{\"error\":\"%s\"}\n",pr==5?"if_by_key is not valid JSON":
+                        pr==1?"if_by_key must be an object":
+                        pr==2?"duplicate key in if_by_key":pr==3?"invalid key in if_by_key":
+                        "if_by_key requires the dict form of records");
+                    bulk_free(&b);free(json);return 1;
+                }
+            }
             rc=bulk_json(&b,json,sc,ts,&dl);
+            for(size_t i=0;!rc&&i<b.nifm;i++){
+                if(b.ifm[i].used)continue;
+                char esc[600];int en=json_escape_into(esc,sizeof(esc)-1,b.ifm[i].key,b.ifm[i].kn);
+                if(en<0){   /* long key: show a prefix (escaping can double it) */
+                    en=json_escape_into(esc,sizeof(esc)-4,b.ifm[i].key,b.ifm[i].kn<150?b.ifm[i].kn:150);
+                    if(en<0)en=0;
+                    memcpy(esc+en,"...",3);en+=3;
+                }
+                esc[en]=0;
+                OUT("{\"error\":\"if_by_key key not in records: %s\"}\n",esc);
+                bulk_free(&b);free(json);return 1;
+            }
         }else rc=bulk_delimited(&b,data,len,sc,delimiter,&dl);
         if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
     }
@@ -1097,14 +1169,15 @@ int typed_bulk_insert_command(const char *root,const char *object,
 }
 int typed_bulk_update_command_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
-    const char *data,size_t len,int format,char delimiter,const char *if_json,int dry){
-    BulkOpts o={.update=1,.dry=dry,.if_json=if_json};
+    const char *data,size_t len,int format,char delimiter,const char *if_json,
+    const char *if_by_key,int dry){
+    BulkOpts o={.update=1,.dry=dry,.if_json=if_json,.if_by_key=if_by_key};
     return typed_bulk_command(root,object,sc,ts,borrowed,data,len,format,delimiter,&o);
 }
 int typed_bulk_update_command(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter){
-    return typed_bulk_update_command_ex(root,object,sc,ts,borrowed,data,len,format,delimiter,NULL,0);
+    return typed_bulk_update_command_ex(root,object,sc,ts,borrowed,data,len,format,delimiter,NULL,NULL,0);
 }
 /* One chunk of a criteria update: keys are stored bytes owned by the caller and
  * outlive the call; counts and row errors accumulate into agg (nothing printed). */
@@ -1158,9 +1231,9 @@ int typed_bulk_insert_source_ex(const char *root,const char *object,const Schema
 
 int typed_bulk_update_source_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
-    const char *input,int is_file,const char *if_json,int dry){
+    const char *input,int is_file,const char *if_json,const char *if_by_key,int dry){
     if(!input){errno=EINVAL;OUT("{\"error\":\"invalid packed update source\"}\n");return 1;}
-    if(!is_file)return typed_bulk_update_command_ex(root,object,sc,ts,borrowed,input,strlen(input),0,0,if_json,dry);
+    if(!is_file)return typed_bulk_update_command_ex(root,object,sc,ts,borrowed,input,strlen(input),0,0,if_json,if_by_key,dry);
     int fd=open(input,O_RDONLY);char *data=NULL;size_t len=0;int saved=0;
     if(fd<0)goto failed;
     struct stat st;
@@ -1178,7 +1251,7 @@ int typed_bulk_update_source_ex(const char *root,const char *object,
         if(n<=0||(size_t)n>want){saved=n<0?errno:EIO;goto failed;}at+=(size_t)n;   /* read() never returns more than asked; reject a lying return */
     }
     if(close(fd)){fd=-1;goto failed;}fd=-1;data[len]=0;
-    int rc=typed_bulk_update_command_ex(root,object,sc,ts,borrowed,data,len,0,0,if_json,dry);
+    int rc=typed_bulk_update_command_ex(root,object,sc,ts,borrowed,data,len,0,0,if_json,if_by_key,dry);
     saved=errno;free(data);errno=saved;return rc;
 failed:
     if(!saved)saved=errno?errno:EIO;
@@ -1189,7 +1262,7 @@ failed:
 int typed_bulk_update_source(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *input,int is_file){
-    return typed_bulk_update_source_ex(root,object,sc,ts,borrowed,input,is_file,NULL,0);
+    return typed_bulk_update_source_ex(root,object,sc,ts,borrowed,input,is_file,NULL,NULL,0);
 }
 int typed_bulk_insert_source(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,const char *input,int format,char delimiter,int if_not_exists){
