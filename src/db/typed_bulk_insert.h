@@ -24,13 +24,15 @@ int typed_bulk_update_command(const char *root,const char *object,
 int typed_bulk_update_source(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *input,int is_file);
-/* Update forms with a top-level `if` (raw JSON array, NULL = none) and dry run. */
+/* Update forms with a top-level `if` (raw JSON array, NULL = none), a dict-form
+ * per-key `if_by_key` (raw JSON object, NULL = none) and dry run. */
 int typed_bulk_update_command_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
-    const char *data,size_t len,int format,char delimiter,const char *if_json,int dry);
+    const char *data,size_t len,int format,char delimiter,const char *if_json,
+    const char *if_by_key,int dry);
 int typed_bulk_update_source_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
-    const char *input,int is_file,const char *if_json,int dry);
+    const char *input,int is_file,const char *if_json,const char *if_by_key,int dry);
 /* Reply aggregation shared by every bulk-update form and every chunk of a
  * criteria update. Errors beyond BULK_UPD_ERRS are counted, not stored. */
 #define BULK_UPD_ERRS 100

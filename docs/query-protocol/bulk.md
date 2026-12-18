@@ -346,7 +346,7 @@ Or the array form:
 - Exactly one of `records` / `file` / `criteria`; stray `limit`/`value` are `unexpected member`.
 - Indexes stay in sync.
 
-#### Per-record CAS (array form only)
+#### Per-record CAS (array form)
 
 Each array record may include an `if` condition using the standard criteria grammar. The condition is evaluated against the key's current record while the kf-shard write lock is held. If the condition fails, that record is skipped; other records continue.
 
@@ -368,7 +368,32 @@ Each array record may include an `if` condition using the standard criteria gram
 - A matching CAS commits the update; a non-matching CAS skips the record (included in `skipped`).
 - A syntactically invalid per-record `if` rejects only that record (`invalid if condition`): it is counted in `skipped` and reported in `errors`, so the caller can distinguish malformed input from a valid CAS miss. `"if":[]` is a vacuous pass.
 - Duplicate keys in the array form are rejected as a request-level input error before any write starts.
-- The dictionary form and delimited form do not support per-record CAS.
+- The delimited form does not support per-record CAS. The dictionary form uses `if_by_key` (below).
+
+#### Per-key CAS (dictionary form: `if_by_key`)
+
+The dictionary form's values are the patches themselves, so a per-record `if` cannot live inside them (a field may be
+called `if`). The optional top-level `if_by_key` object maps a record key to the same `if` condition the array form takes:
+
+```json
+{
+  "mode": "bulk-update", "dir": "<dir>", "object": "<obj>",
+  "records": {"<key1>": {"<field>": "<new>"}, "<key2>": {"<field>": "<new>"}},
+  "if_by_key": {"<key1>": [{"field": "<field>", "op": "eq", "value": "<expected>"}]}
+}
+```
+
+- A key with no entry updates unconditionally. A failing condition skips only that record (counted in `skipped`).
+  A syntactically invalid condition rejects only that record (`invalid if condition`, in `errors`). `"if":[]`-style
+  empty conditions pass.
+- A top-level `if` still applies to every record and is ANDed with the key's own condition.
+- `dry_run` honours it. Keys are matched on the decoded key, so `"a\u0062"` and `"ab"` are the same key.
+- Request-level errors (nothing is written): `if_by_key must be an object`, `duplicate key in if_by_key`,
+  `invalid key in if_by_key`, `if_by_key is not valid JSON`, `if_by_key key not in records: <key>`, and
+  `if_by_key requires the dict form of records` (array-form `records`, or a `file` holding an array). On `criteria`
+  updates, `bulk-delete` and `bulk-update-delimited` it is `unexpected member 'if_by_key'`; other modes ignore it.
+- A server older than this release ignores `if_by_key` and applies the updates unconditionally; check the daemon
+  version before relying on it.
 - There is no batch-wide transaction across keys.
 - The `errors` member is a new optional response field; existing clients that only read `matched`/`updated`/`skipped` remain compatible.
 
