@@ -4,6 +4,10 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## 2026.12.2 (unreleased)
+
+**Fix: keyset cursor on `auto_key` objects.** On an `auto_key=uuid` or `auto_key=seq(...)` object, a cursor walk over a tie group (rows sharing the `order_by` value) skipped or repeated rows, and at a small page size could loop forever: the cursor carries the key in wire form (uuid text / decimal) but the tie-break hashed it as if it were the stored key (16 raw bytes / 8 big-endian bytes). The cursor key is now converted to stored form before hashing; a cursor key that does not parse for the object's `auto_key` mode is refused (`invalid cursor key`). Natural-key objects were never affected. No format or protocol change.
+
 ## 2026.12.1 (2026-12-19)
 
 **Upgrade and compatibility.** The minimum supported source release is **2026.11.1** (a populated root must carry 2026.11.1 or later clean-open evidence); this release removes the legacy object layout and both startup migrations, so a root with non-packed objects is refused with a named error (install 2026.11.1, start it once to completion, then upgrade). Opening a root re-stamps `$DB_ROOT/.version`; afterwards 2026.11.x and npm binding 1.5.0 and earlier refuse it (downgrade barrier). Per-release detail: [2026.12.1 release notes](../release-notes/2026.12.1.md). npm binding **1.6.0** (minimum prior binding for a direct upgrade: 1.4.0).

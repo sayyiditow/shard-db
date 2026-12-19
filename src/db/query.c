@@ -10373,6 +10373,23 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
             }
         }
 
+        /* The cursor carries the primary key in wire form (uuid text, decimal
+           seq); records are stored, and their walk hash computed, over the
+           stored form (16 raw bytes / 8 big-endian bytes). Convert once here so
+           the tie-break hash below compares like with like. A key that does not
+           parse for this object's auto_key mode is a bad cursor: refuse it. */
+        if (cur.present && sch.auto_key != AK_NONE) {
+            char *bin = NULL; size_t blen = 0;
+            if (auto_key_normalize_pure(&sch, cur.key, &bin, &blen) != 0) {
+                find_write_error("{\"error\":\"invalid cursor key\"}\n");
+                free_joins(joins, njoins); free_excluded(&excluded);
+                return -1;
+            }
+            memcpy(cur.key, bin, blen);   /* blen is 16 or 8, key[] holds 1100 */
+            cur.klen = blen;
+            free(bin);
+        }
+
         /* Encode cursor value bytes for walk bounds. If cursor absent (page 1),
            walk from start (ASC) or end (DESC); else walk from cursor position,
            with tiebreak happening inside the callback. */
