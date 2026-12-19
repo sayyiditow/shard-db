@@ -154,12 +154,12 @@ static int test_sequence_state_validation_run(void) {
 
     /* Corrupt / exhausted state refuses; the file is left untouched. */
     static const struct { const char *content; const char *desc; int current_ok; } corrupt[] = {
-        { "-5\n", "negative state" },
-        { "", "empty state" },
-        { "12abc\n", "trailing garbage" },
+        { "-5\n", "negative state", 0 },
+        { "", "empty state", 0 },
+        { "12abc\n", "trailing garbage", 0 },
         { "9223372036854775807\n", "LLONG_MAX state", 1 },  /* readable, but exhausted for next */
-        { "99999999999999999999\n", "overflowing state" },
-        { "7\n\n", "extra trailing newline" },
+        { "99999999999999999999\n", "overflowing state", 0 },
+        { "7\n\n", "extra trailing newline", 0 },
     };
     for (size_t i = 0; i < sizeof(corrupt) / sizeof(corrupt[0]); i++) {
         char desc[160];

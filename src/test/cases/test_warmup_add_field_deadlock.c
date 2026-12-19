@@ -37,12 +37,6 @@
 
 #define PRELOCK_DELAY_MS 2000
 
-static long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
-}
-
 /* Same log-routing note as test_warmup_vacuum_race.c: LOG_INFO goes to
    -info.log. Polls for the PRELOCK variant's "starting" marker, proving
    at least one warmup kf task is currently in its unlocked sleep. */

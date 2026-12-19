@@ -4,7 +4,9 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
-## 2026.12.2 (unreleased)
+## 2026.12.2 (2026-12-20)
+
+Patch release: security-audit fixes (damaged segments/indexes, boundary-value query bugs) and the `auto_key` cursor fix. Same minimum supported source (**2026.11.1**), no on-disk or wire format change; npm binding **1.6.1**. Details: [2026.12.2 release notes](../release-notes/2026.12.2.md).
 
 **Security audit slice A: damaged segment addresses.** A keyfile slot (or commit marker) whose segment address lies past the end of its segment file used to crash the daemon with SIGSEGV on a full-scan `find`, and a shard whose scan failed was silently skipped, so criteria `count`/`aggregate`/`find` returned and `bulk-delete`/`bulk-update` criteria scans acted on a partial candidate set while reporting success. Every segment reader now bounds-checks the record against the mapping, and a failed shard scan fails the request: `count`/`aggregate` answer an error, bulk criteria writes fail before touching anything, and `find` errors (or, once rows are streamed, ends unterminated like other mid-stream failures). A damaged btree index file (flipped bytes, torn pages) no longer overflows a buffer in the leaf decoder or reads past the mapping on a bad page id: the indexed request fails instead (`reindex` repairs; the binary-search and internal-page paths are intentionally unchanged to keep the hot path as it was). No format or protocol change. Plan: [2026-12-19-audit-security-segment-bounds.md](https://github.com/sayyiditow/shard-db/blob/main/docs/plans/2026-12-19-audit-security-segment-bounds.md).
 
