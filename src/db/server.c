@@ -4464,11 +4464,12 @@ static void auto_vacuum_sweep_one(const char *dir_name, const char *eff,
        miss) vacuum on objects past INT_MAX records (VC-1). */
     long long count = get_live_count_ll(eff, obj_name);
     long long deleted = get_deleted_count_ll(eff, obj_name);
-    long long total = count + deleted;
     if (!vacuum_recommended(count, deleted, g_vacuum_recommend_min_deleted,
                             g_vacuum_recommend_pct)) return;
-    /* recommend already implies total > 0, so the divide is safe. */
-    int pct_observed = (int)((deleted * 100) / total);
+    /* recommend implies deleted > 0 and live + deleted > 0; 128-bit so the
+       product cannot overflow at any count. */
+    __int128 total = (__int128)count + deleted;
+    int pct_observed = total > 0 ? (int)(((__int128)deleted * 100) / total) : 0;
     LOG_INFO(LOG_SUB_VACUUM,
         "AUTO-VACUUM start %s/%s (live=%lld deleted=%lld pct=%d)",
         dir_name, obj_name, count, deleted, pct_observed);

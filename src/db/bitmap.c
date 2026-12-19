@@ -671,8 +671,8 @@ static int bm_write_initial(const char *path, uint32_t slots, int bool_fastpath,
     }
 
     /* Bitmap area is already zero-filled by ftruncate(). */
-    fsync(fd);
-    close(fd);
+    if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (close(fd) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
     if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
     return 0;
 }
@@ -1199,8 +1199,8 @@ static int bm_dict_add(BitmapShard *bm, const uint8_t *value, size_t vlen) {
     }
     /* The new value's bitmap occupies the LAST stride bytes; ftruncate
        already zero-filled it. */
-    fsync(fd);
-    close(fd);
+    if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (close(fd) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
 
     if (bm_publish(bm, tmp) != 0) return -1;
     return (int)old_n; /* the new value's index */
@@ -1380,8 +1380,8 @@ int bm_grow(BitmapShard *bm, uint32_t new_slots) {
         }
         /* The tail bytes are zero-filled by ftruncate. */
     }
-    fsync(fd);
-    close(fd);
+    if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (close(fd) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
 
     return bm_publish(bm, tmp);
 }

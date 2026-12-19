@@ -4890,7 +4890,8 @@ static void vs_flush_pending(SlotcaskDb *sdb,
                              int n_idx_g, const char *db_root,
                              const char *object, const char *group_field,
                              int want_reopen) {
-    if (!sdb || pend_n == 0) return;
+    /* lc is dereferenced unconditionally below; every caller passes its own ctx. */
+    if (!sdb || !lc || pend_n == 0) return;
 
     for (int s = 0; s < n_idx_g; s++) {
         if (iters[s]) { btree_range_iter_close(iters[s]); iters[s] = NULL; }
@@ -4906,7 +4907,7 @@ static void vs_flush_pending(SlotcaskDb *sdb,
     if (!dense) {
         /* The pending pairs would go unlooked-up — a silent return would
            commit wrong counts. Fail the lookup context closed. */
-        if (lc && !lc->err) lc->err = ENOMEM;
+        if (!lc->err) lc->err = ENOMEM;
         return;
     }
     for (size_t i = 0; i < pend_n; i++)
@@ -4917,7 +4918,7 @@ static void vs_flush_pending(SlotcaskDb *sdb,
     if (slotcask_bulk_resolve_and_fetch_checked(
             sdb, (const uint8_t (*)[16])dense, pend_n, lc,
             vs_lookup_cb) != 0 &&
-        lc && !lc->err)
+        !lc->err)
         lc->err = errno ? errno : EIO;
     free(dense);
 
@@ -4940,7 +4941,7 @@ static void vs_flush_pending(SlotcaskDb *sdb,
             idx_path, cur_keys[s], cur_klens[s], 0,
             "\xff\xff\xff\xff", 4, 0, 0);
         if (!iters[s]) {
-            if (lc && !lc->err) lc->err = EIO;   /* errno post-log: untrusted */
+            if (!lc->err) lc->err = EIO;   /* errno post-log: untrusted */
             has_cur[s] = 0;
             continue;
         }
