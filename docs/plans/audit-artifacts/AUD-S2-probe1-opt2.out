@@ -1,0 +1,20 @@
+flip      seed=0 files=24 start_alive=True  errors=0 empty=1
+flip      seed=1 files=24 start_alive=True  errors=0 empty=1
+flip      seed=2 files=24 start_alive=True  errors=2 empty=0
+flip      seed=3 files=24 start_alive=True  errors=0 empty=1
+flip      seed=4 files=24 start_alive=True  errors=0 empty=1
+flip      seed=5 files=24 start_alive=True  errors=1 empty=1
+flip      seed=6 files=24 start_alive=True  errors=1 empty=1
+flip      seed=7 files=24 start_alive=True  errors=2 empty=0
+flip      seed=8 files=24 start_alive=True  errors=0 empty=1
+flip      seed=9 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=0 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=1 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=2 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=3 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=4 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=5 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=6 files=24 start_alive=True  errors=2 empty=0
+pagefill  seed=7 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=8 files=24 start_alive=True  errors=0 empty=1
+pagefill  seed=9 files=24 start_alive=True  DIED@q4(find) rc=1  errors=0 empty=0

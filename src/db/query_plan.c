@@ -558,6 +558,7 @@ int compile_one_checked(CompiledCriterion *cc, const SearchCriterion *c,
         break;
     case FT_BYTE:
         cc->b1 = (uint8_t)atoi(search_criterion_value(c));
+        cc->b2 = (uint8_t)atoi(search_criterion_value2(c));
         break;
     case FT_DATE:
         cc->i1 = parse_date_i32(search_criterion_value(c));
@@ -1278,11 +1279,12 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
                 if (v == cc->in_i64[i]) return 0;
             return 1;
         }
-        /* OP_BETWEEN on bool/byte not compiled — CompiledCriterion only
-           carries one byte bound; in practice bool BETWEEN is degenerate
-           (just IN [true,false]) and byte BETWEEN can be expressed as
-           a pair of GTE+LTE via the existing range coalescer. Falls
-           through to default → 0. */
+        case OP_BETWEEN: {
+            int64_t q2 = (int64_t)cc->b2;
+            int lo_ex = cc->raw && cc->raw->min_exclusive;
+            int hi_ex = cc->raw && cc->raw->max_exclusive;
+            return (lo_ex ? v > q : v >= q) && (hi_ex ? v < q2 : v <= q2);
+        }
         default: return 0;
         }
     }
@@ -1349,11 +1351,9 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
         case OP_GREATER_EQ: return exists && secs >= q1;
         case OP_BETWEEN: {
             if (!exists) return 0;
-            int lo = cc->i1;
-            int hi = cc->i2;
-            if (lo && secs < q1) return 0;
-            if (hi && secs > q2) return 0;
-            return 1;
+            int lo_ex = cc->raw && cc->raw->min_exclusive;
+            int hi_ex = cc->raw && cc->raw->max_exclusive;
+            return (lo_ex ? secs > q1 : secs >= q1) && (hi_ex ? secs < q2 : secs <= q2);
         }
         case OP_IN: case OP_NOT_IN: {
             if (!exists) return cc->op == OP_NOT_IN;
@@ -1368,7 +1368,8 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
         }
     }
     case FT_UUID: {
-        int exists = !(p[0]==0 && p[1]==0 && p[2]==0 && p[3]==0 &&
+        /* nullmap records carry the authoritative NULL bit, so the nil UUID is a value */
+        int exists = (hdr2 & SREC_FLAG_NULLMAP) || !(p[0]==0 && p[1]==0 && p[2]==0 && p[3]==0 &&
                        p[4]==0 && p[5]==0 && p[6]==0 && p[7]==0 &&
                        p[8]==0 && p[9]==0 && p[10]==0 && p[11]==0 &&
                        p[12]==0 && p[13]==0 && p[14]==0 && p[15]==0);
@@ -1383,11 +1384,10 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
         case OP_GREATER_EQ: return exists && memcmp(p, cc->uuid_bytes, 16) >= 0;
         case OP_BETWEEN: {
             if (!exists) return 0;
-            int lo = cc->i1;  /* using i1 as between flag */
-            int hi = cc->i2;  /* using i2 as between flag */
-            if (lo && memcmp(p, cc->uuid_bytes, 16) < 0) return 0;
-            if (hi && memcmp(p, cc->uuid_bytes2, 16) > 0) return 0;
-            return 1;
+            int lo_ex = cc->raw && cc->raw->min_exclusive;
+            int hi_ex = cc->raw && cc->raw->max_exclusive;
+            int lc = memcmp(p, cc->uuid_bytes, 16), hc = memcmp(p, cc->uuid_bytes2, 16);
+            return (lo_ex ? lc > 0 : lc >= 0) && (hi_ex ? hc < 0 : hc <= 0);
         }
         case OP_IN: case OP_NOT_IN: {
             if (!exists) return cc->op == OP_NOT_IN;
@@ -1401,7 +1401,7 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
         }
     }
     case FT_IPV4: {
-        int exists = !(p[0]==0 && p[1]==0 && p[2]==0 && p[3]==0);
+        int exists = (hdr2 & SREC_FLAG_NULLMAP) || !(p[0]==0 && p[1]==0 && p[2]==0 && p[3]==0);
         switch (cc->op) {
         case OP_EXISTS: return exists;
         case OP_NOT_EXISTS: return !exists;
@@ -1413,11 +1413,10 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
         case OP_GREATER_EQ: return exists && memcmp(p, cc->ipv4_val, 4) >= 0;
         case OP_BETWEEN: {
             if (!exists) return 0;
-            int lo = cc->i1;
-            int hi = cc->i2;
-            if (lo && memcmp(p, cc->ipv4_val, 4) < 0) return 0;
-            if (hi && memcmp(p, cc->ipv4_val2, 4) > 0) return 0;
-            return 1;
+            int lo_ex = cc->raw && cc->raw->min_exclusive;
+            int hi_ex = cc->raw && cc->raw->max_exclusive;
+            int lc = memcmp(p, cc->ipv4_val, 4), hc = memcmp(p, cc->ipv4_val2, 4);
+            return (lo_ex ? lc > 0 : lc >= 0) && (hi_ex ? hc < 0 : hc <= 0);
         }
         case OP_IN: case OP_NOT_IN: {
             if (!exists) return cc->op == OP_NOT_IN;
@@ -1431,8 +1430,8 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
         }
     }
     case FT_IPV6: {
-        int exists = 0;
-        for (int bi = 0; bi < 16; bi++) if (p[bi] != 0) { exists = 1; break; }
+        int exists = (hdr2 & SREC_FLAG_NULLMAP) ? 1 : 0;
+        for (int bi = 0; !exists && bi < 16; bi++) if (p[bi] != 0) { exists = 1; break; }
         switch (cc->op) {
         case OP_EXISTS: return exists;
         case OP_NOT_EXISTS: return !exists;
@@ -1444,11 +1443,10 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
         case OP_GREATER_EQ: return exists && memcmp(p, cc->ipv6_val, 16) >= 0;
         case OP_BETWEEN: {
             if (!exists) return 0;
-            int lo = cc->i1;
-            int hi = cc->i2;
-            if (lo && memcmp(p, cc->ipv6_val, 16) < 0) return 0;
-            if (hi && memcmp(p, cc->ipv6_val2, 16) > 0) return 0;
-            return 1;
+            int lo_ex = cc->raw && cc->raw->min_exclusive;
+            int hi_ex = cc->raw && cc->raw->max_exclusive;
+            int lc = memcmp(p, cc->ipv6_val, 16), hc = memcmp(p, cc->ipv6_val2, 16);
+            return (lo_ex ? lc > 0 : lc >= 0) && (hi_ex ? hc < 0 : hc <= 0);
         }
         case OP_IN: case OP_NOT_IN: {
             if (!exists) return cc->op == OP_NOT_IN;
@@ -1486,6 +1484,12 @@ static int match_typed_field(const uint8_t *p,const TypedField *f,const Compiled
         case OP_GREATER:    return cc->i1 >= 0 && v >  cc->i1;
         case OP_LESS_EQ:    return cc->i1 >= 0 && v <= cc->i1;
         case OP_GREATER_EQ: return cc->i1 >= 0 && v >= cc->i1;
+        case OP_BETWEEN: {
+            if (cc->i1 < 0 || cc->i2 < 0) return 0;
+            int lo_ex = cc->raw && cc->raw->min_exclusive;
+            int hi_ex = cc->raw && cc->raw->max_exclusive;
+            return (lo_ex ? v > cc->i1 : v >= cc->i1) && (hi_ex ? v < cc->i2 : v <= cc->i2);
+        }
         case OP_IN: {
             for (int i = 0; i < cc->in_count; i++)
                 if (cc->in_i64[i] >= 0 && v == cc->in_i64[i]) return 1;

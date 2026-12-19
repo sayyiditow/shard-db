@@ -443,7 +443,7 @@ typedef struct CompiledCriterion {
     uint8_t  time_val2[3];
     uint32_t t1, t2;
     int32_t  dm1, dm2;  /* FT_DATETIMEMS ms-of-day bounds (0..86399999) */
-    uint8_t  b1;
+    uint8_t  b1, b2;   /* b2: BETWEEN upper bound (byte/bool) */
 
     /* Varchar + LIKE rvalues */
     char    *s1;

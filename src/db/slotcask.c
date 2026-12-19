@@ -2435,6 +2435,18 @@ static inline uint16_t seg_rec_klen(const uint8_t *rec) {
 static inline uint32_t seg_rec_vlen(const uint8_t *rec) {
     uint32_t v; memcpy(&v, rec + 20, 4); return v;
 }
+/* True iff a record header at `offset` and the key+value bytes its own
+   klen/vlen name lie entirely inside a segment mapping of `map_size` bytes.
+   Every reader that trusts a kf slot's (stream, file, offset) or a marker's
+   address must pass this before touching the record: a damaged slot or a
+   truncated/replaced segment would otherwise read past the mapping (SIGSEGV
+   or SIGBUS) or copy an attacker/damage-chosen vlen out of it. */
+static inline int seg_rec_extent_ok(const uint8_t *map, size_t map_size,
+                                    size_t offset) {
+    if (offset > map_size || map_size - offset < 24) return 0;
+    size_t avail = map_size - offset - 24;
+    return (size_t)seg_rec_klen(map + offset) + (size_t)seg_rec_vlen(map + offset) <= avail;
+}
 /* True iff the slot is live (flag=1) and its 16B hash matches `hash`.
    Common pattern for fast-pruning a probe-walk hit before key-byte verify.
    The flag byte read uses acquire ordering to pair with the writer's
@@ -2456,6 +2468,11 @@ static int verify_stored_key(const char *data_dir, uint8_t stream_id,
     seg_path_for(path, data_dir, stream_id, file_id);
     SlotcaskSegHandle h;
     if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+    if (!seg_rec_extent_ok(h.map, h.map_size, offset)) {
+        segcache_release(&h);
+        errno = EILSEQ;
+        return -1;
+    }
     const uint8_t *rec = h.map + offset;
     uint16_t k_stored = seg_rec_klen(rec);
     if (k_stored != klen) { segcache_release(&h); return 0; }
@@ -4012,6 +4029,11 @@ static int marker_record_read_live(const char *data_dir, uint8_t stream_id,
     seg_path_for(path, data_dir, stream_id, file_id);
     if (segcache_acquire(&out->handle, path, 0, 0, 0) != 0) return -1;
     out->open = 1;
+    if (!seg_rec_extent_ok(out->handle.map, out->handle.map_size, offset)) {
+        errno = EILSEQ;
+        marker_record_destroy(out);
+        return -1;
+    }
     record = out->handle.map + offset;
     if (__atomic_load_n(&record[18], __ATOMIC_ACQUIRE) != 1) {
         errno = EILSEQ;
@@ -5238,6 +5260,12 @@ int slotcask_get_ex(SlotcaskDb *db,
         /* Kf read handle stays live until the segment record has been
            validated against this lookup and copied into caller memory —
            the Kf entry is the visibility boundary (plan 2026-08-21 T2). */
+        if (!seg_rec_extent_ok(sh.map, sh.map_size, offset)) {
+            segcache_release(&sh);
+            kfcache_release(&kh);
+            errno = EILSEQ;
+            return -1;
+        }
         const uint8_t *rec = sh.map + offset;
         if (!seg_rec_live_with_hash(rec, hash)) {
             segcache_release(&sh);
@@ -8069,6 +8097,10 @@ static void bulk_reclaim_old_payloads_locked(BulkMutationTxn *txn,
         seg_path_for(path, txn->db->data_dir, e->slot.old_stream_id,
                     e->slot.old_file_id);
         if (segcache_acquire(&h, path, 0, 0, 0) != 0) continue;
+        if (!seg_rec_extent_ok(h.map, h.map_size, e->slot.old_offset)) {
+            segcache_release(&h);   /* damaged old record: do not pool its bytes */
+            continue;
+        }
         uint16_t klen = seg_rec_klen(h.map + e->slot.old_offset);
         uint32_t vlen = seg_rec_vlen(h.map + e->slot.old_offset);
         uint32_t cap = (uint32_t)slotcask_record_size_varlen(klen, vlen);
@@ -11098,6 +11130,7 @@ typedef struct {
     int                  kf_shard;
     SlotcaskScanCb       cb;
     void                *ctx;
+    int                  error;   /* errno of the first damaged record, 0 = none */
 } KfRevalFetchArg;
 
 /* qsort comparison: order a shard slice by segment location. A single
@@ -11165,6 +11198,10 @@ static void kf_reval_fetch_one(KfRevalFetchArg *fa) {
                 for (size_t j = run_start; j <= i; j++) {
                     const SlotcaskResolvedRec *r =
                         &fa->recs[fa->start + j];
+                    if (!seg_rec_extent_ok(h.map, h.map_size, r->off)) {
+                        fa->error = EILSEQ;
+                        break;
+                    }
                     const uint8_t *rec = h.map + r->off;
                     if (!seg_rec_live_with_hash(rec, r->hash)) continue;
                     uint16_t klen = seg_rec_klen(rec);
@@ -11174,7 +11211,10 @@ static void kf_reval_fetch_one(KfRevalFetchArg *fa) {
                         break;
                 }
                 segcache_release(&h);
+            } else if (!fa->error) {
+                fa->error = errno ? errno : EIO;
             }
+            if (fa->error) break;
             run_start = i + 1;
         }
     }
@@ -11232,6 +11272,7 @@ int slotcask_bulk_fetch_resolved(SlotcaskDb *db,
 
     /* Dispatch one reval+fetch pipeline per non-empty partition. */
     int nparts = 0;
+    int failure = 0;
     for (int s = 0; s < nshards; s++)
         if (part_count[s] > 0) nparts++;
     if (nparts > 0) {
@@ -11258,11 +11299,14 @@ int slotcask_bulk_fetch_resolved(SlotcaskDb *db,
             parallel_for_io(kf_reval_fetch_worker, fargs, nparts,
                             sizeof(KfRevalFetchArg));
         }
+        for (int i = 0; i < nparts && !failure; i++)
+            if (fargs[i].error) failure = fargs[i].error;
         free(fargs);
     }
     free(part_start);
     free(part_count);
     free(sorted);
+    if (failure) { errno = failure; return -1; }
     return 0;
 }
 
@@ -12207,6 +12251,11 @@ static int fetch_live_addresses_grouped_locked(SlotcaskDb *db,
         SlotcaskSegHandle h;
         if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
         for (size_t k = i; k < j; k++) {
+            if (!seg_rec_extent_ok(h.map, h.map_size, live[k].offset)) {
+                segcache_release(&h);
+                errno = EILSEQ;
+                return -1;
+            }
             const uint8_t *rec = h.map + live[k].offset;
             if (__atomic_load_n(&rec[18], __ATOMIC_ACQUIRE) != 1) continue;
             if (memcmp(rec, live[k].hash, 16) != 0) continue;
@@ -12460,6 +12509,7 @@ typedef struct {
     SlotcaskDb    *db;
     int64_t        remaining_skip;
     int            stop;
+    int            error;   /* errno of the first damaged record, 0 = none */
     SlotcaskScanCb cb;
     void          *ctx;
 } KfOdSkipCtx;
@@ -12480,6 +12530,12 @@ static int kf_skip_emit_entry(SlotcaskDb *db, const SlotcaskKfEntry *e,
     seg_path_for(seg_path, db->data_dir, e->stream_id, e->file_id);
     SlotcaskSegHandle sh;
     if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) return 0;
+    if (!seg_rec_extent_ok(sh.map, sh.map_size, e->offset)) {
+        segcache_release(&sh);
+        c->error = EILSEQ;
+        c->stop = 1;
+        return 1;
+    }
     const uint8_t *rec = sh.map + e->offset;
     if (!seg_rec_live_with_hash(rec, e->hash)) {
         segcache_release(&sh);
@@ -12515,6 +12571,7 @@ int slotcask_walk_live_skip(SlotcaskDb *db, int64_t skip_n,
             if (kf_skip_emit_entry(db, &kf[i], &c)) break;
         kfcache_release(&kh);
     }
+    if (c.error) { errno = c.error; return -1; }
     return 0;
 }
 
@@ -12524,7 +12581,7 @@ int slotcask_walk_live_skip(SlotcaskDb *db, int64_t skip_n,
    confined to slotcask.c/storage.c and never nest under a btree_* call,
    so it isn't part of the kfcache<->bt_cache inversion this function's
    nonblocking sibling exists to avoid. */
-static void slotcask_lookup_scan_kf(SlotcaskDb *db, const uint8_t hash16[16],
+static int slotcask_lookup_scan_kf(SlotcaskDb *db, const uint8_t hash16[16],
                                     SlotcaskKfHandle *kh,
                                     SlotcaskScanCb cb, void *ctx) {
     size_t cap = kh->capacity;
@@ -12543,6 +12600,11 @@ static void slotcask_lookup_scan_kf(SlotcaskDb *db, const uint8_t hash16[16],
         seg_path_for(seg_path, db->data_dir, e->stream_id, e->file_id);
         SlotcaskSegHandle sh;
         if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) continue;
+        if (!seg_rec_extent_ok(sh.map, sh.map_size, e->offset)) {
+            segcache_release(&sh);
+            errno = EILSEQ;
+            return -1;
+        }
         const uint8_t *rec = sh.map + e->offset;
         if (!seg_rec_live_with_hash(rec, hash16)) {
             segcache_release(&sh);
@@ -12555,6 +12617,7 @@ static void slotcask_lookup_scan_kf(SlotcaskDb *db, const uint8_t hash16[16],
         if (cb(e->hash, key, klen, value, vlen, rec[19], ctx) != 0) stop = 1;
         segcache_release(&sh);
     }
+    return 0;
 }
 
 /* -1 error, 0 probe complete, 1 callback requested stop. */
@@ -12608,8 +12671,10 @@ int slotcask_lookup_by_hash(SlotcaskDb *db, const uint8_t hash16[16],
     SlotRef *kf_ref = (db->kf_slot_refs) ? &db->kf_slot_refs[sid_kf] : NULL;
     if (kfcache_acquire_direct(&kh, kf_ref, kf_path, db->slots_per_shard,
                                db, sid_kf) != 0) return -1;
-    slotcask_lookup_scan_kf(db, hash16, &kh, cb, ctx);
+    int src = slotcask_lookup_scan_kf(db, hash16, &kh, cb, ctx);
+    int serr = errno;
     kfcache_release(&kh);
+    if (src != 0) { errno = serr; return -1; }
     return 0;
 }
 
@@ -12629,8 +12694,9 @@ int slotcask_lookup_by_hash_try(SlotcaskDb *db, const uint8_t hash16[16],
     if (kfcache_try_acquire_direct(&kh, kf_ref, kf_path, db->slots_per_shard,
                                    db, sid_kf) != 0)
         return (errno == EBUSY) ? 2 : 1;
-    slotcask_lookup_scan_kf(db, hash16, &kh, cb, ctx);
+    int src = slotcask_lookup_scan_kf(db, hash16, &kh, cb, ctx);
     kfcache_release(&kh);
+    if (src != 0) return 1;   /* damaged record: caller falls back to the blocking, checked path */
     return 0;
 }
 
