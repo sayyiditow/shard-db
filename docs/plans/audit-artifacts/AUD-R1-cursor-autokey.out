@@ -1,0 +1,18 @@
+uuid     pagesize=1 asc  FAIL rows_seen=3 unique=3 pages=4 done
+uuid     pagesize=1 desc FAIL rows_seen=40 unique=5 pages=40 CAP (no termination)
+uuid     pagesize=2 asc  FAIL rows_seen=5 unique=4 pages=3 done
+uuid     pagesize=2 desc FAIL rows_seen=2 unique=2 pages=2 done
+uuid     pagesize=3 asc  FAIL rows_seen=10 unique=6 pages=4 done
+uuid     pagesize=3 desc FAIL rows_seen=120 unique=4 pages=40 CAP (no termination)
+seq      pagesize=1 asc  FAIL rows_seen=40 unique=3 pages=40 CAP (no termination)
+seq      pagesize=1 desc FAIL rows_seen=40 unique=2 pages=40 CAP (no termination)
+seq      pagesize=2 asc  FAIL rows_seen=80 unique=5 pages=40 CAP (no termination)
+seq      pagesize=2 desc FAIL rows_seen=3 unique=3 pages=2 done
+seq      pagesize=3 asc  FAIL rows_seen=5 unique=5 pages=2 done
+seq      pagesize=3 desc FAIL rows_seen=120 unique=8 pages=40 CAP (no termination)
+natural  pagesize=1 asc  OK   rows_seen=8 unique=8 pages=9 done
+natural  pagesize=1 desc OK   rows_seen=8 unique=8 pages=9 done
+natural  pagesize=2 asc  OK   rows_seen=8 unique=8 pages=5 done
+natural  pagesize=2 desc OK   rows_seen=8 unique=8 pages=5 done
+natural  pagesize=3 asc  OK   rows_seen=8 unique=8 pages=3 done
+natural  pagesize=3 desc OK   rows_seen=8 unique=8 pages=3 done
