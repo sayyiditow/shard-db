@@ -29,13 +29,6 @@ static EkRow g_rows[EK_N];
 static int g_sort_shape;
 static int g_sort_desc;
 
-static int hex_key(const char *key) {
-    if (!key || strcmp(key, "ghost") == 0) return -1;
-    if (strlen(key) != 3 || key[0] != 'k') return -1;
-    int v = (key[1] - '0') * 10 + (key[2] - '0');
-    return v >= 0 && v < EK_N ? v : -1;
-}
-
 static int row_matches(int shape, const EkRow *r) {
     switch (shape) {
         case 0: return 1;
