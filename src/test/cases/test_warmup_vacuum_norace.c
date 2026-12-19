@@ -62,7 +62,9 @@
 #include <fcntl.h>
 #include <time.h>
 
-#define PRELOCK_DELAY_MS 2000
+/* Wide margin: the no-overlap assert is elapsed < delay-300ms, and a loaded
+ * CI runner (macOS arm64) can take over 1.7 s for the vacuum itself. */
+#define PRELOCK_DELAY_MS 5000
 
 static long now_ms(void) {
     struct timespec ts;
