@@ -34,6 +34,9 @@
    g_objlock_dir/-cap/-count and g_objlock_table_lock live in the
    ShardDb struct */
 
+/* db_root is "<DB_ROOT>/<dir>" (up to PATH_MAX) and object names go to 255 bytes. */
+#define OBJLOCK_KEY_MAX (PATH_MAX + 258)
+
 static uint32_t obj_str_hash(const char *s) {
     return (uint32_t)XXH3_64bits(s, strlen(s));
 }
@@ -101,7 +104,8 @@ static ObjLockEntry *objlock_resolve_locked(const char *key) {
     if (objlock_should_fail_alloc()) return NULL;
     ObjLockEntry *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
-    snprintf(e->name, sizeof(e->name), "%s", key);
+    e->name = strdup(key);
+    if (!e->name) { free(e); return NULL; }
     /* Default-attribute (reader-preferring) rwlock: objlock's API
        permits recursive read locks, which
        PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP does not support
@@ -174,6 +178,7 @@ void objlock_shutdown(void) {
         for (uint32_t i = 0; i < g_objlock_dir_cap; i++) {
             if (g_objlock_dir[i]) {
                 pthread_rwlock_destroy(&g_objlock_dir[i]->rwlock);
+                free(g_objlock_dir[i]->name);
                 free(g_objlock_dir[i]);
             }
         }
@@ -194,8 +199,16 @@ static ObjLockEntry *objlock_entry_acquire(const char *db_root, const char *obje
         errno = ENODEV;
         return NULL;
     }
-    char key[512];
-    snprintf(key, sizeof(key), "%s:%s", db_root, object);
+    char key[OBJLOCK_KEY_MAX];
+    /* A truncated key would let two distinct objects share one lock. The buffer
+       fits the longest legal root plus object name, so this is only a backstop:
+       fail closed and let the caller report the lock as unavailable. */
+    int kn = snprintf(key, sizeof(key), "%s:%s", db_root, object);
+    if (kn < 0 || (size_t)kn >= sizeof(key)) {
+        errno = ENAMETOOLONG;
+        LOG_ERROR(LOG_SUB_SERVER, "objlock: key too long (%d bytes), refusing to lock", kn);
+        return NULL;
+    }
     pthread_mutex_lock(&g_objlock_table_lock);
     ObjLockEntry *e = objlock_resolve_locked(key);
     pthread_mutex_unlock(&g_objlock_table_lock);
@@ -208,8 +221,9 @@ static ObjLockEntry *objlock_entry_acquire(const char *db_root, const char *obje
    A NULL resolve is a caller bug (mismatched lock/unlock), logged. */
 static void objlock_entry_release(const char *db_root, const char *object) {
     if (!g_db) return;
-    char key[512];
-    snprintf(key, sizeof(key), "%s:%s", db_root, object);
+    char key[OBJLOCK_KEY_MAX];
+    int kn = snprintf(key, sizeof(key), "%s:%s", db_root, object);
+    if (kn < 0 || (size_t)kn >= sizeof(key)) return;   /* acquire refused it: no lock is held */
     pthread_mutex_lock(&g_objlock_table_lock);
     ObjLockEntry *e = objlock_lookup_locked(key);
     pthread_mutex_unlock(&g_objlock_table_lock);

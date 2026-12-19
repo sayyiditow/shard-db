@@ -6,6 +6,7 @@
 #include "io_direct.h"
 #include "query_internal.h"
 #include "typed_index.h"
+#include "typed_row.h"
 #include <math.h>
 #include <dirent.h>
 #include <stdarg.h>
@@ -102,6 +103,7 @@ static int join_json_string(const char *v, size_t vl, char *out, size_t outcap,
                             size_t *outlen) {
     if (!v || vl < 2 || v[0] != '"' || v[vl - 1] != '"') return -1;
     char *dec = NULL; size_t dl = 0;
+    errno = 0;   /* the -3 (out of memory) mapping below reads errno: start from a known value */
     if (json_unescape_cstring(v + 1, vl - 2, &dec, &dl) != 0) {
         free(dec);
         return errno == ENOMEM ? -3 : -1;
@@ -201,10 +203,19 @@ static int parse_one_join_obj(const char *obj_buf, JoinSpec *j,
     j->type = JOIN_INNER;
 
     JsonObj jobj;
-    if (json_parse_object(obj_buf, strlen(obj_buf), &jobj) < 0) {
+    /* json_parse_object tolerates missing/double commas; the entry gets the strict validator. */
+    if (typed_json_validate(obj_buf) != 0 ||
+        json_parse_object(obj_buf, strlen(obj_buf), &jobj) < 0) {
         join_errf(err, errcap, "invalid join entry", NULL);
         return -1;
     }
+    for (int a = 1; a < jobj.n; a++)
+        for (int b = 0; b < a; b++)
+            if (jobj.f[a].nlen == jobj.f[b].nlen &&
+                memcmp(jobj.f[a].name, jobj.f[b].name, jobj.f[a].nlen) == 0) {
+                join_errf(err, errcap, "duplicate key in join entry", NULL);
+                return -1;
+            }
 
     for (int fi = 0; fi < jobj.n; fi++) {
         const char *name = jobj.f[fi].name;
@@ -356,7 +367,7 @@ int parse_joins_json(const char *json, JoinSpec **out, int *count,
 
     char entry_buf[MAX_LINE];
     int n = 0;
-    JoinSpec tmp;
+    JoinSpec tmp;   /* ~70 KB: fine on the 8 MB worker stacks */
     /* Pass 1: validate grammar and count entries (no JoinSpec array alloc). */
     for (;;) {
         p = json_skip(p);

@@ -627,7 +627,7 @@ int nql_parse_command(const char *src, NqlCommand *out) {
                     i += 2;
                 } else if (!strcmp(argv[i],"fields") && i+2<=argc) {
                     const char *f = argv[i+1];
-                    if (strlen(f) > 1023) { join_errf(out->err,sizeof out->err,"too many fields",NULL); return -1; }
+                    if (strlen(f) > 1023) { join_errf(out->err,sizeof out->err,"join fields too long",NULL); return -1; }
                     snprintf(fields, sizeof(fields), "%s", f);
                     i += 2;
                 } else if (!strcmp(argv[i],"left")) {
@@ -685,7 +685,11 @@ int nql_parse_command(const char *src, NqlCommand *out) {
                         tmp.proj_count++;
                     }
                     entries++;
-                    if (*fp == ',') fp++;
+                    if (*fp == ',') {
+                        fp++;
+                        while (*fp == ' ' || *fp == '\t') fp++;
+                        if (!*fp) { join_errf(out->err,sizeof out->err,"invalid join field",NULL); return -1; }
+                    }
                 }
                 if (entries == 0) {
                     join_errf(out->err,sizeof out->err,"join fields must be a non-empty array",NULL);

@@ -229,9 +229,14 @@ static int test_slotcask_v2_query_run(void) {
     ASSERT_CONTAINS(resp, "u.city",  "v2 join: column header includes u.city");
     free(resp); resp = NULL;
 
-    /* Indexed v2-to-v2 join: users → orders via the indexed user_key
-       btree on orders. (Driver local is a live field; the join no longer
-       carries order_by, which is rejected with join.) */
+    /* Indexed v2-to-v2 join: users.city → orders.user_key via the indexed
+       user_key btree on orders. The values only meet if an order carries a
+       city as its user_key, so add one (o4, "NYC", 400); before this row
+       the join could never match and the amount assertion below would be
+       vacuous. (The join carries no order_by: rejected with join.) */
+    tc_request(tc, "{\"mode\":\"insert\",\"dir\":\"qry\",\"object\":\"orders\","
+                   "\"key\":\"o4\",\"value\":{\"user_key\":\"NYC\",\"amount\":400}}", &resp);
+    free(resp); resp = NULL;
     tc_request(tc, "{\"mode\":\"find\",\"dir\":\"qry\",\"object\":\"users\","
                    "\"criteria\":[{\"field\":\"city\",\"op\":\"eq\",\"value\":\"NYC\"}],"
                    "\"join\":[{\"object\":\"orders\",\"local\":\"city\","
@@ -242,6 +247,7 @@ static int test_slotcask_v2_query_run(void) {
     ASSERT_CONTAINS(resp, "alice", "indexed join driver: alice (NYC)");
     ASSERT_CONTAINS(resp, "carol", "indexed join driver: carol (NYC)");
     ASSERT_CONTAINS(resp, "frank", "indexed join driver: frank (NYC)");
+    ASSERT_CONTAINS(resp, "400", "indexed join actually matched o4 (user_key NYC)");
     free(resp); resp = NULL;
 
     tc_close(tc);

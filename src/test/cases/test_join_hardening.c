@@ -148,6 +148,15 @@ static int jn_grammar_json_run(void) {
     jn_expect_err_exact(tc, req, (want), (desc)); \
 } while (0)
 
+    /* an empty value after "join": used to run as a plain find with no join */
+    snprintf(req, sizeof(req), "{\"mode\":\"find\",\"dir\":\"default\",\"object\":\"d\",\"criteria\":[],\"join\":,\"limit\":5}");
+    jn_expect_err_exact(tc, req, "invalid join", "empty join value rejected");
+    JN_GRAMMAR_CASE("[{\"object\":\"r\" \"local\":\"ref\",\"remote\":\"key\"}]",
+        "invalid join entry", "missing comma between join members");
+    JN_GRAMMAR_CASE("[{\"object\":\"r\",,\"local\":\"ref\",\"remote\":\"key\"}]",
+        "invalid join entry", "double comma between join members");
+    JN_GRAMMAR_CASE("[{\"object\":\"r\",\"object\":\"r\",\"local\":\"ref\",\"remote\":\"key\"}]",
+        "duplicate key in join entry", "duplicate join member");
     JN_GRAMMAR_CASE("[]", "join must be a non-empty array", "join:[] rejected");
     JN_GRAMMAR_CASE("{}", "join must be a non-empty array", "join:{} rejected");
     JN_GRAMMAR_CASE("null", "join must be a non-empty array", "join:null rejected");
@@ -371,6 +380,25 @@ static int jn_grammar_nql_run(void) {
     nql_free_command(&cmd);
 
     memset(&cmd, 0, sizeof(cmd));
+    r = nql_parse_command("find default orders --join j_cust cust_id=key fields name,", &cmd);
+    ASSERT_TRUE(r != 0, "NQL trailing comma in join fields rejected");
+    ASSERT_CONTAINS(cmd.err, "invalid join field", "NQL trailing comma message");
+    nql_free_command(&cmd);
+
+    {
+        char longq[1400];
+        size_t ql = 0;
+        longq[0] = '\0';
+        tu_appendf(longq, sizeof longq, &ql, "find default orders --join j_cust cust_id=key fields ");
+        for (int q = 0; q < 1100; q++) tu_appendf(longq, sizeof longq, &ql, "a");
+        memset(&cmd, 0, sizeof(cmd));
+        r = nql_parse_command(longq, &cmd);
+        ASSERT_TRUE(r != 0, "NQL over-long join fields rejected");
+        ASSERT_CONTAINS(cmd.err, "join fields too long", "NQL long fields message is not 'too many fields'");
+        nql_free_command(&cmd);
+    }
+
+    memset(&cmd, 0, sizeof(cmd));
     r = nql_parse_command("find default orders --join j_cust cust_id=key fields key,key", &cmd);
     ASSERT_TRUE(r < 0, "NQL duplicate key field rejected");
     ASSERT_CONTAINS(cmd.err, "duplicate join field [key]", "NQL duplicate key message");
@@ -420,8 +448,21 @@ static int jn_grammar_nql_run(void) {
         snprintf(line, sizeof(line), "find default orders --join j_cust cust_id=key fields %s", fields);
         memset(&cmd, 0, sizeof(cmd));
         r = nql_parse_command(line, &cmd);
-        ASSERT_TRUE(r < 0, "NQL too many fields rejected");
-        ASSERT_CONTAINS(cmd.err, "too many fields", "NQL too many fields message");
+        ASSERT_TRUE(r < 0, "NQL 300 fields rejected (over the 1023-byte list cap)");
+        ASSERT_CONTAINS(cmd.err, "join fields too long", "NQL 300 long names hit the 1023-byte cap first");
+        nql_free_command(&cmd);
+    }
+    {
+        /* 257 distinct two-letter names are ~770 bytes: under the byte cap, over the count cap. */
+        char fields[1024]; size_t off = 0;
+        for (int i = 0; i < 257; i++)
+            tu_appendf(fields, sizeof(fields), &off, "%s%c%c", i ? "," : "", 'a' + i / 26, 'a' + i % 26);
+        char line[2048];
+        snprintf(line, sizeof(line), "find default orders --join j_cust cust_id=key fields %s", fields);
+        memset(&cmd, 0, sizeof(cmd));
+        r = nql_parse_command(line, &cmd);
+        ASSERT_TRUE(r < 0, "NQL 257 short fields rejected");
+        ASSERT_CONTAINS(cmd.err, "too many fields", "NQL count cap message");
         nql_free_command(&cmd);
     }
 
@@ -1671,6 +1712,9 @@ static int jn_lock_order_run(void) {
     int j1 = tu_timed_join(p1, &t1.js, 170);
     int j2 = tu_timed_join(p2, &t2.js, 170);
     int j3 = tu_timed_join(p3, &t3.js, 170);
+    /* Failure-only diagnostics, kept on purpose: this test guards a deadlock that
+       reproduced only on CI runners, where the first error, a stack dump of the
+       hung daemon and its log tail are the only evidence available. */
     if (j1 != 0 || j2 != 0 || j3 != 0 || t3.failures) {
         fprintf(stderr, "jn_lock_order diag: j1=%d j2=%d j3=%d f1=%d f2=%d f3=%d\n  t1: %s\n  t2: %s\n  t3: %s\n",
                 j1, j2, j3, t1.failures, t2.failures, t3.failures, t1.first_err, t2.first_err, t3.first_err);
