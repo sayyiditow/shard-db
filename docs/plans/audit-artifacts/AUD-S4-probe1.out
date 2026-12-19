@@ -1,0 +1,263 @@
+WRONG long       btree  neq    v=-9223372036854775808 IX 
+   want=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG long       btree  gt     v=-9223372036854775808 IX 
+   want=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG long       btree  gte    v=-9223372036854775808 IX 
+   want=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+   ix=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+   sc=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+WRONG byte       btree  between 0..1 IX SC
+   want=['v0', 'v1', 'w0', 'w1']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 0..127 IX SC
+   want=['v0', 'v1', 'v2', 'w0', 'w1', 'w2']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 0..128 IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 0..255 IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 1..127 IX SC
+   want=['v1', 'v2', 'w1', 'w2']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 1..128 IX SC
+   want=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 1..255 IX SC
+   want=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 127..128 IX SC
+   want=['v2', 'v3', 'w2', 'w3']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 127..255 IX SC
+   want=['v2', 'v3', 'v4', 'w2', 'w3', 'w4']
+   ix=[]
+   sc=[]
+WRONG byte       btree  between 128..255 IX SC
+   want=['v3', 'v4', 'w3', 'w4']
+   ix=[]
+   sc=[]
+WRONG time       btree  between '00:00:00'..'00:00:01' SC
+   want=['v0', 'v1', 'w0', 'w1']
+   ix=['v0', 'v1', 'w0', 'w1']
+   sc=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+WRONG time       btree  between '00:00:00'..'12:00:00' SC
+   want=['v0', 'v1', 'v2', 'w0', 'w1', 'w2']
+   ix=['v0', 'v1', 'v2', 'w0', 'w1', 'w2']
+   sc=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+WRONG time       btree  between '00:00:01'..'12:00:00' SC
+   want=['v1', 'v2', 'w1', 'w2']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+WRONG time       btree  between '00:00:01'..'23:59:59' SC
+   want=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+WRONG time       btree  between '12:00:00'..'23:59:59' SC
+   want=['v2', 'v3', 'w2', 'w3']
+   ix=['v2', 'v3', 'w2', 'w3']
+   sc=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+WRONG timestamp  btree  neq    v=0 IX 
+   want=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+WRONG timestamp  btree  gt     v=0 IX 
+   want=['v2', 'v3', 'w2', 'w3']
+   ix=['v2', 'w2']
+   sc=['v2', 'v3', 'w2', 'w3']
+WRONG timestamp  btree  gte    v=0 IX 
+   want=['v0', 'v2', 'v3', 'w0', 'w2', 'w3']
+   ix=['v0', 'v2', 'w0', 'w2']
+   sc=['v0', 'v2', 'v3', 'w0', 'w2', 'w3']
+WRONG uuid       btree  eq     v='00000000-0000-0000-0000-000000000000' IX SC
+   want=['v0', 'w0']
+   ix=[]
+   sc=[]
+WRONG uuid       btree  neq    v='00000000-0000-0000-0000-000000000000' IX SC
+   want=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  gt     v='00000000-0000-0000-0000-000000000000' IX 
+   want=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  gte    v='00000000-0000-0000-0000-000000000000' IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+DIFF uuid btree in
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'w1', 'w2']
+DIFF uuid btree not_in
+   ix=['v0', 'v2', 'v3', 'v4', 'w0', 'w2', 'w3', 'w4']
+   sc=['v0', 'v2', 'v3', 'v4', 'w0', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '00000000-0000-0000-0000-000000000000'..'00000000-0000-0000-0000-000000000001' IX SC
+   want=['v0', 'v1', 'w0', 'w1']
+   ix=['v1', 'w1']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '00000000-0000-0000-0000-000000000000'..'7fffffff-ffff-ffff-ffff-ffffffffffff' IX SC
+   want=['v0', 'v1', 'v2', 'w0', 'w1', 'w2']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '00000000-0000-0000-0000-000000000000'..'80000000-0000-0000-0000-000000000000' IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '00000000-0000-0000-0000-000000000000'..'ffffffff-ffff-ffff-ffff-ffffffffffff' IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '00000000-0000-0000-0000-000000000001'..'7fffffff-ffff-ffff-ffff-ffffffffffff' SC
+   want=['v1', 'v2', 'w1', 'w2']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '00000000-0000-0000-0000-000000000001'..'80000000-0000-0000-0000-000000000000' SC
+   want=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '7fffffff-ffff-ffff-ffff-ffffffffffff'..'80000000-0000-0000-0000-000000000000' SC
+   want=['v2', 'v3', 'w2', 'w3']
+   ix=['v2', 'v3', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '7fffffff-ffff-ffff-ffff-ffffffffffff'..'ffffffff-ffff-ffff-ffff-ffffffffffff' SC
+   want=['v2', 'v3', 'v4', 'w2', 'w3', 'w4']
+   ix=['v2', 'v3', 'v4', 'w2', 'w3', 'w4']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG uuid       btree  between '80000000-0000-0000-0000-000000000000'..'ffffffff-ffff-ffff-ffff-ffffffffffff' SC
+   want=['v3', 'v4', 'w3', 'w4']
+   ix=['v3', 'v4', 'w3', 'w4']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  eq     v='0.0.0.0' IX SC
+   want=['v0', 'w0']
+   ix=[]
+   sc=[]
+WRONG ipv4       btree  neq    v='0.0.0.0' SC
+   want=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   sc=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  gte    v='0.0.0.0' IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+DIFF ipv4 btree in
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'w1', 'w2']
+DIFF ipv4 btree not_in
+   ix=['v0', 'v2', 'v3', 'v4', 'w0', 'w2', 'w3', 'w4']
+   sc=['v0', 'v2', 'v3', 'v4', 'w0', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '0.0.0.0'..'0.0.0.1' IX SC
+   want=['v0', 'v1', 'w0', 'w1']
+   ix=['v1', 'w1']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '0.0.0.0'..'127.0.0.1' IX SC
+   want=['v0', 'v1', 'v2', 'w0', 'w1', 'w2']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '0.0.0.0'..'128.0.0.0' IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '0.0.0.0'..'255.255.255.255' IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'v4', 'w0', 'w1', 'w2', 'w3', 'w4']
+   ix=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '0.0.0.1'..'127.0.0.1' SC
+   want=['v1', 'v2', 'w1', 'w2']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '0.0.0.1'..'128.0.0.0' SC
+   want=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '127.0.0.1'..'128.0.0.0' SC
+   want=['v2', 'v3', 'w2', 'w3']
+   ix=['v2', 'v3', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '127.0.0.1'..'255.255.255.255' SC
+   want=['v2', 'v3', 'v4', 'w2', 'w3', 'w4']
+   ix=['v2', 'v3', 'v4', 'w2', 'w3', 'w4']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv4       btree  between '128.0.0.0'..'255.255.255.255' SC
+   want=['v3', 'v4', 'w3', 'w4']
+   ix=['v3', 'v4', 'w3', 'w4']
+   sc=['v1', 'v2', 'v3', 'v4', 'w1', 'w2', 'w3', 'w4']
+WRONG ipv6       btree  eq     v='::' IX SC
+   want=['v0', 'w0']
+   ix=[]
+   sc=[]
+WRONG ipv6       btree  neq    v='::' IX SC
+   want=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+WRONG ipv6       btree  gt     v='::' IX 
+   want=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+WRONG ipv6       btree  gte    v='::' IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+DIFF ipv6 btree in
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'w1', 'w2']
+DIFF ipv6 btree not_in
+   ix=['v0', 'v2', 'v3', 'w0', 'w2', 'w3']
+   sc=['v0', 'v2', 'v3', 'w0', 'w2', 'w3']
+WRONG ipv6       btree  between '::'..'::1' IX SC
+   want=['v0', 'v1', 'w0', 'w1']
+   ix=['v1', 'w1']
+   sc=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+WRONG ipv6       btree  between '::'..'8000::' IX SC
+   want=['v0', 'v1', 'v2', 'w0', 'w1', 'w2']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+WRONG ipv6       btree  between '::'..'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' IX SC
+   want=['v0', 'v1', 'v2', 'v3', 'w0', 'w1', 'w2', 'w3']
+   ix=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+WRONG ipv6       btree  between '::1'..'8000::' SC
+   want=['v1', 'v2', 'w1', 'w2']
+   ix=['v1', 'v2', 'w1', 'w2']
+   sc=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+WRONG ipv6       btree  between '8000::'..'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' SC
+   want=['v2', 'v3', 'w2', 'w3']
+   ix=['v2', 'v3', 'w2', 'w3']
+   sc=['v1', 'v2', 'v3', 'w1', 'w2', 'w3']
+WRONG enum       btree  between 'a'..'b' IX SC
+   want=['v0', 'v1', 'w0', 'w1']
+   ix=[]
+   sc=[]
+WRONG enum       btree  between 'a'..'c' IX SC
+   want=['v0', 'v1', 'v2', 'w0', 'w1', 'w2']
+   ix=[]
+   sc=[]
+WRONG enum       btree  between 'b'..'c' IX SC
+   want=['v1', 'v2', 'w1', 'w2']
+   ix=[]
+   sc=[]
+WRONG enum       bitmap between 'a'..'b' IX SC
+   want=['v0', 'v1', 'w0', 'w1']
+   ix=[]
+   sc=[]
+WRONG enum       bitmap between 'a'..'c' IX SC
+   want=['v0', 'v1', 'v2', 'w0', 'w1', 'w2']
+   ix=[]
+   sc=[]
+WRONG enum       bitmap between 'b'..'c' IX SC
+   want=['v1', 'v2', 'w1', 'w2']
+   ix=[]
+   sc=[]
+checks=423 diffs=67

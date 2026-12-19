@@ -57,6 +57,19 @@ static inline uint16_t *page_slots(uint8_t *page) {
     return (uint16_t *)(page + sizeof(BtPageHeader));
 }
 
+/* Damage events seen by this thread's page decoders. The leaf decoder
+   (leaf_iter_*) and the page-id lookup (bt_page) check what they read from
+   the file; the binary-search and internal-page paths deliberately do not
+   (hot paths, repair is `reindex`). A decoder that meets a value it cannot
+   trust bumps this counter and gets a harmless stand-in (an empty page) or
+   reports end-of-page;
+   the public btree entry points compare the counter before and after their
+   work and answer -1 with errno=EUCLEAN, so a damaged index file fails the
+   request instead of overflowing a buffer, reading past the mapping, or
+   quietly returning a truncated result (repair: reindex). */
+static __thread unsigned bt_tl_damage;
+static inline void bt_note_damage(void) { bt_tl_damage++; }
+
 /* Get entry pointer within a page */
 static inline uint8_t *page_entry(uint8_t *page, int slot_idx) {
     return page + page_slots(page)[slot_idx];
@@ -147,6 +160,25 @@ static inline int val_cmp(const void *v1, size_t l1, const void *v2, size_t l2) 
     return 0;
 }
 
+/* Upper-bound compare for range walks. Callers pass the 4-byte string
+   "\xff\xff\xff\xff" (BTRI keys carry a 0x00 tier byte, so the index layer
+   hands us 00 ff ff ff ff) as "no upper limit" (the convention
+   iter_init_desc_leaves already honours). Compared as plain bytes it is NOT above every key: a key
+   that starts with those four bytes and is longer (long/timestamp max =
+   ff*8, an all-ff uuid, an ipv6 starting ffff:ffff) sorts after it and was
+   silently cut off every open-ended range (gt/gte/neq on an indexed long
+   holding LONG_MAX missed that row). Treat the sentinel as +infinity. */
+static inline int val_cmp_max(const void *v, size_t l, const char *max_val, size_t max_len) {
+    if (max_len == 4 || max_len == 5) {
+        /* bare sentinel ff ff ff ff, or the tier-prefixed 00 ff ff ff ff */
+        const char *w = max_val + (max_len - 4);
+        uint32_t x;
+        memcpy(&x, w, 4);
+        if (x == 0xFFFFFFFFu && (max_len == 4 || max_val[0] == 0x00)) return -1;
+    }
+    return val_cmp(v, l, max_val, max_len);
+}
+
 /* Lexicographic comparison of (value, hash) tuples. Tied values fall
    through to a 16-byte memcmp on the hashes; since record hashes are
    xxh128 digests of unique primary keys, the hash tiebreak makes
@@ -183,7 +215,9 @@ typedef struct {
 static void leaf_iter_init(LeafIter *it, uint8_t *page) {
     it->page = page;
     it->slot_idx = -1;
-    it->count = ((BtPageHeader *)page)->count;
+    uint32_t c = ((BtPageHeader *)page)->count;
+    if (c > leaf_max_entries()) { c = 0; bt_note_damage(); }
+    it->count = (int)c;
     it->key_len = 0;
     it->hash = NULL;
 }
@@ -194,16 +228,38 @@ static int leaf_iter_next(LeafIter *it) {
     while (1) {
         int next = it->slot_idx + 1;
         if (next >= it->count) return 0;
-        uint8_t *e = page_entry(it->page, next);
+        /* Trust nothing in the page: the slot offset, the entry length and the
+           prefix/suffix split all come from the file. */
+        size_t off = page_slots(it->page)[next];
+        if (off < sizeof(BtPageHeader) || off + 3 + BT_HASH_SIZE > (size_t)bt_page_size) {
+            bt_note_damage();
+            it->slot_idx = it->count;
+            return 0;
+        }
+        uint8_t *e = it->page + off;
+        size_t dlen = entry_data_len(e);
+        if (dlen < 1 + BT_HASH_SIZE || off + 2 + dlen > (size_t)bt_page_size) {
+            bt_note_damage();
+            it->slot_idx = it->count;
+            return 0;
+        }
         uint8_t prefix_len = leaf_entry_prefix_len(e);
         size_t suffix_len = leaf_entry_suffix_len(e);
         if ((next & (BT_LEAF_RESTART_K - 1)) == 0) {
+            if (suffix_len > BT_MAX_VAL_LEN) {
+                bt_note_damage();
+                it->slot_idx = it->count;
+                return 0;
+            }
             it->key_len = suffix_len;
-            if (it->key_len > BT_MAX_VAL_LEN) it->key_len = BT_MAX_VAL_LEN;
             memcpy(it->key_buf, leaf_entry_suffix(e), it->key_len);
         } else {
             size_t klen = (size_t)prefix_len + suffix_len;
-            if (klen > BT_MAX_VAL_LEN) klen = BT_MAX_VAL_LEN;
+            if ((size_t)prefix_len > it->key_len || klen > BT_MAX_VAL_LEN) {
+                bt_note_damage();
+                it->slot_idx = it->count;
+                return 0;
+            }
             memcpy(it->key_buf + prefix_len, leaf_entry_suffix(e), suffix_len);
             it->key_len = klen;
         }
@@ -1403,6 +1459,24 @@ void btree_cache_invalidate(const char *path) {
 
 /* Get page pointer */
 static inline uint8_t *bt_page(BtFile *bt, uint32_t page_id) {
+    if (__builtin_expect((size_t)(page_id + 1) * (size_t)bt_page_size > bt->map_size, 0)) {
+        /* A child/next-leaf pointer from the file names a page that is not in
+           the mapping. Hand back an empty leaf so the walk ends; the entry
+           point reports EUCLEAN. */
+        static __thread uint8_t *safe;
+        static __thread size_t safe_sz;
+        if (!safe || safe_sz != (size_t)bt_page_size) {
+            free(safe);
+            safe = calloc(1, (size_t)bt_page_size);
+            safe_sz = safe ? (size_t)bt_page_size : 0;
+            if (!safe) abort();
+        }
+        memset(safe, 0, (size_t)bt_page_size);
+        ((BtPageHeader *)safe)->page_type = 1;
+        ((BtPageHeader *)safe)->data_end = (uint32_t)bt_page_size;
+        bt_note_damage();
+        return safe;
+    }
     return bt->map + (size_t)page_id * bt_page_size;
 }
 
@@ -2516,7 +2590,15 @@ static int btree_insert_locked(const char *path, const char *value, size_t vlen,
     return 0;
 }
 
-int btree_insert(const char *path, const char *value, size_t vlen,
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_insert_impl(const char *path, const char *value, size_t vlen, const uint8_t hash[BT_HASH_SIZE]);
+int btree_insert(const char *path, const char *value, size_t vlen, const uint8_t hash[BT_HASH_SIZE]) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_insert_impl(path, value, vlen, hash);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_insert_impl(const char *path, const char *value, size_t vlen,
                  const uint8_t hash[BT_HASH_SIZE]) {
     if (vlen > BT_MAX_VAL_LEN) {
         errno = EINVAL;
@@ -2594,7 +2676,15 @@ static int btree_insert_batch_locked(const char *path, BtEntry *entries, size_t 
     return 0;
 }
 
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_insert_batch_impl(const char *path, BtEntry *entries, size_t count);
 int btree_insert_batch(const char *path, BtEntry *entries, size_t count) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_insert_batch_impl(path, entries, count);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_insert_batch_impl(const char *path, BtEntry *entries, size_t count) {
     pthread_mutex_t *lock = NULL;
     if (bt_mutation_lock_for(path, &lock) != 0) return -1;
     bt_mutation_lock(lock);
@@ -2670,7 +2760,15 @@ void btree_test_sync_reset(void) { atomic_store(&g_test_btree_sync_count, 0); }
 int  btree_test_sync_count(void) { return atomic_load(&g_test_btree_sync_count); }
 #endif
 
-int btree_delete(const char *path, const char *value, size_t vlen,
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_delete_impl(const char *path, const char *value, size_t vlen, const uint8_t hash[BT_HASH_SIZE]);
+int btree_delete(const char *path, const char *value, size_t vlen, const uint8_t hash[BT_HASH_SIZE]) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_delete_impl(path, value, vlen, hash);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_delete_impl(const char *path, const char *value, size_t vlen,
                  const uint8_t hash[BT_HASH_SIZE]) {
     if (vlen > BT_MAX_VAL_LEN) {
         errno = EINVAL;
@@ -2776,7 +2874,15 @@ static uint8_t *guard_checked_page(BtFile *bt, uint32_t id) {
 
 /* 0 = fully enumerated equality range; -1 = unproven (including caller
    collection cap). Never interprets an acquisition failure as absence. */
-int btree_guard_eq(const char *path, const char *value, size_t vlen,
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_guard_eq_impl(const char *path, const char *value, size_t vlen, bt_result_cb cb, void *ctx);
+int btree_guard_eq(const char *path, const char *value, size_t vlen, bt_result_cb cb, void *ctx) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_guard_eq_impl(path, value, vlen, cb, ctx);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_guard_eq_impl(const char *path, const char *value, size_t vlen,
                    bt_result_cb cb, void *ctx) {
     BtFile bt;
     if (bt_acquire(&bt, path, 0) != 0) return -1;
@@ -2819,7 +2925,15 @@ done:
     return rc;
 }
 
-int btree_search(const char *path, const char *value, size_t vlen,
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_search_impl(const char *path, const char *value, size_t vlen, bt_result_cb cb, void *ctx);
+int btree_search(const char *path, const char *value, size_t vlen, bt_result_cb cb, void *ctx) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_search_impl(path, value, vlen, cb, ctx);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_search_impl(const char *path, const char *value, size_t vlen,
                   bt_result_cb cb, void *ctx) {
     BtFile bt;
 #ifdef TEST_BUILD
@@ -2865,7 +2979,15 @@ done:
     return 0;
 }
 
-int btree_range_ex(const char *path,
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_range_ex_impl(const char *path, const char *min_val, size_t min_len, int min_exclusive, const char *max_val, size_t max_len, int max_exclusive, bt_result_cb cb, void *ctx);
+int btree_range_ex(const char *path, const char *min_val, size_t min_len, int min_exclusive, const char *max_val, size_t max_len, int max_exclusive, bt_result_cb cb, void *ctx) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_range_ex_impl(path, min_val, min_len, min_exclusive, max_val, max_len, max_exclusive, cb, ctx);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_range_ex_impl(const char *path,
                     const char *min_val, size_t min_len, int min_exclusive,
                     const char *max_val, size_t max_len, int max_exclusive,
                     bt_result_cb cb, void *ctx) {
@@ -2899,7 +3021,7 @@ int btree_range_ex(const char *path,
         leaf_iter_init(&it, page);
         if (leaf_iter_seek(&it, start)) {
             do {
-                int cmp_max = val_cmp(it.key_buf, it.key_len, max_val, max_len);
+                int cmp_max = val_cmp_max(it.key_buf, it.key_len, max_val, max_len);
                 if (cmp_max > 0) goto range_done;
                 if (max_exclusive && cmp_max == 0) goto range_done;
                 if (min_exclusive && val_cmp(it.key_buf, it.key_len, min_val, min_len) == 0)
@@ -2929,7 +3051,15 @@ typedef struct {
     uint8_t hash[BT_HASH_SIZE];
 } DescEntrySnap;
 
-int btree_range_desc_ex(const char *path,
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_range_desc_ex_impl(const char *path, const char *min_val, size_t min_len, int min_exclusive, const char *max_val, size_t max_len, int max_exclusive, bt_result_cb cb, void *ctx);
+int btree_range_desc_ex(const char *path, const char *min_val, size_t min_len, int min_exclusive, const char *max_val, size_t max_len, int max_exclusive, bt_result_cb cb, void *ctx) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_range_desc_ex_impl(path, min_val, min_len, min_exclusive, max_val, max_len, max_exclusive, cb, ctx);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_range_desc_ex_impl(const char *path,
                          const char *min_val, size_t min_len, int min_exclusive,
                          const char *max_val, size_t max_len, int max_exclusive,
                          bt_result_cb cb, void *ctx) {
@@ -2991,7 +3121,7 @@ int btree_range_desc_ex(const char *path,
         LeafIter peek;
         leaf_iter_init(&peek, page);
         if (!leaf_iter_next(&peek)) continue;
-        int peek_vs_max = val_cmp(peek.key_buf, peek.key_len, max_val, max_len);
+        int peek_vs_max = val_cmp_max(peek.key_buf, peek.key_len, max_val, max_len);
         if (peek_vs_max > 0) continue;
         if (max_exclusive && peek_vs_max == 0 && ph->count == 1) continue;
 
@@ -3012,7 +3142,7 @@ int btree_range_desc_ex(const char *path,
         }
 
         for (int i = (int)n - 1; i >= 0 && !stop; i--) {
-            int cmp_max = val_cmp(snaps[i].key, snaps[i].key_len, max_val, max_len);
+            int cmp_max = val_cmp_max(snaps[i].key, snaps[i].key_len, max_val, max_len);
             if (cmp_max > 0) continue;                 /* beyond max, skip */
             if (max_exclusive && cmp_max == 0) continue;
 
@@ -3129,8 +3259,8 @@ static int iter_next_fwd(BtRangeIter *it) {
            at the ASC tail — §2.5). Explicit bounds always carry the
            [0x00] tier prefix, so len 0 can only mean "no upper bound". */
         if (it->max_len > 0) {
-            int cmp_max = val_cmp(it->fwd_leaf.key_buf, it->fwd_leaf.key_len,
-                                  it->max_val, it->max_len);
+            int cmp_max = val_cmp_max(it->fwd_leaf.key_buf, it->fwd_leaf.key_len,
+                                      it->max_val, it->max_len);
             if (cmp_max > 0) { it->fwd_page_id = 0; return 0; }
             if (it->max_exclusive && cmp_max == 0) { it->fwd_page_id = 0; return 0; }
         }
@@ -3269,7 +3399,7 @@ static int iter_load_desc_snap(BtRangeIter *it) {
         leaf_iter_init(&peek, page);
         if (!leaf_iter_next(&peek)) continue;
         if (it->max_len > 0) {
-            int peek_vs_max = val_cmp(peek.key_buf, peek.key_len, it->max_val, it->max_len);
+            int peek_vs_max = val_cmp_max(peek.key_buf, peek.key_len, it->max_val, it->max_len);
             if (peek_vs_max > 0) continue;
             if (it->max_exclusive && peek_vs_max == 0 && ph->count == 1) continue;
         }
@@ -3318,7 +3448,7 @@ static int iter_next_desc(BtRangeIter *it) {
         DescEntrySnap *s = &it->desc_snaps[it->desc_snap_i--];
 
         if (it->max_len > 0) {
-            int cmp_max = val_cmp(s->key, s->key_len, it->max_val, it->max_len);
+            int cmp_max = val_cmp_max(s->key, s->key_len, it->max_val, it->max_len);
             if (cmp_max > 0) continue;
             if (it->max_exclusive && cmp_max == 0) continue;
         }
@@ -3378,7 +3508,15 @@ BtRangeIter *btree_range_iter_open(const char *path,
     return it;
 }
 
-int btree_range_iter_next(BtRangeIter *it,
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_range_iter_next_impl(BtRangeIter *it, const char **value, size_t *vlen, const uint8_t **hash16);
+int btree_range_iter_next(BtRangeIter *it, const char **value, size_t *vlen, const uint8_t **hash16) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_range_iter_next_impl(it, value, vlen, hash16);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_range_iter_next_impl(BtRangeIter *it,
                           const char **value, size_t *vlen,
                           const uint8_t **hash16) {
     if (!it || !it->valid) return 0;
@@ -3404,7 +3542,15 @@ void btree_range_iter_close(BtRangeIter *it) {
    range bound check, no yield-buffer copy. For 25M-entry walks on
    numeric indexes this cuts per-entry CPU from ~145ns (iter path) to
    ~50ns (~3× faster on the cold-disk-bound `sum X` queries). */
+/* Fails with EUCLEAN when a page decoder met damage during the call. */
+static int btree_walk_all_values_impl(const char *path, bt_value_only_cb cb, void *ctx);
 int btree_walk_all_values(const char *path, bt_value_only_cb cb, void *ctx) {
+    unsigned damage0 = bt_tl_damage;
+    int rc = btree_walk_all_values_impl(path, cb, ctx);
+    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    return rc;
+}
+static int btree_walk_all_values_impl(const char *path, bt_value_only_cb cb, void *ctx) {
     BtFile bt;
     /* Absent shard file = empty shard; any other acquire failure is an
        error the caller must see, not an empty walk. */

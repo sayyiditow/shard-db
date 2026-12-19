@@ -193,6 +193,8 @@ V3 (`BTRG`) added two header fields that make DESC iteration O(1)-step. V4 keeps
 - `BtFileHeader.last_leaf_page` — pointer to the rightmost leaf. DESC iterators start here in O(1).
 - `BtPageHeader.prev_leaf` — backward link maintained on every leaf split. DESC steps left one page at a time via `ph->prev_leaf` instead of indexing into a precomputed array.
 
+**Damaged index files.** Index files are derived data: `reindex` rebuilds them from the records. A btree file whose bytes were damaged (power loss mid-write, storage faults, a torn copy or partial restore) is detected by the leaf decoders and by the page-id lookup; the indexed request then fails with an error instead of crashing the daemon or returning a silently shortened result. The binary-search and internal-page paths are not hardened against arbitrary garbage (they are the hot paths), so a heavily damaged file can still crash a daemon; treat any index error or crash after an unclean shutdown or a storage fault as "run `./shard-db reindex <dir> <obj>`" (no arguments reindexes every object).
+
 Older formats (`BTRE`, `BTRF`, `BTRG`) are rejected at open with a clear error and require an explicit reindex. 2026.09.1 never rebuilds indexes during startup compatibility checks. From pre-2026.05.1 installs, install 2026.05.4 first and run that historical release's `./migrate` to convert v1 objects to slotcask, then upgrade to 2026.05.5+.
 
 ## Index maintenance

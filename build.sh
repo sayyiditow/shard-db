@@ -393,6 +393,9 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_bulk_update_criteria.c \
     src/test/cases/test_bulk_update_if_by_key.c \
     src/test/cases/test_audit_minors.c \
+    src/test/cases/test_segment_bounds.c \
+    src/test/cases/test_index_damage.c \
+    src/test/cases/test_boundary_values.c \
     src/test/cases/test_bulk_delete_slice3.c \
     src/test/cases/test_bulk_update_slice3.c \
     src/test/cases/test_bulk_update_chunking.c \

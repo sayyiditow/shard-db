@@ -11640,7 +11640,9 @@ find_ordered_fallback: ;
         oc.deadline = &dl;
         pthread_mutex_init(&oc.lock, NULL);
 
-        scan_dispatch(db_root, object, &sch, data_dir, ordered_collect_cb, &oc);
+        if (scan_dispatch(db_root, object, &sch, data_dir, ordered_collect_cb, &oc) != 0 &&
+            !oc.predicate_error)
+            oc.predicate_error = errno ? errno : EIO;
 
         if (oc.budget_exceeded||oc.predicate_error) {
             LOG_WARN(LOG_SUB_QUERY, "cmd_find_do: query buffer cap exceeded during ordered sort/fetch (object=%s)", object);
@@ -11753,10 +11755,14 @@ find_ordered_fallback: ;
                 .streams = sch.streams,
             };
             SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
-            if (sdb) scan_shards_v2_streaming(sdb, adv_search_cb, &rctx);
-            else scan_dispatch(db_root, object, &sch, data_dir, adv_search_cb, &rctx);
+            int scan_rc = sdb ? scan_shards_v2_streaming(sdb, adv_search_cb, &rctx)
+                              : scan_dispatch(db_root, object, &sch, data_dir, adv_search_cb, &rctx);
+            if (scan_rc != 0 && !rctx.predicate_error)
+                rctx.predicate_error = errno ? errno : EIO;
         } else {
-            scan_dispatch(db_root, object, &sch, data_dir, adv_search_cb, &rctx);
+            if (scan_dispatch(db_root, object, &sch, data_dir, adv_search_cb, &rctx) != 0 &&
+                !rctx.predicate_error)
+                rctx.predicate_error = errno ? errno : EIO;
         }
         pthread_mutex_destroy(&rctx.lock);
         if (rctx.predicate_error) {
@@ -12060,10 +12066,14 @@ find_ordered_fallback: ;
                 .streams = sch.streams,
             };
             SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
-            if (sdb) scan_shards_v2_streaming(sdb, adv_search_cb, &ctx);
-            else     scan_dispatch(db_root, object, &sch, data_dir, adv_search_cb, &ctx);
+            int scan_rc = sdb ? scan_shards_v2_streaming(sdb, adv_search_cb, &ctx)
+                              : scan_dispatch(db_root, object, &sch, data_dir, adv_search_cb, &ctx);
+            if (scan_rc != 0 && !ctx.predicate_error)
+                ctx.predicate_error = errno ? errno : EIO;
         } else {
-            scan_dispatch(db_root, object, &sch, data_dir, adv_search_cb, &ctx);
+            if (scan_dispatch(db_root, object, &sch, data_dir, adv_search_cb, &ctx) != 0 &&
+                !ctx.predicate_error)
+                ctx.predicate_error = errno ? errno : EIO;
         }
         pthread_mutex_destroy(&ctx.lock);
         if(ctx.predicate_error){free_excluded(&excluded);free_joins(joins,njoins);errno=ctx.predicate_error;return -1;}

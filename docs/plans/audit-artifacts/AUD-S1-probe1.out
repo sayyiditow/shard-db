@@ -1,0 +1,18 @@
+vlen_huge patched ('/tmp/claude-1000/c13/s1vlen_huge/db/default/o/data/streams/004/000000.dat', 0)
+  get          alive=True {"error":"invalid read request"}\n
+  get          alive=True {"error":"invalid read request"}\n
+  find         alive=True []\n
+  fetch        alive=True {"error":"corrupt record or storage read failed"}\n
+  count        alive=True 0\n
+vlen_big_in_map patched ('/tmp/claude-1000/c13/s1vlen_big_in_map/db/default/o/data/streams/004/000000.dat', 0)
+  get          alive=True {"error":"invalid read request"}\n
+  get          alive=True {"error":"invalid read request"}\n
+  find         alive=True []\n
+  fetch        alive=True {"error":"corrupt record or storage read failed"}\n
+  count        alive=True 0\n
+klen_huge patched ('/tmp/claude-1000/c13/s1klen_huge/db/default/o/data/streams/004/000000.dat', 0)
+  get          alive=True {"error":"invalid read request"}\n
+  get          alive=True {"error":"invalid read request"}\n
+  find         alive=True []\n
+  fetch        alive=True {"error":"corrupt record or storage read failed"}\n
+  count        alive=True 0\n

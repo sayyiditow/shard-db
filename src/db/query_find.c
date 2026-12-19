@@ -34,6 +34,7 @@ typedef struct {
     void        *sctx;
     int         *stop_flag;
     FILE        *parent_out;
+    int          scan_errno;   /* nonzero: this shard's scan failed (rows are missing) */
 } V2ShardArg;
 
 static int v2_scan_wrap_cb(const uint8_t hash[16],
@@ -58,7 +59,7 @@ static int v2_scan_wrap_cb(const uint8_t hash[16],
     lets one shard's "abort" return halt the rest. */
 
 /* Forward declarations — defined below after the O_DIRECT helper block. */
-void scan_shards_v2_o_direct(SlotcaskDb *db, scan_callback cb, void *ctx);
+int scan_shards_v2_o_direct(SlotcaskDb *db, scan_callback cb, void *ctx);
 int scan_shards_v2_o_direct_match_checked(SlotcaskDb *db,
                                     FieldSchema *fs,
                                     const CompiledCriterion *single_cc,
@@ -69,8 +70,8 @@ int scan_shards_v2_o_direct_match_checked(SlotcaskDb *db,
 /* Streaming variant of scan_shards_v2 — routes through the Kf-driven
    per-shard scan bridge (slotcask_scan_live_kf_one). Early-stop
    semantics are preserved via the shared stop_flag. */
-void scan_shards_v2_streaming(SlotcaskDb *db, scan_callback cb, void *ctx) {
-    scan_shards_v2_o_direct(db, cb, ctx);
+int scan_shards_v2_streaming(SlotcaskDb *db, scan_callback cb, void *ctx) {
+    return scan_shards_v2_o_direct(db, cb, ctx);
 }
 
 /* ========== Kf-driven full-scan path (FP_FULL_SCAN / Phase 1e.4) ==========
@@ -118,13 +119,18 @@ static void *v2_kf_shard_worker(void *raw) {
     V2ShardArg *arg = (V2ShardArg *)raw;
     g_out = arg->parent_out ? arg->parent_out : stdout;
     if (__atomic_load_n(arg->stop_flag, __ATOMIC_RELAXED)) return NULL;
-    slotcask_scan_live_kf_one(arg->db, arg->kf_shard_id,
-                              arg->scb, arg->sctx, arg->stop_flag);
+    if (slotcask_scan_live_kf_one(arg->db, arg->kf_shard_id,
+                                  arg->scb, arg->sctx, arg->stop_flag) != 0)
+        arg->scan_errno = errno ? errno : EIO;
     return NULL;
 }
 
-void scan_shards_v2_o_direct(SlotcaskDb *db, scan_callback cb, void *ctx) {
-    if (!db || db->num_shards <= 0) return;
+/* Returns 0 when every kf shard scanned clean (or a callback asked to stop),
+   -1 with errno set when any shard's scan failed: the rows of that shard are
+   then missing from the callback stream, so the caller must fail the request
+   instead of presenting a partial result as complete. */
+int scan_shards_v2_o_direct(SlotcaskDb *db, scan_callback cb, void *ctx) {
+    if (!db || db->num_shards <= 0) return 0;
 
     V2ScanWrap wrap = { cb, ctx };
     int stop_flag = 0;
@@ -134,9 +140,12 @@ void scan_shards_v2_o_direct(SlotcaskDb *db, scan_callback cb, void *ctx) {
     if (!args) {
         /* Allocation failure — run shards sequentially, one at a time. */
         for (int s = 0; s < db->num_shards && !stop_flag; s++)
-            slotcask_scan_live_kf_one(db, s, v2_scan_wrap_cb, &wrap,
-                                      &stop_flag);
-        return;
+            if (slotcask_scan_live_kf_one(db, s, v2_scan_wrap_cb, &wrap,
+                                          &stop_flag) != 0) {
+                if (!errno) errno = EIO;
+                return -1;
+            }
+        return 0;
     }
     for (int s = 0; s < db->num_shards; s++) {
         args[s].db = db;
@@ -148,7 +157,12 @@ void scan_shards_v2_o_direct(SlotcaskDb *db, scan_callback cb, void *ctx) {
     }
     g_scan_stop = 0;
     parallel_for_io(v2_kf_shard_worker, args, db->num_shards, sizeof(*args));
+    int scan_errno = 0;
+    for (int s = 0; s < db->num_shards && !scan_errno; s++)
+        scan_errno = args[s].scan_errno;
     free(args);
+    if (scan_errno) { errno = scan_errno; return -1; }
+    return 0;
 }
 
 /* ── inline-match scan dispatcher (zero-callback, direct match_typed) ── */
@@ -192,6 +206,7 @@ typedef struct {
     QueryDeadline          *dl;
     int64_t                *out_count;
     int predicate_error;
+    int scan_errno;            /* nonzero: this shard's scan failed (rows are missing) */
 } KfMatchShardArg;
 
 static void *kf_match_shard_worker(void *raw) {
@@ -202,8 +217,9 @@ static void *kf_match_shard_worker(void *raw) {
         .fs = arg->fs, .single_cc = arg->single_cc, .tree = arg->tree,
         .dl = arg->dl, .dl_counter = 0, .count = 0,
     };
-    slotcask_scan_live_kf_one(arg->db, arg->kf_shard_id,
-                              kf_live_match_cb, &mc, arg->stop_flag);
+    if (slotcask_scan_live_kf_one(arg->db, arg->kf_shard_id,
+                                  kf_live_match_cb, &mc, arg->stop_flag) != 0)
+        arg->scan_errno = errno ? errno : EIO;
     arg->predicate_error=mc.predicate_error;
     if (mc.count > 0)
         __atomic_add_fetch(arg->out_count, mc.count, __ATOMIC_RELAXED);
@@ -232,8 +248,10 @@ int scan_shards_v2_o_direct_match_checked(SlotcaskDb *db,
                 .fs = fs, .single_cc = single_cc, .tree = tree,
                 .dl = dl, .dl_counter = 0, .count = 0,
             };
-            slotcask_scan_live_kf_one(db, s, kf_live_match_cb, &mc, &stop_flag);
+            int src = slotcask_scan_live_kf_one(db, s, kf_live_match_cb, &mc, &stop_flag);
+            int serr = errno ? errno : EIO;
             if(mc.predicate_error){*out_count=0;errno=mc.predicate_error;return -1;}
+            if(src!=0){*out_count=0;errno=serr;return -1;}
             *out_count += mc.count;
         }
         return 0;
@@ -251,7 +269,7 @@ int scan_shards_v2_o_direct_match_checked(SlotcaskDb *db,
     }
     parallel_for_io(kf_match_shard_worker, args, db->num_shards,
                     sizeof(*args));
-    int error=0;for(int i=0;i<db->num_shards;i++)if(args[i].predicate_error)error=args[i].predicate_error;
+    int error=0;for(int i=0;i<db->num_shards;i++){if(args[i].predicate_error)error=args[i].predicate_error;else if(!error&&args[i].scan_errno)error=args[i].scan_errno;}
     free(args);
     if(error){*out_count=0;errno=error;return -1;}
     return 0;
@@ -272,8 +290,7 @@ int scan_dispatch(const char *db_root, const char *object,
         LOG_WARN(LOG_SUB_SLOTCASK, "scan_dispatch: slotcask_registry_get failed for %s/%s", db_root, object);
         return -1;
     }
-    scan_shards_v2_o_direct(sdb, cb, ctx);
-    return 0;
+    return scan_shards_v2_o_direct(sdb, cb, ctx);
 }
 
 /* ========== Index-driven record lookup dispatch ==========

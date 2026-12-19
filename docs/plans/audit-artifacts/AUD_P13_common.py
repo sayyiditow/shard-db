@@ -1,7 +1,7 @@
 # Shared harness for the diagnostics audit probes (AUD-P13-*): private daemon + q()/J()/raw().
 import sys,os,json,subprocess,socket,time,shutil,random
 from decimal import Decimal
-BIN="/home/hashim/junk-system/git-workspace/sayyiditow/shard-db/build/bin/shard-db"
+BIN=os.environ.get("SHARD_BIN","/home/hashim/junk-system/git-workspace/sayyiditow/shard-db/build/bin/shard-db")
 def start(tag,port,env_extra=""):
     global RUN,PORT,DB,p
     RUN="/tmp/claude-1000/c13/%s"%tag; PORT=port; DB=RUN+"/db"
@@ -15,7 +15,7 @@ def stop():
     try: p.terminate(); p.wait(10)
     except Exception: pass
 def q(o):
-    s=socket.create_connection(("127.0.0.1",PORT),timeout=300)
+    s=socket.create_connection(("127.0.0.1",PORT),timeout=float(os.environ.get("QTO","300")))
     s.sendall(((o if isinstance(o,str) else json.dumps(o))+"\n").encode()); b=b""
     while not b.endswith(b"\0\n"):
         d=s.recv(1<<20)

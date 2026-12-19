@@ -2342,9 +2342,20 @@ static int bulk_criteria_run(const char *db_root, const char *object,
     *dl = (QueryDeadline){ now_ms_coarse(), resolve_timeout_ms(), 0 };
     *ctx = (BulkCriteriaCtx){ .tree = tree, .fs = fs, .limit = limit, .deadline = dl,
                               .lock = PTHREAD_MUTEX_INITIALIZER };
-    if (!bulk_delete_phase1_indexed(db_root, object, sch, fs, tree, limit, dl, ctx))
-        scan_dispatch(db_root, object, sch, data_dir, bulk_criteria_scan_cb, ctx);
+    int scan_failed = 0, scan_errno = 0;
+    if (!bulk_delete_phase1_indexed(db_root, object, sch, fs, tree, limit, dl, ctx) &&
+        scan_dispatch(db_root, object, sch, data_dir, bulk_criteria_scan_cb, ctx) != 0) {
+        scan_failed = 1;
+        scan_errno = errno ? errno : EIO;
+    }
     pthread_mutex_destroy(&ctx->lock);
+    if (scan_failed && !ctx->predicate_error) {
+        /* A shard scan failed: the candidate set is incomplete, so acting on it
+           (delete/update) would silently skip records. Fail before any write. */
+        bulk_criteria_free(ctx); free_criteria_tree(tree);
+        OUT("{\"error\":\"corrupt record or storage read failed\"}\n"); errno = scan_errno;
+        return 1;
+    }
     if (ctx->predicate_error) {
         int error = ctx->predicate_error;
         bulk_criteria_free(ctx); free_criteria_tree(tree);
