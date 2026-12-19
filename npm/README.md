@@ -11,7 +11,12 @@ before serving (crash-safe; leave the data directory untouched while it
 runs); subsequent opens skip it. It refuses an unclean root or one with
 pending commit markers, so close the previous version cleanly first.
 
-Binding `1.5.0` embeds shard-db `2026.11.2`, which fixes append-frontier
+Binding `1.6.0` embeds shard-db `2026.12.1` (the minimum supported source is
+`2026.11.1`; roots written by `1.4.0` or `1.5.0` open normally; the first `1.6.0`
+open re-stamps `.version`, after which `1.5.0` and earlier refuse it — no
+rolling back; see the [2026.12.1 release notes](../docs/release-notes/2026.12.1.md)).
+
+Binding `1.5.0` embedded shard-db `2026.11.2`, which fixed append-frontier
 recovery over abandoned staged records (segment scans now step over them
 hash-verified and only break at a verified-dead remainder — see the
 [2026.11.2 release notes](../docs/release-notes/2026.11.2.md)). Roots

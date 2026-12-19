@@ -1494,7 +1494,7 @@ int cmd_restore(const char *db_root, const char *object,
            pre-layout binary carries no packed manifest (or an older storage
            version); converting it is no longer supported. */
         objlock_wrunlock(db_root, object);
-        OUT("{\"error\":\"backup is not a packed v2 object; restore with shard-db 2026.11.2 first\"}\n");
+        OUT("{\"error\":\"backup is not a packed v2 object; restore with shard-db 2026.11.1 first\"}\n");
         return 1;
     }
     /* Manifest auto_key (B-1). The manifest is operator-editable input that

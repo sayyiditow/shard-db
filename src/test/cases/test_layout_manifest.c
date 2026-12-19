@@ -579,7 +579,7 @@ static int test_backup_restore_layout(void) {
     /* a backup that does not say "packed" (taken before this release) is refused even with force */
     ASSERT_EQ_INT(lm_write_file(meta, "{\"splits\":8,\"max_key\":16,\"storage_version\":2,\"streams\":1}\n"), 0, "forge legacy meta");
     ASSERT_EQ_INT(tc_request(tc, req, &r), 0, "restore request");
-    ASSERT_TRUE(r && strstr(r, "\"error\"") && strstr(r, "restore with shard-db 2026.11.2 first"),
+    ASSERT_TRUE(r && strstr(r, "\"error\"") && strstr(r, "restore with shard-db 2026.11.1 first"),
                 "legacy-layout backup refused with the upgrade hint");
     free(r); r = NULL;
     tc_request(tc, "{\"mode\":\"get\",\"dir\":\"lay\",\"object\":\"p\",\"key\":\"k1\"}", &r);

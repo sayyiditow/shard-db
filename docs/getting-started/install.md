@@ -84,8 +84,8 @@ later) upgrade with a binary swap:
 ./shard-db start
 ```
 
-2026.11.3 removes the legacy object layout and both startup migrations. The
-minimum supported source release is **2026.11.2**: install 2026.11.2, start it
+2026.12.1 removes the legacy object layout and both startup migrations. The
+minimum supported source release is **2026.11.1**: install 2026.11.1, start it
 once to completion against the DB_ROOT (it converts legacy objects to the packed
 layout), stop it cleanly, then install this version. Startup refuses a root that
 still holds a non-packed object, a token-less `schema.conf` line, or an unusable
