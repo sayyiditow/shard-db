@@ -1,0 +1,30 @@
+add TENANT-r {"status":"token_added","scope":"acme","perm":"r"}
+
+add OBJECT-r {"status":"token_added","scope":"acme/c","perm":"r"}
+
+add GLOBAL-r {"status":"token_added","scope":"global","perm":"r"}
+
+add short {"status":"token_added","scope":"global","perm":"r"}
+
+add short {"status":"token_added","scope":"global","perm":"r"}
+
+admin  list-tokens  [{"token":"****","scope":"global","perm":"r"},{"token":"TENA...0003","scope":"acme","perm":"r"},{"token":"OBJE...0005","scope":"acme/c","perm":"r"},{"token":"GLOB...0001","scope":"global","perm":"r"},{"token":"ADMI...0000","scope"
+admin  list-ips     []
+admin  stats        {"uptime_ms":96,"marker_recovery_ran":0,"active_threads":0,"in_flight_writes":0,"bt_cache":{"used":0,"total":2048,"bytes":0,"hits":0,"misses":0},"commit":{"count":0,"lock_hold_us_total":0,"lock_hold_us_avg":0,"sync_us_total":0,"sy
+admin  db-dirs      ["acme"]
+T_r    list-tokens  {"error":"unauthorized"}
+T_r    list-ips     {"error":"unauthorized"}
+T_r    stats        {"error":"auth failed"}
+T_r    db-dirs      {"error":"auth failed"}
+O_r    list-tokens  {"error":"unauthorized"}
+O_r    list-ips     {"error":"unauthorized"}
+O_r    stats        {"error":"auth failed"}
+O_r    db-dirs      {"error":"auth failed"}
+G_r    list-tokens  {"error":"unauthorized"}
+G_r    list-ips     {"error":"unauthorized"}
+G_r    stats        {"error":"auth failed"}
+G_r    db-dirs      {"error":"auth failed"}
+none   list-tokens  {"error":"unauthorized"}
+none   list-ips     {"error":"unauthorized"}
+none   stats        {"error":"auth failed"}
+none   db-dirs      {"error":"auth failed"}

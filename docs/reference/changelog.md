@@ -6,6 +6,8 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 ## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
 
+**Diagnostics audit (slice 13).** `shard-stats <dir> <object>` no longer waits for a running rebuild of that object (it is lock-free like the all-objects form); `load_schema` no longer caches a miss, so a lock-free reader racing `create-object` cannot leave the new object with a zero schema; the all-objects form snapshots the tenant list under its lock. `diagnostics.md` and `monitoring.md` now match the real `stats`, `stats-prom`, `list-objects` (`{dir,objects}`, creation order) and `describe-object` shapes.
+
 **Audit minors (pre-release sweep).**
 - **Join grammar is now strict inside an entry.** A JSON join entry with a missing or doubled comma is `invalid join entry`, and a repeated member is `duplicate key in join entry` (the tolerant object parser used to accept both); syntax errors inside a `fields` array are likewise `invalid join entry` now rather than the more specific message. NQL `--join ... fields a,` (trailing comma) is `invalid join field`. These were accepted before, so a caller that sent malformed join entries now gets an error.
 - **Clearer messages.** An NQL join `fields` list over 1023 bytes is `join fields too long` (was `too many fields`); an empty `join` value (`"join":` with nothing after it) is `invalid join` (it used to run as a plain find with no join); `rename-field` with an embedded NUL (`\u0000`) in `old`/`new` is `invalid field name` (it used to truncate the name and rename a different field).

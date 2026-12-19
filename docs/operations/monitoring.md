@@ -17,13 +17,14 @@ Returns (JSON):
 ```json
 {
   "uptime_ms": 3612450,
-  "connections": {"active": 4, "total": 18231},
+  "marker_recovery_ran": 0,
+  "active_threads": 3,
   "in_flight_writes": 0,
-  "ucache":    {"used": 0, "total": 0, "hits": 0, "misses": 0},
-  "bt_cache":  {"used": 48,  "total": 256,  "hits": 923104,  "misses": 847},
-  "slow_queries": [
-    {"mode":"find","object":"orders","duration_ms":1347,"at":"20260418153012"}
-  ]
+  "bt_cache":  {"used": 48, "total": 1024, "bytes": 2097152, "hits": 923104, "misses": 847},
+  "commit": {"count": 483102, "lock_hold_us_total": 19324080, "lock_hold_us_avg": 40, "sync_us_total": 8213904, "sync_us_avg": 17, "...": "plus windows_total, marker_publish_*, segment_*, bulk_*, index_sync_*, marker_clear_us_total"},
+  "slow_query": {"threshold_ms": 500, "count": 17, "recent": [
+    {"ts_ms":1766000000000,"duration_ms":1347,"mode":"find","dir":"default","object":"orders","query":"{...request JSON...}"}
+  ]}
 }
 ```
 
@@ -32,11 +33,10 @@ Key metrics to scrape:
 | Metric | Alert when |
 |---|---|
 | `uptime_ms` | Drops unexpectedly (process restart). |
-| `connections.active` | Near `WORKERS` cap for extended periods. |
+| `active_threads` | Near `THREADS` for extended periods. |
 | `in_flight_writes` | Stays elevated (> 0) when traffic is idle — indicates stuck writes. |
-| `ucache.hits / (hits + misses)` | Idle on a slotcask install — kept in the export for back-compat. Slotcask reads route through kfcache + segcache, which aren't surfaced separately yet; use `bt_cache` to gauge read-cache health. |
 | `bt_cache.hits / (hits + misses)` | Drops below 90% on indexed queries — raise `FCACHE_MAX` (bt_cache is derived as `FCACHE_MAX/4` since 2026.05.1; not separately configurable). |
-| `slow_queries[].duration_ms` | Any cross their SLO. |
+| `slow_query.recent[].duration_ms` | Any cross their SLO. |
 
 ### 2. Slow query log
 
@@ -106,9 +106,9 @@ Tiny Python / Go daemon that opens a long-lived connection, runs `stats-prom` on
 
 `stats-prom` exposes:
 - `shard_db_uptime_seconds`, `shard_db_active_threads`, `shard_db_in_flight_writes`
-- `shard_db_ucache_used` / `_capacity` / `_bytes` / `_hits_total` / `_misses_total`
 - `shard_db_bt_cache_used` / `_capacity` / `_bytes` / `_hits_total` / `_misses_total`
 - `shard_db_slow_query_threshold_milliseconds`, `shard_db_slow_query_total`
+- `shard_db_commit_*` and `shard_db_bulk_*` durability-phase counters (see Diagnostics → stats-prom)
 
 All counters use the `_total` convention; gauges have the unit in the name where applicable.
 

@@ -1,0 +1,9 @@
+load 0.8s 250000
+
+shard-stats all      0.00s  [{"dir":"default","object":"big","stats":{"splits":8,"keyfiles":16,"to
+vacuum-check         0.00s  []
+stats                0.00s  {"uptime_ms":1338,"marker_recovery_ran":0,"active_threads":1,"in_fligh
+list-objects         0.00s  {"dir":"default","objects":["big"]}
+shard-stats 1obj    11.30s  {"splits":16,"keyfiles":16,"total_records":250000,"total_bytes":402653
+describe-object      0.00s  {"dir":"default","object":"big","splits":16,"max_key":16,"max_value":1
+vacuum: ('{"status":"rebuilt","live":250000,"splits":16,"streams":8,"slot_size":160,"compa', 11.601410865783691)

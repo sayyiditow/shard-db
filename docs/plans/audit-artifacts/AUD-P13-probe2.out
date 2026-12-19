@@ -1,0 +1,24 @@
+request                 G_r      G_rw     T_r      T_rwx    O_r      O_rwx    
+stats                   deny     deny     deny     deny     deny     deny     
+stats dir=acme          deny     deny     deny     deny     deny     deny     
+stats-prom dir=acme     deny     deny     deny     deny     deny     deny     
+db-dirs                 deny     deny     deny     deny     deny     deny     
+db-dirs dir=acme        deny     deny     deny     deny     deny     deny     
+vacuum-check dir=acme   deny     deny     deny     deny     deny     deny     
+shard-stats dir=acme    deny     deny     deny     deny     deny     deny     
+shard-stats acme/c      deny     deny     deny     deny     deny     deny     
+list-objects acme       ok       ok       ok       ok       deny     deny     
+list-objects beta       ok       ok       deny     deny     deny     deny     
+list-objects none       ok       ok       deny     deny     deny     deny     
+describe acme/c         ok       ok       ok       ok       ok       ok       
+describe acme/e         ok       ok       ok       ok       deny     deny     
+describe beta/d         ok       ok       deny     deny     deny     deny     
+list-tokens dir=acme    ok       ok       ok       ok       ok       ok       
+list-ips dir=acme       ok       ok       ok       ok       ok       ok       
+size acme/c             ok       ok       ok       ok       ok       ok       
+orphaned acme/c         ok       ok       ok       ok       ok       ok       
+note: tenant tokens vs 'stats dir=acme': ok means cross-tenant info available
+{"error":"auth failed"}
+
+{"error":"auth failed"}
+

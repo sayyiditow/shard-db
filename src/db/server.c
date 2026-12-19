@@ -2164,11 +2164,24 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         if (as_table) OUT("%-24s %-24s\n", "DIR", "OBJECT");
         else OUT("[");
         int printed = 0;
+        /* Snapshot the dir table under g_dirs_lock (add-dir/remove-dir mutate it). */
+        char (*dirs_copy)[256] = malloc(sizeof(char[DIRS_BUCKETS][256]));
+        int  *used_copy = malloc(sizeof(int[DIRS_BUCKETS]));
+        if (!dirs_copy || !used_copy) {
+            free(dirs_copy); free(used_copy);
+            OUT("{\"error\":\"out of memory\"}\n");
+            free(mode); free(dir); free(object);
+            return;
+        }
+        pthread_mutex_lock(&g_dirs_lock);
+        memcpy(dirs_copy, g_dirs, sizeof(char[DIRS_BUCKETS][256]));
+        memcpy(used_copy, g_dirs_used, sizeof(int[DIRS_BUCKETS]));
+        pthread_mutex_unlock(&g_dirs_lock);
         for (int di = 0; di < DIRS_BUCKETS; di++) {
-            if (!g_dirs_used[di]) continue;
-            if (dir && strcmp(dir, g_dirs[di]) != 0) continue;
+            if (!used_copy[di]) continue;
+            if (dir && strcmp(dir, dirs_copy[di]) != 0) continue;
             char dir_path[PATH_MAX];
-            snprintf(dir_path, sizeof(dir_path), "%s/%s", g_db_root, g_dirs[di]);
+            snprintf(dir_path, sizeof(dir_path), "%s/%s", g_db_root, dirs_copy[di]);
             DIR *dd = opendir(dir_path);
             if (!dd) continue;
             struct dirent *de;
@@ -2179,11 +2192,11 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 struct stat ost;
                 if (stat(obj_check, &ost) != 0) continue;
                 if (as_table) {
-                    OUT("\n%-24s %-24s\n", g_dirs[di], de->d_name);
+                    OUT("\n%-24s %-24s\n", dirs_copy[di], de->d_name);
                     cmd_shard_stats(dir_path, de->d_name, 1);
                 } else {
                     if (printed) OUT(",");
-                    OUT("{\"dir\":\"%s\",\"object\":\"%s\",\"stats\":", g_dirs[di], de->d_name);
+                    OUT("{\"dir\":\"%s\",\"object\":\"%s\",\"stats\":", dirs_copy[di], de->d_name);
                     cmd_shard_stats(dir_path, de->d_name, 0);
                     OUT("}");
                 }
@@ -2191,6 +2204,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             }
             closedir(dd);
         }
+        free(dirs_copy); free(used_copy);
         if (!as_table) OUT("]\n");
         free(mode); free(dir); free(object);
         return;
@@ -2371,6 +2385,18 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     struct stat obj_st;
     if (stat(obj_check, &obj_st) != 0) {
         OUT("{\"error\":\"Object [%s] not found. Use create-object first.\"}\n", object);
+        free(mode); free(dir); free(object);
+        return;
+    }
+
+    /* shard-stats <dir> <object>: lock-free like the all-objects form. It reads
+       the schema cache and pread()s kf headers only (no registry access), so it
+       must not queue behind a rebuild's objlock_wrlock: diagnostics are most
+       needed exactly then, and a polled request would pin a worker thread. */
+    if (strcmp(mode, "shard-stats") == 0) {
+        char *fmt = json_obj_strdup(&req, "format");
+        cmd_shard_stats(db_root, object, fmt && strcmp(fmt, "table") == 0);
+        free(fmt);
         free(mode); free(dir); free(object);
         return;
     }
@@ -3173,10 +3199,6 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             else cmd_remove_fields(db_root, object, names, nnames);
             free(fields_arr);
         }
-    } else if (strcmp(mode, "shard-stats") == 0) {
-        char *fmt = json_obj_strdup(&req, "format");
-        cmd_shard_stats(db_root, object, fmt && strcmp(fmt, "table") == 0);
-        free(fmt);
     } else if (strcmp(mode, "truncate") == 0) {
         cmd_truncate(db_root, object);
     } else if (strcmp(mode, "backup") == 0) {

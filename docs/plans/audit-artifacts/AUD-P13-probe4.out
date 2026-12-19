@@ -1,0 +1,12 @@
+requests: {'sstats-all': 1186, 'vcheck': 1048, 'stats': 1231, 'list-tok': 1265, 'list-obj': 1222, 'describe': 1100, 'sstats-1': 1186, 'list-ips': 1269}
+invalid JSON replies: 0
+daemon alive: {"uptime_ms":1373,"marker_recovery_ran":
+leftover dirs under default: []
+trash: []
+sk_registry: open failed for /tmp/claude-1000/c13/p4/db/default/ch3: No such file or directory
+slotcask_registry: open failed for /tmp/claude-1000/c13/p4/db/default/ch0: No such file or directory
+slotcask_registry: open failed for /tmp/claude-1000/c13/p4/db/default/ch1: No such file or directory
+slotcask_registry: open failed for /tmp/claude-1000/c13/p4/db/default/ch3: No such file or directory
+slotcask_registry: open failed for /tmp/claude-1000/c13/p4/db/default/ch2: No such file or directory
+slotcask_registry: open failed for /tmp/claude-1000/c13/p4/db/default/ch0: No such file or directory
+
