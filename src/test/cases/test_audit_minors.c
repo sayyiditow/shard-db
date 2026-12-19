@@ -207,7 +207,7 @@ static int test_diag_schema_miss_not_cached_run(void) {
     Schema peek = load_schema_peek(eff, "dgmiss");
     ASSERT_EQ_INT(peek.splits, 8, "peek sees the new line");
     /* peek stored nothing: rewriting the line is visible to load_schema */
-    ASSERT_EQ_INT(tu_run_cmd("sed -i 's/^default:dgmiss:8:/default:dgmiss:16:/' '%s'", path), 0, "rewrite line");
+    ASSERT_EQ_INT(tu_run_cmd("sed -i.bak 's/^default:dgmiss:8:/default:dgmiss:16:/' '%s' && rm -f '%s.bak'", path, path), 0, "rewrite line");
     Schema b = load_schema(eff, "dgmiss");
     ASSERT_EQ_INT(b.splits, 16, "neither the miss nor peek was cached");
     invalidate_schema_caches(eff, "dgmiss");

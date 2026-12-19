@@ -22,6 +22,11 @@ int bt_page_size = 4096;
 #include <errno.h>
 #include <limits.h>
 #include <time.h>
+/* Linux exposes EUCLEAN for detected on-disk corruption; Darwin does not
+   (same fallback as bitmap.c). */
+#ifndef EUCLEAN
+#define EUCLEAN EIO
+#endif
 #ifdef TEST_BUILD
 #include <assert.h>
 #endif
