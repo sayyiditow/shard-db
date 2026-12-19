@@ -72,3 +72,37 @@ Index rows (kind `refactor`) are not individually created for (a): treat the
 table above as one batch row **AUD-REDUCE-1**: remove confirmed caller-less
 helpers in Phase 4's refactor lane, excluding the hold items. Everything else
 here is a hold until its mode has oracle coverage.
+
+## Round 2 disposition (2026-12-20, AUD-REDUCE-1 executed)
+
+Removed every function with no caller anywhere under `src/` (daemon, cli, tests,
+bench), run to a fixpoint (a removal can orphan its helpers; the compiler's
+`-Wunused-function` and a rescan were repeated until both were clean): **~1,096
+lines across 21 files**, no behavior change. Scan: non-static definitions in
+`src/**/*.c` whose name has no reference other than its definition, prototype
+and comments; each hit then confirmed by `grep -w` over `src/`.
+
+Removed: `load_splits`, `load_fields_conf`, `bulk_parse_us_record`,
+`extract_field_value`, `build_composite_value`, `cmp_str_*`, `sort_dedup_file`,
+`keyset_capacity_hint_slots`, the four `cmd_bulk_{insert,update}_delimited*`
+entry points, `json_projected_value`, `print_record_{json,dict,row}`,
+`csv_emit_row`, `decode_value`, `search_criterion_move`, `shard_db_offline_init`,
+`slotcask_scan_live_kf`, `slotcask_walk_one_shard_streaming`,
+`slotcask_walk_live_skip`, `kf_find_slot_for_hash`, `auto_create_field_transfer`,
+`update_stamp_auto_update_fields`, `auto_now_str`, `counts_flush`,
+`typed_bulk_insert_source`, `typed_index_field_key_alloc`,
+`typed_encode_packed_into`, `typed_update_json_alloc`, `json_get_fields*`,
+`dirname_of`, `tui_show_object`, and the statics they orphaned
+(`projected_field_is_numeric`, `render_wire_key`, `kf_skip_emit_entry`,
+`KfOdSkipCtx`, `g_offline_stub`, `json_get_typed_fields`, `json_get_fields_impl`).
+
+Kept (not dead, or deliberately): TEST_BUILD seams (`*_test_*`, `*_for_test`);
+`slotcask_walk_live_checked` and `typed_bulk_update_source` (used by tests);
+`dec_sub` (public decnum API, covered by `test_decnum_core`); the `od_*` decode
+helpers listed above were already gone before this pass.
+
+Still open from this audit (not done here): the duplication hot spots in
+section (b) (`query_bulk.c` value-compute family, `slotcask.c` window
+publish/finalize variants) and the checked/unchecked twins in `slotcask.c`
+(`slotcask_bulk_fetch_resolved` vs `_checked`, `slotcask_walk_live` vs
+`_checked`). Those are refactors of durability paths, not deletions.

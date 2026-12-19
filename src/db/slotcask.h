@@ -597,24 +597,6 @@ int update_compose_new_from_old(const struct TypedSchema *ts,
                                 char *const *field_vals,
                                 const uint8_t *field_null,
                                 char *err, size_t errsz);
-/* auto_update stamp shared by single and bulk update: writes now() at the
-   nullmap-prefixed destination and clears the field's NULL bit — a stamp
-   materializes a value, so an auto_update field never carries NULL.
-   Implemented in storage.c. */
-void update_stamp_auto_update_fields(const struct TypedSchema *ts, uint8_t *out_buf);
-/* §2.9 auto_create preserve/stamp for ONE field, shared by the single
-   insert path and the bulk-insert value_compute. existed ⇒ OLD was
-   present; o_view_ok ⇒ its typed_record_view outputs are valid. Preserve
-   transfers complete field state (bytes AND nullness): OLD null ⇒ zero
-   dst + set bit; legacy absent ⇒ same; otherwise clear bit and bounded-
-   copy OLD bytes over the zeroed dst. Fresh insert stamps now() at the
-   prefixed offset and clears the bit. Implemented in storage.c. */
-void auto_create_field_transfer(const struct TypedSchema *ts, uint8_t *out_buf,
-                                int i, int existed, int o_view_ok,
-                                const uint8_t *o_base, const uint8_t *o_bm,
-                                int o_bm_bytes, size_t o_region,
-                                uint8_t o_hdr2);
-
 /* Return 1 to proceed; 0 to abort with condition_not_met. NULL = always proceed. */
 typedef int (*slotcask_check_fn)(const SlotcaskOldRecord *old, void *ctx);
 
@@ -1413,33 +1395,6 @@ int slotcask_walk_one_shard(SlotcaskDb *db, int kf_shard_id,
                              SlotcaskScanCb cb, void *ctx,
                              int *stop_flag);
 
-/* Per-shard streaming walker — fires cb() per record as the kf shard
-   is scanned, with no Pass-1 ref-buffer. Trades the per-segment-batched
-   acquire optimisation for immediate cb response. Right choice for
-   limit-bound queries (KEYS first 100, FIND limit 10) where the caller
-   sets stop_flag as soon as enough records have been collected and the
-   batched-acquire savings on the rest of the shard would never be
-   realised. cb returning non-zero stops this shard's walk; stop_flag
-   propagates that to the other shard workers. Returns 0 on success/stop. */
-int slotcask_walk_one_shard_streaming(SlotcaskDb *db, int kf_shard_id,
-                                       SlotcaskScanCb cb, void *ctx,
-                                       int *stop_flag);
-
-/* Skip the first `skip_n` live records without loading their values.
-   The cb fires only on records past the skip window (unchecked legacy
-   helper; ordinary reads use the checked walks). */
-int slotcask_walk_live_skip(SlotcaskDb *db, int64_t skip_n,
-                              SlotcaskScanCb cb, void *ctx);
-
-/* Query-side full-scan bridge. Per Kf shard, under that shard's held
-   read handle: snapshot live (stream,file,offset,hash) addresses, then
-   fetch and validate exactly those locations (segment header hash must
-   match the Kf address) before releasing the handle. Dispatches one
-   worker per shard via parallel_for_io. Returns 0 on success, -1 if any
-   shard worker failed. Raw segment enumeration must not be used as the
-   source of truth for queries — this is the scan path. */
-int slotcask_scan_live_kf(SlotcaskDb *db, SlotcaskScanCb cb, void *ctx,
-                          int *stop_flag);
 /* Single-shard form for callers that own the parallel fan-out (the
    query bridge needs per-worker thread state such as g_out). */
 int slotcask_scan_live_kf_one(SlotcaskDb *db, int kf_shard_id,
@@ -1495,14 +1450,6 @@ int slotcask_bulk_resolve_and_fetch(SlotcaskDb *db,
                                      size_t n,
                                      void *ctx,
                                      SlotcaskScanCb cb);
-
-/* Probe the keyfile for a live entry matching hash16. Returns 0 and sets
- * *out_slot if found, -1 if not. Does NOT read the segment file — stops
- * after the KF probe. Used by bitmap post-filter to get the slot index
- * needed for bm_test without paying the full record-fetch cost. */
-int kf_find_slot_for_hash(const SlotcaskDb *db,
-                           const uint8_t hash16[16],
-                           uint32_t *out_slot);
 
 /* Compute the starting slot index for hash in a KF of capacity `cap`.
  * Public so hot loops can inline the probe without per-hash acquire. */

@@ -175,15 +175,6 @@ static void counts_flush_entry(const char *cpath, const char *lpath,
     atomic_store_explicit(&e->pending_writes, 0, memory_order_relaxed);
 }
 
-void counts_flush(const char *db_root, const char *object) {
-    char cpath[PATH_MAX], lpath[PATH_MAX];
-    counts_paths(cpath, lpath, db_root, object);
-    pthread_mutex_lock(&g_counts_lock);
-    CountsCacheEntry *e = counts_cache_lookup_locked(cpath);
-    if (e) counts_flush_entry(cpath, lpath, e);
-    pthread_mutex_unlock(&g_counts_lock);
-}
-
 /* Drop the in-memory entry for an object — used after drop-object /
    create-object so a recreated object starts from on-disk state instead
    of inheriting the stale cached counters. Does NOT touch the disk file
@@ -1033,36 +1024,6 @@ void v2_insert_test_apply_commit_fail_next(int n) {
 }
 #endif
 
-/* Produce the "now" string for an auto_create / auto_update timestamp field in
-   the form its type expects. buf must be >= 24 bytes.
-     FT_TIMESTAMP  — Unix epoch ms (decimal)
-     FT_DATETIMEMS — yyyyMMddHHmmssSSS
-     FT_DATE       — yyyyMMdd
-     other (FT_DATETIME / fallback) — yyyyMMddHHmmss */
-void auto_now_str(const TypedField *f, char *buf, size_t bufsz) {
-    if (f->type == FT_TIMESTAMP) {
-        struct timespec tsn; clock_gettime(CLOCK_REALTIME, &tsn);
-        long long ms = (long long)tsn.tv_sec * 1000LL + tsn.tv_nsec / 1000000LL;
-        snprintf(buf, bufsz, "%lld", ms);
-    } else if (f->type == FT_DATETIMEMS) {
-        struct timespec tsn; clock_gettime(CLOCK_REALTIME, &tsn);
-        time_t nowsec = tsn.tv_sec; struct tm tm; localtime_r(&nowsec, &tm);
-        int msec = (int)(tsn.tv_nsec / 1000000L);
-        snprintf(buf, bufsz, "%04d%02d%02d%02d%02d%02d%03d",
-                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                 tm.tm_hour, tm.tm_min, tm.tm_sec, msec);
-    } else {
-        time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-        if (f->type == FT_DATE)
-            snprintf(buf, bufsz, "%04d%02d%02d",
-                     tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
-        else
-            snprintf(buf, bufsz, "%04d%02d%02d%02d%02d%02d",
-                     tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                     tm.tm_hour, tm.tm_min, tm.tm_sec);
-    }
-}
-
 /* dry_mode: 0 = real insert, 1 = dry run, 2 = dry run with the key omitted
    (auto-key objects; key == NULL, nothing is generated). */
 static int cmd_insert_v2_impl(const char *db_root, const char *object,
@@ -1385,62 +1346,6 @@ typedef struct {
 typedef struct {V2FieldCompute fields[MAX_FIELDS];} V2ComputeSet;
 
 
-/* NEW-from-OLD constructor for single partial updates. Runs inside
-   upsert_slow_path while the kf-shard write lock is held, after
-   if_not_exists / require_existing / check have accepted the current OLD —
-   so the replacement is built from the same OLD that the commit will
-   overwrite, never from a stale caller-side snapshot. Copies every
-   untouched field, applies only fields present in the request, preserves
-   removed fields, and stamps auto_update fields exactly once. */
-void auto_create_field_transfer(const TypedSchema *ts, uint8_t *out_buf, int i,
-                                int existed, int o_view_ok,
-                                const uint8_t *o_base, const uint8_t *o_bm,
-                                int o_bm_bytes, size_t o_region,
-                                uint8_t o_hdr2) {
-    /* §2.9 auto_create preserve/stamp for ONE field, shared by the single
-       insert path and the bulk-insert value_compute so the transfer rules
-       cannot drift. Preserve transfers COMPLETE field state — bytes AND
-       nullness. NEW was already encoded (defaults or a supplied value), so
-       erase it first; a canonical NULL is all-zero bytes under a set bit. */
-    size_t off = (size_t)ts->fields[i].offset;
-    size_t w   = (size_t)ts->fields[i].size;
-    if (existed) {
-        uint8_t *dst = out_buf + ts->nullmap_prefix + off;
-        memset(dst, 0, w);
-        int preserve_null = (o_hdr2 & SREC_FLAG_NULLMAP) &&
-                            o_view_ok &&
-                            typed_field_null(o_bm, o_bm_bytes, i);
-        if (!preserve_null && o_view_ok) {
-            size_t avail = (o_region > off) ? o_region - off : 0;
-            size_t copyn = avail < w ? avail : w;
-            if (copyn) memcpy(dst, o_base + off, copyn);
-        }
-        if (preserve_null) {
-            memset(dst, 0, w);
-            typed_set_null(out_buf + 1, ts->nullmap_prefix - 1, i);
-        } else {
-            typed_clear_null(out_buf + 1, ts->nullmap_prefix - 1, i);
-        }
-    } else {
-        /* Re-stamp unconditionally, even though typed_encode_defaults
-           already stamped now() for a client-omitted field. Do NOT
-           "optimize" this away: if the client explicitly supplied a
-           value for this field, typed_encode_defaults wrote THAT
-           value (seen[i]=1 skips generate_default), and this is the
-           only place that overwrites it — removing this branch lets
-           a client-supplied auto_create value survive a fresh
-           insert, which the field's contract forbids. The extra
-           clock_gettime on fresh inserts is negligible. */
-        char tbuf[24];
-        auto_now_str(&ts->fields[i], tbuf, sizeof(tbuf));
-        encode_field(&ts->fields[i], tbuf,
-                     out_buf + ts->nullmap_prefix + off);
-        typed_clear_null(out_buf + 1, ts->nullmap_prefix - 1, i);
-    }
-    /* existed but old too short (field added post-hoc): the
-       bounded zero fallback above carries it as NULL. */
-}
-
 int update_compose_new_from_old(const TypedSchema *ts,
                                 const SlotcaskOldRecord *old,
                                 uint8_t *out_buf,
@@ -1497,51 +1402,6 @@ int update_compose_new_from_old(const TypedSchema *ts,
         if (copyn) memcpy(dst, old_base + f->offset, copyn);
     }
     return 0;
-}
-
-void update_stamp_auto_update_fields(const TypedSchema *ts, uint8_t *out_buf) {
-    /* auto_update fields: stamp current value on every update.
-       Each typed type gets its appropriate now-form:
-         FT_DATE      — yyyyMMdd (8-char int32 packed)
-         FT_TIMESTAMP — Unix epoch ms (int64 BE; 2026.05.6+)
-         everything else — yyyyMMddHHmmss (FT_DATETIME / fallback) */
-    for (int i = 0; i < ts->nfields; i++) {
-        if (ts->fields[i].removed) continue;
-        if (ts->fields[i].default_kind != DK_AUTO_UPDATE) continue;
-
-        char tbuf[24];
-        if (ts->fields[i].type == FT_TIMESTAMP) {
-            struct timespec tsn;
-            clock_gettime(CLOCK_REALTIME, &tsn);
-            long long ms = (long long)tsn.tv_sec * 1000LL + tsn.tv_nsec / 1000000LL;
-            snprintf(tbuf, sizeof(tbuf), "%lld", ms);
-        } else if (ts->fields[i].type == FT_DATETIMEMS) {
-            struct timespec tsn;
-            clock_gettime(CLOCK_REALTIME, &tsn);
-            time_t nowsec = tsn.tv_sec;
-            struct tm tmv;
-            localtime_r(&nowsec, &tmv);
-            int msec = (int)(tsn.tv_nsec / 1000000L);
-            snprintf(tbuf, sizeof(tbuf), "%04d%02d%02d%02d%02d%02d%03d",
-                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, msec);
-        } else {
-            time_t now = time(NULL);
-            struct tm tmv;
-            localtime_r(&now, &tmv);
-            if (ts->fields[i].type == FT_DATE)
-                snprintf(tbuf, sizeof(tbuf), "%04d%02d%02d",
-                         tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
-            else
-                snprintf(tbuf, sizeof(tbuf), "%04d%02d%02d%02d%02d%02d",
-                         tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                         tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-        }
-        encode_field(&ts->fields[i], tbuf,
-                     out_buf + ts->nullmap_prefix + ts->fields[i].offset);
-        /* A stamp materializes a value — clear any carried-forward NULL. */
-        typed_clear_null(out_buf + 1, ts->nullmap_prefix - 1, i);
-    }
 }
 
 /* Parse a raw value span that starts with '{' into a computed-field

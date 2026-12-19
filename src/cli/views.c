@@ -417,51 +417,6 @@ void tui_show_text(const char *title, const char *body) {
     }
 }
 
-void tui_show_object(const char *title, const char *json) {
-    /* Pretty-print: walk top-level keys, emit as "key: value" lines. */
-    char buf[16384];
-    size_t bo = 0;
-    const char *p = cli_json_skip_ws(json);
-    if (*p != '{') {
-        tui_show_text(title, json);
-        return;
-    }
-    p++;
-    while (*p && bo < sizeof(buf) - 1) {
-        p = cli_json_skip_ws(p);
-        if (*p == '}' || *p == '\0') break;
-        if (*p != '"') break;
-        p++;
-        const char *kstart = p;
-        while (*p && *p != '"') p++;
-        size_t klen = (size_t)(p - kstart);
-        if (*p == '"') p++;
-        p = cli_json_skip_ws(p);
-        if (*p != ':') break;
-        p++;
-        p = cli_json_skip_ws(p);
-        const char *vstart = p;
-        cli_json_skip_value(&p);
-        size_t vlen = (size_t)(p - vstart);
-
-        bo += snprintf(buf + bo, sizeof(buf) - bo, "%-14.*s : ", (int)klen, kstart);
-        if (vlen > 0 && vstart[0] == '"') {
-            char tmp[2048];
-            json_string_into(vstart, vlen, tmp, sizeof(tmp));
-            bo += snprintf(buf + bo, sizeof(buf) - bo, "%s\n", tmp);
-        } else {
-            size_t n = vlen < (sizeof(buf) - bo - 2) ? vlen : (sizeof(buf) - bo - 2);
-            memcpy(buf + bo, vstart, n); bo += n;
-            if (bo < sizeof(buf) - 1) buf[bo++] = '\n';
-        }
-
-        p = cli_json_skip_ws(p);
-        if (*p == ',') p++;
-    }
-    buf[bo] = '\0';
-    tui_show_text(title, buf);
-}
-
 /* ============================================================
    Table rendering — JSON array of objects → columnar
    ============================================================ */

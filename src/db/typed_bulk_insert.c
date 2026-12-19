@@ -1264,7 +1264,3 @@ int typed_bulk_update_source(const char *root,const char *object,
     const char *input,int is_file){
     return typed_bulk_update_source_ex(root,object,sc,ts,borrowed,input,is_file,NULL,NULL,0);
 }
-int typed_bulk_insert_source(const char *root,const char *object,const Schema *sc,
-    const TypedSchema *ts,const char *input,int format,char delimiter,int if_not_exists){
-    return typed_bulk_insert_source_ex(root,object,sc,ts,input,format,delimiter,if_not_exists,0);
-}

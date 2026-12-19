@@ -402,11 +402,6 @@ void init_field_schema(FieldSchema *fs, const char *db_root, const char *object)
     fs->auto_key_schema_snapshot = sc;
 }
 
-/* Decode stored value to JSON. hdr2 = record generation (SREC_FLAG_NULLMAP). */
-char *decode_value(const char *raw, size_t raw_len, FieldSchema *fs, uint8_t hdr2) {
-    return typed_decode(fs->ts, (const uint8_t *)raw, raw_len, hdr2);
-}
-
 /* Extract a field value from stored data as string.
    Returns malloc'd string. Caller must free. */
 char *decode_field(const char *raw, size_t raw_len, const char *field, FieldSchema *fs, uint8_t hdr2) {
@@ -471,43 +466,6 @@ char *json_escape_field(char *v) {
     }
     esc[n] = '\0';
     return esc;
-}
-
-static int projected_field_is_numeric(const TypedField *field) {
-    if (!field) return 0;
-    switch (field->type) {
-    case FT_LONG:
-    case FT_TIMESTAMP:
-    case FT_INT:
-    case FT_SHORT:
-    case FT_DOUBLE:
-    case FT_FLOAT:
-    case FT_BYTE:
-    case FT_NUMERIC:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-char *json_projected_value(char *v, const TypedField *field) {
-    if (!v) return NULL;
-    if (projected_field_is_numeric(field)) return v;
-
-    char *escaped = json_escape_field(v);
-    if (!escaped) return NULL;
-    size_t len = strlen(escaped);
-    char *out = malloc(len + 3);
-    if (!out) {
-        free(escaped);
-        return NULL;
-    }
-    out[0] = '"';
-    memcpy(out + 1, escaped, len);
-    out[len + 1] = '"';
-    out[len + 2] = '\0';
-    free(escaped);
-    return out;
 }
 
 char *json_projected_field(const char *raw, size_t raw_len, const char *field,
@@ -2049,104 +2007,6 @@ int cmd_keys(const char *db_root, const char *object, int offset, int limit,
 
 /* ========== FETCH (paginated scan with optional field projection) ========== */
 
-/* Render block's key bytes as the wire-form string, honouring the
-   object's auto_key mode (carried on FieldSchema). For AK_NONE the
-   output is a verbatim NUL-terminated copy; for AK_UUID the 16 bytes
-   render as 36-char dashed; for AK_SEQ the 8 bytes render as decimal. */
-static void render_wire_key(const FieldSchema *fs, const uint8_t *block,
-                             uint16_t klen, char out[1100]) {
-    const Schema *sc = (fs && fs->auto_key != AK_NONE)
-                        ? &fs->auto_key_schema_snapshot : NULL;
-    format_wire_key(sc, (const char *)block, klen, out, 1100);
-}
-
-/* Print a record as JSON with optional projection */
-void print_record_json(const SlotHeader *hdr, const uint8_t *block,
-                              const char **proj_fields, int proj_count,
-                              int *printed, FieldSchema *fs) {
-    char key[1100];
-    render_wire_key(fs, block, hdr->key_len, key);
-
-    const char *raw = (const char *)block + hdr->key_len;
-
-    OUT("%s{\"key\":\"%s\",\"value\":", *printed ? "," : "", key);
-    if (proj_count > 0) {
-        OUT("{");
-        int first = 1;
-        for (int i = 0; i < proj_count; i++) {
-            char *pv = json_projected_field(raw, hdr->value_len, proj_fields[i], fs, (uint8_t)(hdr->flag >> 8));
-            if (!pv) continue;
-            OUT("%s\"%s\":%s", first ? "" : ",", proj_fields[i], pv);
-            first = 0; free(pv);
-        }
-        OUT("}}");
-    } else {
-        char *val = decode_value(raw, hdr->value_len, fs, (uint8_t)(hdr->flag >> 8));
-        OUT("%s}", val);
-        free(val);
-    }
-    (*printed)++;
-}
-
-/* Emit a record as a dict entry: "key":<value-json> (with leading comma when needed) */
-void print_record_dict(const SlotHeader *hdr, const uint8_t *block,
-                       const char **proj_fields, int proj_count,
-                       int *printed, FieldSchema *fs) {
-    char key[1100];
-    render_wire_key(fs, block, hdr->key_len, key);
-
-    const char *raw = (const char *)block + hdr->key_len;
-
-    OUT("%s\"%s\":", *printed ? "," : "", key);
-    if (proj_count > 0) {
-        OUT("{");
-        int first = 1;
-        for (int i = 0; i < proj_count; i++) {
-            char *pv = json_projected_field(raw, hdr->value_len, proj_fields[i], fs, (uint8_t)(hdr->flag >> 8));
-            if (!pv) continue;
-            OUT("%s\"%s\":%s", first ? "" : ",", proj_fields[i], pv);
-            first = 0;
-            free(pv);
-        }
-        OUT("}");
-    } else {
-        char *val = decode_value(raw, hdr->value_len, fs, (uint8_t)(hdr->flag >> 8));
-        OUT("%s", val);
-        free(val);
-    }
-    (*printed)++;
-}
-
-/* Emit a record as a JSON array row: ["key","v1","v2",...] */
-void print_record_row(const SlotHeader *hdr, const uint8_t *block,
-                      const char **proj_fields, int proj_count,
-                      int *printed, FieldSchema *fs) {
-    char key[1100];
-    render_wire_key(fs, block, hdr->key_len, key);
-
-    const char *raw = (const char *)block + hdr->key_len;
-
-    OUT("%s[\"%s\"", *printed ? "," : "", key);
-    if (proj_count > 0) {
-        for (int i = 0; i < proj_count; i++) {
-            char *pv = json_projected_field(raw, hdr->value_len, proj_fields[i], fs, (uint8_t)(hdr->flag >> 8));
-            OUT(",%s", pv ? pv : "\"\"");
-            free(pv);
-        }
-    } else if (fs && fs->ts) {
-        for (int i = 0; i < fs->ts->nfields; i++) {
-            if (fs->ts->fields[i].removed) continue;
-            char *pv = json_typed_row_cell(fs->ts, (const uint8_t *)raw,
-                                           (int)hdr->value_len, i,
-                                           (uint8_t)(hdr->flag >> 8));
-            OUT(",%s", pv ? pv : "\"\"");
-            free(pv);
-        }
-    }
-    OUT("]");
-    (*printed)++;
-}
-
 /* Emit the "columns" header for rows format */
 void emit_rows_columns(const char **proj_fields, int proj_count, FieldSchema *fs) {
     OUT("{\"columns\":[\"key\"");
@@ -2226,32 +2086,6 @@ void csv_emit_header(const char **proj_fields, int proj_count,
             char d[2] = { delim, '\0' };
             OUT("%s", d);
             csv_emit_cell(fs->ts->fields[i].name, delim);
-        }
-    }
-    OUT("\n");
-}
-
-/* Emit one data row from a typed record. `raw` points at the value payload.
-   `val_len` is the stored value length (for decode_field on composite/
-   untyped fallback). Terminated by \n. */
-void csv_emit_row(const char *key, const uint8_t *raw, size_t val_len,
-                         const char **proj_fields, int proj_count,
-                         FieldSchema *fs, char delim, uint8_t hdr2) {
-    csv_emit_cell(key, delim);
-    if (proj_count > 0) {
-        for (int i = 0; i < proj_count; i++) {
-            char d[2] = { delim, '\0' }; OUT("%s", d);
-            char *v = decode_field((const char *)raw, val_len, proj_fields[i], fs, hdr2);
-            csv_emit_cell(v, delim);
-            free(v);
-        }
-    } else if (fs && fs->ts) {
-        for (int i = 0; i < fs->ts->nfields; i++) {
-            if (fs->ts->fields[i].removed) continue;
-            char d[2] = { delim, '\0' }; OUT("%s", d);
-            char *v = typed_get_field_str(fs->ts, raw, (int)val_len, i, hdr2);
-            csv_emit_cell(v, delim);
-            free(v);
         }
     }
     OUT("\n");

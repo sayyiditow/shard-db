@@ -1211,67 +1211,6 @@ void *index_thread_fn(void *arg) {
     return NULL;
 }
 
-/* Extract a field value from JSON — handles composite fields (e.g. "city+age") */
-char *extract_field_value(const char *json, const char *field_name) {
-    if (strchr(field_name, '+')) {
-        /* Composite: split, extract sub-fields, concatenate */
-        char fbuf[256];
-        strncpy(fbuf, field_name, 255); fbuf[255] = '\0';
-        const char *subs[16]; int nsub = 0;
-        char *_tok_save = NULL; char *tok = strtok_r(fbuf, "+", &_tok_save);
-        while (tok && nsub < 16) { subs[nsub++] = tok; tok = strtok_r(NULL, "+", &_tok_save); }
-        char *svals[16];
-        json_get_fields(json, subs, nsub, svals);
-        char cat[4096]; int pos = 0; int ok = 1;
-        for (int i = 0; i < nsub; i++) {
-            if (!svals[i] || !svals[i][0]) { ok = 0; break; }
-            int len = strlen(svals[i]);
-            if (pos + len < (int)sizeof(cat)) { memcpy(cat + pos, svals[i], len); pos += len; }
-        }
-        cat[pos] = '\0';
-        for (int i = 0; i < nsub; i++) free(svals[i]);
-        return (ok && pos > 0) ? strdup(cat) : NULL;
-    }
-    JsonObj jo;
-    json_parse_object(json, strlen(json), &jo);
-    return json_obj_strdup(&jo, field_name);
-}
-
-/* Build concatenated value for a composite index field like "status+invoiceDate"
-   from pre-extracted sub-field values. Returns malloc'd string or NULL. */
-char *build_composite_value(const char *field_name, const char *json_value) {
-    /* Check if composite (contains +) */
-    if (!strchr(field_name, '+')) return NULL;
-
-    /* Split field names on + */
-    char fbuf[256];
-    strncpy(fbuf, field_name, 255); fbuf[255] = '\0';
-    const char *sub_fields[16];
-    int nsub = 0;
-    char *_tok_save = NULL; char *tok = strtok_r(fbuf, "+", &_tok_save);
-    while (tok && nsub < 16) { sub_fields[nsub++] = tok; tok = strtok_r(NULL, "+", &_tok_save); }
-
-    /* Extract sub-field values from JSON */
-    char *sub_vals[16];
-    json_get_fields(json_value, sub_fields, nsub, sub_vals);
-
-    /* Concatenate all values */
-    char result[4096];
-    int pos = 0;
-    int all_present = 1;
-    for (int i = 0; i < nsub; i++) {
-        if (!sub_vals[i] || sub_vals[i][0] == '\0') { all_present = 0; break; }
-        int len = strlen(sub_vals[i]);
-        if (pos + len >= (int)sizeof(result)) { all_present = 0; break; }
-        memcpy(result + pos, sub_vals[i], len);
-        pos += len;
-    }
-    result[pos] = '\0';
-
-    for (int i = 0; i < nsub; i++) free(sub_vals[i]);
-    return all_present ? strdup(result) : NULL;
-}
-
 /* Packed rows use the bounded record adapter even on the retained JSON
    indexing entry point. All keys are prepared before the first index write. */
 static int index_parallel_packed(const char *root,const char *object,int splits,
@@ -1329,12 +1268,6 @@ int index_parallel(const char *db_root, const char *object, int splits,
 
 int cmp_str(const void *a, const void *b) {
     return strcmp(*(const char **)a, *(const char **)b);
-}
-
-int cmp_str_numeric(const void *a, const void *b) {
-    double va = atof(*(const char **)a);
-    double vb = atof(*(const char **)b);
-    return (va > vb) - (va < vb);
 }
 
 /* Build an index key from a typed record for a (possibly composite) spec.
@@ -1399,57 +1332,6 @@ int cmp_btentry_fn(const void *a, const void *b) {
     if (ea->vlen > eb->vlen) return 1;
     return memcmp(ea->hash, eb->hash, BT_HASH_SIZE);
 }
-int cmp_str_raw(const void *a, const void *b) {
-    return strcmp((const char *)a, (const char *)b);
-}
-int cmp_str_numeric_raw(const void *a, const void *b) {
-    double va = atof((const char *)a);
-    double vb = atof((const char *)b);
-    return (va > vb) - (va < vb);
-}
-
-/* Read file lines, sort, dedup, write back. Replaces system("sort -u"). */
-void sort_dedup_file(const char *path) {
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-
-    /* Read all lines */
-    size_t cap = 1024, count = 0;
-    char **lines = malloc(cap * sizeof(char *));
-    char buf[MAX_LINE];
-    while (fgets(buf, sizeof(buf), f)) {
-        buf[strcspn(buf, "\n")] = '\0';
-        if (buf[0] == '\0') continue;
-        if (count >= cap) {
-            cap *= 2;
-            char **t = xrealloc_or_free(lines, cap * sizeof(char *));
-            if (!t) { lines = NULL; break; }
-            lines = t;
-        }
-        lines[count++] = strdup(buf);
-    }
-    fclose(f);
-
-    if (!lines || count == 0) { free(lines); return; }
-
-    /* Sort */
-    qsort(lines, count, sizeof(char *), cmp_str);
-
-    /* Write back, skipping duplicates */
-    f = fopen(path, "w");
-    if (f) {
-        fprintf(f, "%s\n", lines[0]);
-        for (size_t i = 1; i < count; i++) {
-            if (strcmp(lines[i], lines[i-1]) != 0)
-                fprintf(f, "%s\n", lines[i]);
-        }
-        fclose(f);
-    }
-
-    for (size_t i = 0; i < count; i++) free(lines[i]);
-    free(lines);
-}
-
 /* Recursively remove a directory (replaces system("rm -rf")).
    Uses fstatat / unlinkat against the open dirfd so the type check and
    the unlink target the same inode — CodeQL "time-of-check time-of-use

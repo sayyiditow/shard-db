@@ -3403,14 +3403,6 @@ _Atomic int in_flight_writes = 0;    /* write/schema modes; shutdown waits for t
 
 ShardDb *g_shard_db_instance = NULL; /* set by cmd_server before threads spawn */
 
-static ShardDb g_offline_stub; /* zero-initialized stub for offline commands */
-void shard_db_offline_init(const char *db_root) {
-    memset(&g_offline_stub, 0, sizeof(g_offline_stub));
-    if (db_root)
-        snprintf(g_offline_stub.db_root, sizeof(g_offline_stub.db_root), "%s", db_root);
-    g_shard_db_instance = &g_offline_stub;
-    g_db = g_shard_db_instance;
-}
 pthread_mutex_t thread_count_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Per-worker active client fd (indexed by worker id; -1 = idle). On SIGTERM

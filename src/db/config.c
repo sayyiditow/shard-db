@@ -434,11 +434,6 @@ void commit_lock_hold_record(uint64_t t0_us, const char *dir, const char *object
     }
 }
 
-void bulk_parse_us_record(uint64_t dt_us) {
-    if (!g_db) return;
-    __atomic_add_fetch(&g_db->bulk_parse_us_total, dt_us, __ATOMIC_RELAXED);
-}
-
 int load_db_root(char *out, size_t outlen) {
     FILE *f = fopen("db.env", "r");
     if (!f) { fprintf(stderr, "Error: db.env not found\n"); return -1; }
@@ -1621,82 +1616,7 @@ out:
     return rc;
 }
 
-/* Backward compat wrapper */
-int load_splits(const char *db_root, const char *object) {
-    return load_schema(db_root, object).splits;
-}
-
 /* ========== fields.conf — columnar field order per object ========== */
-
-int load_fields_conf(const char *db_root, const char *object,
-                     char fields[][256], int max_fields) {
-    /* Build cache key */
-    char cache_key[512];
-    snprintf(cache_key, sizeof(cache_key), "%s:%s", db_root, object);
-
-    uint32_t idx = str_hash(cache_key) % FIELDS_BUCKETS;
-    pthread_mutex_lock(&g_fields_lock);
-    for (int i = 0; i < FIELDS_BUCKETS; i++) {
-        int slot = (idx + i) % FIELDS_BUCKETS;
-        if (!g_fields_cache[slot].used) break;
-        if (g_fields_cache[slot].used == 1 &&
-            strcmp(g_fields_cache[slot].name, cache_key) == 0) {
-            int n = g_fields_cache[slot].nfields;
-            for (int j = 0; j < n && j < max_fields; j++)
-                memcpy(fields[j], g_fields_cache[slot].fields[j], 256);
-            pthread_mutex_unlock(&g_fields_lock);
-            return n < max_fields ? n : max_fields;
-        }
-    }
-    pthread_mutex_unlock(&g_fields_lock);
-
-    /* Cache miss — read from file */
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s/fields.conf", db_root, object);
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    int count = 0;
-    char line[256];
-    while (fgets(line, sizeof(line), f) && count < max_fields) {
-        line[strcspn(line, "\n")] = '\0';
-        if (line[0] == '\0' || line[0] == '#') continue;
-        strncpy(fields[count], line, 255);
-        fields[count][255] = '\0';
-        count++;
-    }
-    fclose(f);
-
-    /* Store in cache */
-    pthread_mutex_lock(&g_fields_lock);
-    uint32_t sidx = str_hash(cache_key) % FIELDS_BUCKETS;
-    int fstored = 0, ftomb = -1;
-    for (int i = 0; i < FIELDS_BUCKETS && !fstored; i++) {
-        int slot = (sidx + i) % FIELDS_BUCKETS;
-        int at = -1;
-        if (g_fields_cache[slot].used == 1 &&
-            strcmp(g_fields_cache[slot].name, cache_key) == 0) fstored = 1;  /* raced: keep the stored entry */
-        else if (g_fields_cache[slot].used == 2) { if (ftomb < 0) ftomb = slot; }
-        else if (!g_fields_cache[slot].used) at = ftomb >= 0 ? ftomb : slot;
-        if (at >= 0) {
-            strncpy(g_fields_cache[at].name, cache_key, 255);
-            g_fields_cache[at].nfields = count;
-            for (int j = 0; j < count; j++)
-                memcpy(g_fields_cache[at].fields[j], fields[j], 256);
-            g_fields_cache[at].used = 1;
-            fstored = 1;
-        }
-    }
-    if (!fstored && ftomb >= 0) {
-        strncpy(g_fields_cache[ftomb].name, cache_key, 255);
-        g_fields_cache[ftomb].nfields = count;
-        for (int j = 0; j < count; j++)
-            memcpy(g_fields_cache[ftomb].fields[j], fields[j], 256);
-        g_fields_cache[ftomb].used = 1;
-    }
-    pthread_mutex_unlock(&g_fields_lock);
-
-    return count;
-}
 
 /* Index fields cache — hash set, avoids re-reading index.conf on every insert.
    Stores both the bare field name (composite-aware) and its declared IndexType.

@@ -240,33 +240,6 @@ int typed_index_field_key_into(const TypedSchema *ts, size_t i,
     return -1;
   return field_view_key(&view, i, 0, out, cap, len);
 }
-int typed_index_field_key_alloc(const TypedSchema *ts, size_t i,
-                                const uint8_t *v, size_t n, uint8_t flags,
-                                size_t budget, uint8_t **out, size_t *len) {
-  if (out)
-    *out = NULL;
-  if (len)
-    *len = 0;
-  if (!out || !len)
-    return fail(EINVAL);
-  size_t need = 0;
-  int rc = typed_index_field_key_into(ts, i, v, n, flags, NULL, 0, &need);
-  if (rc != 1)
-    return rc;
-  if (need > budget)
-    return fail(ENOBUFS);
-  uint8_t *buf = malloc(need ? need : 1);
-  if (!buf)
-    return fail(ENOMEM);
-  rc = typed_index_field_key_into(ts, i, v, n, flags, buf, need, &need);
-  if (rc != 1) {
-    free(buf);
-    return rc;
-  }
-  *out = buf;
-  *len = need;
-  return 1;
-}
 int typed_index_text_key_into(const TypedSchema *ts, size_t i, const char *text,
                               size_t n, uint8_t *out, size_t cap, size_t *len) {
   if (!len)

@@ -98,14 +98,6 @@ int parent_dir_copy(const char *path, char *out, size_t out_size) {
     return 0;
 }
 
-char *dirname_of(const char *path) {
-    static char buf[PATH_MAX];
-    snprintf(buf, sizeof(buf), "%s", path);
-    char *last = strrchr(buf, '/');
-    if (last) *last = '\0';
-    return buf;
-}
-
 char *read_file(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -188,119 +180,11 @@ const char *json_skip_value(const char *p) {
     return p;
 }
 
-/* Extract multiple fields in a single pass. keys[i] -> out_values[i] (caller frees).
-   Returns number of fields found. */
-static int json_get_fields_impl(const char *json, const char **keys, int nkeys,
-                                char **out_values, uint8_t *quoted) {
-    for (int i = 0; i < nkeys; i++) out_values[i] = NULL;
-
-    const char *p = json_skip(json);
-    if (*p != '{') return 0;
-    p++;
-    int found = 0;
-
-    while (*p && found < nkeys) {
-        p = json_skip(p);
-        if (*p == '}') break;
-        if (*p == ',') { p++; continue; }
-
-        if (*p != '"') break;
-        p++;
-        const char *fname = p;
-        while (*p && !(*p == '"' && *(p-1) != '\\')) p++;
-        size_t flen = p - fname;
-        if (*p == '"') p++;
-
-        p = json_skip(p);
-        if (*p != ':') break;
-        p = json_skip(p + 1);
-
-        /* Check against all requested keys */
-        for (int i = 0; i < nkeys; i++) {
-            if (out_values[i]) continue; /* already found */
-            size_t klen = strlen(keys[i]);
-            if (flen == klen && memcmp(fname, keys[i], klen) == 0) {
-                const char *vstart = p;
-                const char *vend = json_skip_value(p);
-                size_t vlen = vend - vstart;
-                char *out = malloc(vlen + 1);
-                if (!out) {
-                    for (int j = 0; j < nkeys; j++) {
-                        free(out_values[j]); out_values[j] = NULL;
-                    }
-                    return -1;
-                }
-                memcpy(out, vstart, vlen);
-                out[vlen] = '\0';
-                if (out[0] == '"' && vlen > 1 && out[vlen-1] == '"') {
-                    if (quoted) quoted[i] = 1;
-                    memmove(out, out + 1, vlen - 2);
-                    out[vlen - 2] = '\0';
-                }
-                out_values[i] = out;
-                found++;
-                break;
-            }
-        }
-
-        p = json_skip_value(p);
-    }
-    return found;
-}
-
-int json_get_fields(const char *json, const char **keys, int nkeys,
-                    char **out_values) {
-    return json_get_fields_impl(json, keys, nkeys, out_values, NULL);
-}
-
-static int json_get_typed_fields(const char *json, const char **keys, int nkeys,
-                                 const enum FieldType *field_types, char **out,
-                                 uint8_t *out_null) {
-    uint8_t quoted[MAX_FIELDS * 4] = {0};
-    if (nkeys < 0 || nkeys > MAX_FIELDS * 4) { errno = EINVAL; return -1; }
-    if (out_null) memset(out_null, 0, (size_t)nkeys);
-    if (json_get_fields_impl(json, keys, nkeys, out, quoted) < 0) return -1;
-    int rc = 0;
-    for (int i = 0; i < nkeys; i++) {
-        if (out_null) out_null[i] = 0;
-        if (!out[i]) continue;
-        if (out_null && !quoted[i] &&
-            json_span_is_null(out[i], strlen(out[i]))) {
-            free(out[i]); out[i] = NULL; out_null[i] = 1;
-            continue;
-        }
-        if (!quoted[i] || !typed_json_string_type(field_types[i])) continue;
-        char *unesc = NULL;
-        size_t ulen = 0;
-        if (json_unescape_cstring(out[i], strlen(out[i]), &unesc, &ulen) != 0) {
-            free(out[i]); out[i] = NULL; rc = -1;
-            continue;
-        }
-        free(out[i]); out[i] = unesc;
-    }
-    return rc;
-}
-
-int json_get_fields_unescaped(const char *json, const char **keys, int nkeys,
-                              const enum FieldType *field_types, char **out) {
-    return json_get_typed_fields(json, keys, nkeys, field_types, out, NULL);
-}
-
 /* 1 iff the raw JSON value span is the unquoted literal null. Must be
    called BEFORE quote stripping — quoted "null" is a string value. */
 int json_span_is_null(const char *v, size_t len) {
     return v && len == 4 && v[0] == 'n' && v[1] == 'u' && v[2] == 'l' &&
            v[3] == 'l';
-}
-
-/* json_get_fields + per-field null detection + quoted eligible string decoding.
-   out_null[i] = 1 ⇔ field i's raw span was unquoted null (out[i] is
-   then NULL and no unescape is attempted for it). Same -1 contract as
-   json_get_fields_unescaped for malformed escapes. */
-int json_get_fields_null_aware(const char *json, const char **keys, int nkeys,
-                               const enum FieldType *field_types, char **out,
-                               uint8_t *out_null) {
-    return json_get_typed_fields(json, keys, nkeys, field_types, out, out_null);
 }
 
 /* ========== Base64 (RFC 4648) ========== */
