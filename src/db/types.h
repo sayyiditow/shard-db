@@ -1494,14 +1494,14 @@ int get_live_count_ll_checked(const char *db_root, const char *object,
 long long get_deleted_count_ll(const char *db_root, const char *object);
 /* Vacuum recommendation (vacuum-check and the auto-vacuum sweep): both
    thresholds must clear — deleted >= min_deleted (absolute floor) and
-   deleted * 100 >= (live + deleted) * pct. Computed in 64-bit so objects
-   past 21M tombstones / 214M records are still recommended (VC-1); exact
-   for deleted < 9e16 and live + deleted < 9e16 / pct. */
+   deleted * 100 >= (live + deleted) * pct. Computed in 128-bit so objects
+   past 21M tombstones / 214M records are still recommended (VC-1) and no
+   64-bit product can overflow at any count. */
 static inline int vacuum_recommended(long long live, long long deleted,
                                      int min_deleted, int pct) {
-    long long total = live + deleted;
+    __int128 total = (__int128)live + deleted;
     return deleted >= (long long)min_deleted && total > 0 &&
-           deleted * 100 >= total * (long long)pct;
+           (__int128)deleted * 100 >= total * (__int128)pct;
 }
 /* Schema-aware sibling of get_live_count_ll() — skips the internal
    load_schema() call for callers that already have a Schema in hand. */

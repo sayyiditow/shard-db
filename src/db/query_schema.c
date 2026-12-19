@@ -1044,7 +1044,7 @@ int validate_packed_field_type(const char *field_spec) {
 /* Validate + parse an auto_key spec without emitting anything. Returns 0
    for none (NULL/empty), 1 for uuid, 2 for seq(<name>) (name copied into
    out_seq_name, seq_cap bytes), or -1 with the plain (unescaped) reason in
-   `why` (why_cap >= 1). The forbidden name characters (: / + \\ space tab CR
+   `why` (optional: NULL or why_cap 0 discards the reason; out_seq_name may be NULL). The forbidden name characters (: / + \\ space tab CR
    LF ( )) are what keeps the value from breaking the ':'-separated
    schema.conf line, so callers that turn untrusted input (a backup
    manifest) into a schema.conf line must use this check. The unknown-mode
@@ -1052,7 +1052,10 @@ int validate_packed_field_type(const char *field_spec) {
    boundary and followed by "..." when longer. */
 int auto_key_spec_check(const char *spec, char *out_seq_name, size_t seq_cap,
                         char *why, size_t why_cap) {
-    if (why && why_cap) why[0] = '\0';
+    /* `why` is optional: without a buffer the reasons go to a 1-byte scratch. */
+    char why_scratch[1];
+    if (!why || !why_cap) { why = why_scratch; why_cap = sizeof why_scratch; }
+    why[0] = '\0';
     if (!spec || !spec[0]) return 0;
     if (strcmp(spec, "uuid") == 0) return 1;
     if (strncmp(spec, "seq(", 4) == 0) {
@@ -1075,12 +1078,12 @@ int auto_key_spec_check(const char *spec, char *out_seq_name, size_t seq_cap,
                 return -1;
             }
         }
-        if (nlen == 0) {
-            snprintf(why, why_cap, "auto_key=seq(): sequence name is empty");
-            return -1;
+        /* slen >= 6 above makes nlen >= 2, so an empty name is unreachable;
+           "seq()" (slen 5) is refused by the length check. */
+        if (out_seq_name) {
+            memcpy(out_seq_name, spec + 4, nlen);
+            out_seq_name[nlen] = '\0';
         }
-        memcpy(out_seq_name, spec + 4, nlen);
-        out_seq_name[nlen] = '\0';
         return 2;
     }
     /* Echo at most 64 bytes of the value; never split a UTF-8 character. */

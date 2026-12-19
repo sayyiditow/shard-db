@@ -627,8 +627,8 @@ static int copy_file_raw(const char *src, const char *dst, mode_t mode, int src_
                `off += (size_t)w` where w >= 0 (the w<0 path goto-dones).
                Coverity's INTEGER_OVERFLOW heuristic chains taintedness
                from read()'s ssize_t return, so it doesn't trust the
-               cast+invariant chain. The arithmetic is safe by construction.
-               coverity[overflow_sink] total - off is unsigned-positive */
+               cast+invariant chain. The arithmetic is safe by construction. */
+            /* coverity[overflow_sink] */
             ssize_t w = write(dfd, buf + off, total - off);
             if (w < 0) { rc = -1; goto done; }
             off += (size_t)w;
@@ -2095,16 +2095,16 @@ static const char *truncate_refuse_reason(const char *obj_dir, int *err) {
         if (errno != ENOENT) { *err = errno; return NULL; }
     }
 
+    /* mkdir first (atomic create-or-EEXIST), classify only on EEXIST: no
+       check-then-create window. */
     snprintf(p, sizeof(p), "%s/data", obj_dir);
-    if (lstat(p, &st) == 0) {
-        if (!S_ISDIR(st.st_mode)) return TRUNCATE_DATA_NOT_DIR;
+    if (mkdir(p, 0755) == 0) {
+        if (fsync_dir(obj_dir) != 0) { *err = errno ? errno : EIO; }
         return NULL;
     }
-    if (errno != ENOENT) { *err = errno; return NULL; }
-    if (mkdir(p, 0755) != 0 || fsync_dir(obj_dir) != 0) {
-        *err = errno ? errno : EIO;
-        return NULL;
-    }
+    if (errno != EEXIST) { *err = errno; return NULL; }
+    if (lstat(p, &st) != 0) { *err = errno; return NULL; }
+    if (!S_ISDIR(st.st_mode)) return TRUNCATE_DATA_NOT_DIR;
     return NULL;
 }
 

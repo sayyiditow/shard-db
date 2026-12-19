@@ -228,6 +228,9 @@ int od_seek_data_trusted(int fd, const char *path) {
     snprintf(dirbuf, sizeof(dirbuf), "%s", path);
     char tmpl[PATH_MAX];
     snprintf(tmpl, sizeof(tmpl), "%s/.sdprobe-XXXXXX", dirname(dirbuf));
+    /* mkstemp creates the file 0600 (glibc >= 2.0.7, musl, macOS) and it is
+       unlinked at once; no umask change (process-global, racy across threads). */
+    /* coverity[secure_temp] */
     int pfd = mkstemp(tmpl);
     if (pfd < 0) return 0;
     (void)unlink(tmpl);
@@ -270,8 +273,9 @@ cache_verdict:
        once, then serialize here. */
     for (size_t i = 0; i < g_sd_probe_cache_len; i++) {
         if (sd_cache_match(i, st.st_dev, &sf)) {
+            int cached = g_sd_probe_cache[i].trusted;   /* read under the lock */
             pthread_mutex_unlock(&g_sd_probe_lock);
-            return g_sd_probe_cache[i].trusted;
+            return cached;
         }
     }
     if (g_sd_probe_cache_len < OD_SD_CACHE_ENTRIES) {

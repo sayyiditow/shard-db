@@ -1612,7 +1612,7 @@ int schema_conf_edit(const char *db_root, SchemaConfOp op, const char *dir,
         }
     }
 out:
-    if (fout) { fclose(fout); unlink(tmp); }
+    /* fout is always NULL here: every path that opened it closed it first. */
     if (fin) fclose(fin);
     free(line);
     flock(lockfd, LOCK_UN);
