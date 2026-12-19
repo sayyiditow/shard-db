@@ -225,8 +225,8 @@ interleave one tier byte per component). Practical consequences:
 - Bitmap-indexed fields store no entry for NULL (a bitmap cannot
   enumerate "no bit set"): `exists`/`not_exists` and NULL groups on
   bitmap-indexed fields fall back to full scans. Documented, rare.
-- Startup requires 2026.11.2 clean-open evidence (which guarantees every
-  index was rebuilt to `'BTRI'`); 2026.11.3 runs no startup migration. A
+- Startup requires 2026.11.1 clean-open evidence (which guarantees every
+  index was rebuilt to `'BTRI'`); 2026.12.1 runs no startup migration. A
   `'BTRH'` index file still refuses per-request as defense-in-depth.
 
 ### NULLs in aggregates
@@ -308,7 +308,7 @@ its actual JSON response before output, with checked allocation/write errors.
 `varchar`/`numeric` field has an 8-byte descriptor at its fixed offset pointing
 at its payload, which is stored at its actual length after the fixed region.
 Readers resolve a field through its descriptor rather than a prefix sum.
-(The pre-2026.11.3 legacy layout had no field separators — field `i` started at
+(The pre-2026.12.1 legacy layout had no field separators — field `i` started at
 the sum of the sizes of fields `0..i-1`, with a uint16 length prefix on
 varchar. No object uses it now.)
 

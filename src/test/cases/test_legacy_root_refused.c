@@ -76,12 +76,12 @@ static int lg_root(char *out, size_t cap, const char *tag) {
 static int test_legacy_root_refused_run(void) {
     char err[1024];
 
-    /* (a) version floor: 2026.11.1 is below the required 2026.11.2. */
-    ASSERT_EQ_INT(shard_db_version_decide("2026.11.1", 1, 0,
+    /* (a) version floor: 2026.10.2 is below the required 2026.11.1. */
+    ASSERT_EQ_INT(shard_db_version_decide("2026.10.2", 1, 0,
                                           SHARD_DB_VERSION,
                                           SHARD_DB_REQUIRED_SOURCE_VERSION),
                   SHARD_DB_VERSION_TOO_OLD,
-                  "(a) 2026.11.1 root is TOO_OLD");
+                  "(a) 2026.10.2 root is TOO_OLD");
 
     /* (b) token-less schema line for an existing object is refused. */
     {
@@ -92,7 +92,7 @@ static int test_legacy_root_refused_run(void) {
         ASSERT_TRUE(lg_call(root, err, sizeof(err)) != 0, "(b) token-less object refused");
         ASSERT_CONTAINS(err, "object d/o is not in the packed layout",
                         "(b) refusal names d/o");
-        ASSERT_CONTAINS(err, "2026.11.2", "(b) refusal names the upgrade release");
+        ASSERT_CONTAINS(err, "2026.11.1", "(b) refusal names the upgrade release");
         tu_run_cmd("rm -rf %s", root);
     }
 
@@ -301,7 +301,7 @@ static int test_legacy_root_refused_daemon_run(void) {
         fclose(f);
     }
     snprintf(p, sizeof(p), "%s/.version", root);
-    ASSERT_EQ_INT(lg_write(p, "2026.11.2\n"), 0, "version file");
+    ASSERT_EQ_INT(lg_write(p, "2026.11.1\n"), 0, "version file");
     snprintf(p, sizeof(p), "%s/dirs.conf", root);
     ASSERT_EQ_INT(lg_write(p, "d\n"), 0, "dirs.conf");
     snprintf(p, sizeof(p), "%s/schema.conf", root);
@@ -327,7 +327,7 @@ static int test_legacy_root_refused_daemon_run(void) {
     if (msg) {
         ASSERT_CONTAINS(msg, "is not in the packed layout", "stderr names the layout refusal");
         ASSERT_CONTAINS(msg, "d/o", "stderr names d/o");
-        ASSERT_CONTAINS(msg, "2026.11.2", "stderr names the upgrade release");
+        ASSERT_CONTAINS(msg, "2026.11.1", "stderr names the upgrade release");
         free(msg);
     }
 

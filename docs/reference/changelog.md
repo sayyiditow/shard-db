@@ -4,7 +4,12 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
-## 2026.11.3 (unreleased — heading opened by the 2026-11-19 audit campaign's first fix; version bump lands with the release cut)
+## 2026.12.1 (2026-12-19)
+
+**Upgrade and compatibility.** The minimum supported source release is **2026.11.1** (a populated root must carry 2026.11.1 or later clean-open evidence); this release removes the legacy object layout and both startup migrations, so a root with non-packed objects is refused with a named error (install 2026.11.1, start it once to completion, then upgrade). Opening a root re-stamps `$DB_ROOT/.version`; afterwards 2026.11.x and npm binding 1.5.0 and earlier refuse it (downgrade barrier). Per-release detail: [2026.12.1 release notes](../release-notes/2026.12.1.md). npm binding **1.6.0** (minimum prior binding for a direct upgrade: 1.4.0).
+
+**Coverity batch.** Data-race, fsync/close-result, null-dereference and 128-bit overflow guards (`vacuum_recommended`, auto-vacuum percentage), a mkdir-first `truncate` preflight, and annotations for by-design findings. No behaviour change on the happy path.
+
 
 **Diagnostics audit (slice 13).** `shard-stats <dir> <object>` no longer waits for a running rebuild of that object (it is lock-free like the all-objects form); `load_schema` no longer caches a miss, so a lock-free reader racing `create-object` cannot leave the new object with a zero schema; the all-objects form snapshots the tenant list under its lock. `diagnostics.md` and `monitoring.md` now match the real `stats`, `stats-prom`, `list-objects` (`{dir,objects}`, creation order) and `describe-object` shapes.
 

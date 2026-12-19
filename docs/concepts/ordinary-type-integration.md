@@ -1,6 +1,6 @@
 # Ordinary typed writes, reads and schema transfer
 
-Packed storage is the only object layout (2026.11.3 removed the legacy
+Packed storage is the only object layout (2026.12.1 removed the legacy
 layout and its creation/loading paths). This page documents the ordinary
 write, read and schema-transfer routes on packed objects.
 

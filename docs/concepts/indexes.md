@@ -46,7 +46,7 @@ path, and an index-driven `group_by` shows one `0` group. (A scan-path
 unchanged.) `numeric` is unaffected.
 
 Packed numeric keys use exact canonical decimal ordering, independent of
-display scale. Every object is packed (2026.11.3 removed the legacy layout and
+display scale. Every object is packed (2026.12.1 removed the legacy layout and
 its index interpretation); composite varchar components escape embedded NULs
 when a component is non-final. Fixed-width non-final components are an
 additional cursor eligibility rule, not a creation rule.
