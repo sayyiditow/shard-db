@@ -2024,6 +2024,7 @@ int cmd_edit_fields(const char *db_root, const char *object,
                     char (*lines)[MAX_FIELD_DEF], int nlines,
                     int allow_rename, int dry_run);
 void invalidate_schema_caches(const char *db_root, const char *object);
+Schema load_schema_peek(const char *effective_root, const char *object);   /* no cache writes */
 /* Frees every entry in the process-global schema/fields/typed/index caches
    (including typed cache enum_values). Call before the owning ShardDb is
    freed — see server.c and embedded.c shutdown sequences. */

@@ -1,0 +1,8 @@
+mode='x"y'  58 ms  resp={"error":"invalid object name (no /,\\, leading dot, control chars; max 255 byte
+mode='ok\\\\z'  69 ms  resp={"error":"invalid object name (no /,\\, leading dot, control chars; max 255 byte
+mode='m\x1b[31mRED'  59 ms  resp={"error":"invalid object name (no /,\\, leading dot, control chars; max 255 byte
+raw ESC 81 ms {"error":"Unknown dir: default"}
+
+stats JSON valid
+'slow_query      count=0 threshold=100ms\ncommit          count=0 lock_hold_avg_us=0 sync_avg_us=0 lock_hold_total_us=0 sync_total_us=0\ncommit phases   windows=0 marker_publish_us=0(marker_n=0) segment_sync_us=0 (pre_marker_p_us=0 post_marker_us=0) index_sync_us=0(index_ops=0) marker_clear_us=0\nbulk cpu        parse_us=0 stage_us=0\n'
+raw ESC bytes present in table: False

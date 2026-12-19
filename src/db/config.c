@@ -1170,7 +1170,22 @@ void build_effective_root(char *out, size_t outlen, const char *dir) {
 
 /* Schema cache — moved to ShardDb struct */
 
+static Schema load_schema_impl(const char *effective_root, const char *object, int fill_cache);
+
 Schema load_schema(const char *effective_root, const char *object) {
+    return load_schema_impl(effective_root, object, 1);
+}
+
+/* Same answer for splits/max_key/streams/auto_key, but never writes the
+   schema or typed-schema caches (max_value/slot_size stay unset on a cache
+   miss). For lock-free diagnostics: a reader that holds no object lock must
+   not store a value that a concurrent rebuild's invalidation already ran
+   before. */
+Schema load_schema_peek(const char *effective_root, const char *object) {
+    return load_schema_impl(effective_root, object, 0);
+}
+
+static Schema load_schema_impl(const char *effective_root, const char *object, int fill_cache) {
     char cache_key[512];
     snprintf(cache_key, sizeof(cache_key), "%s:%s", effective_root, object);
 
@@ -1311,6 +1326,12 @@ Schema load_schema(const char *effective_root, const char *object) {
         Schema zeroed = {0};
         return zeroed;
     }
+
+    /* Never cache a miss: lock-free callers can land between create-object
+       publishing fields.conf and adding the schema.conf line, and a cached
+       all-zero Schema would make the new object unusable until restart. */
+    if (!found) return s;
+    if (!fill_cache) return s;
 
     /* Derive max_value from typed fields.conf */
     TypedSchema *ts = load_typed_schema(effective_root, object);

@@ -17,14 +17,13 @@ Global server snapshot.
 {
   "uptime_ms": 3612450,
   "marker_recovery_ran": 0,
-  "connections": {"active": 4, "total": 18231},
+  "active_threads": 3,
   "in_flight_writes": 0,
-  "ucache":    {"used": 0, "total": 0, "bytes": 0, "hits": 0, "misses": 0},
-  "bt_cache":  {"used": 48,  "total": 1024, "bytes": 2097152,    "hits": 923104,  "misses": 847},
-  "commit": {"count": 483102, "lock_hold_us_total": 19324080, "lock_hold_us_avg": 40, "sync_us_total": 8213904, "sync_us_avg": 17},
-  "slow_queries": [
-    {"mode":"find","object":"orders","duration_ms":1347,"at":"20260418153012"}
-  ]
+  "bt_cache":  {"used": 48, "total": 1024, "bytes": 2097152, "hits": 923104, "misses": 847},
+  "commit": {"count": 483102, "lock_hold_us_total": 19324080, "lock_hold_us_avg": 40, "sync_us_total": 8213904, "sync_us_avg": 17, "...": "plus windows_total, marker_publish_*, segment_*, bulk_*, index_sync_*, marker_clear_us_total"},
+  "slow_query": {"threshold_ms": 500, "count": 17, "recent": [
+    {"ts_ms":1766000000000,"duration_ms":1347,"mode":"find","dir":"default","object":"orders","query":"{...request JSON...}"}
+  ]}
 }
 ```
 
@@ -40,10 +39,10 @@ Human-readable block with the same numbers. Use `format:"table"` from the CLI; J
 
 ### What to watch
 
-- **`ucache` hit rate** — kept in the export for back-compat; idle on a slotcask install. Reads route through `kfcache` + `segcache` (under the same `FCACHE_MAX` budget) which aren't surfaced as separate JSON fields yet. Watch `bt_cache` instead.
+- **Read caches** — reads route through `kfcache` + `segcache` (under the same `FCACHE_MAX` budget), which are not surfaced as separate fields. Watch `bt_cache` instead. (The old `ucache` and `connections` members no longer exist.)
 - **`bt_cache` hit rate** — below 90% for indexed queries = `FCACHE_MAX` too low (raises bt_cache too, since it's derived). The universal read-cache metric.
 - **`in_flight_writes`** — should drain quickly. Sustained high = bottleneck (disk, lock contention). A running `backup` counts.
-- **`slow_queries` ring** — the last 64 queries exceeding `SLOW_QUERY_MS`. See also `slow-*.log` for history.
+- **`slow_query.recent` ring** — the last 64 queries exceeding `SLOW_QUERY_MS`. See also `slow-*.log` for history.
 - **`commit.lock_hold_us_avg` / `sync_us_avg`** — rising average = growing contention or a slower disk under the kf writer lock. `sync_us_avg` isolates the marker-fsync/targeted-sync cost specifically; if it dominates `lock_hold_us_avg`, the bottleneck is fsync latency, not lock contention.
 - **`marker_recovery_ran`** — `1` after a crash-recovered startup; correlate with logs around that restart to confirm what was replayed.
 
@@ -75,11 +74,6 @@ shard_db_active_threads 3
 # HELP shard_db_in_flight_writes Write/schema requests currently executing.
 # TYPE shard_db_in_flight_writes gauge
 shard_db_in_flight_writes 0
-shard_db_ucache_used 0
-shard_db_ucache_capacity 0
-shard_db_ucache_bytes 0
-shard_db_ucache_hits_total 0
-shard_db_ucache_misses_total 0
 shard_db_bt_cache_used 48
 shard_db_bt_cache_capacity 1024
 shard_db_bt_cache_bytes 2097152
@@ -91,6 +85,8 @@ shard_db_commit_total 483102
 shard_db_commit_lock_hold_microseconds_total 19324080
 shard_db_commit_sync_microseconds_total 8213904
 ```
+
+The commit-phase counters follow the same naming: `shard_db_commit_windows_total`, `shard_db_commit_marker_publish_microseconds_total` / `_marker_publish_total`, `shard_db_commit_segment_sync_microseconds_total` / `shard_db_commit_segment_p_microseconds_total` / `shard_db_commit_segment_post_microseconds_total`, `shard_db_bulk_parse_microseconds_total`, `shard_db_bulk_stage_microseconds_total`, `shard_db_commit_index_sync_microseconds_total` / `_index_sync_ops_total`, `shard_db_commit_marker_clear_microseconds_total`. There are no `ucache` metrics.
 
 CLI:
 
@@ -124,6 +120,8 @@ Per-keyfile load factor and slot count.
   "avg_rec_per_shard":195312, "max_grows":1
 }
 ```
+
+The object form is lock-free: it reads the schema (cache, or `schema.conf`/`fields.conf` on a miss) and the kf headers only, never the object registry, so it answers during a rebuild (`vacuum`, reshard, add-field, truncate) instead of waiting for it; during one it can show a transient mix of old and new state (for example `splits` 8 with 16 keyfiles) or, while the data directory is swapped, `{"error":"Object [x] has no kf data"}`. The response carries two members named `keyfiles` (the count, then the array): keep the last one when parsing into a map. The dir/all forms answer `[{"dir":..,"object":..,"stats":{...}}]`; an unknown `dir` answers `[]`; `format:"table"` is plain text, not JSON. 
 
 Each row describes one keyfile shard (`data/kf/NNN.kf`) — the key→location index. Data segments under `data/streams/NNN/*.dat` are not surfaced here. `slots` is kf entry capacity; `records` is live entries (= live record count); `load` is `records/slots`; the kf auto-resplits when `load` crosses 0.75. `max_grows` is doublings observed past the splits-tier initial capacity.
 
@@ -166,7 +164,7 @@ CLI:
 ./shard-db vacuum-check
 ```
 
-Use to build a nightly cron that vacuums objects flagged as needing it.
+Use to build a nightly cron that vacuums objects flagged as needing it. An object dropped during the scan may log `slotcask_registry: open failed`.
 
 ## db-dirs
 
@@ -195,14 +193,14 @@ Enumerate every object inside a tenant directory.
 Response:
 
 ```json
-["customers","invoices","products"]
+{"dir":"acme","objects":["customers","invoices","products"]}
 ```
 
-The result is alphabetical and reflects on-disk schema (any directory under `<dir>/` containing a `fields.conf`). Used by `shard-cli` to populate the object-picker; reach for it any time you need a programmatic catalog walk.
+Objects are listed in `schema.conf` order (creation order), not alphabetically; only objects registered in `schema.conf` appear. An unknown `dir` answers `{"error":"unknown dir","dir":"..."}`. `shard-cli` uses this call to populate the object picker.
 
 ## describe-object
 
-Read-only schema + index + count snapshot for a single object. No locks taken.
+Read-only schema + index + count snapshot for a single object. Takes the object read lock, so it waits for a running rebuild of that object.
 
 ```json
 {"mode":"describe-object","dir":"acme","object":"invoices"}
@@ -211,24 +209,13 @@ Read-only schema + index + count snapshot for a single object. No locks taken.
 Response:
 
 ```json
-{
-  "dir": "acme",
-  "object": "invoices",
-  "splits": 64,
-  "max_key": 128,
-  "value_size": 412,
-  "fields": [
-    {"name":"customer","type":"varchar","size":80},
-    {"name":"amount","type":"numeric","precision":12,"scale":2},
-    {"name":"status","type":"varchar","size":16},
-    {"name":"created","type":"datetime"}
-  ],
-  "indexes": ["customer","status","status+created"],
-  "counts": {"live": 152031, "tombstoned": 412}
-}
+{"dir":"acme","object":"invoices","splits":64,"max_key":128,"max_value":412,"slot_size":568,
+ "fields":[{"name":"customer","type":"varchar","size":80,"spec":"customer:varchar:80","capacity":80,"bare":false}],
+ "streams":8,"declaration_layout":"packed","auto_key":"uuid",
+ "indexes":["customer","status","status+created"],"record_count":152031}
 ```
 
-Tombstoned fields are reported with a `removed:true` flag so the caller can distinguish them from live columns.
+`auto_key` appears only on auto-key objects; removed (tombstoned) fields are omitted from `fields`. `record_count` is the live count (tombstones are available from `orphaned`). `max_value` and `slot_size` are derived from `fields.conf`.
 
 ## list-files
 

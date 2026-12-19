@@ -1869,7 +1869,9 @@ int cmd_restore(const char *db_root, const char *object,
    may be too low. Cheap — reads only the 24-byte header per shard.
    as_table=1 emits ASCII table; as_table=0 emits JSON. */
 int cmd_shard_stats(const char *db_root, const char *object, int as_table) {
-    Schema sch = load_schema(db_root, object);
+    /* Lock-free diagnostic: only splits is needed, and it must not fill the
+       schema caches without the object lock. */
+    Schema sch = load_schema_peek(db_root, object);
     char data_dir[PATH_MAX];
     snprintf(data_dir, sizeof(data_dir), "%s/%s/data", db_root, object);
 
