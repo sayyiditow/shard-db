@@ -71,15 +71,16 @@ static int test_index_damage_run(void) {
         free(resp); resp = NULL;
         for (int chunk = 0; chunk < 3; chunk++) {
             static char body[65536];
-            int off = snprintf(body, sizeof body,
+            size_t off = 0;
+            tu_appendf(body, sizeof body, &off,
                 "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"o\",\"records\":{");
             for (int i = 0; i < 500; i++) {
                 int id = chunk * 500 + i;
-                off += snprintf(body + off, sizeof body - (size_t)off,
-                                "%s\"k%05d\":{\"name\":\"nm%d\",\"n\":%d}",
-                                i ? "," : "", id, id * 7 % 997, id);
+                tu_appendf(body, sizeof body, &off,
+                           "%s\"k%05d\":{\"name\":\"nm%d\",\"n\":%d}",
+                           i ? "," : "", id, id * 7 % 997, id);
             }
-            snprintf(body + off, sizeof body - (size_t)off, "}}");
+            tu_appendf(body, sizeof body, &off, "}}");
             tc_request(tc, body, &resp);
             ASSERT_CONTAINS(resp, "\"inserted\":500", "loaded chunk");
             free(resp); resp = NULL;
