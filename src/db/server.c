@@ -1758,9 +1758,11 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         }
         if (mode && strcmp(mode, "find") == 0 && join_present) {
             char *jraw = json_obj_strdup_raw(&req, "join");
-            if (!jraw) {
-                free(auth); free(req_dir); free(req_obj); free(mode);
-                OUT("{\"error\":\"out of memory\"}\n");
+            /* NULL = allocation failure; an empty span would otherwise parse as zero
+               joins and silently run a plain find. */
+            if (!jraw || !jraw[0]) {
+                OUT("{\"error\":\"%s\"}\n", jraw ? "invalid join" : "out of memory");
+                free(jraw); free(auth); free(req_dir); free(req_obj); free(mode);
                 return;
             }
             char jerr[512];
@@ -1790,9 +1792,10 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         return;
     } else if (mode && strcmp(mode, "find") == 0 && join_present) {
         char *jraw = json_obj_strdup_raw(&req, "join");
-        if (!jraw) {
+        if (!jraw || !jraw[0]) {
+            OUT("{\"error\":\"%s\"}\n", jraw ? "invalid join" : "out of memory");
+            free(jraw);
             free(mode);
-            OUT("{\"error\":\"out of memory\"}\n");
             return;
         }
         char jerr[512];
@@ -3113,9 +3116,13 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         const char *ov = NULL, *nv = NULL; size_t ol = 0, nl = 0;
         int has_old = json_obj_get(&req, "old", &ov, &ol);
         int has_new = json_obj_get(&req, "new", &nv, &nl);
-        char *oldn = json_obj_strdup_unescaped(&req, "old", NULL);
-        char *newn = json_obj_strdup_unescaped(&req, "new", NULL);
-        if ((has_old && !oldn) || (has_new && !newn))
+        size_t oldlen = 0, newlen = 0;
+        char *oldn = json_obj_strdup_unescaped(&req, "old", &oldlen);
+        char *newn = json_obj_strdup_unescaped(&req, "new", &newlen);
+        /* An embedded NUL (\u0000) would truncate the name at the C-string boundary
+           and rename a different field than the one named. */
+        if ((has_old && !oldn) || (has_new && !newn) ||
+            (oldn && strlen(oldn) != oldlen) || (newn && strlen(newn) != newlen))
             OUT("{\"error\":\"invalid field name\"}\n");
         else if (oldn && newn) cmd_rename_field(db_root, object, oldn, newn);
         else OUT("{\"error\":\"Missing 'old' or 'new' field name\"}\n");

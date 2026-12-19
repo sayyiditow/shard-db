@@ -108,7 +108,7 @@ typedef struct {
 /* objlock.c */
 #define OBJLOCK_INITIAL_CAP 1024
 typedef struct {
-    char name[512];
+    char *name;   /* "<db_root>:<object>", heap (db_root may be up to PATH_MAX) */
     pthread_rwlock_t rwlock;
 } ObjLockEntry;
 

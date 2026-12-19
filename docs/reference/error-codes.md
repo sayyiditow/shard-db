@@ -444,14 +444,16 @@ still gets `cursor with join is not supported`.
 | `cursor with join is not supported` | Cursor pagination combined with `join`. | Drop one. |
 | `join must be a non-empty array` | `join` is `[]`, `null`, `{}`, `""` or not an array. | Send a non-empty array of join objects (or omit `join`). |
 | `join entries must be objects` | A join array element is not a JSON object. | Fix the entry. |
-| `invalid join entry` | A join object is malformed/unterminated. | Fix the JSON. |
+| `invalid join entry` | A join object is not valid JSON: unterminated, a missing or doubled comma, a raw control character in a string, or a malformed `fields` array. | Fix the JSON. |
 | `invalid join array` | Missing/extra comma or malformed separator between join entries. | Fix the array. |
 | `unterminated join array` | The join array is not closed. | Fix the JSON. |
 | `trailing garbage after join array` | Data follows the closing `]` of the join value. | Remove it. |
 | `too many joins (max 16)` | More than 16 join entries (JSON or NQL). | Split into multiple queries or drop joins. |
 | `join entry too long` | One JSON join entry is at least `MAX_LINE` (65536) bytes. | Shorten the entry. |
 | `join token too long` | An object/local/remote/`as` token or NQL field name exceeds 255 bytes. | Shorten it. |
-| `too many fields` | A join's `fields` has more than 256 entries (including `key`) or an NQL field list exceeds 1023 bytes. | Project fewer fields. |
+| `too many fields` | A join's `fields` has more than 256 entries (including `key`). | Project fewer fields. |
+| `join fields too long` | An NQL join `fields` list exceeds 1023 bytes. | Shorten the list or use the JSON form. |
+| `duplicate key in join entry` | A JSON join entry repeats a member name. | Send each member once. |
 | `join entry requires object, local, and remote` | A required key is missing or empty. | Provide all three. |
 | `invalid join object` / `invalid join object [<name>]` | `object` is not a string, empty, too long, or fails `is_valid_object` (no `/`, `\`, `:`, leading dot, control chars; <=255 bytes). | Use a valid object name. |
 | `invalid join local field` / `join local field [<name>] not found` | `local` is not a string, empty, or not a live driver field (or a composite part is unknown/empty; `"key"` is not a field). | Fix the driver field name(s). |
@@ -462,8 +464,8 @@ still gets `cursor with join is not supported`.
 | `join fields must be an array` | `fields` is not a JSON array (string, number, object, null). | Send an array of strings. |
 | `join fields must be a non-empty array` | `fields:[]`. | List at least one field/`key` or omit `fields`. |
 | `join field must be a string` / `join field must be a non-empty string` | A `fields` element is not a string / is `""`. | Use unique non-empty field-name strings. |
-| `join field too long` / `invalid join field` | A `fields` name is longer than 255 bytes or contains a control character. | Use a valid field name (1-255 bytes, no control chars). |
-| `invalid join fields array` | Malformed array separators/unterminated element in `fields`. | Fix the array. |
+| `join field too long` / `invalid join field` | A `fields` name is longer than 255 bytes or contains a control character, or (NQL) the list has an empty element such as a trailing comma. | Use a valid field name (1-255 bytes, no control chars). |
+| `invalid join fields array` | Malformed `fields` array that still passes the entry-level JSON check (rare: JSON syntax errors inside `fields` are now reported as `invalid join entry`). | Fix the array. |
 | `duplicate join field [<name>]` | The same field appears twice in `fields` (including `["key","key"]`, JSON or NQL). | Remove the duplicate. |
 | `join composite field arity mismatch` | Composite `local` and `remote` have different `+` part counts. | Match the arities. |
 | `composite local field cannot join remote 'key'` | Composite `local` paired with `remote:"key"`. | Use a single driver field for key joins or a composite remote field. |
