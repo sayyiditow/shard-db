@@ -3696,6 +3696,7 @@ typedef struct {
     AggCtx      local;         /* per-shard private accumulator */
     int        *stop_flag;
     FILE       *parent_out;
+    int         scan_errno;    /* nonzero: this shard's scan failed (rows are missing) */
 } AggKfShardArg;
 
 /* SlotcaskScanCb adapter: key+value are contiguous in the segment
@@ -3717,8 +3718,9 @@ static void *agg_kf_shard_worker(void *raw) {
     AggKfShardArg *arg = (AggKfShardArg *)raw;
     g_out = arg->parent_out ? arg->parent_out : stdout;
     if (__atomic_load_n(arg->stop_flag, __ATOMIC_RELAXED)) return NULL;
-    slotcask_scan_live_kf_one(arg->sdb, arg->kf_shard_id,
-                              agg_kf_scan_cb, &arg->local, arg->stop_flag);
+    if (slotcask_scan_live_kf_one(arg->sdb, arg->kf_shard_id,
+                                  agg_kf_scan_cb, &arg->local, arg->stop_flag) != 0)
+        arg->scan_errno = errno ? errno : EIO;
     return NULL;
 }
 
@@ -3742,6 +3744,8 @@ static void parallel_agg_scan_shards_o_direct(AggCtx *main_ctx,
     parallel_for_io(agg_kf_shard_worker, args, sdb->num_shards,
                     sizeof(*args));
     for (int s = 0; s < sdb->num_shards; s++) {
+        if (args[s].scan_errno && !main_ctx->agg_error)
+            main_ctx->agg_error = args[s].scan_errno;
         if (args[s].local.budget_exceeded) main_ctx->budget_exceeded = 1;
         agg_ctx_merge(main_ctx, &args[s].local);
         agg_ctx_free_local(&args[s].local);

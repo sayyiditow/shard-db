@@ -436,7 +436,7 @@ int scan_shards_v2_o_direct_match_checked(SlotcaskDb *db,
                                    const CriteriaNode *tree,
                                    QueryDeadline *dl,
                                    int64_t *out_count);
-void scan_shards_v2_streaming(SlotcaskDb *db, scan_callback cb, void *ctx);
+int scan_shards_v2_streaming(SlotcaskDb *db, scan_callback cb, void *ctx);
 
 /* query_find.c — row output (used by query.c find/keys paths) */
 void emit_rows_columns(const char **proj_fields, int proj_count,

@@ -1,0 +1,39 @@
+offset_huge patched shards 8
+  after-start alive=True
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  DAEMON DIED on find  rc -11
+stream_oob patched shards 8
+  after-start alive=True
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  find     [{"key":"k16","value":{"v":"x16"}},{"key":"k03","value":{"v":"x3"}},{"key":"k17","value":{"v":"x17"}},{"key":"
+  fetch    {"error":"corrupt record or storage read failed"}\n
+  count    40\n
+  vacuum   {"status":"vacuumed","cleaned":0}\n
+file_missing patched shards 8
+  after-start alive=True
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  get      {"error":"corrupt record or storage read failed"}\n
+  find     [{"key":"k16","value":{"v":"x16"}},{"key":"k03","value":{"v":"x3"}},{"key":"k17","value":{"v":"x17"}},{"key":"
+  fetch    {"error":"corrupt record or storage read failed"}\n
+  count    40\n
+  vacuum   {"status":"vacuumed","cleaned":0}\n
