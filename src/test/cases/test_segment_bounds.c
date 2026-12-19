@@ -68,12 +68,13 @@ static int test_segment_bounds_run(void) {
                    "\"max_key\":16,\"fields\":[\"v:varchar:10\",\"n:int\"]}", &resp);
     free(resp); resp = NULL;
     char body[4096];
-    int off = snprintf(body, sizeof body,
+    size_t off = 0;
+    tu_appendf(body, sizeof body, &off,
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"o\",\"records\":{");
     for (int i = 0; i < 40; i++)
-        off += snprintf(body + off, sizeof body - (size_t)off,
-                        "%s\"k%02d\":{\"v\":\"x%d\",\"n\":%d}", i ? "," : "", i, i % 3, i);
-    snprintf(body + off, sizeof body - (size_t)off, "}}");
+        tu_appendf(body, sizeof body, &off,
+                   "%s\"k%02d\":{\"v\":\"x%d\",\"n\":%d}", i ? "," : "", i, i % 3, i);
+    tu_appendf(body, sizeof body, &off, "}}");
     tc_request(tc, body, &resp);
     ASSERT_CONTAINS(resp, "\"inserted\":40", "loaded 40 records");
     free(resp); resp = NULL;
