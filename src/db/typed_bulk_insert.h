@@ -62,8 +62,6 @@ int typed_bulk_insert_command_ex(const char *root,const char *object,
     const char *data,size_t len,int format,char delimiter,int if_not_exists,int dry);
 int typed_bulk_insert_source_ex(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,const char *input,int format,char delimiter,int if_not_exists,int dry);
-int typed_bulk_insert_source(const char *root,const char *object,const Schema *sc,
-    const TypedSchema *ts,const char *input,int format,char delimiter,int if_not_exists);
 size_t typed_bulk_index_bridge_bytes(size_t count);
 void *typed_bulk_index_bridge_create(const char*,const char*,const Schema*,
     const TypedSchema*,const char fields[][256],const enum IndexType*,int,

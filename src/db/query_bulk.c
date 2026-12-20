@@ -1379,12 +1379,6 @@ int cmd_bulk_insert_delimited_ex(const char *db_root, const char *object,
     return typed_bulk_insert_source_ex(db_root, object, &schema, ts, filepath, 1,
                                        delimiter, if_not_exists, dry);
 }
-int cmd_bulk_insert_delimited(const char *db_root, const char *object,
-                               const char *filepath, char delimiter,
-                               int if_not_exists) {
-    return cmd_bulk_insert_delimited_ex(db_root, object, filepath, delimiter, if_not_exists, 0);
-}
-
 /* In-memory variant — wire dispatch uses this for inline `data` so the
    request body doesn't round-trip through /tmp. Caller (wire dispatch)
    keeps ownership of the buffer and frees after this returns. */
@@ -1393,13 +1387,6 @@ int cmd_bulk_insert_delimited_string_ex(const char *db_root, const char *object,
                                           char delimiter, int if_not_exists, int dry) {
     return bulk_ins_delim_run(db_root, object, data, size, delimiter, if_not_exists, dry);
 }
-int cmd_bulk_insert_delimited_string(const char *db_root, const char *object,
-                                       const char *data, size_t size,
-                                       char delimiter, int if_not_exists) {
-    return cmd_bulk_insert_delimited_string_ex(db_root, object, data, size, delimiter,
-                                               if_not_exists, 0);
-}
-
 /* ========== BULK DELETE ========== */
 
 /* Per-shard bulk delete worker */
@@ -2018,24 +2005,11 @@ int cmd_bulk_update_delimited_ex(const char *db_root, const char *object,
     return rc;
 }
 
-/* In-memory variant — wire dispatch uses this for inline `data` so the
-   request body doesn't round-trip through /tmp. Caller (wire dispatch)
-   keeps ownership of `data` and frees it after this returns. */
-int cmd_bulk_update_delimited(const char *db_root, const char *object,
-                               const char *filepath, char delimiter) {
-    return cmd_bulk_update_delimited_ex(db_root, object, filepath, delimiter, 0);
-}
 int cmd_bulk_update_delimited_string_ex(const char *db_root, const char *object,
                                           const char *data, size_t size,
                                           char delimiter, int dry) {
     return bulk_upd_delim_run(db_root, object, data, size, delimiter, dry);
 }
-int cmd_bulk_update_delimited_string(const char *db_root, const char *object,
-                                       const char *data, size_t size,
-                                       char delimiter) {
-    return bulk_upd_delim_run(db_root, object, data, size, delimiter, 0);
-}
-
 /* ===== bulk-update JSON form =====
    Shape: [{"key":"k","value":{...}}, ...]
    Semantics: update-only, key must exist; only fields present in `data`

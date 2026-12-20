@@ -80,8 +80,6 @@ int search_criterion_clone(SearchCriterion *dst,const SearchCriterion *src){
     *dst=c;return 0;
 fail:search_criterion_clear(&c);return -1;
 }
-void search_criterion_move(SearchCriterion *dst,SearchCriterion *src){*dst=*src;memset(src,0,sizeof(*src));}
-
 /* ========== Shared SQL-style LIKE matcher ========== */
 static int like_ci_eq(unsigned char h, unsigned char p, int ci) {
     if (ci) {

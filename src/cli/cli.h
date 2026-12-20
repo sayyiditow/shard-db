@@ -130,10 +130,6 @@ char *format_explain_text(const char *json);
    exact wire format. */
 int tui_preview_json(const char *title, const char *body);
 
-/* Render a JSON object as key:value pairs in a pane. Naive parser — handles
-   the response shapes shard-db emits. */
-void tui_show_object(const char *title, const char *json);
-
 /* Render a JSON array of objects as a table. Caller picks columns, or we
    auto-detect from the first row's keys. Returns 0 on close, 1 if user
    pressed 'e' to request CSV export — caller re-issues with format:"csv". */

@@ -12325,34 +12325,6 @@ int slotcask_scan_live_kf_one(SlotcaskDb *db, int kf_shard_id,
     return w.rc;
 }
 
-/* Parallel full-scan entry point for the query engine: dispatches one
-   KfLiveScanWork per shard via parallel_for_io. Returns 0 when every
-   shard worker ran clean, -1 otherwise. `stop` may be NULL. */
-int slotcask_scan_live_kf(SlotcaskDb *db, SlotcaskScanCb cb, void *ctx,
-                          int *stop_flag) {
-    if (!db || !cb) return -1;
-    _Atomic int local_stop = 0;
-    _Atomic int *stop = stop_flag ? (_Atomic int *)stop_flag : &local_stop;
-
-    KfLiveScanWork *args = calloc((size_t)db->num_shards, sizeof(*args));
-    if (!args) return -1;
-    for (int s = 0; s < db->num_shards; s++) {
-        args[s].db = db;
-        args[s].kf_shard_id = s;
-        args[s].cb = cb;
-        args[s].ctx = ctx;
-        args[s].stop = stop;
-        args[s].rc = 0;
-    }
-    parallel_for_io(slotcask_scan_live_kf_worker, args, db->num_shards,
-                    sizeof(*args));
-    int rc = 0;
-    for (int s = 0; s < db->num_shards; s++)
-        if (args[s].rc != 0) rc = -1;
-    free(args);
-    return rc;
-}
-
 /* Slot-aware walker: iterates kf entries in slot order, calling cb per
    live entry with the slot index alongside the usual (hash, key, value).
    Used by the bitmap-index reindex path. Single-threaded — no fan-out;
@@ -12404,68 +12376,6 @@ int slotcask_walk_one_shard_slots_locked(SlotcaskDb *db, int kf_shard_id,
     return rc;
 }
 
-/* Streaming per-shard walker — fires cb() per record as kf is scanned, no
-   Pass-1 ref-buffer. Better than slotcask_walk_one_shard for limit-bound
-   queries: cb's stop signal propagates immediately (next iteration), so
-   workers don't waste time collecting refs that Pass 2 would never read.
-
-   Trades the per-segment-batched acquire optimisation (sort refs by
-   sid+fid + acquire each seg once per shard) for per-record acquire
-   (~50ns extra per record). For a 100-record limit across 64 shards
-   that's ~150K records skipped × 0ns saved (we never read them) vs
-   the full-scan path's ~15K records read × ~50ns saved per shard. */
-int slotcask_walk_one_shard_streaming(SlotcaskDb *db, int kf_shard_id,
-                                       SlotcaskScanCb cb, void *ctx,
-                                       int *stop_flag) {
-    if (!db || !cb || kf_shard_id < 0 || kf_shard_id >= db->num_shards)
-        return -1;
-
-    /* Cheap stop-flag check before any allocation. */
-    if (stop_flag && __atomic_load_n(stop_flag, __ATOMIC_ACQUIRE)) return 0;
-
-    char kf_path[PATH_MAX];
-    kf_path_for(kf_path, db->data_dir, kf_shard_id);
-    SlotcaskKfHandle kh;
-    if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 0) != 0) return 0;
-
-    /* Same cold-walk readahead hint as the buffered walker — see
-       walk_one_shard_inner for the rationale. */
-    int kf_set_seq = (kh.hdr && kh.map_size > 0 &&
-                      madvise(kh.hdr, kh.map_size, MADV_SEQUENTIAL) == 0);
-
-    size_t cap = kh.capacity;
-    SlotcaskKfEntry *kf = kh.map;
-    int stop = 0;
-    int sf_check = 0;
-    for (size_t i = 0; i < cap && !stop; i++) {
-        /* Stop-flag check every 256 iterations — same cadence as the
-           buffered walker's Pass-1 stop check. */
-        if (stop_flag && (++sf_check & 0xFF) == 0 &&
-            __atomic_load_n(stop_flag, __ATOMIC_ACQUIRE)) {
-            break;
-        }
-        SlotcaskKfEntry *e = &kf[i];
-        uint8_t flag = __atomic_load_n(&e->flag, __ATOMIC_ACQUIRE);
-        if (flag != 1) continue;
-
-        char seg_path[PATH_MAX];
-        seg_path_for(seg_path, db->data_dir, e->stream_id, e->file_id);
-        SlotcaskSegHandle sh;
-        if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) continue;
-        const uint8_t *rec = sh.map + e->offset;
-        if (seg_rec_live_with_hash(rec, e->hash)) {
-            uint16_t klen = seg_rec_klen(rec);
-            uint32_t vlen = seg_rec_vlen(rec);
-            if (cb(e->hash, rec + 24, klen, rec + 24 + klen, vlen, rec[19], ctx) != 0)
-                stop = 1;
-        }
-        segcache_release(&sh);
-    }
-    if (kf_set_seq) madvise(kh.hdr, kh.map_size, MADV_NORMAL);
-    kfcache_release(&kh);
-    return 0;
-}
-
 /* Count-only variant — sums live kf entries (flag=1) across every kf
    shard without touching the segcache. Pure mmap reads of 24-byte kf
    entries. Avoids a segcache_acquire + value memcpy per record (1M
@@ -12487,92 +12397,6 @@ int64_t slotcask_count_live(SlotcaskDb *db) {
         kfcache_release(&kh);
     }
     return total;
-}
-
-/* Skip-aware variant — walks all kf shards but skips the first `skip_n`
-   live entries WITHOUT touching the segcache. Used by cmd_fetch with
-   offset/cursor: we need to advance past N records before emitting, and
-   loading their value bytes just to throw them away is ~100ns of wasted
-   work per skipped record (segcache_acquire + 100B header read + release).
-   At offset=5000 that's ~500µs of pure overhead — was the headline
-   regression vs v1 fetch with offset.
-
-   Concurrent-writer caveat: a kf entry with flag=1 here could be racing a
-   repoint that hasn't yet flipped on the new seg. We count it as live
-   anyway (matches what walk_one_shard would have decided). For the
-   emit phase we still verify rec[18]==1 and hash match — concurrent
-   repoints get skipped correctly there. The skip count can be off by
-   a tiny amount under heavy concurrent writes; cursor pagination has
-   never promised exact resume across writes. */
-/* Context for slotcask_walk_live_skip's per-shard locked scan. */
-typedef struct {
-    SlotcaskDb    *db;
-    int64_t        remaining_skip;
-    int            stop;
-    int            error;   /* errno of the first damaged record, 0 = none */
-    SlotcaskScanCb cb;
-    void          *ctx;
-} KfOdSkipCtx;
-
-/* Returns 1 when the walk should stop (cb asked to stop). The caller
-   holds the Kf reader for the shard across the segment validation and
-   copy, so a mid-window entry can never be observed half-published. */
-static int kf_skip_emit_entry(SlotcaskDb *db, const SlotcaskKfEntry *e,
-                              KfOdSkipCtx *c) {
-    uint8_t flag = __atomic_load_n(&e->flag, __ATOMIC_ACQUIRE);
-    if (flag != 1) return 0;
-
-    /* Cheap skip: count live entries without touching segments. */
-    if (c->remaining_skip > 0) { c->remaining_skip--; return 0; }
-
-    /* Past the skip window — load the segment record and emit. */
-    char seg_path[PATH_MAX];
-    seg_path_for(seg_path, db->data_dir, e->stream_id, e->file_id);
-    SlotcaskSegHandle sh;
-    if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) return 0;
-    if (!seg_rec_extent_ok(sh.map, sh.map_size, e->offset)) {
-        segcache_release(&sh);
-        c->error = EILSEQ;
-        c->stop = 1;
-        return 1;
-    }
-    const uint8_t *rec = sh.map + e->offset;
-    if (!seg_rec_live_with_hash(rec, e->hash)) {
-        segcache_release(&sh);
-        return 0;
-    }
-    uint16_t klen = seg_rec_klen(rec);
-    uint32_t vlen = seg_rec_vlen(rec);
-    const uint8_t *key   = rec + 24;
-    const uint8_t *value = rec + 24 + klen;
-    if (c->cb(e->hash, key, klen, value, vlen, rec[19], c->ctx) != 0) {
-        c->stop = 1;
-        segcache_release(&sh);
-        return 1;
-    }
-    segcache_release(&sh);
-    return 0;
-}
-
-int slotcask_walk_live_skip(SlotcaskDb *db, int64_t skip_n,
-                              SlotcaskScanCb cb, void *ctx) {
-    if (!db || !cb) return -1;
-    KfOdSkipCtx c = {
-        .db = db, .remaining_skip = skip_n, .stop = 0, .cb = cb, .ctx = ctx
-    };
-    for (int s = 0; s < db->num_shards && !c.stop; s++) {
-        char kf_path[PATH_MAX];
-        kf_path_for(kf_path, db->data_dir, s);
-        SlotcaskKfHandle kh;
-        if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 0) != 0)
-            continue;
-        SlotcaskKfEntry *kf = kh.map;
-        for (size_t i = 0; i < kh.capacity && !c.stop; i++)
-            if (kf_skip_emit_entry(db, &kf[i], &c)) break;
-        kfcache_release(&kh);
-    }
-    if (c.error) { errno = c.error; return -1; }
-    return 0;
 }
 
 /* Shared scan body for slotcask_lookup_by_hash / _try — kh must already
@@ -12698,34 +12522,6 @@ int slotcask_lookup_by_hash_try(SlotcaskDb *db, const uint8_t hash16[16],
     kfcache_release(&kh);
     if (src != 0) return 1;   /* damaged record: caller falls back to the blocking, checked path */
     return 0;
-}
-
-int kf_find_slot_for_hash(const SlotcaskDb *db,
-                           const uint8_t hash16[16],
-                           uint32_t *out_slot) {
-    if (!db || !out_slot) return -1;
-    int sid_kf = shard_for_hash(hash16, db->num_shards);
-    char kf_path[PATH_MAX];
-    kf_path_for(kf_path, db->data_dir, sid_kf);
-    SlotcaskKfHandle kh;
-    if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 0) != 0) return -1;
-    size_t cap = kh.capacity;
-    SlotcaskKfEntry *kf = kh.map;
-    size_t start = kf_slot_for(hash16, cap);
-    int found = -1;
-    for (size_t i = 0; i < cap; i++) {
-        size_t slot = (start + i) % cap;
-        SlotcaskKfEntry *e = &kf[slot];
-        uint8_t flag = __atomic_load_n(&e->flag, __ATOMIC_ACQUIRE);
-        if (flag == 0) break;
-        if (flag != 1) continue;
-        if (memcmp(e->hash, hash16, 16) != 0) continue;
-        *out_slot = (uint32_t)slot;
-        found = 0;
-        break;
-    }
-    kfcache_release(&kh);
-    return found;
 }
 
 /* ============================================================ Compaction

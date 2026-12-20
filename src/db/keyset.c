@@ -43,14 +43,6 @@ static int keyset_capacity_for(size_t hint, size_t *out_cap) {
     return 0;
 }
 
-/* Slot capacity for a hint (shared with keyset_new's allocator rule):
- * minimum eight, next power of two of twice the hint. 0 or -1/EOVERFLOW.
- * Exposed so callers can compare preferred/ordinary capacity classes
- * without a second formula. */
-int keyset_capacity_hint_slots(size_t hint, size_t *out_slots) {
-    return keyset_capacity_for(hint, out_slots);
-}
-
 /* Exact allocation charge of the KeySet keyset_new(hint) builds: the object
  * plus its keys and state arrays at the shared capacity. 0 or
  * -1/EOVERFLOW. Budget checks must use this, never a second formula. */

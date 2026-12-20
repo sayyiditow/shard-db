@@ -636,15 +636,6 @@ static int prepare_json(const TypedSchema *ts,const char *json,int defaults,
 bad:row_error(err,cap,EINVAL,"invalid record JSON");
 fail:typed_prepared_free(out);return -1;
 }
-int typed_encode_packed_into(const TypedSchema *ts,const char *json,int defaults,
-                              const char *root,const char *object,uint8_t *out,
-                              size_t cap,size_t *used,char *err,size_t errsz){
-    if(used)*used=0;
-    TypedPrepared p;typed_prepared_init(&p);
-    int rc=prepare_json(ts,json,defaults,root,object,&p,NULL,0,0,err,errsz);
-    if(!rc)rc=typed_prepared_compose(&p,out,cap,used,err,errsz);
-    typed_prepared_free(&p);return rc;
-}
 int typed_encode_alloc(const TypedSchema *ts,const char *json,int defaults,
                          const char *root,const char *object,uint8_t **out,
                          size_t *len,char *err,size_t cap){
@@ -727,21 +718,6 @@ int typed_insert_inputs_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *
     }
     if(!rc)rc=prepared_defaults_mode(&p,root,object,1,flags,err,cap);
     if(!rc)rc=prepared_insert_finish(&p,old,out,len,err,cap);
-    typed_prepared_free(&p);return rc;
-}
-
-/* Packed scalar JSON patch. Known object/array values, including computed
-   expressions, fail before composition; legacy computed semantics stay in
-   storage.c until Phase 4 supplies their exact-decimal replacement. */
-int typed_update_json_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
-    const char *json,uint8_t **out,size_t *len,char *err,size_t cap){
-    if(!out||!len)return row_error(err,cap,EINVAL,"invalid output");
-    *out=NULL;*len=0;
-    if(!packed_schema_ok(ts)||!old)return row_error(err,cap,EINVAL,"invalid update");
-    TypedPrepared p;typed_prepared_init(&p);
-    int rc=prepare_json(ts,json,0,NULL,NULL,&p,old,0,0,err,cap);
-    if(!rc)rc=typed_prepared_stamp(&p,DK_AUTO_UPDATE,err,cap);
-    if(!rc)rc=typed_prepared_alloc(&p,out,len,err,cap);
     typed_prepared_free(&p);return rc;
 }
 

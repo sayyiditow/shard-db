@@ -406,8 +406,6 @@ size_t search_criterion_value2_len(const SearchCriterion *c);
 int search_criterion_set(SearchCriterion *c, int second, const char *s, size_t n);
 void search_criterion_clear(SearchCriterion *c);
 int search_criterion_clone(SearchCriterion *dst, const SearchCriterion *src);
-void search_criterion_move(SearchCriterion *dst, SearchCriterion *src);
-
 /* Like-kind for OP_LIKE / OP_ILIKE — determined at compile-criteria time
    from the pattern shape. Fast paths only when every wildcard sits at an
    end and there is no `_` or `\` escape:
@@ -521,9 +519,6 @@ KeySet *keyset_new(size_t capacity_hint);
 /* Exact bytes keyset_new(hint) allocates (object + keys + state at the shared
    capacity rule). 0, or -1 with errno EOVERFLOW. */
 int     keyset_allocation_bytes(size_t capacity_hint, size_t *out);
-/* Slot capacity keyset_new(hint) would use (shared rule; no second
-   formula). 0, or -1 with errno EOVERFLOW. */
-int     keyset_capacity_hint_slots(size_t capacity_hint, size_t *out_slots);
 /* keyset_new charged against `budget` (exact bytes, reserved before
    allocation, rolled back on failure). NULL/ENOBUFS when it does not fit.
    NULL budget = keyset_new. */
@@ -660,10 +655,6 @@ uint64_t now_ms(void);
 uint64_t now_ms_coarse(void);
 uint64_t now_us(void);
 void commit_lock_hold_record(uint64_t t0_us, const char *dir, const char *object);
-/* Bulk CPU attribution: record an already-elapsed span (µs) from
-   query_bulk.c's phase 1 (parse + bucket + pre-grow). No-op without g_db. */
-void bulk_parse_us_record(uint64_t dt_us);
-
 static inline void durability_mark_dirty(_Atomic int *dirty,
                                          _Atomic uint64_t *dirty_since_ms) {
     /* Fast path: a failing strong CAS is still a full RMW and takes the
@@ -849,7 +840,6 @@ void index_sync_test_log_reset(void);
 
 /* util.c */
 void mkdirp(const char *path);
-char *dirname_of(const char *path);
 int parent_dir_copy(const char *path, char *out, size_t out_size);
 /* Remove crash-abandoned index publication siblings without following links. */
 int index_rebuild_temp_sweep(const char *db_root);
@@ -862,8 +852,6 @@ ExcludedKeys parse_excluded_keys(const char *csv);
 int is_excluded(const ExcludedKeys *ex, const char *key);
 void free_excluded(ExcludedKeys *ex);
 void rmrf(const char *path);
-void sort_dedup_file(const char *path);
-
 static inline int typed_json_string_type(enum FieldType t) {
     return t == FT_VARCHAR || t == FT_SHORT || t == FT_INT ||
            t == FT_LONG || t == FT_TIMESTAMP || t == FT_BYTE ||
@@ -960,21 +948,9 @@ char *json_obj_strdup_raw(const JsonObj *o, const char *key);
 
 /* String-or-array field → comma-separated malloc'd string, or NULL on miss. */
 char *json_obj_string_or_array(const JsonObj *o, const char *key);
-int json_get_fields(const char *json, const char **keys, int nkeys, char **out_values);
-int json_get_fields_unescaped(const char *json, const char **keys, int nkeys,
-                              const enum FieldType *field_types, char **out);
 /* 1 iff the raw JSON value span is the unquoted literal null (util.c).
    Call before quote stripping — quoted "null" is a string value. */
 int json_span_is_null(const char *v, size_t len);
-/* json_get_fields + per-field unquoted-null detection + quoted eligible
-   string decoding (varchar and scalar numeric types).
-   out_null[i] = 1 ⇔ field i's raw span was unquoted null; out[i] is then
-   NULL. Same -1 contract as json_get_fields_unescaped. */
-int json_get_fields_null_aware(const char *json, const char **keys, int nkeys,
-                               const enum FieldType *field_types, char **out,
-                               uint8_t *out_null);
-char *extract_field_value(const char *json, const char *field_name);
-
 /* Base64 (util.c, RFC 4648 standard alphabet) */
 size_t b64_encoded_size(size_t raw_len);
 size_t b64_decoded_maxsize(size_t b64_len);
@@ -1071,7 +1047,6 @@ int  field_name_case_collides(const TypedSchema *ts, const char *name);
    packed_free_decl_lines. */
 int  packed_read_decl_lines(const char *obj_dir, char ***lines_out, size_t *n_out);
 void packed_free_decl_lines(char **lines, size_t n);
-int load_splits(const char *db_root, const char *object);
 int load_index_fields(const char *db_root, const char *object, char fields[][256], int max_fields);
 /* Companion to load_index_fields — fills `types[i]` with the IndexType for
    each indexed field at the same position. Returns the same count. Legacy
@@ -1344,12 +1319,6 @@ int conv_numeric_text(const TypedField *f, const char *val, size_t vlen,
                       int64_t *out, char *err, size_t errsz);
 const char *typed_type_name(enum FieldType t);
 void encode_field_len(const TypedField *f, const char *val, size_t vlen, uint8_t *out);
-/* Produce the "now" string for an auto_create / auto_update timestamp field
-   in the form its type expects (buf must be >= 24 bytes). Shared between
-   storage.c's single-record insert/update paths and query.c's bulk-insert
-   value_compute hook. */
-void auto_now_str(const TypedField *f, char *buf, size_t bufsz);
-
 /* Index-key encoder: parses a textual value and emits memcmp-sortable bytes.
    Signed types get a top-bit flip (MIN→0x00..., 0→0x80..., MAX→0xFF...).
    Doubles get IEEE-754 total-order flip (positive: flip sign bit; negative:
@@ -1507,10 +1476,6 @@ static inline int vacuum_recommended(long long live, long long deleted,
    load_schema() call for callers that already have a Schema in hand. */
 long long get_live_count_ll_for_schema(const char *db_root, const char *object,
                                         const Schema *sc);
-/* Persist any in-memory counts cache for the object back to disk. Called
-   from vacuum / shutdown so cmd_size on the next process boot
-   reflects recent updates. */
-void counts_flush(const char *db_root, const char *object);
 void counts_flush_all(void);
 
 /* Drop the cached counters for an object — used after drop-object /
@@ -1726,12 +1691,7 @@ typedef struct {
 void init_field_schema(FieldSchema *fs, const char *db_root, const char *object);
 char *decode_field(const char *raw, size_t raw_len, const char *field, FieldSchema *fs,
                    uint8_t hdr2);
-char *decode_value(const char *raw, size_t raw_len, FieldSchema *fs, uint8_t hdr2);
 char *json_escape_field(char *v);
-/* Return a complete JSON value for a projected typed field. Numeric typed
-   fields are returned as bare JSON numbers; all other projected values are
-   escaped and quoted. Ownership of `v` is consumed. */
-char *json_projected_value(char *v, const TypedField *field);
 char *json_projected_field(const char *raw, size_t raw_len, const char *field,
                            FieldSchema *fs, uint8_t hdr2);
 /* Unprojected rows-format cell for typed field idx: JSON-quoted value, or
@@ -1841,19 +1801,10 @@ int cmd_bulk_insert(const char *db_root, const char *object, const char *input,
                     int if_not_exists);
 int cmd_bulk_insert_string(const char *db_root, const char *object, char *json_str,
                            int if_not_exists);
-int cmd_bulk_insert_delimited(const char *db_root, const char *object,
-                              const char *filepath, char delimiter,
-                              int if_not_exists);
 int cmd_bulk_delete(const char *db_root, const char *object, const char *input);
 int cmd_bulk_delete_string(const char *db_root, const char *object, char *keys_str);
 int cmd_bulk_delete_ex(const char *db_root, const char *object, const char *input, int dry);
 int cmd_bulk_delete_string_ex(const char *db_root, const char *object, char *keys_str, int dry);
-int cmd_bulk_update_delimited_string(const char *db_root, const char *object,
-                                       const char *data, size_t size,
-                                       char delimiter);
-int cmd_bulk_insert_delimited_string(const char *db_root, const char *object,
-                                       const char *data, size_t size,
-                                       char delimiter, int if_not_exists);
 /* if_json (optional) is a JSON object {field:value,...} re-verified under
    the wrlock per record in phase 2 — same optimistic-concurrency semantics
    as single-op `if`. Records that match the criteria but fail the if are
@@ -1861,12 +1812,6 @@ int cmd_bulk_insert_delimited_string(const char *db_root, const char *object,
 int cmd_bulk_update(const char *db_root, const char *object,
                     const char *criteria_json, const char *value_json,
                     const char *if_json, int limit, int dry_run);
-/* Per-key partial update from a delimited text file. Row shape:
-   key<DELIM>field1<DELIM>field2<DELIM>... in fields.conf active-field order.
-   Semantics: update-only, key must exist, blank cell = leave alone,
-   non-blank cell = overwrite. */
-int cmd_bulk_update_delimited(const char *db_root, const char *object,
-                               const char *filepath, char delimiter);
 /* Per-key partial update from a JSON array. Shape: [{"id":"k","data":{...}}, ...].
    Semantics: update-only, key must exist; only fields present in `data` are
    overwritten, fields absent from `data` keep their existing value.
@@ -2198,7 +2143,6 @@ static inline uint32_t resolve_timeout_ms(void) {
 int cmd_server(const char *db_root, int daemonize);
 int cmd_stop(const char *db_root);
 int cmd_status(const char *db_root);
-void shard_db_offline_init(const char *db_root); /* minimal g_db stub for offline maintenance commands */
 int cmd_query(int port, int argc, char **argv);
 int cmd_query_json(int port, const char *json);
 int cmd_put_file_tcp(int port, const char *dir, const char *object,
