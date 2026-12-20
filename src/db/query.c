@@ -1546,7 +1546,7 @@ static void *shard_count_worker(void *arg) {
 
     /* The pass-1 probe reader must die before the batch fetch: every
      * partition the fetcher builds routes to THIS worker's shard, so
-     * kf_reval_fetch_one would re-acquire the same kfcache entry on this
+     * kf_reval_fetch_impl would re-acquire the same kfcache entry on this
      * thread while we still hold it. The kfcache rwlocks are writer-
      * preferring NONRECURSIVE (shard_db_internal.h) — a recursive reader
      * parked behind a queued mutation writer self-deadlocks (worker waits

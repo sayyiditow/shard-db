@@ -4,7 +4,7 @@
  * Shape: the indexed-count two-pass worker pre-opens its shard's kf reader
  * for the pass-1 bitmap probe and used to carry it into the pass-2 batch
  * fetch. Every batch entry routes to the worker's OWN shard, so
- * slotcask_bulk_fetch_resolved's kf_reval_fetch_one re-acquired the SAME
+ * slotcask_bulk_fetch_resolved's kf_reval_fetch_impl re-acquired the SAME
  * kfcache entry on the same thread. The kfcache rwlocks are writer-
  * preferring NONRECURSIVE (shard_db_internal.h): with a mutation writer
  * queued behind the probe reader, the recursive reader blocks behind the
