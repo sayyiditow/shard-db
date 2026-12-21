@@ -17,6 +17,21 @@ extern int order_walk_bounds_for_test(const char *db_root, const char *object,
 extern long order_walk_scanned_for_test(void);
 extern void order_walk_scanned_reset_for_test(void);
 
+static int owrb_cat_row(int i, char *key, size_t kcap, char *val, size_t vcap, void *ctx) {
+    (void)ctx;
+    snprintf(key, kcap, "k%04d", i);
+    snprintf(val, vcap, "{\"cat\":\"x\",\"t\":%d}", i);
+    return 0;
+}
+
+static int owrb_tag_row(int i, char *key, size_t kcap, char *val, size_t vcap, void *ctx) {
+    (void)ctx;
+    const char *tag = (i >= 990 && i < 993) ? "rare" : "common";
+    snprintf(key, kcap, "k%04d", i);
+    snprintf(val, vcap, "{\"tag\":\"%s\",\"t\":%d}", tag, i);
+    return 0;
+}
+
 static int test_order_walk_bounds_helper(void) {
     TestEnv env; TestClient *tc; char *resp = NULL;
     if (test_env_start(&env) != 0) { ASSERT_TRUE(0, "spawn"); return 1; }
@@ -73,13 +88,8 @@ static int test_order_walk_d3_bounded(void) {
     ASSERT_CONTAINS(resp, "\"status\":\"created\"", "create ob"); free(resp); resp=NULL;
 
     /* 1000 rows, all cat=x. t = i. Window t>=980 holds 20 rows (< limit 25). */
-    for (int i = 0; i < 1000; i++) {
-        char req[256];
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"insert\",\"dir\":\"d\",\"object\":\"ob\",\"key\":\"k%04d\","
-            "\"value\":{\"cat\":\"x\",\"t\":%d}}", i, i);
-        tc_request(tc, req, &resp); free(resp); resp=NULL;
-    }
+    ASSERT_EQ_INT(tc_bulk_insert(tc, "d", "ob", 1000, owrb_cat_row, NULL), 0,
+                  "bulk-load 1000 rows (cat=x)");
 
     order_walk_scanned_reset_for_test();
     /* cat=x is broad/saturated → D3 order walk on t. Window t>=980 (20 rows). */
@@ -118,14 +128,8 @@ static int test_order_walk_cursor_bounded(void) {
 
     /* 1000 rows. Only 3 have tag=rare, all in the window t>=990 (sparse: <limit).
      * The other 997 are tag=common spread across t=0..996. */
-    for (int i = 0; i < 1000; i++) {
-        char req[256];
-        const char *tag = (i >= 990 && i < 993) ? "rare" : "common";
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"insert\",\"dir\":\"c\",\"object\":\"ob\",\"key\":\"k%04d\","
-            "\"value\":{\"tag\":\"%s\",\"t\":%d}}", i, tag, i);
-        tc_request(tc, req, &resp); free(resp); resp=NULL;
-    }
+    ASSERT_EQ_INT(tc_bulk_insert(tc, "c", "ob", 1000, owrb_tag_row, NULL), 0,
+                  "bulk-load 1000 rows (tag rare/common)");
 
     order_walk_scanned_reset_for_test();
     /* cursor:null, sparse tag=rare + window t>=985, order by t. Matches=3<limit. */

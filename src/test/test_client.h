@@ -37,6 +37,19 @@ int tc_request(TestClient *tc, const char *json, char **out_response);
 int tc_send(TestClient *tc, const char *json);
 int tc_recv(TestClient *tc, char **out_response);
 
+/* Row generator for tc_bulk_insert: write row i's key and its value (a JSON
+   object, e.g. {"a":"x"}) into the buffers; return 0, or -1 to fail. */
+typedef int (*tc_row_fn)(int i, char *key, size_t keycap,
+                         char *val, size_t valcap, void *ctx);
+
+/* Load rows 0..n-1 as large bulk-insert requests (2000 rows each) instead of
+   one single insert per row: fixture loading should cost one commit window
+   per chunk, not one per row (a durable single write is several full syncs,
+   most expensive on macOS). Returns 0 on success, -1 on a transport error,
+   a row-generator failure or an {"error":...} reply. */
+int tc_bulk_insert(TestClient *tc, const char *dir, const char *object,
+                   int n, tc_row_fn row, void *ctx);
+
 void tc_close(TestClient *tc);
 
 #endif
