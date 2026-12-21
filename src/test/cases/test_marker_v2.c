@@ -459,4 +459,4 @@ static int test_marker_v2_run(void) {
     if (mv2_parser_cases() != 0) return 1;
     return mv2_gate_cases();
 }
-TEST_REGISTER("test-marker-v2", test_marker_v2_run)
+TEST_REGISTER_FILE_MARKERS("test-marker-v2", test_marker_v2_run)

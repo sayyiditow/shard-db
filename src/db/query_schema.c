@@ -309,7 +309,7 @@ static int rewrite_fields_conf_for_edit(const char *obj_dir,
         unlink(fpath_new);
         return -1;
     }
-    /* D-6: fsync(tmp) -> rename -> fsync(parent). Returns 0 on success, -1 if
+    /* D-6: shard_fsync(tmp) -> rename -> shard_fsync(parent). Returns 0 on success, -1 if
        the file was not replaced, and 1 if it WAS replaced but the parent sync
        failed (applied, durability unconfirmed): the caller must invalidate its
        caches because the new fields.conf is live. */
@@ -1494,7 +1494,7 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
     int fields_ok = 1;
     for (int i = 0; i < nfields; i++)
         if (fprintf(f, "%s\n", field_specs[i]) < 0) fields_ok = 0;
-    if (fflush(f) != 0 || fsync(fileno(f)) != 0) fields_ok = 0;
+    if (fflush(f) != 0 || shard_fsync(fileno(f)) != 0) fields_ok = 0;
     if (fclose(f) != 0) fields_ok = 0;
     if (!fields_ok) {
         unlink(path);
@@ -1830,7 +1830,7 @@ static int drop_intent_write(const char *db_root, const DropIntent *in,
     int n = snprintf(body, sizeof(body), "v1\t%llu\t%llu\t%llu\t%s\t%s\t%s\n",
                      in->dev, in->ino, in->fields_ino, in->dir, in->object, in->trashname);
     int ok = n > 0 && n < (int)sizeof(body) && write(fd, body, (size_t)n) == n &&
-             fsync(fd) == 0;
+             shard_fsync(fd) == 0;
     if (close(fd) != 0) ok = 0;
     if (!ok || rename(tmp, intent_path) != 0 || fsync_dir(trash) != 0 ||
         (created && fsync_dir(db_root) != 0)) {

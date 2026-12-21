@@ -37,4 +37,4 @@ static int test_reservation_run(void) {
     }
     return t_ctx->failed ? 1 : 0;
 }
-TEST_REGISTER("test-write-reservation", test_reservation_run)
+TEST_REGISTER_FILE_MARKERS("test-write-reservation", test_reservation_run)

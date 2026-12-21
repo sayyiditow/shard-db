@@ -50,7 +50,12 @@ void durability_test_msync_counts(int *succeeded, int *failed) {
 }
 #endif
 
-int durability_msync(void *addr, size_t len) {
+/* One counted durability step. datasync_fd < 0: msync(MS_SYNC) of [addr,len).
+   datasync_fd >= 0 (Linux fast path, see durability_sync_mapped_range): the
+   step is fdatasync(datasync_fd). Either way it is exactly one "msync call"
+   to the TEST_BUILD fault-injection seam, so tests that fail the Nth
+   durability step still exercise the same error handling. */
+static int durability_sync_pages(void *addr, size_t len, int datasync_fd) {
 #ifdef TEST_BUILD
     pthread_mutex_lock(&g_durability_msync_test_lock);
     g_durability_msync_call_count++;
@@ -69,7 +74,7 @@ int durability_msync(void *addr, size_t len) {
     pthread_mutex_unlock(&g_durability_msync_test_lock);
 #endif
 
-    int rc = msync(addr, len, MS_SYNC);
+    int rc = datasync_fd >= 0 ? shard_fdatasync(datasync_fd) : msync(addr, len, MS_SYNC);
 
 #ifdef TEST_BUILD
     int saved_errno = errno;
@@ -81,6 +86,65 @@ int durability_msync(void *addr, size_t len) {
 #endif
 
     return rc;
+}
+
+/* Flush a file to stable storage.
+   Linux / BSD: fsync / fdatasync.
+   macOS: fsync and fdatasync only push data to the drive, which may keep it in
+   its volatile write cache; only fcntl(F_FULLFSYNC) asks the drive to flush
+   it. Every durability step in the engine goes through these two helpers, so
+   an acknowledged write survives power loss there too. Filesystems that do not
+   support F_FULLFSYNC (some network and FUSE mounts) fall back to fsync, the
+   strongest call they offer. Costs milliseconds per call on Apple hardware. */
+static int shard_full_sync(int fd) {
+#ifdef __APPLE__
+    int rc;
+    do { rc = fcntl(fd, F_FULLFSYNC); } while (rc == -1 && errno == EINTR);
+    if (rc == -1 && (errno == ENOTSUP || errno == EINVAL || errno == ENOTTY))
+        do { rc = fsync(fd); } while (rc == -1 && errno == EINTR);
+    return rc;
+#else
+    return fsync(fd);
+#endif
+}
+
+int shard_fsync(int fd) { return shard_full_sync(fd); }
+
+int shard_fdatasync(int fd) {
+#if defined(__APPLE__)
+    return shard_full_sync(fd);
+#else
+    return fdatasync(fd);
+#endif
+}
+
+int durability_msync(void *addr, size_t len) {
+    return durability_sync_pages(addr, len, -1);
+}
+
+/* Make [offset, offset+len) of a MAP_SHARED segment mapping durable, where fd
+   is the file the mapping was created from.
+
+   Linux: fdatasync(fd) alone. The kernel marks a page dirty in the page cache
+   at the first store through a shared mapping (page_mkwrite), and
+   fdatasync writes back every dirty page of the file, mapped stores included
+   (checked with /proc/self/smaps: dirty kB drops to 0 and the bytes re-read
+   correctly after the cache is dropped). The msync(MS_SYNC) that used to
+   precede it wrote the same pages and then did a full fsync of the file, so
+   it only added a second, costlier journal commit. The segment files never
+   change size after creation, so the data-sync's metadata is sufficient.
+
+   Elsewhere: keep msync + fdatasync. macOS and the BSDs do not promise that
+   fdatasync/fsync covers pages that were never msynced. */
+int durability_sync_mapped_range(void *base, size_t offset, size_t len, int fd) {
+    if (!base || len == 0 || fd < 0) { errno = EINVAL; return -1; }
+#ifdef __linux__
+    (void)offset;
+    return durability_sync_pages(base, len, fd);
+#else
+    if (durability_msync_range(base, offset, len) != 0) return -1;
+    return shard_fdatasync(fd) != 0 ? -1 : 0;
+#endif
 }
 
 int durability_msync_range(void *base, size_t offset, size_t len) {
@@ -148,7 +212,7 @@ int durability_fsync(int fd) {
     }
     pthread_mutex_unlock(&g_durability_fsync_test_lock);
 #endif
-    return fsync(fd);
+    return shard_fsync(fd);
 }
 
 /* fsync a regular file by path (open O_RDONLY, durability_fsync, close).

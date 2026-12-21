@@ -468,9 +468,9 @@ static int bitmap_update(const char *db_root, const char *object,
     }
 
     int rc = 0;
-    if (old_val && bm_clear(bm, old_val, old_len, kf_slot) != 0) rc = -1;
+    if (old_val && bm_clear_commit(bm, old_val, old_len, kf_slot) != 0) rc = -1;
     if (new_val) {
-        if (bm_set(bm, new_val, new_len, kf_slot) != 0) {
+        if (bm_set_commit(bm, new_val, new_len, kf_slot) != 0) {
             rc = -1;
         }
     }
@@ -720,10 +720,10 @@ int bitmap_prepare_set_apply(BitmapPrepareSet *set) {
             rc = -1;
         } else {
             if (e->old_val) {
-                if (bm_clear(bm, e->old_val, e->old_len, e->kf_slot) != 0) rc = -1;
+                if (bm_clear_commit(bm, e->old_val, e->old_len, e->kf_slot) != 0) rc = -1;
             }
             if (e->new_val) {
-                if (bm_set(bm, e->new_val, e->new_len, e->kf_slot) != 0) rc = -1;
+                if (bm_set_commit(bm, e->new_val, e->new_len, e->kf_slot) != 0) rc = -1;
             }
             if (e->sync_after) {
                 if (bm_sync(bm) != 0) rc = -1;
@@ -950,10 +950,10 @@ int bitmap_prepare_window_apply(BitmapPrepareWindow *win) {
             continue;
         }
         if (op->old_val) {
-            if (bm_clear(bm, op->old_val, op->old_len, op->kf_slot) != 0) rc = -1;
+            if (bm_clear_commit(bm, op->old_val, op->old_len, op->kf_slot) != 0) rc = -1;
         }
         if (op->new_val) {
-            if (bm_set(bm, op->new_val, op->new_len, op->kf_slot) != 0) rc = -1;
+            if (bm_set_commit(bm, op->new_val, op->new_len, op->kf_slot) != 0) rc = -1;
         }
         if (op->sync_after) {
             if (bm_sync(bm) != 0) rc = -1;

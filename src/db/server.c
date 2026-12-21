@@ -157,7 +157,7 @@ static int write_conf_atomic(const char *path, const char *buf, size_t len) {
         if (w <= 0) { int e = errno ? errno : EIO; close(fd); unlink(tmp); errno = e; return -1; }
         off += (size_t)w;
     }
-    if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (shard_fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
     if (close(fd) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
     if (rename(tmp, path) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
     return fsync_dir(dir);
@@ -5892,7 +5892,7 @@ int cmd_export_schema(int port,const char *path){
         char block[8192];size_t n;
         while((n=fread(block,1,sizeof(block),stage)))if(fwrite(block,1,n,out)!=n){error=1;break;}
         if(ferror(stage)||ferror(out)||fflush(out))error=1;
-        if(named&&fsync(fileno(out)))error=1;
+        if(named&&shard_fsync(fileno(out)))error=1;
     }
     if(named&&out&&out!=stdout&&fclose(out))error=1;
     if(fclose(stage))error=1;
@@ -6192,7 +6192,7 @@ int cmd_get_file_tcp(int port, const char *dir, const char *object,
         close_out = 1;
     }
     int werr = write_all(ofd, raw, raw_len);
-    if (using_tmp && werr == 0 && fsync(ofd) != 0) werr = -1;
+    if (using_tmp && werr == 0 && shard_fsync(ofd) != 0) werr = -1;
     if (close_out && close(ofd) != 0) werr = -1;
     if (using_tmp) {
         if (werr == 0 && rename(tmp_out, out_path) != 0) {

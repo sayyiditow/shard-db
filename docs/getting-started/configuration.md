@@ -208,6 +208,12 @@ Each indexed field is split into `index_splits_for(splits)` btree files — non-
 
 Pre-2026.05.5 installs with legacy v1 (probe-into-slot, `data/NNN.bin` shard files with Zone A + Zone B layout) must first upgrade to 2026.05.4 and run that release's `./migrate` to convert objects to the slotcask layout — 2026.05.5+ refuses v1 objects at load.
 
+## Diagnostic environment
+
+| Variable | Effect |
+|---|---|
+| `SHARD_DB_NO_MARKER_SLOT=1` | Publish commit-intent markers as files instead of the per-shard slot (`data/kf/<shard>.mk`). Leave unset in normal operation; slots already holding an intent are still replayed. |
+
 ## Next
 
 - [Operations → Deployment](../operations/deployment.md) — systemd unit, native TLS or reverse-proxy TLS, log rotation.

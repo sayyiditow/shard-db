@@ -1888,4 +1888,4 @@ static int test_request_flush_batching_run(void) {
     rf_db_close(&w);
     return t_ctx->failed > 0 ? 1 : 0;
 }
-TEST_REGISTER("test-request-flush-batching", test_request_flush_batching_run)
+TEST_REGISTER_FILE_MARKERS("test-request-flush-batching", test_request_flush_batching_run)

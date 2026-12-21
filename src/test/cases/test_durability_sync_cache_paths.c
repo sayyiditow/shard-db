@@ -220,12 +220,15 @@ static int test_durability_cache_paths_run(void) {
     snprintf(paths[20], sizeof(paths[20]), "%s/20.kf", dir);
     ASSERT_EQ_INT(create_kf_reader_fixture(paths[20]), 0,
                   "create read-only uncached-fallback fixture");
+    /* Readers never receive an unlocked private mapping (kf window stores are
+       pwrite, not atomic): with every slot held a reader waits a bounded time
+       and then fails loudly with EBUSY. */
     SlotcaskKfHandle reader;
-    ASSERT_EQ_INT(kfcache_acquire(&reader, paths[20], 8, 0), 0,
-                  "reader can acquire while every cache slot is held");
-    ASSERT_EQ_INT(reader.slot, -1,
-                  "reader retains uncached fallback under contention");
-    kfcache_release(&reader);
+    errno = 0;
+    ASSERT_EQ_INT(kfcache_acquire(&reader, paths[20], 8, 0), -1,
+                  "reader fails (bounded) while every cache slot is held");
+    ASSERT_EQ_INT(errno, EBUSY,
+                  "reader reports EBUSY instead of serving an uncached mapping");
 
     for (int i = 0; i < held_count; i++) {
         pthread_rwlock_unlock(&g_kfcache[held_slots[i]].rwlock);
@@ -236,6 +239,10 @@ static int test_durability_cache_paths_run(void) {
                   1, "required-cache writer completes after holder release");
     ASSERT_EQ_INT(writer_ctx.rc, 0,
                   "required-cache writer succeeds after contention clears");
+    ASSERT_EQ_INT(kfcache_acquire(&reader, paths[20], 8, 0), 0,
+                  "reader acquires once contention clears");
+    ASSERT_TRUE(reader.slot >= 0, "reader receives a tracked, locked cache slot");
+    kfcache_release(&reader);
     ASSERT_TRUE(writer_ctx.slot >= 0,
                 "unblocked writer receives a tracked cache slot");
 

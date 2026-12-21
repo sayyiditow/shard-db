@@ -248,6 +248,9 @@ int  bm_dict_contains(BitmapShard *bm, const uint8_t *value, size_t vlen);
    Returns 0 on success, -1 on failure. */
 int  bm_set(BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot);
 int  bm_clear(BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot);
+/* Commit-path variants of bm_set/bm_clear: the byte is written with pwrite. */
+int  bm_set_commit(BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot);
+int  bm_clear_commit(BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot);
 int  bm_test(const BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot);
 
 /* Walk every set bit for `value`, calling `cb(slot, ctx)` per match.

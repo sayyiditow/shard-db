@@ -740,8 +740,15 @@ typedef enum {
     BG_RUNTIME_EMBEDDED
 } BgRuntimeMode;
 
+/* fsync/fdatasync that reach stable storage on every platform (macOS uses
+   F_FULLFSYNC). All durability steps use these, never the libc calls. */
+int shard_fsync(int fd);
+int shard_fdatasync(int fd);
 int durability_msync(void *addr, size_t len);
 int durability_msync_range(void *base, size_t offset, size_t len);
+/* Durably sync [offset, offset+len) of a shared segment mapping backed by fd:
+   fdatasync alone on Linux, msync + fdatasync elsewhere. */
+int durability_sync_mapped_range(void *base, size_t offset, size_t len, int fd);
 int durability_flush_dirty(_Atomic int *dirty,
                            _Atomic uint64_t *dirty_since_ms,
                            void *addr, size_t len);

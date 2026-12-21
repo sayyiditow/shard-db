@@ -409,4 +409,4 @@ static int test_kfm2_replay_own_slot(void) {
     kos_close(&w);
     return t_ctx->failed > 0 ? 1 : 0;
 }
-TEST_REGISTER("test-kfm2-replay-own-slot", test_kfm2_replay_own_slot)
+TEST_REGISTER_FILE_MARKERS("test-kfm2-replay-own-slot", test_kfm2_replay_own_slot)

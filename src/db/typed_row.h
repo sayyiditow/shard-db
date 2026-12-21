@@ -55,6 +55,14 @@ typedef struct {
     uint8_t *owned[MAX_FIELDS];
     uint8_t seen[MAX_FIELDS];
     size_t bytes;
+    /* Bytes retained by owned[] (sum of max(cells[i].len,1) over owned cells),
+     * maintained by replace_cell/typed_prepared_free so the memory-cap checks
+     * are O(1) instead of a loop over every field per cell set. */
+    size_t heap;
+    /* Set once packed_schema_ok(schema) passed in typed_prepared_zero/_old;
+     * the schema is const for the life of a prepared row, so per-field calls
+     * need not re-validate it (that made a row build O(nfields^2)). */
+    uint8_t checked;
 } TypedPrepared;
 
 /* The schema's fields/names/defaults are already parsed. Only TYPE tokens

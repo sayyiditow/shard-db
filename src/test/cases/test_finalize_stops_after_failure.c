@@ -160,6 +160,11 @@ static int fsf_marker_count(const char *base) {
     while ((e = readdir(d)) != NULL) {
         size_t L = strlen(e->d_name);
         if (L > 11 && strcmp(e->d_name + L - 11, "_marker.dat") == 0) n++;
+        if (L > 3 && strcmp(e->d_name + L - 3, ".mk") == 0) {
+            char sp[PATH_MAX];
+            snprintf(sp, sizeof(sp), "%s/%s", kdir, e->d_name);
+            if (marker_slot_test_read(sp, NULL, NULL) == 0) n++;
+        }
     }
     closedir(d);
     return n;
@@ -308,8 +313,80 @@ static int test_finalize_stops_after_failure(void) {
     fsf_close(&w);
     return t_ctx->failed > 0 ? 1 : 0;
 }
-TEST_REGISTER("test-finalize-stops-after-failure",
+TEST_REGISTER_FILE_MARKERS("test-finalize-stops-after-failure",
               test_finalize_stops_after_failure)
+
+/* ── variant d: one request, three windows, window 1's slot sync fails ──
+   Window 1 publishes into the slot but its fdatasync is unconfirmed. Windows
+   2..3 would fall back to marker FILES whose directory fsync succeeds, so a
+   crash would replay only those, committing behind window 1's flag==0 slots.
+   They must not publish at all: their records fail retryably (-1). */
+static int test_finalize_stops_after_slot_sync_failure_windows(void) {
+    Fsf w;
+    ASSERT_EQ_INT(fsf_open(&w, 2 /* three windows over six records */), 0, "open db");
+    if (t_ctx->failed) { fsf_close(&w); return 1; }
+
+    char keys[FSF_NK + 1][24], vals[FSF_NK + 1][24];
+    SlotcaskBulkRec recs[FSF_NK + 1];
+    fsf_fill_batch(keys, vals, recs, "r", FSF_NK, 0);
+    SlotcaskBulkShardInput in;
+    memset(&in, 0, sizeof(in));
+    in.kf_shard_id = 0;
+    in.recs = recs;
+    in.nrecs = FSF_NK;
+    in.kind = SLOTCASK_BULK_INPUT_UPSERT;
+    FsfHooks hooks;
+    fsf_fill_opts(&in.opts.upsert, &hooks);
+
+    marker_slot_test_fail_sync_ordinal(1);   /* window 1's slot sync unconfirmed */
+    errno = 0;
+    int rc = slotcask_bulk_request_execute(&w.db, &in, 1);
+    marker_slot_test_fail_sync_ordinal(0);
+    ASSERT_EQ_INT(rc, -1, "request does not report success");
+    ASSERT_EQ_INT(in.rc, -2, "window 1 is the retained -2");
+    ASSERT_EQ_INT(fsf_marker_count(w.base), 1,
+                  "only window 1's slot marker exists (windows 2..3 published none)");
+    char msg[96];
+    for (int i = 2; i < FSF_NK; i++) {
+        snprintf(msg, sizeof(msg), "later-window record %d failed retryably", i);
+        ASSERT_EQ_INT(recs[i].status, -1, msg);
+        snprintf(msg, sizeof(msg), "later-window record %d unreadable", i);
+        ASSERT_EQ_INT(fsf_readable(&w, keys[i], vals[i]), 0, msg);
+    }
+    ASSERT_EQ_INT((int)atomic_load(&hooks.prepares), 1,
+                  "only window 1 was planned/prepared");
+
+    /* A follow-up write's gate replay converges window 1 only. */
+    char kl[24] = "", vl[24] = "vlast";
+    SlotcaskBulkRec rl;
+    for (int i = 0; i < 2000000; i++) {
+        snprintf(kl, sizeof(kl), "rLast%d", i);
+        if (fsf_shard_of(kl) == 0) break;
+    }
+    memset(&rl, 0, sizeof(rl));
+    rl.key = kl; rl.klen = strlen(kl); rl.value = vl; rl.vlen = strlen(vl);
+    SlotcaskBulkShardInput fin;
+    memset(&fin, 0, sizeof(fin));
+    fin.kf_shard_id = 0; fin.recs = &rl; fin.nrecs = 1;
+    fin.kind = SLOTCASK_BULK_INPUT_UPSERT;
+    FsfHooks fhooks;
+    fsf_fill_opts(&fin.opts.upsert, &fhooks);
+    ASSERT_EQ_INT(slotcask_bulk_request_execute(&w.db, &fin, 1), 0,
+                  "follow-up write (gate replay) succeeds");
+    for (int i = 0; i < 2; i++) {
+        snprintf(msg, sizeof(msg), "window-1 record %d readable after replay", i);
+        ASSERT_EQ_INT(fsf_readable(&w, keys[i], vals[i]), 1, msg);
+    }
+    for (int i = 2; i < FSF_NK; i++) {
+        snprintf(msg, sizeof(msg), "later-window record %d never written", i);
+        ASSERT_EQ_INT(fsf_readable(&w, keys[i], vals[i]), 0, msg);
+    }
+    ASSERT_EQ_INT(fsf_marker_count(w.base), 0, "no markers after replay");
+    fsf_close(&w);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+TEST_REGISTER("test-finalize-stops-after-slot-sync-failure-windows",
+              test_finalize_stops_after_slot_sync_failure_windows)
 
 /* ── variant b: two-member chain, committer fails ───────────────────── */
 
@@ -369,7 +446,8 @@ static int fsf_pinned_pair(char *ka, char *va, char *kb, char *vb,
     return 0;
 }
 
-static int test_finalize_stops_after_failure_chain(void) {
+static int fsf_chain_slot_mode;   /* 1: fail the committer's slot fdatasync instead */
+static int fsf_chain_body(void) {
     Fsf *w = calloc(1, sizeof(*w));
     ASSERT_NOT_NULL(w, "alloc");
     if (!w) return 1;
@@ -402,9 +480,14 @@ static int test_finalize_stops_after_failure_chain(void) {
     g_shard_test_pause_phase = SHARD_TEST_PHASE_PRE_MERGE;
     g_shard_test_pause_occurrence = 1;
 
-    bulk_test_fail_member_finalize_ordinal(1);   /* committer fails before K */
+    if (fsf_chain_slot_mode)   /* committer's slot publish: written, sync unconfirmed */
+        marker_slot_test_fail_sync_ordinal(1);
+    else
+        bulk_test_fail_member_finalize_ordinal(1);   /* committer fails before K */
     if (pthread_create(&tha, NULL, fsf_req_thread, &reqa) != 0) {
         ASSERT_TRUE(0, "spawn committer");
+        marker_slot_test_fail_sync_ordinal(0);
+        bulk_test_fail_member_finalize_ordinal(0);
         atomic_store(&g_shard_test_pause_release, 1);
         fsf_close(w); free(w);
         return t_ctx->failed > 0 ? 1 : 0;
@@ -418,6 +501,8 @@ static int test_finalize_stops_after_failure_chain(void) {
     g_shard_test_pause_occurrence = 1;
     if (pthread_create(&thb, NULL, fsf_req_thread, &reqb) != 0) {
         ASSERT_TRUE(0, "spawn joiner");
+        marker_slot_test_fail_sync_ordinal(0);
+        bulk_test_fail_member_finalize_ordinal(0);
         atomic_store(&g_shard_test_pause_release, 1);
         pthread_join(tha, NULL);
         fsf_close(w); free(w);
@@ -440,9 +525,14 @@ static int test_finalize_stops_after_failure_chain(void) {
     ASSERT_EQ_INT(reqa.in.rc, -2, "committer fold verdict is the retained -2");
     ASSERT_EQ_INT(reqa.rc, -1, "committer reports the pending outcome");
     ASSERT_EQ_INT(reqa.err, EINPROGRESS, "committer errno EINPROGRESS");
-    ASSERT_EQ_INT(reqb.in.rc, -2, "joiner fold verdict is the retained -2");
-    ASSERT_EQ_INT(reqb.rc, -1, "joiner reports the pending outcome (skipped)");
-    ASSERT_EQ_INT(reqb.err, EINPROGRESS, "joiner errno EINPROGRESS");
+    /* Slot mode: the joiner never publishes (an unconfirmed slot intent must
+       not be followed by a durable later marker), so it fails retryably
+       (-1/EIO, nothing staged) instead of pending. */
+    ASSERT_EQ_INT(reqb.in.rc, fsf_chain_slot_mode ? -1 : -2,
+                  "joiner fold verdict (-2 retained, or -1 retryable in slot mode)");
+    ASSERT_EQ_INT(reqb.rc, -1, "joiner reports the pending/failed outcome");
+    ASSERT_EQ_INT(reqb.err, fsf_chain_slot_mode ? EIO : EINPROGRESS,
+                  "joiner errno (EINPROGRESS, or EIO in slot mode)");
     ASSERT_EQ_INT((int)atomic_load(&g_shard_test_bulk_chains), 1,
                   "one merged chain");
 
@@ -452,12 +542,13 @@ static int test_finalize_stops_after_failure_chain(void) {
     ASSERT_EQ_INT(fsf_readable(w, kb, vb), 0, msg);
     ASSERT_EQ_INT(fsf_exists_probe(w, ka), 0, "committer key not exists");
     ASSERT_EQ_INT(fsf_exists_probe(w, kb), 0, "joiner key not exists");
-    ASSERT_EQ_INT(fsf_marker_count(w->base), 2,
-                  "both members' markers retained");
+    ASSERT_EQ_INT(fsf_marker_count(w->base), fsf_chain_slot_mode ? 1 : 2,
+                  "retained markers (the joiner publishes none in slot mode)");
 
     /* Disarm; a follow-up write on the shard runs the gate replay, which
        converges both retained markers in marker order. */
     bulk_test_fail_member_finalize_ordinal(0);
+    marker_slot_test_fail_sync_ordinal(0);
     static SlotcaskBulkRec rlast;
     static char kl[24], vl[24];
     int found = 0;
@@ -486,11 +577,11 @@ static int test_finalize_stops_after_failure_chain(void) {
     snprintf(msg, sizeof(msg), "committer key readable after replay (%.24s)", ka);
     ASSERT_EQ_INT(fsf_readable(w, ka, va), 1, msg);
     snprintf(msg, sizeof(msg), "joiner key readable after replay (%.24s)", kb);
-    ASSERT_EQ_INT(fsf_readable(w, kb, vb), 1, msg);
+    ASSERT_EQ_INT(fsf_readable(w, kb, vb), fsf_chain_slot_mode ? 0 : 1, msg);
     snprintf(msg, sizeof(msg), "follow-up key readable (%.24s)", kl);
     ASSERT_EQ_INT(fsf_readable(w, kl, vl), 1, msg);
     ASSERT_EQ_INT(fsf_exists_probe(w, ka), 1, "committer key exists");
-    ASSERT_EQ_INT(fsf_exists_probe(w, kb), 1, "joiner key exists");
+    ASSERT_EQ_INT(fsf_exists_probe(w, kb), fsf_chain_slot_mode ? 0 : 1, "joiner key exists");
     ASSERT_EQ_INT(fsf_marker_count(w->base), 0, "no markers after replay");
 
     /* Exactly one terminal hook per member, no matter the skip. */
@@ -500,10 +591,17 @@ static int test_finalize_stops_after_failure_chain(void) {
                   "committer never commit_done");
     ASSERT_EQ_INT((int)atomic_load(&ha.aborts), 0,
                   "committer never abort");
+    if (fsf_chain_slot_mode) {
+        /* Never planned, so nothing was prepared and no hook may fire. */
+        ASSERT_EQ_INT((int)(atomic_load(&hb.releases) + atomic_load(&hb.aborts) +
+                            atomic_load(&hb.commits)), 0,
+                      "unpublished joiner fired no terminal hook");
+    } else
     ASSERT_EQ_INT((int)atomic_load(&hb.releases), 1,
                   "skipped joiner released exactly once");
     ASSERT_EQ_INT((int)atomic_load(&hb.commits), 0,
                   "skipped joiner never commit_done");
+    if (!fsf_chain_slot_mode)
     ASSERT_EQ_INT((int)atomic_load(&hb.aborts), 0,
                   "skipped joiner never abort");
     ASSERT_EQ_INT((int)atomic_load(&fhooks.commits), 1,
@@ -513,5 +611,83 @@ static int test_finalize_stops_after_failure_chain(void) {
     free(w);
     return t_ctx->failed > 0 ? 1 : 0;
 }
-TEST_REGISTER("test-finalize-stops-after-failure-chain",
+static int test_finalize_stops_after_failure_chain(void) {
+    fsf_chain_slot_mode = 0;
+    return fsf_chain_body();
+}
+TEST_REGISTER_FILE_MARKERS("test-finalize-stops-after-failure-chain",
               test_finalize_stops_after_failure_chain)
+
+/* Variant c: marker SLOT mode. The committer's slot publish reports an
+   unconfirmed fdatasync, so its finalize is skipped (marker_dir_failed) and
+   the joiner must be held back behind its holes exactly as for a failed
+   finalize (review finding: the skip used to return 0 and not stop the
+   chain). */
+static int test_finalize_stops_after_slot_sync_failure(void) {
+    fsf_chain_slot_mode = 1;
+    return fsf_chain_body();
+}
+TEST_REGISTER("test-finalize-stops-after-slot-sync-failure",
+              test_finalize_stops_after_slot_sync_failure)
+
+/* ── variant e (convergence smoke test): window 1's K-store pwrite fails ──
+   The failed pwrite is parked per thread; the deferred request must fail the
+   window at its own apply (not leave the error for whichever sync on this
+   thread runs next). Contract pinned here: the fault surfaces exactly once
+   and, after the request and a follow-up write, every record is readable and
+   no marker is left (no acknowledged-but-lost window). The cross-window
+   absorption interleaving itself (abandoned reservations in a later window)
+   is not constructible with the current harness. */
+static int test_finalize_kf_pwrite_failure_windows(void) {
+    Fsf w;
+    ASSERT_EQ_INT(fsf_open(&w, 2 /* three windows over six records */), 0, "open db");
+    if (t_ctx->failed) { fsf_close(&w); return 1; }
+
+    char keys[FSF_NK][24], vals[FSF_NK][24];
+    SlotcaskBulkRec recs[FSF_NK];
+    fsf_fill_batch(keys, vals, recs, "e", FSF_NK, 0);
+
+    SlotcaskBulkShardInput in;
+    memset(&in, 0, sizeof(in));
+    in.kf_shard_id = 0;
+    in.recs = recs;
+    in.nrecs = FSF_NK;
+    in.kind = SLOTCASK_BULK_INPUT_UPSERT;
+    FsfHooks hooks;
+    fsf_fill_opts(&in.opts.upsert, &hooks);
+
+    int before = slotcask_test_kf_pwrite_surfaced();
+    slotcask_test_kf_pwrite_fail_next(EIO);
+    int rc = slotcask_bulk_request_execute(&w.db, &in, 1);
+    slotcask_test_kf_pwrite_fail_next(0);
+    ASSERT_EQ_INT(slotcask_test_kf_pwrite_parked(), 0,
+                  "no K-store pwrite error left parked on this thread");
+    ASSERT_EQ_INT(slotcask_test_kf_pwrite_surfaced() - before, 1,
+                  "the failed kf pwrite surfaced exactly once");
+    (void)rc;   /* the request may recover the window itself or leave it retained */
+
+    /* A follow-up write on the shard replays any retained window. */
+    char kk[1][24], vv[1][24];
+    SlotcaskBulkRec one[1];
+    fsf_fill_batch(kk, vv, one, "f", 1, 0);
+    SlotcaskBulkShardInput fin;
+    memset(&fin, 0, sizeof(fin));
+    fin.kf_shard_id = 0;
+    fin.recs = one;
+    fin.nrecs = 1;
+    fin.kind = SLOTCASK_BULK_INPUT_UPSERT;
+    FsfHooks fhooks;
+    fsf_fill_opts(&fin.opts.upsert, &fhooks);
+    ASSERT_EQ_INT(slotcask_bulk_request_execute(&w.db, &fin, 1), 0,
+                  "follow-up write succeeds");
+    char msg[64];
+    for (int i = 0; i < FSF_NK; i++) {
+        snprintf(msg, sizeof(msg), "key %d readable after replay", i);
+        ASSERT_EQ_INT(fsf_readable(&w, keys[i], vals[i]), 1, msg);
+    }
+    ASSERT_EQ_INT(fsf_marker_count(w.base), 0, "no markers after replay");
+    fsf_close(&w);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+TEST_REGISTER("test-finalize-kf-pwrite-failure-windows",
+              test_finalize_kf_pwrite_failure_windows)
