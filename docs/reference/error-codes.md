@@ -161,6 +161,8 @@ The `remove-index` response `{"status":"not_indexed","field":"x"}` is **not an e
 |---|---|---|
 | `some_records_dropped` | `bulk-insert` rejected some records (type mismatch, missing required). Response includes `errors` count. | Check logs for detail; re-submit rejected rows. |
 | `Missing criteria or value` | `bulk-update` without both. | Provide both. |
+| (log) `kf header counters drifted on <path>: total A -> B, deleted C -> D` | A commit window failed or was interrupted and the shard header was recounted from its slots. Informational. | None. If the line repeats, check the disk for write errors. |
+| (writes to a shard refused with a retained marker; no message change) after a recount found a slot flag outside 0..2 | The shard's keyfile holds a corrupt slot; replay fails closed and the marker is kept. | Restore the object from backup: vacuum skips a shard with pending markers and `reindex` does not rewrite the keyfile. The daemon logs `kf slot N of <path> has flag F`. At startup the same finding refuses to start the daemon (the marker sweep fails). |
 | `kf shard full: 2^31 slot limit reached; vacuum or increase splits (vacuum --splits=N)` | Per-record `error_groups` / update `errors` text (ENG-13): the shard's stage refused at the per-shard growth ceiling of 2^31 slots — a capacity state, not a transient fault (the daemon logs the rate-limited `KF_SHARD_CAP` line, not `BULK_STAGE_UNGROWN`). Single new-key inserts get the same text at ≥75% load of the capped shard. | `vacuum --splits=N` to widen the object (or a new object). Re-sending the same request refuses again; single `update` of an existing key still works. |
 
 ### Drop and create object

@@ -247,6 +247,9 @@ void marker_slot_test_fail_sync_ordinal(int n);
    number of pwrite failures a kf sync has reported since process start. */
 #ifdef TEST_BUILD
 void slotcask_test_kf_pwrite_fail_next(int err);
+void slotcask_test_kf_pwrite_fail_nth(int n, int err);   /* fail the n-th kf pwrite of this thread */
+int  slotcask_test_kf_recount_runs(void);                /* this thread: scans run */
+int  slotcask_test_kf_recount_writes(void);              /* this thread: header rewrites */
 int  slotcask_test_kf_pwrite_parked(void);   /* parked errno on this thread, 0 = none */
 int  slotcask_test_kf_pwrite_surfaced(void);
 #endif

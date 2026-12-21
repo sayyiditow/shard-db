@@ -365,6 +365,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_cli_insert_request.c \
     src/test/cases/test_kfcache_sync_range.c \
     src/test/cases/test_kf_pwrite_window.c \
+    src/test/cases/test_kf_counter_recount.c \
     src/test/cases/test_marker_slot.c \
     src/test/cases/test_kfcache_reader_eviction.c \
     src/test/cases/test_deferred_window_faults.c \

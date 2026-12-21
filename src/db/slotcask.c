@@ -2015,6 +2015,12 @@ uint64_t slotcask_test_kf_sync_bytes(void) { return atomic_load(&g_kf_slot_sync_
    consumed by the next kf sync. */
 static __thread int tls_kf_pwrite_err;
 
+/* Bumped on every failed kf pwrite of this thread. A commit function
+   snapshots it at entry and, if it moved, recounts the shard header
+   (kf_recount_if_pwrite_failed): a failed pwrite can leave a slot written
+   and its counter unbooked, and the idempotent re-run books nothing. */
+static __thread unsigned tls_kf_pwrite_fail_seq;
+
 /* Consume and return the parked pwrite errno (0 = none). Every path that
    makes kf stores durable WITHOUT going through kfcache_sync_slots_locked
    (compaction, sync-all) must call this and fail on a non-zero result. */
@@ -2026,8 +2032,18 @@ static int kf_pwrite_take_err(void) {
 
 #ifdef TEST_BUILD
 static __thread int tls_test_kf_pwrite_fail;
+static __thread int tls_test_kf_pwrite_countdown;
 static int g_test_kf_pwrite_surfaced;
-void slotcask_test_kf_pwrite_fail_next(int err) { tls_test_kf_pwrite_fail = err; }
+static __thread int tls_test_recount_runs;
+static __thread int tls_test_recount_writes;
+/* Fail the n-th (1-based) kf_pwrite_at call of this thread from now. */
+void slotcask_test_kf_pwrite_fail_nth(int n, int err) {
+    tls_test_kf_pwrite_fail = err;
+    tls_test_kf_pwrite_countdown = n;
+}
+void slotcask_test_kf_pwrite_fail_next(int err) { slotcask_test_kf_pwrite_fail_nth(1, err); }
+int slotcask_test_kf_recount_runs(void) { return tls_test_recount_runs; }
+int slotcask_test_kf_recount_writes(void) { return tls_test_recount_writes; }
 int slotcask_test_kf_pwrite_parked(void) { return tls_kf_pwrite_err; }
 int slotcask_test_kf_pwrite_surfaced(void) {
     return __atomic_load_n(&g_test_kf_pwrite_surfaced, __ATOMIC_RELAXED);
@@ -4180,9 +4196,10 @@ static int kf_pwrite_at(const SlotcaskKfHandle *kh, off_t off,
                         const void *buf, size_t len) {
     const uint8_t *p = buf;
 #ifdef TEST_BUILD
-    if (tls_test_kf_pwrite_fail) {
+    if (tls_test_kf_pwrite_fail && --tls_test_kf_pwrite_countdown <= 0) {
         if (!tls_kf_pwrite_err) tls_kf_pwrite_err = tls_test_kf_pwrite_fail;
         tls_test_kf_pwrite_fail = 0;
+        tls_kf_pwrite_fail_seq++;
         return -1;
     }
 #endif
@@ -4191,10 +4208,12 @@ static int kf_pwrite_at(const SlotcaskKfHandle *kh, off_t off,
         if (n < 0) {
             if (errno == EINTR) continue;
             if (!tls_kf_pwrite_err) tls_kf_pwrite_err = errno ? errno : EIO;
+            tls_kf_pwrite_fail_seq++;
             return -1;
         }
         if (n == 0) {
             if (!tls_kf_pwrite_err) tls_kf_pwrite_err = EIO;
+            tls_kf_pwrite_fail_seq++;
             return -1;
         }
         p += n; off += n; len -= (size_t)n;
@@ -4214,6 +4233,72 @@ static void kf_hdr_set_total(SlotcaskKfHandle *kh, uint64_t v) {
 static void kf_hdr_set_deleted(SlotcaskKfHandle *kh, uint64_t v) {
     if (kf_pw_ok(kh)) kf_pwrite_at(kh, (off_t)offsetof(SlotcaskKfHeader, deleted), &v, sizeof v);
     else kh->hdr->deleted = v;
+}
+
+/* Recompute the header counters from the slots: total = flag 1 or 2,
+   deleted = flag 2. Booking is an increment and the re-run guards skip a
+   slot that is already published, so a failed or torn counter store would
+   otherwise stay wrong until the next resplit or vacuum. Caller holds the
+   shard writer gate (startup sweep: startup exclusivity) and the kf wrlock
+   with no window of this shard mid-flight. Writes and syncs page 0 only when
+   the header differs. Returns 0, or -1 with errno set (EUCLEAN: a flag
+   value outside 0..2). The parked pwrite error is consumed by the sync on
+   every return path after a counter store. */
+static int kf_recount_header_locked(SlotcaskKfHandle *kh) {
+    if (!kh || !kh->writer || !kh->hdr || !kh->map ||
+        kh->hdr->magic != SLOTCASK_KF_MAGIC) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint64_t t0 = now_us();
+    uint64_t total = 0, deleted = 0;
+    for (size_t i = 0; i < kh->capacity; i++) {
+        uint8_t f = kh->map[i].flag;
+        if (f == 0) continue;
+        if (f > 2) {
+            LOG_ERROR(LOG_SUB_SLOTCASK,
+                      "kf slot %zu of %s has flag %u (valid 0..2): keyfile "
+                      "damaged; header recount refused, restore the object "
+                      "from backup", i,
+                      kh->slot >= 0 ? g_kfcache[kh->slot].path : "(uncached shard)",
+                      (unsigned)f);
+            errno = EUCLEAN;
+            return -1;
+        }
+        total++;
+        if (f == 2) deleted++;
+    }
+#ifdef TEST_BUILD
+    tls_test_recount_runs++;
+#endif
+    if (total == kh->hdr->total && deleted == kh->hdr->deleted) return 0;
+    LOG_WARN(LOG_SUB_SLOTCASK,
+             "kf header counters drifted on %s: total %llu -> %llu, "
+             "deleted %llu -> %llu; recounted from slots in %llu us",
+             kh->slot >= 0 ? g_kfcache[kh->slot].path : "(uncached shard)",
+             (unsigned long long)kh->hdr->total,
+             (unsigned long long)total, (unsigned long long)kh->hdr->deleted,
+             (unsigned long long)deleted,
+             (unsigned long long)(now_us() - t0));
+#ifdef TEST_BUILD
+    tls_test_recount_writes++;
+#endif
+    if (kh->hdr->total != total) kf_hdr_set_total(kh, total);
+    if (kh->hdr->deleted != deleted) kf_hdr_set_deleted(kh, deleted);
+    return kfcache_sync_slots_locked(kh, NULL, 0, 1);
+}
+
+/* Runtime trigger: when a kf pwrite failed on this thread since `seq0`
+   (taken at function entry), recount. Best effort: a failure is logged and
+   the request outcome is unchanged (a retained marker's replay recounts
+   again before it books). */
+static void kf_recount_if_pwrite_failed(SlotcaskKfHandle *kh, unsigned seq0) {
+    if (tls_kf_pwrite_fail_seq == seq0) return;
+    if (kf_recount_header_locked(kh) != 0)
+        LOG_WARN(LOG_SUB_SLOTCASK,
+                 "kf header recount after a failed pwrite did not complete "
+                 "(errno %d); counters may stay off until the next replay, "
+                 "resplit or vacuum", errno);
 }
 
 /* Mutating write at a slot found by a prior kf_plan_insert_slot /
@@ -4995,15 +5080,13 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
                        SlotcaskKfEntry carries no key bytes, so no key
                        I/O is needed or done. Any OTHER live occupant
                        still fails closed below.
-                       Header counts (known, accepted): this branch books
-                       nothing, so if the slot page was written back but
-                       the header page (page 0) was not, `total` stays one
-                       short. The mirror case (header persisted, slot not)
-                       already double-counts in the empty-slot branch
-                       below; both are the same torn-writeback window, are
-                       bounded to one record per event, and are repaired
-                       by the next `vacuum` (its kf-compact step recomputes
-                       the header counters).
+                       Header counts: this branch books nothing. A torn
+                       writeback (slot page written back, header page 0
+                       not, or the mirror case) is healed because both
+                       replay drivers recount the shard's header from its
+                       slots before replaying the first marker
+                       (kf_recount_header_locked), so every branch here
+                       books against exact counters.
                        Durability: the slot may still be dirty in the mmap
                        (the K flush that should have synced it failed and
                        retained this marker), and the caller clears the
@@ -5406,6 +5489,7 @@ static int kf_batch_marker_gate_refs(int kf_shard, SlotcaskKfHandle *kh,
         return -1;
     }
     int rc = 0;
+    int recounted = 0;
     for (size_t i = 0; i < nrefs && rc == 0; i++) {
         KfMarkerSlot *slots = NULL;
         size_t count = 0;
@@ -5415,6 +5499,17 @@ static int kf_batch_marker_gate_refs(int kf_shard, SlotcaskKfHandle *kh,
         LOG_ERROR(LOG_SUB_DURABILITY,
                   "kf shard %d: retained commit marker %s; attempting "
                   "synchronous forward replay", kf_shard, refs[i].path);
+        /* Counters first: replay books by actual slot state, so exact
+           counters make every branch book correctly (see
+           kf_recount_header_locked). Once per call. */
+        if (!recounted) {
+            if (kf_recount_header_locked(kh) != 0) {
+                free(slots);
+                rc = -1;
+                break;
+            }
+            recounted = 1;
+        }
         for (size_t j = 0; j < count && rc == 0; j++)
             if (kf_marker_replay_entry_locked(eff_root, object, data_dir,
                                               kf_shard, kh,
@@ -5474,6 +5569,7 @@ int marker_recovery_sweep_object(const char *eff_root, const char *data_dir, con
         kf_path_for(kf_path, data_dir, shard);
         SlotcaskKfHandle kh;
         if (kfcache_acquire(&kh, kf_path, 0, 1) != 0) { rc = -1; break; }
+        int recounted = 0;
         for (size_t k = i; k < j && rc == 0; k++) {
             KfMarkerSlot *slots = NULL;
             size_t count = 0;
@@ -5483,6 +5579,14 @@ int marker_recovery_sweep_object(const char *eff_root, const char *data_dir, con
             LOG_ERROR(LOG_SUB_DURABILITY,
                       "startup: retained commit marker %s; forward replay",
                       refs[k].path);
+            if (!recounted) {
+                if (kf_recount_header_locked(&kh) != 0) {
+                    free(slots);
+                    rc = -1;
+                    break;
+                }
+                recounted = 1;
+            }
             for (size_t x = 0; x < count && rc == 0; x++)
                 if (kf_marker_replay_entry_locked(eff_root, object_name,
                                                   data_dir, shard, &kh,
@@ -8917,6 +9021,7 @@ static int bulk_commit_one_kf_window(BulkMutationTxn *txn,
                                      BulkMutationShard *shard,
                                      size_t begin, size_t end) {
     SlotcaskKfHandle kh;
+    unsigned pwfail_seq0 = tls_kf_pwrite_fail_seq;
     BulkWindowPlan plan = {0};
     int prc, rc = -1;
     int published = 0;   /* a marker file was actually created (M reached
@@ -9012,6 +9117,7 @@ out:
         plan.hooks_staged = 0;
     }
     bulk_window_plan_destroy(&plan);
+    kf_recount_if_pwrite_failed(&kh, pwfail_seq0);
     kfcache_release(&kh);
     /* Phase-1b OLD-read scratch (bulk_read_old_values) is window-private:
        every consumer (value_compute, pre_commit, marker composition) has
@@ -10504,6 +10610,7 @@ static int bulk_commit_chain_run(BulkCommitChain *chain) {
     atomic_fetch_add(&g_shard_test_bulk_chains, 1);
 #endif
     int rc = 0;
+    unsigned pwfail_seq0 = tls_kf_pwrite_fail_seq;
 
     /* 1. P flush for all members; a failure marks only the affected
           (contributing) member's records -1. */
@@ -10645,6 +10752,22 @@ static int bulk_commit_chain_run(BulkCommitChain *chain) {
           touch/location sets; each window keeps its own marker path and
           hook state throughout. */
     if (bulk_commit_chain_flush_commit(chain) != 0) rc = -1;
+    if (tls_kf_pwrite_fail_seq != pwfail_seq0) {
+        /* A kf pwrite failed somewhere in this chain (publish, K, or an
+           abandoned-reservation tombstone): the idempotent re-runs book
+           nothing, so recount the shard header now. No window of this
+           shard is mid-flight (the writer gate is held, every member has
+           finished or stopped). */
+        SlotcaskKfHandle rkh;
+        if (kf_shard_acquire(&rkh, chain->db, chain->kf_shard_id, 1) == 0) {
+            kf_recount_if_pwrite_failed(&rkh, pwfail_seq0);
+            kfcache_release(&rkh);
+        } else {
+            LOG_WARN(LOG_SUB_SLOTCASK,
+                     "kf header recount after a failed pwrite skipped: "
+                     "cannot reacquire shard %d", chain->kf_shard_id);
+        }
+    }
 
     /* 5. Fold each member's outcome independently and release every
           member before the writer gate is unlocked (the pipeline
