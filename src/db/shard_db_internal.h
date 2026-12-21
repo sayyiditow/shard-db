@@ -48,6 +48,9 @@ typedef struct {
     _Atomic uint64_t gen;   /* incremented on eviction; SlotRef validation */
     dev_t    file_dev;      /* identity of the file open at install time — */
     ino_t    file_ino;      /* detects rename-away-and-recreate at `path` */
+    _Atomic uint64_t identity_epoch; /* C2: g_cache_identity_epoch loaded BEFORE the
+                                    open/stat that proved file_dev/file_ino
+                                    (0 = never proven: stat). */
     uint64_t bmfix_retry_ms;   /* kf-writer-only: no bitmap-remap retry before this time ... */
     uint64_t bmfix_retry_gen;  /* ... and only while gen still equals this (slot not reused) */
     _Atomic int unbooked_reuse_warned; /* warn-once bit shared by the
@@ -95,7 +98,18 @@ typedef struct {
     _Atomic uint64_t gen;   /* incremented on eviction; SlotRef validation */
     dev_t    file_dev;      /* identity of the file open at install time — */
     ino_t    file_ino;      /* detects rename-away-and-recreate at `path` */
+    _Atomic uint64_t identity_epoch; /* C2: see KfCacheEntry.identity_epoch */
 } SegCacheEntry;
+
+/* C2: per-acquire identity-stat elision. A warm hit skips stat() only when no
+   object-exclusive holder is active (g_objlock_excl_active == 0, read FIRST)
+   and the entry's identity_epoch equals g_cache_identity_epoch (read SECOND).
+   The epoch is bumped by objlock_wrlock/objlock_wrunlock and by the kf
+   resplit rename; stamps are the epoch loaded before the proving open/stat.
+   Process globals (defined in slotcask.c). */
+extern _Atomic uint64_t g_cache_identity_epoch;
+extern _Atomic int      g_objlock_excl_active;
+void slotcask_bump_identity_epoch(void);
 
 #define SLOTCASK_REG_BUCKETS 1024
 typedef struct {

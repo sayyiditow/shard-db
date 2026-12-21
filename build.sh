@@ -537,6 +537,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_planner_edge_cases.c \
     src/test/cases/test_signal_handling.c \
     src/test/cases/test_simd.c \
+    src/test/cases/test_cache_identity_epoch.c \
     src/test/cases/test_kfcache_staleness.c \
     src/test/cases/test_kf_open_file_race.c \
     src/test/cases/test_segcache_staleness.c \
@@ -724,6 +725,7 @@ gcc $MODE_CFLAGS -o shard-db-bench \
     src/bench/bench_btree.c \
     src/bench/bench_single_write.c \
     src/bench/bench_bulk_insert.c \
+    src/bench/bench_bulk_update.c \
     src/bench/bench_bitmap_vs_btree.c \
     src/bench/bench_trigram_sizing.c \
     src/test/test_client.c \

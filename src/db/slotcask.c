@@ -659,6 +659,60 @@ static void kf_open_inflight_release(int *slot_ptr) {
     *slot_ptr = -1;
 }
 
+/* ---- C2: identity-stat elision (see shard_db_internal.h) ---- */
+_Atomic uint64_t g_cache_identity_epoch = 1;
+_Atomic int      g_objlock_excl_active = 0;
+
+void slotcask_bump_identity_epoch(void) {
+    atomic_fetch_add_explicit(&g_cache_identity_epoch, 1, memory_order_seq_cst);
+}
+
+#ifdef TEST_BUILD
+static _Atomic uint64_t g_identity_stat_count;
+uint64_t slotcask_test_identity_stat_count(void) {
+    return atomic_load_explicit(&g_identity_stat_count, memory_order_relaxed);
+}
+uint64_t slotcask_test_identity_epoch(void) {
+    return atomic_load_explicit(&g_cache_identity_epoch, memory_order_acquire);
+}
+void slotcask_test_bump_identity_epoch(void) { slotcask_bump_identity_epoch(); }
+static _Atomic(slotcask_test_pre_install_fn) g_pre_install_fn;
+static _Atomic(void *) g_pre_install_ctx;
+void slotcask_test_set_pre_install_hook(slotcask_test_pre_install_fn fn, void *ctx) {
+    atomic_store(&g_pre_install_ctx, ctx);
+    atomic_store(&g_pre_install_fn, fn);
+}
+/* One-shot: fires on the next cold install, after the open and before the
+   entry is published, on the installing thread. */
+static void identity_test_pre_install(void) {
+    slotcask_test_pre_install_fn fn = atomic_load(&g_pre_install_fn);
+    if (!fn) return;
+    if (!atomic_compare_exchange_strong(&g_pre_install_fn, &fn, NULL)) return;
+    fn(atomic_load(&g_pre_install_ctx));
+}
+#define IDENTITY_STAT_COUNT() atomic_fetch_add_explicit(&g_identity_stat_count, 1, memory_order_relaxed)
+#else
+#define IDENTITY_STAT_COUNT() ((void)0)
+static void identity_test_pre_install(void) {}
+#endif
+
+/* Warm-hit identity check. Returns 1 when the entry still names the file at
+   `path`. Load order matters: counter first, epoch second (a reader that
+   sees the counter back at 0 then also sees that window's closing bump). */
+static int identity_warm_ok(_Atomic uint64_t *stamp, const char *path,
+                            dev_t file_dev, ino_t file_ino) {
+    int x = atomic_load_explicit(&g_objlock_excl_active, memory_order_acquire);
+    uint64_t ep = atomic_load_explicit(&g_cache_identity_epoch, memory_order_acquire);
+    if (x == 0 && atomic_load_explicit(stamp, memory_order_acquire) == ep) return 1;
+    struct stat pst;
+    IDENTITY_STAT_COUNT();
+    if (stat(path, &pst) == 0 && pst.st_dev == file_dev && pst.st_ino == file_ino) {
+        if (x == 0) atomic_store_explicit(stamp, ep, memory_order_release);
+        return 1;
+    }
+    return 0;
+}
+
 static int kfcache_acquire_ex(SlotcaskKfHandle *h, const char *path,
                               size_t slots_capacity, int writer,
                               int nonblocking) {
@@ -727,9 +781,7 @@ retry_kfcache_acquire:
            barrier the analyzer can't see. */
         KfCacheEntry *e = &g_kfcache[slot];
         if (e->used && strcmp(e->path, path) == 0) {
-            struct stat pst;
-            if (stat(path, &pst) == 0 &&
-                pst.st_dev == e->file_dev && pst.st_ino == e->file_ino) {
+            if (identity_warm_ok(&e->identity_epoch, path, e->file_dev, e->file_ino)) {
                 h->slot = slot;
                 kf_handle_from_entry(h, e);
                 /* coverity[missing_unlock] intentional: returning with the
@@ -818,7 +870,11 @@ retry_kfcache_acquire:
     }
     pthread_mutex_unlock(&g_kfcache_lock);
     int fd; uint8_t *base; size_t sz; dev_t dev; ino_t ino;
+    /* C2: the stamp is the epoch loaded BEFORE the open that proves identity. */
+    uint64_t install_epoch = atomic_load_explicit(&g_cache_identity_epoch,
+                                                  memory_order_acquire);
     if (kf_open_file(path, slots_capacity, writer, &fd, &base, &sz, &dev, &ino) < 0) return -1;
+    identity_test_pre_install();
     pthread_mutex_lock(&g_kfcache_lock);
 
     /* Re-probe — another thread may have installed it while we were opening. */
@@ -845,6 +901,7 @@ retry_kfcache_acquire:
         int matched = e->used && strcmp(e->path, path) == 0;
         if (matched) {
             struct stat pst;
+            IDENTITY_STAT_COUNT();
             if (stat(path, &pst) == 0 &&
                 pst.st_dev == e->file_dev && pst.st_ino == e->file_ino) {
                 /* Genuinely valid — lost the install race. Discard our
@@ -957,6 +1014,7 @@ retry_kfcache_acquire:
     e->last_access = __atomic_add_fetch(&g_kfcache_clock, 1, __ATOMIC_RELAXED);
     e->file_dev = dev;
     e->file_ino = ino;
+    atomic_store_explicit(&e->identity_epoch, install_epoch, memory_order_release);
     __atomic_fetch_add(&g_kfcache_count, 1, __ATOMIC_RELAXED);
 
     /* Publish under the table mutex, then take the entry lock without holding
@@ -2473,9 +2531,7 @@ retry_segcache_acquire:
             continue;
         }
         if (e->used && strcmp(e->path, path) == 0) {
-            struct stat pst;
-            if (stat(path, &pst) == 0 &&
-                pst.st_dev == e->file_dev && pst.st_ino == e->file_ino) {
+            if (identity_warm_ok(&e->identity_epoch, path, e->file_dev, e->file_ino)) {
                 h->slot = slot;
                 h->fd = e->fd;
                 h->map = e->map;
@@ -2508,7 +2564,11 @@ retry_segcache_acquire:
 
     pthread_mutex_unlock(&g_segcache_lock);
     int fd; uint8_t *map; size_t sz; dev_t dev; ino_t ino;
+    /* C2: the stamp is the epoch loaded BEFORE the open that proves identity. */
+    uint64_t install_epoch = atomic_load_explicit(&g_cache_identity_epoch,
+                                                  memory_order_acquire);
     if (seg_open_file(path, create, &fd, &map, &sz, &dev, &ino) < 0) return -1;
+    identity_test_pre_install();
     pthread_mutex_lock(&g_segcache_lock);
 
     slot = segcache_probe(path, &found);
@@ -2524,6 +2584,7 @@ retry_segcache_acquire:
                       e->used && strcmp(e->path, path) == 0;
         if (matched) {
             struct stat pst;
+            IDENTITY_STAT_COUNT();
             if (stat(path, &pst) == 0 &&
                 pst.st_dev == e->file_dev && pst.st_ino == e->file_ino) {
                 munmap(map, sz);
@@ -2631,6 +2692,7 @@ retry_segcache_acquire:
     e->last_access = __atomic_add_fetch(&g_segcache_clock, 1, __ATOMIC_RELAXED);
     e->file_dev = dev;
     e->file_ino = ino;
+    atomic_store_explicit(&e->identity_epoch, install_epoch, memory_order_release);
     g_segcache_count++;
 
     pthread_rwlock_t *lock = &e->rwlock;
@@ -3379,6 +3441,10 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
         }
         return -1;
     }
+    /* C2: the keyfile at e->path now names a different inode, under only the
+       shared objlock: invalidate every identity stamp (in-flight openers of
+       the old inode carry an older epoch and are re-proven on next use). */
+    slotcask_bump_identity_epoch();
     char parent[PATH_MAX];
     snprintf(parent, sizeof(parent), "%s", e->path);
     char *slash = strrchr(parent, '/');
@@ -3432,8 +3498,16 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
        the next acquire's identity check sees a mismatch, drops and reopens
        the entry — the drop that used to forget dir_unsynced. */
     struct stat nst;
-    if (fstat(reopen_fd, &nst) == 0) { e->file_dev = nst.st_dev; e->file_ino = nst.st_ino; }
-    else { e->file_dev = 0; e->file_ino = 0; }   /* one benign reopen on the next acquire */
+    /* post-rename epoch, loaded BEFORE the fstat proof (same rule as every stamp) */
+    uint64_t proof_epoch = atomic_load_explicit(&g_cache_identity_epoch,
+                                                memory_order_acquire);
+    if (fstat(reopen_fd, &nst) == 0) {
+        e->file_dev = nst.st_dev; e->file_ino = nst.st_ino;
+        atomic_store_explicit(&e->identity_epoch, proof_epoch, memory_order_release);
+    } else {   /* one benign reopen on the next acquire */
+        e->file_dev = 0; e->file_ino = 0;
+        atomic_store_explicit(&e->identity_epoch, 0, memory_order_release);
+    }
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
 
@@ -6448,6 +6522,10 @@ fail:
 }
 
 void slotcask_close(SlotcaskDb *db) {
+    /* C2: a closed handle's cached kf/seg entries stay in the process caches;
+       invalidate their identity stamps so a delete-and-recreate of the same
+       paths followed by a reopen re-proves them (no objlock window needed). */
+    slotcask_bump_identity_epoch();
     writer_gates_destroy(db);
     pthread_mutex_destroy(&db->trim_init_lock);
     if (db->streams) {

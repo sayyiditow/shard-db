@@ -187,8 +187,11 @@ static int test_kf_resplit_cap_run(void) {
                   "capacity unchanged by the refusal");
 
     /* Same-cap rebuild (compaction shape) stays allowed at the cap. */
+    uint64_t ep_before = slotcask_test_identity_epoch();
     ASSERT_EQ_INT(slotcask_test_resplit(&w.db, 0, 64), 0,
                   "same-cap rebuild is not capped");
+    ASSERT_TRUE(slotcask_test_identity_epoch() > ep_before,
+                "C2: a resplit rename bumps the cache identity epoch");
 
     /* Test 5 — a bitmap-indexed shard refuses the same way, with no
        remap work started (no .new staging file). */

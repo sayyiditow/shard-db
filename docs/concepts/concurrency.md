@@ -221,6 +221,10 @@ every unrelated read for the whole window. Counter values are advisory
 metadata; each shard contributes an internally-consistent pre- or
 post-window pair.
 
+## Cache identity elision (2026.12+)
+
+`kfcache_acquire` and `segcache_acquire` no longer `stat` the file on every warm hit. A hit skips the check only when no object-exclusive holder is active anywhere (`g_objlock_excl_active == 0`, read first) and the entry's `identity_epoch` equals `g_cache_identity_epoch` (read second). The epoch is bumped by `objlock_wrlock`, by `objlock_wrunlock` (before the rwlock is released), by the keyfile growth rename in `kfcache_resplit_locked` (the one replacement done under the shared objlock) and by `slotcask_close`. Every stamp is the epoch loaded *before* the open or `stat` that proved the identity. Consequence: anything that replaces or deletes a cached keyfile or segment path must do so inside `objlock_wrlock` (every rebuild, vacuum, truncate, restore, drop, reshard and reindex does) or bump the epoch itself; changing database files under a live daemon is unsupported.
+
 ## Writer preference on file-cache rwlocks (2026.07.x+)
 
 `bt_cache`, `kfcache`, `segcache`, and the bitmap cache initialize their

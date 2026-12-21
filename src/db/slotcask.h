@@ -209,6 +209,15 @@ void slotcask_test_after_old(int under_kf_wrlock);
 #endif
 
 #ifdef TEST_BUILD
+/* C2 identity-epoch test seams. */
+uint64_t slotcask_test_identity_stat_count(void);
+uint64_t slotcask_test_identity_epoch(void);
+void     slotcask_test_bump_identity_epoch(void);
+typedef void (*slotcask_test_pre_install_fn)(void *ctx);
+void slotcask_test_set_pre_install_hook(slotcask_test_pre_install_fn fn, void *ctx);
+#endif
+
+#ifdef TEST_BUILD
 void segcache_test_force_identity_mismatches(int count);
 int  segcache_test_identity_mismatches_remaining(void);
 #endif
