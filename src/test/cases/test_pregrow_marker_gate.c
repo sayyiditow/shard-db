@@ -162,4 +162,4 @@ static int test_pregrow_marker_gate_run(void) {
     pmg_db_close(&w);
     return t_ctx->failed > 0 ? 1 : 0;
 }
-TEST_REGISTER("test-pregrow-marker-gate", test_pregrow_marker_gate_run)
+TEST_REGISTER_FILE_MARKERS("test-pregrow-marker-gate", test_pregrow_marker_gate_run)

@@ -304,4 +304,4 @@ static int test_kf_resplit_cap_run(void) {
     krc_db_close(&w);
     return t_ctx->failed > 0 ? 1 : 0;
 }
-TEST_REGISTER("test-kf-resplit-cap", test_kf_resplit_cap_run)
+TEST_REGISTER_FILE_MARKERS("test-kf-resplit-cap", test_kf_resplit_cap_run)

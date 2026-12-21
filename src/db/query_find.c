@@ -1702,7 +1702,7 @@ int rebuild_object_v2(const char *db_root, const char *object,
             failure = "Failed to write fields.conf";
             goto txn_fail;
         }
-        /* fsync(tmp) -> rename -> fsync(parent). prc==1 (renamed, parent sync
+        /* shard_fsync(tmp) -> rename -> shard_fsync(parent). prc==1 (renamed, parent sync
            failed) is a failure too: txn_fail restores fields.conf from the
            rollback copy while the transaction is still active. */
         int fprc = durability_publish_replace(fpath, fpath_new, NULL, NULL);
@@ -2434,7 +2434,7 @@ int cmd_put_file(const char *db_root, const char *object, const char *src) {
         return 1;
     }
     close(sfd);
-    if (fsync(dfd) != 0) {
+    if (shard_fsync(dfd) != 0) {
         close(dfd); unlink(tmp);
         OUT("{\"error\":\"fsync failed\"}\n");
         return 1;
@@ -2535,7 +2535,7 @@ int cmd_put_file_b64(const char *db_root, const char *object,
         if (n <= 0) { close(fd); unlink(tmp); free(raw); OUT("{\"error\":\"write failed\"}\n"); return 1; }
         w += (size_t)n;
     }
-    if (fsync(fd) != 0) {
+    if (shard_fsync(fd) != 0) {
         close(fd); unlink(tmp); free(raw);
         OUT("{\"error\":\"fsync failed\"}\n");
         return 1;

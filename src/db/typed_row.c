@@ -134,11 +134,14 @@ int typed_span_read(const TypedSchema *ts,size_t index,const TypedRowSpan *s,
 void typed_prepared_init(TypedPrepared *p){if(p)memset(p,0,sizeof(*p));}
 void typed_prepared_free(TypedPrepared *p){
     if(!p)return;
-    for(size_t i=0;i<MAX_FIELDS;i++)free(p->owned[i]);
+    /* owned[i] is only ever set for i < schema->nfields (replace_cell). */
+    size_t n=p->schema?(size_t)p->schema->nfields:(size_t)MAX_FIELDS;
+    if(n>MAX_FIELDS)n=MAX_FIELDS;
+    for(size_t i=0;i<n;i++)free(p->owned[i]);
     memset(p,0,sizeof(*p));
 }
 static int prepared_check(const TypedPrepared *p,char *err,size_t cap){
-    if(!p||!packed_schema_ok(p->schema))
+    if(!p||(!(p->checked&&p->schema)&&!packed_schema_ok(p->schema)))
         return row_error(err,cap,EINVAL,"invalid prepared schema");
     return 0;
 }
@@ -152,13 +155,7 @@ static int row_encode_fixed(const TypedField *field,const char *text,size_t len,
     return rc;
 }
 static size_t prepared_heap_used(const TypedPrepared *p){
-    size_t used=0;
-    for(int i=0;i<p->schema->nfields;i++)if(p->owned[i]){
-        size_t n=p->cells[i].len?p->cells[i].len:1;
-        if(n>SIZE_MAX-used)return SIZE_MAX;
-        used+=n;
-    }
-    return used;
+    return p->heap;
 }
 static int replace_cell(TypedPrepared *p,size_t i,uint8_t *owner,
                           const uint8_t *data,size_t n,int is_null,
@@ -172,7 +169,9 @@ static int replace_cell(TypedPrepared *p,size_t i,uint8_t *owner,
     size_t heap=prepared_heap_used(p),allocation=owner?(n?n:1):0;
     if(heap>g_query_buffer_max_bytes||allocation>g_query_buffer_max_bytes-heap){
         free(owner);return row_error(err,cap,ENOMEM,"query memory buffer exceeded");}
+    if(p->owned[i])p->heap-=p->cells[i].len?p->cells[i].len:1;
     free(p->owned[i]);p->owned[i]=owner;p->cells[i]=(PkrCell){data,n,(uint8_t)is_null};
+    if(owner)p->heap+=n?n:1;
     p->bytes=p->bytes-prior+added;return 0;
 }
 int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
@@ -242,12 +241,19 @@ done:if(!rc)p->seen[i]=1;
 }
 int typed_prepared_zero(const TypedSchema *ts,TypedPrepared *p,char *err,size_t cap){
     if(!p||!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
-    typed_prepared_free(p);p->schema=ts;p->bytes=ts->packed.prefix+ts->packed.directory;
+    typed_prepared_free(p);p->schema=ts;p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
     for(int i=0;i<ts->nfields;i++)p->cells[i]=(PkrCell){NULL,0,1};
+    /* Zero cells that need no allocation point at shared read-only zero bytes
+     * (cells are const views; only owned[] is ever freed). */
+    static const uint8_t zero_bytes[64]={0};
     for(int i=0;i<ts->nfields;i++){
         const TypedField *f=&ts->fields[i];if(f->removed)continue;
         const PkrField *pf=&ts->packed.fields[i];
-        if(pf->kind==PKR_FIXED){
+        if(pf->kind==PKR_FIXED&&pf->width<=sizeof(zero_bytes)){
+            if(replace_cell(p,(size_t)i,NULL,zero_bytes,pf->width,0,err,cap))goto fail;
+        }else if(pf->kind==PKR_VARCHAR){
+            if(replace_cell(p,(size_t)i,NULL,zero_bytes,0,0,err,cap))goto fail;
+        }else if(pf->kind==PKR_FIXED){
             uint8_t *z=calloc(1,pf->width);if(!z){typed_prepared_free(p);return row_error(err,cap,ENOMEM,"oom");}
             if(replace_cell(p,(size_t)i,z,z,pf->width,0,err,cap))goto fail;
         }else{
@@ -267,7 +273,7 @@ int typed_prepared_old(const TypedSchema *ts,const SlotcaskOldRecord *old,
         return row_error(err,cap,errno,"OLD validation exceeds query memory or has invalid structure");
     TypedRowView v;if(typed_row_open(ts,old->value,old->vlen,old->hdr2,&v))
         return row_error(err,cap,errno,"invalid OLD record");
-    typed_prepared_free(p);p->schema=ts;p->bytes=ts->packed.prefix+ts->packed.directory;
+    typed_prepared_free(p);p->schema=ts;p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
     for(int i=0;i<ts->nfields;i++){
         TypedRowSpan sp;if(typed_row_span(&v,(size_t)i,&sp))goto fail;
         int null=sp.is_null||ts->fields[i].removed;

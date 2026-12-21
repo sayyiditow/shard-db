@@ -814,7 +814,7 @@ static int bt_create_shard_file(const char *path) {
         done += (size_t)w;
     }
     free(img);
-    if (!e && fsync(fd) != 0) e = errno;
+    if (!e && shard_fsync(fd) != 0) e = errno;
     if (close(fd) != 0 && !e) e = errno;
     if (e) {
         LOG_ERROR(LOG_SUB_BTREE, "bt_create_shard_file %s: write/fsync temp failed: %s", path, strerror(e));
@@ -1506,7 +1506,7 @@ static uint32_t bt_alloc_page(BtFile *bt) {
            remapped to new_size first, leaving a window where the mapping
            extended beyond the actual file size (SIGBUS on access to those
            pages if ftruncate failed or hadn't landed yet). */
-        if (ftruncate(bt->fd, (off_t)new_size) < 0 || fsync(bt->fd) < 0) {
+        if (ftruncate(bt->fd, (off_t)new_size) < 0 || shard_fsync(bt->fd) < 0) {
             fprintf(stderr, "btree: allocation grow %zu→%zu failed: %s\n",
                     old_size, new_size, strerror(errno));
             abort();
@@ -2804,7 +2804,7 @@ static int btree_sync_path_raw(const char *path, void *ctx) {
     (void)ctx;
     BtFile bt;
     if (bt_acquire(&bt, path, 1) != 0) return -1;
-    int rc = fdatasync(bt.fd);
+    int rc = shard_fdatasync(bt.fd);
     bt_release(&bt);
     return rc;
 }

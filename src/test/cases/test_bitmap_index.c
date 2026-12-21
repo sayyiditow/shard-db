@@ -1652,7 +1652,57 @@ static int test_bm_checked_discard_flush_failure_run(void) {
     return t_ctx->failed > 0 ? 1 : 0;
 }
 
+
+/* Commit-path stores (bm_set_commit / bm_clear_commit write the byte with
+   pwrite): after the same sequence of operations the file must be byte-for-byte
+   what bm_set / bm_clear produce, a reader sees every change through the
+   mapping at once, and an unchanged bit is not stored. */
+static int test_bm_commit_pwrite_run(void) {
+    const char *pa = "/tmp/shard-db-test-bm-commit-a.bm";
+    const char *pb = "/tmp/shard-db-test-bm-commit-b.bm";
+    unlink(pa); unlink(pb);
+    bm_cache_shutdown();
+    bm_cache_init(16);
+    uint8_t v_t[1] = { 1 }, v_f[1] = { 0 };
+    uint32_t slots[] = { 0, 5, 7, 8, 63, 64, 200, 255 };
+    BitmapShard *a = bm_open(pa, 256, 1, 1, 0, 1);
+    BitmapShard *b = bm_open(pb, 256, 1, 1, 0, 1);
+    ASSERT_NOT_NULL(a, "open a");
+    ASSERT_NOT_NULL(b, "open b");
+    if (!a || !b) { if (a) bm_close(a); if (b) bm_close(b); return 1; }
+    for (size_t i = 0; i < sizeof slots / sizeof slots[0]; i++) {
+        ASSERT_EQ_INT(bm_set(a, i & 1 ? v_t : v_f, 1, slots[i]), 0, "plain set");
+        ASSERT_EQ_INT(bm_set_commit(b, i & 1 ? v_t : v_f, 1, slots[i]), 0, "commit set");
+        ASSERT_EQ_INT(bm_test(b, i & 1 ? v_t : v_f, 1, slots[i]), 1,
+                      "reader sees the pwrite immediately");
+    }
+    ASSERT_EQ_INT(bm_set_commit(b, v_t, 1, slots[1]), 0, "re-set of a set bit is a no-op");
+    ASSERT_EQ_INT(bm_clear(a, v_t, 1, 5), 0, "plain clear");
+    ASSERT_EQ_INT(bm_clear_commit(b, v_t, 1, 5), 0, "commit clear");
+    ASSERT_EQ_INT(bm_clear_commit(b, v_t, 1, 6), 0, "clear of an unset bit is a no-op");
+    ASSERT_EQ_INT(bm_test(b, v_t, 1, 5), 0, "cleared bit reads 0");
+    ASSERT_EQ_INT(bm_set_commit(b, v_t, 1, 256), -1, "out of range rejected");
+    ASSERT_EQ_INT(bm_sync(a), 0, "sync a");
+    ASSERT_EQ_INT(bm_sync(b), 0, "sync b");
+    bm_close(a);
+    bm_close(b);
+    bm_cache_shutdown();
+
+    FILE *fa = fopen(pa, "rb"), *fb = fopen(pb, "rb");
+    ASSERT_TRUE(fa && fb, "reopen files");
+    if (fa && fb) {
+        int same = 1; int ca, cb;
+        do { ca = fgetc(fa); cb = fgetc(fb); if (ca != cb) same = 0; } while (ca != EOF && cb != EOF);
+        ASSERT_TRUE(same, "commit-path file is byte-identical to the plain-store file");
+    }
+    if (fa) fclose(fa);
+    if (fb) fclose(fb);
+    unlink(pa); unlink(pb);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
 TEST_REGISTER("test-bitmap-index", test_bitmap_index_run)
+TEST_REGISTER("test-bm-commit-pwrite", test_bm_commit_pwrite_run)
 TEST_REGISTER("test-bm-publish-generation", test_bm_publish_generation_run)
 TEST_REGISTER("test-bm-checked-discard-flush-failure",
               test_bm_checked_discard_flush_failure_run)

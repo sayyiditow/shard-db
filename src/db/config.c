@@ -1065,7 +1065,7 @@ int dirs_add(const char *db_root, const char *dir, char *why, size_t whysz) {
         struct stat pst;
         if (fstat(fileno(f), &pst) == 0) pre_size = pst.st_size;
         wrote = fprintf(f, "%s\n", dir) > 0 && fflush(f) == 0;
-        ok = wrote && fsync(fileno(f)) == 0;
+        ok = wrote && shard_fsync(fileno(f)) == 0;
         if (fclose(f) != 0) ok = 0;
     }
     if (!ok) {
@@ -1561,7 +1561,7 @@ int schema_conf_edit(const char *db_root, SchemaConfOp op, const char *dir,
                  dir, object);
 
     /* Checked publication: flush + close must succeed, then
-       fsync(tmp) -> rename -> fsync(parent). Any pre-rename failure leaves
+       shard_fsync(tmp) -> rename -> shard_fsync(parent). Any pre-rename failure leaves
        the original schema.conf in place (old-or-new). */
     int ok = fflush(fout) == 0 && ferror(fout) == 0 && !read_err;
     int werr = ok ? 0 : (read_err ? EIO : errno);
@@ -4268,7 +4268,7 @@ static int seq_state_write(const char *seq_dir, const char *seq_path,
         }
         p += w; left -= (size_t)w;
     }
-    if (fdatasync(fd) != 0) {
+    if (shard_fdatasync(fd) != 0) {
         int e = errno; close(fd); unlink(tmp); errno = e; return -1;
     }
     /* close() releases the fd even when it reports failure — closing again

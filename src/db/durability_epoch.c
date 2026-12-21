@@ -342,7 +342,7 @@ static int durepo_raw_fdatasync_file(const char *path, void *ctx) {
         if (errno == ENOENT) return 0;   /* nothing was ever written */
         return -1;
     }
-    int rc = fdatasync(fd);
+    int rc = shard_fdatasync(fd);
     int saved = errno;
     close(fd);
     if (rc != 0) errno = saved;
@@ -356,7 +356,7 @@ static int durepo_raw_fsync_dir(const char *path, void *ctx) {
 #endif
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return -1;
-    int rc = fsync(fd);
+    int rc = shard_fsync(fd);
     int saved = errno;
     close(fd);
     if (rc != 0) errno = saved;

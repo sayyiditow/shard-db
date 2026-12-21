@@ -185,5 +185,5 @@ static int test_durability_epoch_marker_dir_run(void) {
     return t_ctx->failed > 0 ? 1 : 0;
 }
 
-TEST_REGISTER("test-durability-epoch-marker-dir",
+TEST_REGISTER_FILE_MARKERS("test-durability-epoch-marker-dir",
               test_durability_epoch_marker_dir_run)

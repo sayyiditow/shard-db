@@ -671,7 +671,7 @@ static int bm_write_initial(const char *path, uint32_t slots, int bool_fastpath,
     }
 
     /* Bitmap area is already zero-filled by ftruncate(). */
-    if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (shard_fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
     if (close(fd) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
     if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
     return 0;
@@ -1069,7 +1069,7 @@ int bm_sync(BitmapShard *bm) {
 #ifdef TEST_BUILD
     atomic_fetch_add(&g_test_bm_sync_count, 1);
 #endif
-    return fdatasync(bm->fd);
+    return shard_fdatasync(bm->fd);
 }
 
 int bm_close_checked(BitmapShard *bm) {
@@ -1199,7 +1199,7 @@ static int bm_dict_add(BitmapShard *bm, const uint8_t *value, size_t vlen) {
     }
     /* The new value's bitmap occupies the LAST stride bytes; ftruncate
        already zero-filled it. */
-    if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (shard_fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
     if (close(fd) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
 
     if (bm_publish(bm, tmp) != 0) return -1;
@@ -1236,6 +1236,53 @@ int bm_clear(BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot) 
     uint8_t *bmap = bm_bitmap_ptr(bm, vidx);
     bmap[slot >> 3] &= (uint8_t)~(1u << (slot & 7u));
     return 0;
+}
+
+/* Commit-path bit stores. Same result as bm_set/bm_clear, but the changed byte
+   is written with pwrite instead of a store through the shared mapping: a store
+   into a page a sync just wrote back takes a write-protect fault that waits on
+   the filesystem journal, which dominates a single-write commit (see
+   docs/plans/2026-12-20-bitmap-pwrite-design.md). Readers hold the entry's
+   read lock, the writer holds its write lock, and the page cache is coherent
+   with the mapping, so a reader never sees a torn or stale byte. Only handles
+   that hold a cached writer lock use pwrite; anything else (rebuilds, uncached
+   fallback) keeps the mapping store, where per-bit syscalls would cost more.
+   A failed pwrite returns -1 so the caller fails the window like a failed
+   sync. */
+static int bm_commit_store(BitmapShard *bm, int vidx, uint32_t slot, int set) {
+    uint8_t *bmap = bm_bitmap_ptr(bm, vidx);
+    size_t bi = slot >> 3;
+    uint8_t bit = (uint8_t)(1u << (slot & 7u));
+    uint8_t cur = bmap[bi];
+    uint8_t nv = set ? (uint8_t)(cur | bit) : (uint8_t)(cur & (uint8_t)~bit);
+    if (nv == cur) return 0;
+    if (!(bm->writer && bm->slot >= 0 && bm->fd >= 0)) { bmap[bi] = nv; return 0; }
+    off_t off = (off_t)bm->hdr.bitmaps_off + (off_t)vidx * (off_t)bm->hdr.stride + (off_t)bi;
+    for (;;) {
+        ssize_t w = pwrite(bm->fd, &nv, 1, off);
+        if (w == 1) return 0;
+        if (w < 0 && errno == EINTR) continue;
+        if (w == 0) errno = EIO;
+        return -1;
+    }
+}
+
+int bm_set_commit(BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot) {
+    if (!bm || slot >= bm->hdr.slots) return -1;
+    int vidx = bm_dict_lookup(bm, value, vlen);
+    if (vidx < 0) {
+        if (bm->hdr.flags & BM_FLAG_BOOL_FASTPATH) return -1;
+        vidx = bm_dict_add(bm, value, vlen);
+        if (vidx < 0) return -1;
+    }
+    return bm_commit_store(bm, vidx, slot, 1);
+}
+
+int bm_clear_commit(BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot) {
+    if (!bm || slot >= bm->hdr.slots) return -1;
+    int vidx = bm_dict_lookup(bm, value, vlen);
+    if (vidx < 0) return 0;
+    return bm_commit_store(bm, vidx, slot, 0);
 }
 
 int bm_test(const BitmapShard *bm, const uint8_t *value, size_t vlen, uint32_t slot) {
@@ -1380,7 +1427,7 @@ int bm_grow(BitmapShard *bm, uint32_t new_slots) {
         }
         /* The tail bytes are zero-filled by ftruncate. */
     }
-    if (fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (shard_fsync(fd) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
     if (close(fd) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
 
     return bm_publish(bm, tmp);
@@ -1458,7 +1505,7 @@ int bm_slotmap_prepare(BitmapShard *bm, uint32_t new_slots,
             goto fail;
         }
     }
-    if (fsync(fd) != 0) { saved = errno; goto fail; }
+    if (shard_fsync(fd) != 0) { saved = errno; goto fail; }
     {
         int cfd = fd;
         fd = -1;
@@ -1522,7 +1569,7 @@ int bm_slotmap_stage(BitmapShard *bm, const char *tmp_path, BmSlotmapStage *st) 
         /* The new size must be durable before any byte of the new header can
            be: a crash must never leave a header that describes more bytes
            than the file has. */
-        if (fdatasync(bm->fd) != 0) {
+        if (shard_fdatasync(bm->fd) != 0) {
             saved = errno;
             munmap(src, len);
             errno = saved;
@@ -1558,7 +1605,11 @@ int bm_slotmap_apply(BitmapShard *bm, const BmSlotmapStage *st) {
     }
     memcpy(bm->mmap_ptr, st->src, st->len);
     memcpy(&bm->hdr, bm->mmap_ptr, sizeof(struct BmHeader));
-    return msync(bm->mmap_ptr, st->len, MS_SYNC);
+    if (msync(bm->mmap_ptr, st->len, MS_SYNC) != 0) return -1;
+#ifndef __linux__
+    if (bm->fd >= 0 && shard_fdatasync(bm->fd) != 0) return -1;
+#endif
+    return 0;
 }
 
 void bm_slotmap_stage_release(BmSlotmapStage *st) {
@@ -1636,7 +1687,11 @@ int bm_test_damage_header_bounds(const char *path) {
     memcpy(&h, bm->mmap_ptr, sizeof(h));
     h.n_values = h.n_values + 4096u;
     memcpy(bm->mmap_ptr, &h, sizeof(h));
-    if (msync(bm->mmap_ptr, bm->mmap_size, MS_SYNC) != 0) {
+    if (msync(bm->mmap_ptr, bm->mmap_size, MS_SYNC) != 0
+#ifndef __linux__
+        || (bm->fd >= 0 && shard_fdatasync(bm->fd) != 0)
+#endif
+        ) {
         int saved = errno;
         bm_close(bm);
         errno = saved;

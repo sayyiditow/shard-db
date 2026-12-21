@@ -364,6 +364,9 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_token_overwrite.c \
     src/test/cases/test_cli_insert_request.c \
     src/test/cases/test_kfcache_sync_range.c \
+    src/test/cases/test_kf_pwrite_window.c \
+    src/test/cases/test_marker_slot.c \
+    src/test/cases/test_kfcache_reader_eviction.c \
     src/test/cases/test_deferred_window_faults.c \
     src/test/cases/test_bulk_activation_synced.c \
     src/test/cases/test_idx_touch_long_name.c \
@@ -719,6 +722,8 @@ gcc $MODE_CFLAGS -o shard-db-bench \
     src/bench/bench_joins.c \
     src/bench/bench_incremental.c \
     src/bench/bench_btree.c \
+    src/bench/bench_single_write.c \
+    src/bench/bench_bulk_insert.c \
     src/bench/bench_bitmap_vs_btree.c \
     src/bench/bench_trigram_sizing.c \
     src/test/test_client.c \

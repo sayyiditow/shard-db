@@ -276,7 +276,7 @@ int shard_db_version_file_write(const char *db_root, const char *version) {
         p += n;
         len -= (size_t)n;
     }
-    if (write(fd, "\n", 1) != 1 || fsync(fd) != 0) {
+    if (write(fd, "\n", 1) != 1 || shard_fsync(fd) != 0) {
         (void)close(fd);
         (void)unlink(tmp);
         return SHARD_DB_VERSION_STAMP_FAILED;
@@ -292,7 +292,7 @@ int shard_db_version_file_write(const char *db_root, const char *version) {
 
     int dfd = open(db_root, O_RDONLY | O_DIRECTORY);
     if (dfd < 0) return SHARD_DB_VERSION_STAMP_UNCERTAIN;
-    int sync_rc = fsync(dfd);
+    int sync_rc = shard_fsync(dfd);
     int close_rc = close(dfd);
     if (sync_rc != 0 || close_rc != 0)
         return SHARD_DB_VERSION_STAMP_UNCERTAIN;

@@ -99,7 +99,8 @@ size_t slotcask_default_slots_for_splits(int splits);
 
 /* Keyfile entry header (24 B, packed). hash16 + 1B flag + 1B stream_id +
    2B file_id + 4B offset. The trailing 8 bytes (flag/stream/file/offset) are
-   updated atomically as a single uint64 store on repoint; see kf_repoint. */
+   rewritten as one 8-byte group on repoint (a pwrite on window commits;
+   readers are excluded by the kf cache lock); see kf_repoint. */
 typedef struct __attribute__((packed)) {
     uint8_t  hash[16];
     uint8_t  flag;       /* 0=empty, 1=live, 2=tombstone */
@@ -218,6 +219,27 @@ size_t slotcask_seg_max_bytes(void);
 void slotcask_test_set_seg_max_bytes(size_t bytes);
 #else
 #define slotcask_seg_max_bytes() SLOTCASK_SEG_MAX_BYTES
+#endif
+
+/* Test-only direct access to the per-shard marker slot (see slotcask.c,
+   "Marker slot"): publish returns 0 durable / 1 unconfirmed / -1 failed /
+   2 not applicable (busy, too large, unusable); read returns 0 valid active
+   (batch id and body length out) / 1 inert / -1 I/O error. */
+#ifdef TEST_BUILD
+int marker_slot_test_publish(const char *kf_dir, int kf_shard, uint32_t batch_id,
+                             const void *body, size_t len, char out_path[PATH_MAX]);
+int marker_slot_test_read(const char *path, uint32_t *batch_id, size_t *body_len);
+int marker_slot_test_clear(const char *path);
+void marker_slot_test_fail_sync_ordinal(int n);
+#endif
+
+/* Test-only: make the next kf window-commit pwrite fail with errno `err`
+   (nothing is written); the next kf sync then reports it. `surfaced()` is the
+   number of pwrite failures a kf sync has reported since process start. */
+#ifdef TEST_BUILD
+void slotcask_test_kf_pwrite_fail_next(int err);
+int  slotcask_test_kf_pwrite_parked(void);   /* parked errno on this thread, 0 = none */
+int  slotcask_test_kf_pwrite_surfaced(void);
 #endif
 
 /* Test-only: make seg_resync_graves_wide's open/fstat fail so

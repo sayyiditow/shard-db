@@ -638,6 +638,8 @@ static inline void kf_handle_from_entry(SlotcaskKfHandle *h, KfCacheEntry *e) {
 }
 
 /* Populate handle's hdr/map/capacity from a freshly-opened uncached mmap. */
+#define KF_READER_RETRY_MAX 256   /* x ~200us: ~50 ms before a reader gives up on a full cache */
+
 static inline void kf_handle_from_uncached(SlotcaskKfHandle *h,
                                             int fd, uint8_t *base, size_t sz) {
     h->slot = -1;
@@ -679,6 +681,13 @@ static int kfcache_acquire_ex(SlotcaskKfHandle *h, const char *path,
     if (!g_db && g_shard_db_instance) g_db = g_shard_db_instance;
     if (!g_db) { errno = ENODEV; return -1; }
 
+    /* Readers never serve an uncached private mapping while a cache could
+       exist: a writer can install the cached entry at any moment and
+       pwrite into the same file, and an unlocked reader may then see a
+       torn entry (pwrite is not an atomic store). They retry through the
+       cache instead, bounded so a cache exhausted by held entries fails
+       loudly (EBUSY) rather than spinning or serving unlocked. */
+    int kf_reader_retries = 0;
 retry_kfcache_acquire:
     if (!g_kfcache) {
         if (nonblocking) { errno = EBUSY; return -1; }
@@ -864,13 +873,13 @@ retry_kfcache_acquire:
            staleness. Our own fd/base/sz (opened moments ago) are
            current — serve them uncached this once instead of opening
            a third time. */
-        if (writer) {
-            munmap(base, sz);
-            close(fd);
-            goto retry_kfcache_acquire;
+        munmap(base, sz);
+        close(fd);
+        if (!writer && ++kf_reader_retries > KF_READER_RETRY_MAX) {
+            errno = EBUSY;
+            return -1;
         }
-        kf_handle_from_uncached(h, fd, base, sz);
-        return 0;
+        goto retry_kfcache_acquire;
     }
 
     /* Evict LRU if half-full or no empty slot. A failed dirty sync leaves
@@ -918,14 +927,18 @@ retry_kfcache_acquire:
 
     if (slot < 0) {
         pthread_mutex_unlock(&g_kfcache_lock);
-        if (writer) {
-            munmap(base, sz);
-            close(fd);
-            goto retry_kfcache_acquire;
+        munmap(base, sz);
+        close(fd);
+        /* Cache truly full. Writers wait for a slot; readers wait a bounded
+           time, then fail with EBUSY (never an unlocked private mapping). */
+        if (!writer) {
+            if (++kf_reader_retries > KF_READER_RETRY_MAX) {
+                errno = EBUSY;
+                return -1;
+            }
+            usleep(200);
         }
-        /* Cache truly full — read-only callers may serve uncached. */
-        kf_handle_from_uncached(h, fd, base, sz);
-        return 0;
+        goto retry_kfcache_acquire;
     }
 
     KfCacheEntry *e = &g_kfcache[slot];
@@ -939,6 +952,7 @@ retry_kfcache_acquire:
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->unbooked_reuse_warned, 0, memory_order_relaxed);
     atomic_store_explicit(&e->cap_reached_warned, 0, memory_order_relaxed);
+    atomic_store_explicit(&e->marker_clean_epoch, 0, memory_order_relaxed);
     atomic_store_explicit(&e->used, 1, memory_order_release);
     e->last_access = __atomic_add_fetch(&g_kfcache_clock, 1, __ATOMIC_RELAXED);
     e->file_dev = dev;
@@ -1258,7 +1272,7 @@ static void writer_gate_unlock(SlotcaskDb *db, int kf_shard) {
 int fsync_dir(const char *dir_path) {
     int dfd = open(dir_path, O_RDONLY | O_DIRECTORY);
     if (dfd < 0) return -1;
-    int rc = fsync(dfd);
+    int rc = shard_fsync(dfd);
     close(dfd);
     return rc;
 }
@@ -1271,6 +1285,14 @@ int fsync_dir(const char *dir_path) {
  * the same shard can never collide; recovery ignores/removes recognised
  * temporaries and never treats them as M. */
 static uint64_t g_marker_nonce_seq;
+/* C4: bumped by every nonce/legacy-named FILE marker publication (the slot
+   marker has a fixed name and is always checked directly). A shard whose
+   last scan found nothing and whose recorded epoch still equals this value
+   cannot have gained a file marker, so the gate skips the O(splits)
+   directory scan. Markers planted by anything other than this process's
+   publish path (an operator copying files in) are noticed at startup
+   recovery, not by the next write. */
+static _Atomic uint64_t g_file_marker_epoch = 1;
 
 static int marker_make_unique_paths(const char *kf_dir, const char *final_name,
                                     char *tmp_path, size_t tmp_len,
@@ -1298,6 +1320,10 @@ static int marker_publish_file_atomic(const char *kf_dir,
     const uint8_t *p = bytes;
     size_t left = len;
     int fd = -1;
+    /* Before the link: a gate that reads the epoch after this bump and
+       finds no marker is serialized behind us by the shard gate anyway;
+       bumping first keeps a racing reader conservative. */
+    atomic_fetch_add_explicit(&g_file_marker_epoch, 1, memory_order_acq_rel);
     if (marker_make_unique_paths(kf_dir, final_name, tmp_path,
                                  sizeof(tmp_path), final_path,
                                  sizeof(final_path)) != 0)
@@ -1311,7 +1337,7 @@ static int marker_publish_file_atomic(const char *kf_dir,
         p += (size_t)nw;
         left -= (size_t)nw;
     }
-    if (fsync(fd) != 0) goto fail;
+    if (shard_fsync(fd) != 0) goto fail;
     if (close(fd) != 0) { fd = -1; goto fail; }
     fd = -1;
     int on = snprintf(out_path, PATH_MAX, "%s", final_path);
@@ -1376,6 +1402,247 @@ typedef struct {
     uint8_t      hash[16];             /* transient index/K planning data */
 } BulkPlanEntry;
 
+/* ── Marker slot: one preallocated intent file per kf shard ─────────
+ * A single-write (and small bulk) window publishes its KFM2 marker into
+ * <kf_dir>/<shard %03x>.mk with pwrite + fdatasync instead of creating,
+ * linking, unlinking and directory-fsyncing a marker file (measured 13.1 ms
+ * -> 1.4 ms per publish + clear, docs/plans/2026-12-20-marker-slot-design.md).
+ *
+ * The slot holds at most the ONE in-flight window of its shard (the writer
+ * gate allows one at a time); a publish that finds it occupied falls back to
+ * the file marker. Format: 32-byte header, then the unchanged KFM2 body.
+ * state 1 = active. A record is valid only if magic, version, bounds and the
+ * checksum (header with checksum zeroed, chained into the body) all match;
+ * anything else — zero-filled, cleared, torn by a crash mid-pwrite — reads as
+ * "no marker", which is correct because nothing after M starts until the
+ * publish fdatasync has returned. Clear = zero the header + fdatasync. */
+enum { KMSL_MAGIC = 0x4C534D4B, KMSL_VERSION = 1,
+       KMSL_INIT_SIZE = 4096, KMSL_MAX_SIZE = 1 << 20 };
+#define KMSL_NONCE UINT64_MAX     /* MarkerRef nonce of a slot marker */
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint8_t  version;
+    uint8_t  state;               /* 0 empty / cleared, 1 active */
+    uint16_t reserved;
+    uint32_t batch_id;
+    uint32_t body_len;
+    uint64_t generation;          /* now_us at publish; diagnostic only */
+    uint32_t checksum;
+    uint32_t pad;
+} MarkerSlotHdr;
+
+_Static_assert(sizeof(MarkerSlotHdr) == 32, "marker slot header is 32 bytes");
+
+static int marker_path_is_slot(const char *path) {
+    size_t n = path ? strlen(path) : 0;
+    return n > 3 && strcmp(path + n - 3, ".mk") == 0;
+}
+
+static uint32_t marker_slot_checksum(const MarkerSlotHdr *h,
+                                     const uint8_t *body, size_t len) {
+    MarkerSlotHdr c = *h;
+    c.checksum = 0;
+    return XXH32(body, len, XXH32(&c, sizeof(c), 0));
+}
+
+/* 0: valid ACTIVE marker (body malloc'd in *out_body, header in *out_hdr);
+   1: no marker (absent, empty, cleared, torn or invalid — inert);
+  -1: I/O error reading an existing slot. */
+static int marker_slot_read_valid(const char *path, MarkerSlotHdr *out_hdr,
+                                  uint8_t **out_body) {
+    if (out_body) *out_body = NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? 1 : -1;
+    struct stat st;
+    MarkerSlotHdr h;
+    uint8_t *body = NULL;
+    int rc = 1;
+    if (fstat(fd, &st) != 0) { rc = -1; goto out; }
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(h)) goto out;
+    ssize_t n;
+    do { n = pread(fd, &h, sizeof(h), 0); } while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof(h)) { rc = n < 0 ? -1 : 1; goto out; }
+    if (h.magic != KMSL_MAGIC || h.version != KMSL_VERSION || h.state != 1)
+        goto out;
+    if (h.body_len == 0 || h.body_len > KMSL_MAX_SIZE - sizeof(h) ||
+        (uint64_t)sizeof(h) + h.body_len > (uint64_t)st.st_size)
+        goto out;
+    body = malloc(h.body_len);
+    if (!body) { rc = -1; goto out; }
+    size_t got = 0;
+    while (got < h.body_len) {
+        ssize_t r = pread(fd, body + got, h.body_len - got,
+                          (off_t)sizeof(h) + (off_t)got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { rc = r < 0 ? -1 : 1; goto out; }
+        got += (size_t)r;
+    }
+    if (h.checksum != marker_slot_checksum(&h, body, h.body_len)) goto out;
+    if (out_hdr) *out_hdr = h;
+    if (out_body) { *out_body = body; body = NULL; }
+    rc = 0;
+out:
+    free(body);
+    close(fd);
+    return rc;
+}
+
+static int marker_slot_path(const char *kf_dir, int kf_shard,
+                            char out[PATH_MAX]) {
+    int n = snprintf(out, PATH_MAX, "%s/%03x.mk", kf_dir, (unsigned)kf_shard);
+    if (n < 0 || n >= PATH_MAX) { errno = ENAMETOOLONG; return -1; }
+    return 0;
+}
+
+static int marker_slot_zero_fill(int fd, off_t from, off_t to) {
+    static const uint8_t zeros[65536];
+    while (from < to) {
+        size_t chunk = (size_t)(to - from) < sizeof(zeros)
+                     ? (size_t)(to - from) : sizeof(zeros);
+        ssize_t w = pwrite(fd, zeros, chunk, from);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return -1;
+        from += w;
+    }
+    return 0;
+}
+
+/* Publish `body` as the shard's active intent.
+     0  durable (header + body fdatasync'd)
+     1  written but the fdatasync failed: the record MAY be durable, so the
+        caller must treat the marker as published with durability unconfirmed
+    -1  the write itself failed (record torn or absent; best-effort cleared)
+     2  slot not applicable (busy, too large, cannot be created or grown):
+        nothing was written; the caller publishes a marker file instead */
+#ifdef TEST_BUILD
+/* Fail the fdatasync of the Nth marker_slot_publish (1-based, counted from
+   arming) after its record is written: the publish reports "written, durability
+   unconfirmed" (1). 0 disarms. */
+static _Atomic int g_marker_slot_test_fail_sync;
+void marker_slot_test_fail_sync_ordinal(int n) {
+    atomic_store(&g_marker_slot_test_fail_sync, n > 0 ? n : 0);
+}
+#endif
+static int marker_slot_publish(const char *kf_dir, int kf_shard,
+                               uint32_t batch_id, const void *body,
+                               size_t len, char out_path[PATH_MAX]) {
+    char path[PATH_MAX];
+    /* Diagnostic override: SHARD_DB_NO_MARKER_SLOT=1 publishes marker files
+       exactly as before (also used by the cases that inspect marker files). */
+    { const char *no = getenv("SHARD_DB_NO_MARKER_SLOT"); if (no && *no == '1') return 2; }
+    if (len == 0 || sizeof(MarkerSlotHdr) + len > KMSL_MAX_SIZE) return 2;
+    if (marker_slot_path(kf_dir, kf_shard, path) != 0) return 2;
+    size_t need = sizeof(MarkerSlotHdr) + len;
+    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0 && errno == ENOENT) {
+        fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+        if (fd >= 0) {
+            /* Safe against a concurrent publisher only because every publish
+               on a shard runs under that shard's writer gate/kf handle. */
+            /* First use: zero-fill so later publishes never allocate blocks,
+               and make the directory entry durable before any marker can
+               depend on this file. A crash mid-create leaves a short or
+               zero file, which reads as "no marker" and is grown below. */
+            if (fsync_dir(kf_dir) != 0 ||
+                marker_slot_zero_fill(fd, 0, KMSL_INIT_SIZE) != 0 ||
+                shard_fsync(fd) != 0) {
+                close(fd);
+                unlink(path);
+                return 2;
+            }
+        } else if (errno == EEXIST) {
+            fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        }
+    }
+    if (fd < 0) return 2;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return 2; }
+    if ((size_t)st.st_size < need || st.st_size < KMSL_INIT_SIZE) {
+        size_t sz = KMSL_INIT_SIZE;
+        while (sz < need) sz <<= 1;
+        /* A file below the initial size was left by a crash mid-create: its
+           directory entry may never have been synced. The entry is synced
+           before the file is ever sized to KMSL_INIT_SIZE, so a full-size
+           file is already durable. */
+        if (st.st_size < KMSL_INIT_SIZE && fsync_dir(kf_dir) != 0) {
+            close(fd); return 2;
+        }
+        if (marker_slot_zero_fill(fd, st.st_size, (off_t)sz) != 0 ||
+            shard_fdatasync(fd) != 0) { close(fd); return 2; }
+    }
+    /* Occupied by a still-valid intent (another window of this request or
+       an unreplayed one): use a marker file for this window. */
+    MarkerSlotHdr cur;
+    uint8_t *cur_body = NULL;
+    int vr = marker_slot_read_valid(path, &cur, &cur_body);
+    free(cur_body);
+    if (vr != 1) { close(fd); return 2; }
+
+    uint8_t *rec = malloc(need);
+    if (!rec) { close(fd); return 2; }
+    MarkerSlotHdr h = {
+        .magic = KMSL_MAGIC, .version = KMSL_VERSION, .state = 1,
+        .batch_id = batch_id, .body_len = (uint32_t)len,
+        .generation = now_us(),
+    };
+    h.checksum = marker_slot_checksum(&h, body, len);
+    memcpy(rec, &h, sizeof(h));
+    memcpy(rec + sizeof(h), body, len);
+    size_t done = 0;
+    int wrc = 0;
+    while (done < need) {
+        ssize_t w = pwrite(fd, rec + done, need - done, (off_t)done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { wrc = -1; break; }
+        done += (size_t)w;
+    }
+    free(rec);
+    if (wrc != 0) {
+        int saved = errno ? errno : EIO;
+        MarkerSlotHdr z;
+        memset(&z, 0, sizeof(z));
+        if (pwrite(fd, &z, sizeof(z), 0) < 0) { /* torn record fails its checksum */ }
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    snprintf(out_path, PATH_MAX, "%s", path);   /* valid for 0 and 1 */
+#ifdef TEST_BUILD
+    {
+        int left = atomic_load(&g_marker_slot_test_fail_sync);
+        if (left > 0) {
+            atomic_store(&g_marker_slot_test_fail_sync, left - 1);
+            if (left == 1) { close(fd); errno = EIO; return 1; }
+        }
+    }
+#endif
+    if (shard_fdatasync(fd) != 0) {
+        int saved = errno ? errno : EIO;
+        close(fd);
+        errno = saved;
+        return 1;
+    }
+    close(fd);
+    return 0;
+}
+
+/* Retire the active intent: zero the header (state 0, bad magic) and make
+   that durable. Idempotent; a missing slot file is already clear. */
+static int marker_slot_clear(const char *path) {
+    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    MarkerSlotHdr z;
+    memset(&z, 0, sizeof(z));
+    ssize_t w;
+    do { w = pwrite(fd, &z, sizeof(z), 0); } while (w < 0 && errno == EINTR);
+    int rc = (w == (ssize_t)sizeof(z) && shard_fdatasync(fd) == 0) ? 0 : -1;
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
 /* Full parse of a retained KFM2 batch marker for cross-process gate replay
  * (the process that published it died before clearing it, so there is no
  * live BulkMutationTxn/hook context to resume — only this file). Walks the
@@ -1392,26 +1659,35 @@ typedef struct {
  * absent), -1 (short/corrupt/checksum-mismatched/unsupported version —
  * fail closed). V1 (span-bearing entries) predates this binary and is
  * refused with ENOTSUP per the upgrade policy. */
-static int kfm2_read_batch_marker(const char *path,
-                                  KfMarkerSlot **out_slots,
-                                  size_t *out_count) {
-    struct stat st;
+#ifdef TEST_BUILD
+int marker_slot_test_publish(const char *kf_dir, int kf_shard, uint32_t batch_id,
+                             const void *body, size_t len, char out_path[PATH_MAX]) {
+    return marker_slot_publish(kf_dir, kf_shard, batch_id, body, len, out_path);
+}
+int marker_slot_test_read(const char *path, uint32_t *batch_id, size_t *body_len) {
+    MarkerSlotHdr h;
+    uint8_t *b = NULL;
+    int rc = marker_slot_read_valid(path, &h, &b);
+    free(b);
+    if (rc == 0) { if (batch_id) *batch_id = h.batch_id; if (body_len) *body_len = h.body_len; }
+    return rc;
+}
+int marker_slot_test_clear(const char *path) { return marker_slot_clear(path); }
+#endif
+
+/* Parse a complete KFM2 marker image held in memory (a marker file's bytes
+   or a slot body). Same validation as ever: exact size, version, count
+   bound, per-entry XXH32. Returns 0, or -1 (fail closed; errno set). */
+static int kfm2_parse_batch_marker(const uint8_t *buf, size_t size,
+                                   const char *path,
+                                   KfMarkerSlot **out_slots,
+                                   size_t *out_count) {
     BatchMarkerHeader hdr;
     KfMarkerSlot *slots = NULL;
-    int fd = -1, rc = -1;
-    if (!path || !out_slots || !out_count) { errno = EINVAL; return -1; }
-    *out_slots = NULL;
-    *out_count = 0;
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return errno == ENOENT ? 1 : -1;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < (off_t)sizeof(hdr))
-        goto out;
-    ssize_t hn;
-    do { hn = pread(fd, &hdr, sizeof(hdr), 0); }
-    while (hn < 0 && errno == EINTR);
-    if (hn != (ssize_t)sizeof(hdr)) { errno = EILSEQ; goto out; }
-    if (hdr.magic != KF_BATCH_MARKER_MAGIC) goto out;
+    int rc = -1;
+    if (size < sizeof(hdr)) { errno = EILSEQ; return -1; }
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (hdr.magic != KF_BATCH_MARKER_MAGIC) { errno = EILSEQ; return -1; }
     if (hdr.version < KF_BATCH_MARKER_VERSION) {
         LOG_ERROR(LOG_SUB_SLOTCASK,
                   "marker %s: format v%u predates this binary (v%u); "
@@ -1419,29 +1695,22 @@ static int kfm2_read_batch_marker(const char *path,
                   path, (unsigned)hdr.version,
                   (unsigned)KF_BATCH_MARKER_VERSION);
         errno = ENOTSUP;
-        goto out;
+        return -1;
     }
     if (hdr.version != KF_BATCH_MARKER_VERSION || hdr.reserved != 0 ||
         hdr.count == 0 || hdr.count > 16384) {
         errno = EILSEQ;
-        goto out;
+        return -1;
     }
     uint64_t expect = (uint64_t)sizeof(hdr) +
                       (uint64_t)hdr.count * sizeof(*slots);
-    if (expect > (uint64_t)INT64_MAX || (uint64_t)st.st_size != expect) {
+    if (expect > (uint64_t)INT64_MAX || (uint64_t)size != expect) {
         errno = EILSEQ;
-        goto out;
+        return -1;
     }
     slots = calloc((size_t)hdr.count, sizeof(*slots));
-    if (!slots) goto out;
-    size_t need = (size_t)hdr.count * sizeof(*slots), got = 0;
-    while (got < need) {
-        ssize_t nr = pread(fd, (uint8_t *)slots + got, need - got,
-                           (off_t)sizeof(hdr) + (off_t)got);
-        if (nr < 0 && errno == EINTR) continue;
-        if (nr <= 0) { errno = EILSEQ; goto out; }
-        got += (size_t)nr;
-    }
+    if (!slots) return -1;
+    memcpy(slots, buf + sizeof(hdr), (size_t)hdr.count * sizeof(*slots));
     for (uint32_t i = 0; i < hdr.count; i++) {
         KfMarkerSlot check;
         memcpy(&check, &slots[i], sizeof(check));
@@ -1460,6 +1729,54 @@ static int kfm2_read_batch_marker(const char *path,
     rc = 0;
 out:
     free(slots);
+    return rc;
+}
+
+static int kfm2_read_batch_marker(const char *path,
+                                  KfMarkerSlot **out_slots,
+                                  size_t *out_count) {
+    struct stat st;
+    uint8_t *buf = NULL;
+    int fd = -1, rc = -1;
+    if (!path || !out_slots || !out_count) { errno = EINVAL; return -1; }
+    *out_slots = NULL;
+    *out_count = 0;
+    if (marker_path_is_slot(path)) {
+        /* Slot marker: validated wrapper, then the same body parser. A slot
+           that is empty, cleared or torn is "no marker" (1). */
+        MarkerSlotHdr h;
+        int vr = marker_slot_read_valid(path, &h, &buf);
+        if (vr != 0) return vr;
+        rc = kfm2_parse_batch_marker(buf, h.body_len, path, out_slots,
+                                     out_count);
+        free(buf);
+        return rc;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT ? 1 : -1;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(BatchMarkerHeader))
+        goto out;
+    /* A valid marker is 16 B + at most 16384 x 32 B; anything larger is
+       rejected by the parser's exact-size check without reading it all. */
+    if ((uint64_t)st.st_size > (uint64_t)sizeof(BatchMarkerHeader) +
+                               (uint64_t)16384 * sizeof(KfMarkerSlot)) {
+        errno = EILSEQ;
+        goto out;
+    }
+    buf = malloc((size_t)st.st_size);
+    if (!buf) goto out;
+    size_t got = 0;
+    while (got < (size_t)st.st_size) {
+        ssize_t nr = pread(fd, buf + got, (size_t)st.st_size - got, (off_t)got);
+        if (nr < 0 && errno == EINTR) continue;
+        if (nr <= 0) { errno = EILSEQ; goto out; }
+        got += (size_t)nr;
+    }
+    rc = kfm2_parse_batch_marker(buf, (size_t)st.st_size, path, out_slots,
+                                 out_count);
+out:
+    free(buf);
     if (fd >= 0) close(fd);
     return rc;
 }
@@ -1514,7 +1831,7 @@ int kf_batch_marker_corrupt_first_kf_slot_for_test(
     do { nw = pwrite(fd, &slot, sizeof(slot),
                      (off_t)sizeof(BatchMarkerHeader)); }
     while (nw < 0 && errno == EINTR);
-    int rc = nw == (ssize_t)sizeof(slot) && fsync(fd) == 0 ? 0 : -1;
+    int rc = nw == (ssize_t)sizeof(slot) && shard_fsync(fd) == 0 ? 0 : -1;
     int saved = errno;
     close(fd);
     if (rc != 0) errno = saved ? saved : EIO;
@@ -1636,9 +1953,42 @@ uint64_t slotcask_test_kf_sync_bytes(void) { return atomic_load(&g_kf_slot_sync_
 #define KF_SYNC_BYTES_NOTE(n) ((void)(n))
 #endif
 
+/* First pwrite failure of the current thread's K stores (see kf_pwrite_at);
+   consumed by the next kf sync. */
+static __thread int tls_kf_pwrite_err;
+
+/* Consume and return the parked pwrite errno (0 = none). Every path that
+   makes kf stores durable WITHOUT going through kfcache_sync_slots_locked
+   (compaction, sync-all) must call this and fail on a non-zero result. */
+static int kf_pwrite_take_err(void) {
+    int e = tls_kf_pwrite_err;
+    tls_kf_pwrite_err = 0;
+    return e;
+}
+
+#ifdef TEST_BUILD
+static __thread int tls_test_kf_pwrite_fail;
+static int g_test_kf_pwrite_surfaced;
+void slotcask_test_kf_pwrite_fail_next(int err) { tls_test_kf_pwrite_fail = err; }
+int slotcask_test_kf_pwrite_parked(void) { return tls_kf_pwrite_err; }
+int slotcask_test_kf_pwrite_surfaced(void) {
+    return __atomic_load_n(&g_test_kf_pwrite_surfaced, __ATOMIC_RELAXED);
+}
+#endif
+
 static int kfcache_sync_slots_locked_impl(SlotcaskKfHandle *h,
                               const size_t *slots, size_t nslots,
                               int header_changed) {
+    /* A parked pwrite failure is reported even when the arguments below are
+       rejected, so it can never outlive this sync and fail an unrelated one. */
+    int pw_err = kf_pwrite_take_err();
+    if (pw_err) {                       /* a window store pwrite failed */
+#ifdef TEST_BUILD
+        __atomic_add_fetch(&g_test_kf_pwrite_surfaced, 1, __ATOMIC_RELAXED);
+#endif
+        errno = pw_err;
+        return -1;
+    }
     if (!h || !h->writer || !h->hdr || (!slots && nslots)) {
         errno = EINVAL;
         return -1;
@@ -1676,15 +2026,36 @@ static int kfcache_sync_slots_locked_impl(SlotcaskKfHandle *h,
     int hdr_separate = header_changed && aligned_lo > 0;
     if (!hdr_separate && aligned_lo >= aligned_hi) return 0;
 
+#ifdef __linux__
+    /* One fdatasync covers every dirty page of the keyfile, the header page
+       and the slot range alike (see durability_sync_mapped_range): the
+       header + slot pair costs one journal commit instead of two. The file
+       never changes size here, so the data-sync's metadata is enough. */
+    if (h->fd >= 0 && (hdr_separate || aligned_lo < aligned_hi)) {
+        if (durability_sync_mapped_range(h->hdr, 0, h->map_size, h->fd) != 0)
+            return -1;
+        /* Accounting keeps the logical ranges the sync covered (header page,
+           touched-slot pages), not the whole-file flush that realises them. */
+        if (hdr_separate)
+            KF_SYNC_BYTES_NOTE(page < h->map_size ? page : h->map_size);
+        if (aligned_lo < aligned_hi)
+            KF_SYNC_BYTES_NOTE(aligned_hi - aligned_lo);
+        return 0;
+    }
+#endif
+    /* Non-Linux: msync only queues the pages; the F_FULLFSYNC-aware
+       shard_fdatasync is what reaches the drive's media on macOS. */
     if (hdr_separate) {
         size_t hdr_hi = page < h->map_size ? page : h->map_size;
         if (msync((uint8_t *)h->hdr, hdr_hi, MS_SYNC) != 0) return -1;
         KF_SYNC_BYTES_NOTE(hdr_hi);
     }
-    if (aligned_lo >= aligned_hi) return 0;
-    if (msync((uint8_t *)h->hdr + aligned_lo,
-              aligned_hi - aligned_lo, MS_SYNC) != 0) return -1;
-    KF_SYNC_BYTES_NOTE(aligned_hi - aligned_lo);
+    if (aligned_lo < aligned_hi) {
+        if (msync((uint8_t *)h->hdr + aligned_lo,
+                  aligned_hi - aligned_lo, MS_SYNC) != 0) return -1;
+        KF_SYNC_BYTES_NOTE(aligned_hi - aligned_lo);
+    }
+    if (h->fd >= 0 && shard_fdatasync(h->fd) != 0) return -1;
     return 0;
 }
 
@@ -2809,7 +3180,7 @@ static int kf_bmfix_prepare(KfBmFix *fix, const char *kf_path, const KfRemapCtx 
                 fix->marker[0] = '\0';
                 rc = -1;
             } else {
-                if (fsync(fd) != 0) { saved = errno; rc = -1; }
+                if (shard_fsync(fd) != 0) { saved = errno; rc = -1; }
                 if (close(fd) != 0 && rc == 0) { saved = errno; rc = -1; }
                 if (rc == 0 && fsync_dir(fix->indexes_dir) != 0) { saved = errno; rc = -1; }
             }
@@ -2942,6 +3313,9 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
        made durable the resplit is abandoned with the old keyfile in place
        (AUD-KF-RESPLIT-SYNC), delayed like a failed bitmap prepare. */
     if (msync(new_base, new_size, MS_SYNC) != 0
+#ifndef __linux__
+        || shard_fdatasync(new_fd) != 0
+#endif
 #ifdef TEST_BUILD
         || kf_bmfix_fault(SHARD_TEST_BMFIX_KF_MSYNC)
 #endif
@@ -3013,7 +3387,7 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
         *slash = '\0';
         kf_dir_synced = 0;
         int dfd = open(parent, O_RDONLY | O_DIRECTORY);
-        if (dfd >= 0) { kf_dir_synced = fsync(dfd) == 0; close(dfd); }
+        if (dfd >= 0) { kf_dir_synced = shard_fsync(dfd) == 0; close(dfd); }
 #ifdef TEST_BUILD
         if (kf_bmfix_fault(SHARD_TEST_BMFIX_KF_DIRSYNC)) kf_dir_synced = 0;
 #endif
@@ -3709,6 +4083,65 @@ static void kf_warn_unbooked_reuse(SlotcaskKfHandle *kh) {
              e->path);
 }
 
+/* ── Keyfile slot writes through pwrite ─────────────────────────────
+ * A store through the MAP_SHARED mapping into a page that a sync just
+ * cleaned takes a write-protect fault that can stall on the filesystem
+ * journal (measured 3 ms vs 0.7 ms for pwrite + fdatasync on warm ext4
+ * pages, docs/plans/2026-12-20-kf-pwrite-design.md). The window-commit
+ * K stores therefore write the slot (and the shard header counters) with
+ * pwrite; the mapping is the same page cache, so locked readers see the
+ * bytes immediately, and the single fdatasync in kfcache_sync_slots_locked
+ * makes them durable. The writer holds the kf wrlock, so no locked reader
+ * observes a partially copied entry. A failed pwrite cannot be returned by
+ * the void store sites: it is parked in a thread-local and surfaces as a
+ * failed K sync (the marker stays and forward replay redoes the write). */
+static inline int kf_pw_ok(const SlotcaskKfHandle *kh) {
+    return kh && kh->writer && kh->fd >= 0;
+}
+
+/* Returns 0, or -1 with the failure parked in tls_kf_pwrite_err. Callers
+   must not book header counters for a slot write that failed (a retry
+   would book them again). */
+static int kf_pwrite_at(const SlotcaskKfHandle *kh, off_t off,
+                        const void *buf, size_t len) {
+    const uint8_t *p = buf;
+#ifdef TEST_BUILD
+    if (tls_test_kf_pwrite_fail) {
+        if (!tls_kf_pwrite_err) tls_kf_pwrite_err = tls_test_kf_pwrite_fail;
+        tls_test_kf_pwrite_fail = 0;
+        return -1;
+    }
+#endif
+    while (len > 0) {
+        ssize_t n = pwrite(kh->fd, p, len, off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (!tls_kf_pwrite_err) tls_kf_pwrite_err = errno ? errno : EIO;
+            return -1;
+        }
+        if (n == 0) {
+            if (!tls_kf_pwrite_err) tls_kf_pwrite_err = EIO;
+            return -1;
+        }
+        p += n; off += n; len -= (size_t)n;
+    }
+    return 0;
+}
+
+static inline off_t kf_slot_off(size_t slot) {
+    return (off_t)SLOTCASK_KF_HDR_SIZE + (off_t)slot * (off_t)sizeof(SlotcaskKfEntry);
+}
+
+/* Header counters: read through the mapping (coherent), write with pwrite. */
+static void kf_hdr_set_total(SlotcaskKfHandle *kh, uint64_t v) {
+    if (kf_pw_ok(kh)) kf_pwrite_at(kh, (off_t)offsetof(SlotcaskKfHeader, total), &v, sizeof v);
+    else kh->hdr->total = v;
+}
+static void kf_hdr_set_deleted(SlotcaskKfHandle *kh, uint64_t v) {
+    if (kf_pw_ok(kh)) kf_pwrite_at(kh, (off_t)offsetof(SlotcaskKfHeader, deleted), &v, sizeof v);
+    else kh->hdr->deleted = v;
+}
+
 /* Mutating write at a slot found by a prior kf_plan_insert_slot /
    kf_plan_window_insert_slot call. Identical bookkeeping to the old
    kf_put_new's write branches (tombstone reclaim vs fresh-slot occupy). */
@@ -3730,15 +4163,30 @@ static void kf_commit_planned_slot(SlotcaskKfHandle *kh, const KfInsertPlan *pla
         if (out_slot) *out_slot = plan->target_slot;
         return;
     }
-    memcpy(t->hash, plan->hash, 16);
-    t->stream_id = stream_id;
-    t->file_id = file_id;
-    t->offset = offset;
-    __atomic_store_n(&t->flag, 1, __ATOMIC_RELEASE);
+    if (kf_pw_ok(kh)) {
+        SlotcaskKfEntry ne;
+        memcpy(ne.hash, plan->hash, 16);
+        ne.flag = 1;
+        ne.stream_id = stream_id;
+        ne.file_id = file_id;
+        ne.offset = offset;
+        if (kf_pwrite_at(kh, kf_slot_off(plan->target_slot), &ne, sizeof ne) != 0) {
+            /* Parked error fails the K sync; the window retries. Book nothing:
+               a retry that finds the slot still empty would book twice. */
+            if (out_slot) *out_slot = plan->target_slot;
+            return;
+        }
+    } else {
+        memcpy(t->hash, plan->hash, 16);
+        t->stream_id = stream_id;
+        t->file_id = file_id;
+        t->offset = offset;
+        __atomic_store_n(&t->flag, 1, __ATOMIC_RELEASE);
+    }
     if (hdr) {
         if (plan->reused_tomb) {
             if (hdr->deleted) {
-                hdr->deleted--;
+                kf_hdr_set_deleted(kh, hdr->deleted - 1);
             } else {
                 /* The tombstone this reuse committed against was never
                    booked (deleted == 0 for a flag==2 slot): on-disk state
@@ -3748,11 +4196,11 @@ static void kf_commit_planned_slot(SlotcaskKfHandle *kh, const KfInsertPlan *pla
                    resurrected slot as a fresh placement instead: live =
                    total - deleted stays exact, only `deleted` under-
                    counts. Warn-once for visibility. */
-                hdr->total++;
+                kf_hdr_set_total(kh, hdr->total + 1);
                 kf_warn_unbooked_reuse(kh);
             }
         } else {
-            hdr->total++;
+            kf_hdr_set_total(kh, hdr->total + 1);
         }
     }
     (*used_delta)++;
@@ -3782,7 +4230,8 @@ static void kf_write_tombstone_at_slot(SlotcaskKfHandle *kh, size_t slot,
                                         const uint8_t hash[16],
                                         uint8_t prior_flag) {
     SlotcaskKfEntry *t = &kh->map[slot];
-    memcpy(t->hash, hash, 16);
+    SlotcaskKfEntry ne = *t;          /* pwrite path edits a local copy */
+    memcpy(ne.hash, hash, 16);
     /* A reservation reusing this key's OWN earlier tombstone (prior_flag 2,
        hash already equal) keeps that tombstone's segment location: it still
        names the dead record, and the startup pool rebuild re-validates the
@@ -3790,14 +4239,24 @@ static void kf_write_tombstone_at_slot(SlotcaskKfHandle *kh, size_t slot,
        Zeroing it would strand that dead slot until a vacuum. A fresh (empty)
        slot has no location to keep. */
     if (prior_flag != 2) {
-        t->stream_id = 0;
-        t->file_id = 0;
-        t->offset = 0;
+        ne.stream_id = 0;
+        ne.file_id = 0;
+        ne.offset = 0;
     }
-    __atomic_store_n(&t->flag, 2, __ATOMIC_RELEASE);
+    ne.flag = 2;
+    if (kf_pw_ok(kh)) {
+        if (kf_pwrite_at(kh, kf_slot_off(slot), &ne, sizeof ne) != 0)
+            return;                     /* parked; book nothing (see commit_planned_slot) */
+    } else {
+        memcpy(t->hash, ne.hash, 16);
+        t->stream_id = ne.stream_id;
+        t->file_id = ne.file_id;
+        t->offset = ne.offset;
+        __atomic_store_n(&t->flag, 2, __ATOMIC_RELEASE);
+    }
     if (kh->hdr && prior_flag != 2) {
-        kh->hdr->total++;
-        kh->hdr->deleted++;
+        kf_hdr_set_total(kh, kh->hdr->total + 1);
+        kf_hdr_set_deleted(kh, kh->hdr->deleted + 1);
     }
 }
 
@@ -3988,7 +4447,8 @@ static int kf_collect_live_candidates(SlotcaskKfHandle *kh,
    caller (bulk primitive Phase 4) already holds the wrlock that was
    acquired BEFORE the kf_lookup_with_slot call, so the slot is still
    authoritative. The on-disk state stays self-consistent on crash via
-   the same single-uint64 atomic store kf_repoint uses. */
+   the same 8-byte store kf_repoint uses (a pwrite on the window-commit
+   path; readers are excluded by the kf lock, see kfcache_acquire_ex). */
 static inline void kf_repoint_at_slot(SlotcaskKfHandle *kh, size_t slot,
                                        uint8_t new_stream_id,
                                        uint16_t new_file_id,
@@ -4007,16 +4467,24 @@ static inline void kf_repoint_at_slot(SlotcaskKfHandle *kh, size_t slot,
     combo.parts.stream_id = new_stream_id;
     combo.parts.file_id = new_file_id;
     combo.parts.offset = new_offset;
-    __atomic_store_n((uint64_t *)((uint8_t *)e + 16), combo.u64,
-                     __ATOMIC_RELEASE);
+    if (kf_pw_ok(kh))
+        kf_pwrite_at(kh, kf_slot_off(slot) + 16, &combo.u64, sizeof combo.u64);
+    else
+        __atomic_store_n((uint64_t *)((uint8_t *)e + 16), combo.u64,
+                         __ATOMIC_RELEASE);
 }
 
 /* Direct tombstone at a known slot — see kf_repoint_at_slot rationale.
    Bumps the header's deleted counter; total is unchanged (the slot was
    already counted as non-empty when it was inserted). */
 static inline void kf_tombstone_at_slot(SlotcaskKfHandle *kh, size_t slot) {
-    kh->map[slot].flag = 2;
-    if (kh->hdr) kh->hdr->deleted++;
+    if (kf_pw_ok(kh)) {
+        const uint8_t two = 2;
+        if (kf_pwrite_at(kh, kf_slot_off(slot) + 16, &two, 1) != 0) return;
+    } else {
+        kh->map[slot].flag = 2;
+    }
+    if (kh->hdr) kf_hdr_set_deleted(kh, kh->hdr->deleted + 1);
 }
 
 /* ── Marker record readers (shared by forward and abort recovery) ── */
@@ -4574,7 +5042,7 @@ int clean_flag_write(const char *data_dir) {
     snprintf(path, sizeof(path), "%s/.shard-db.clean", data_dir);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
-    int sync_rc0 = fsync(fd);
+    int sync_rc0 = shard_fsync(fd);
     int close_rc0 = close(fd);
     if (sync_rc0 != 0 || close_rc0 != 0) {
         (void)unlink(path);
@@ -4587,7 +5055,7 @@ int clean_flag_write(const char *data_dir) {
         (void)fsync_dir(data_dir);
         return -1;
     }
-    int sync_rc = fsync(fd);
+    int sync_rc = shard_fsync(fd);
     int close_rc = close(fd);
     if (sync_rc != 0 || close_rc != 0) {
         (void)unlink(path);
@@ -4610,7 +5078,7 @@ int clean_flag_remove(const char *data_dir) {
     /* Fsync dir after unlink, including the no-op ENOENT case. */
     int fd = open(data_dir, O_RDONLY | O_DIRECTORY);
     if (fd < 0) return -1;
-    int sync_rc = fsync(fd);
+    int sync_rc = shard_fsync(fd);
     int close_rc = close(fd);
     return sync_rc == 0 && close_rc == 0 ? 0 : -1;
 }
@@ -4695,6 +5163,24 @@ static int marker_tmp_name_valid(const char *name, int *out_shard) {
  * unlink a live temp and fail its link() with ENOENT. An unlink error
  * fails the scan. Unrecognised marker-namespace files fail closed with
  * EILSEQ. Duplicate identity fails closed. */
+/* The shard's slot marker as a ref: 0 = valid active marker (ref filled),
+   1 = none (absent, cleared, torn, inert), -1 = error. */
+static int marker_slot_ref_load(const char *kf_dir, int shard, MarkerRef *ref) {
+    char spath[PATH_MAX];
+    MarkerSlotHdr sh_hdr;
+    uint8_t *sb = NULL;
+    if (marker_slot_path(kf_dir, shard, spath) != 0) return -1;
+    int vr = marker_slot_read_valid(spath, &sh_hdr, &sb);
+    free(sb);
+    if (vr != 0) return vr;
+    memset(ref, 0, sizeof(*ref));
+    ref->kf_shard = shard;
+    ref->batch_id = sh_hdr.batch_id;
+    ref->nonce = KMSL_NONCE;
+    snprintf(ref->path, sizeof(ref->path), "%s", spath);
+    return 0;
+}
+
 static int marker_refs_scan(const char *kf_dir, int wanted_shard,
                             int cleanup_temps,
                             MarkerRef **out_refs, size_t *out_n) {
@@ -4709,7 +5195,29 @@ static int marker_refs_scan(const char *kf_dir, int wanted_shard,
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         MarkerRef ref;
-        int prc = marker_ref_from_name(kf_dir, de->d_name, &ref);
+        int prc;
+        size_t dnl = strlen(de->d_name);
+        if (dnl > 3 && strcmp(de->d_name + dnl - 3, ".mk") == 0) {
+            /* Per-shard marker slot: a ref only while it holds a valid active
+               intent. Empty/cleared/torn slots are inert. */
+            unsigned sh = 0;
+            int used = 0;
+            if (sscanf(de->d_name, "%x.mk%n", &sh, &used) != 1 ||
+                used != (int)dnl || sh >= MAX_SPLITS)
+                continue;
+            if (wanted_shard >= 0 && (int)sh != wanted_shard) continue;
+            /* Only the canonical %03x.mk spelling names a slot; aliases
+               (A.mk, 0x00a.mk) would duplicate the ref's identity. */
+            char canon[32];
+            snprintf(canon, sizeof(canon), "%03x.mk", sh);
+            if (strcmp(canon, de->d_name) != 0) continue;
+            int sr = marker_slot_ref_load(kf_dir, (int)sh, &ref);
+            if (sr < 0) goto out;
+            if (sr > 0) continue;
+            prc = 0;
+        } else {
+            prc = marker_ref_from_name(kf_dir, de->d_name, &ref);
+        }
         if (prc < 0) goto out;
         if (prc > 0) {
             int tmp_shard = -1;
@@ -4775,6 +5283,7 @@ static int kfm2_clear_by_path_sync(const char *path) {
 #ifdef TEST_BUILD
     bulk_barrier_seq_log(BULK_BARRIER_SEQ_MARKER_CLEAR_BEGIN);
 #endif
+    if (marker_path_is_slot(path)) return marker_slot_clear(path);
     char dir[PATH_MAX];
     int n = snprintf(dir, sizeof(dir), "%s", path);
     if (n < 0 || (size_t)n >= sizeof(dir)) {
@@ -4802,8 +5311,26 @@ static int kf_batch_marker_gate_refs(int kf_shard, SlotcaskKfHandle *kh,
     snprintf(kf_dir, sizeof(kf_dir), "%s/data/kf", data_dir);
     split_data_dir(data_dir, eff_root, sizeof(eff_root),
                    object, sizeof(object));
-    if (marker_refs_scan(kf_dir, kf_shard, 1, &refs, &nrefs) != 0)
+    /* C4: when this shard's last scan found nothing and no file marker has
+       been published anywhere since (epoch unchanged), only the slot marker
+       (fixed name) can exist: check it directly instead of reading the
+       whole directory. */
+    KfCacheEntry *ce = (kh && kh->slot >= 0) ? &g_kfcache[kh->slot] : NULL;
+    uint64_t ep = atomic_load_explicit(&g_file_marker_epoch,
+                                       memory_order_acquire);
+    if (ce && atomic_load_explicit(&ce->marker_clean_epoch,
+                                   memory_order_acquire) == ep) {
+        MarkerRef one;
+        int sr = marker_slot_ref_load(kf_dir, kf_shard, &one);
+        if (sr < 0) return -1;
+        if (sr > 0) return 0;
+        refs = malloc(sizeof(*refs));
+        if (!refs) return -1;
+        refs[0] = one;
+        nrefs = 1;
+    } else if (marker_refs_scan(kf_dir, kf_shard, 1, &refs, &nrefs) != 0) {
         return -1;
+    }
     int rc = 0;
     for (size_t i = 0; i < nrefs && rc == 0; i++) {
         KfMarkerSlot *slots = NULL;
@@ -4824,6 +5351,9 @@ static int kf_batch_marker_gate_refs(int kf_shard, SlotcaskKfHandle *kh,
             rc = -1;
     }
     free(refs);
+    if (rc == 0 && ce)
+        atomic_store_explicit(&ce->marker_clean_epoch, ep,
+                              memory_order_release);
     return rc;
 }
 
@@ -4938,8 +5468,12 @@ static int kf_repoint(SlotcaskKfHandle *kh, const uint8_t hash[16],
             combo.parts.stream_id = new_stream_id;
             combo.parts.file_id = new_file_id;
             combo.parts.offset = new_offset;
-            __atomic_store_n((uint64_t *)((uint8_t *)e + 16), combo.u64,
-                             __ATOMIC_RELEASE);
+            if (kf_pw_ok(kh))
+                kf_pwrite_at(kh, kf_slot_off(slot) + 16, &combo.u64,
+                             sizeof combo.u64);
+            else
+                __atomic_store_n((uint64_t *)((uint8_t *)e + 16), combo.u64,
+                                 __ATOMIC_RELEASE);
             return 0;
         }
     }
@@ -5192,6 +5726,18 @@ static inline void seg_record_emit_pending(uint8_t *dst, int slot_size,
     }
 }
 
+/* One-byte pwrite of a segment flag at absolute file offset `off`.
+   Retries EINTR; a zero-byte write is EIO. */
+static int seg_flag_pwrite(int fd, size_t off, uint8_t flag) {
+    for (;;) {
+        ssize_t w = pwrite(fd, &flag, 1, (off_t)off);
+        if (w == 1) return 0;
+        if (w < 0 && errno == EINTR) continue;
+        if (w >= 0) errno = EIO;
+        return -1;
+    }
+}
+
 /* Mark an old seg slot dead (flag=2) WITHOUT returning it to its stream
    pool. Pool reclaim is deferred to bulk_reclaim_old_payloads_locked,
    called only after the owning window's marker is durably cleared (C) --
@@ -5202,7 +5748,21 @@ static inline int slotcask_tombstone_mark(SlotcaskDb *db, uint8_t stream_id,
     seg_path_for(path, db->data_dir, stream_id, file_id);
     SlotcaskSegHandle h;
     if (segcache_acquire(&h, path, 0, 0, 1) != 0) return -1;
-    __atomic_store_n(&h.map[offset + 18], 2, __ATOMIC_RELEASE);
+    if ((size_t)offset + 19 > h.map_size) {   /* never let pwrite grow a segment */
+        segcache_release(&h);
+        errno = EILSEQ;
+        return -1;
+    }
+    if (h.fd < 0 || seg_flag_pwrite(h.fd, (size_t)offset + 18, 2) != 0) {
+        int err = h.fd < 0 ? EBADF : (errno ? errno : EIO);
+        if (h.slot >= 0) {
+            SegCacheEntry *e = &g_segcache[h.slot];
+            durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
+        }
+        segcache_release(&h);
+        errno = err;
+        return -1;
+    }
     if (h.slot >= 0) {
         SegCacheEntry *e = &g_segcache[h.slot];
         durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
@@ -5229,13 +5789,17 @@ static int seg_write_flag_durable(const char *data_dir, uint8_t stream_id,
         errno = EILSEQ;
         return -1;
     }
-    __atomic_store_n(&h.map[offset + 18], flag, __ATOMIC_RELEASE);
+    if (h.fd < 0 || seg_flag_pwrite(h.fd, (size_t)offset + 18, flag) != 0) {
+        int err = h.fd < 0 ? EBADF : (errno ? errno : EIO);
+        segcache_release(&h);
+        errno = err;
+        return -1;
+    }
     if (h.slot >= 0) {
         SegCacheEntry *entry = &g_segcache[h.slot];
         durability_mark_dirty(&entry->dirty, &entry->dirty_since_ms);
     }
-    if (durability_msync_range(h.map, offset + 18, 1) == 0 &&
-        fdatasync(h.fd) == 0)
+    if (durability_sync_mapped_range(h.map, offset + 18, 1, h.fd) == 0)
         rc = 0;
     segcache_release(&h);
     return rc;
@@ -5954,14 +6518,25 @@ int slotcask_sum_kf_totals(SlotcaskDb *db,
         SlotcaskKfHeader h;
         int fd = open(kf_path, O_RDONLY);
         if (fd >= 0) {
-            uint8_t raw[SLOTCASK_KF_HDR_SIZE];
+            uint8_t raw[SLOTCASK_KF_HDR_SIZE], prev[SLOTCASK_KF_HDR_SIZE];
             size_t got = 0;
-            while (got < sizeof(raw)) {
-                ssize_t r = pread(fd, raw + got, sizeof(raw) - got,
-                                  (off_t)got);
-                if (r < 0 && errno == EINTR) continue;
-                if (r <= 0) break;
-                got += (size_t)r;
+            /* Window commits write the counters with pwrite (not an atomic
+               store), so a lock-free read can catch one half-copied (a u64
+               torn across a carry). Accept a header only when two
+               consecutive reads agree; a writer finishes its 8-byte copy in
+               far less than a read round-trip, so this converges at once. */
+            for (int attempt = 0; attempt < 4; attempt++) {
+                got = 0;
+                while (got < sizeof(raw)) {
+                    ssize_t r = pread(fd, raw + got, sizeof(raw) - got,
+                                      (off_t)got);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) break;
+                    got += (size_t)r;
+                }
+                if (got != sizeof(raw)) break;
+                if (attempt > 0 && memcmp(raw, prev, sizeof(raw)) == 0) break;
+                memcpy(prev, raw, sizeof(raw));
             }
             close(fd);
             if (got == sizeof(raw)) {
@@ -6230,14 +6805,27 @@ static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
             errno = EINVAL;
             return -1;
         }
-        for (size_t k = i; k < j; k++)
-            __atomic_store_n(&h.map[locs[k].off + 18], flag,
-                             __ATOMIC_RELEASE);
+        for (size_t k = i; k < j; k++) {
+            /* pwrite, not a store through the mapping: a mapping store
+               into a warm clean page stalls the following sync on the
+               filesystem journal. The 1-byte write is coherent with the
+               MAP_SHARED mapping (readers see it at once) and cannot tear. */
+            if (h.fd < 0 || seg_flag_pwrite(h.fd, locs[k].off + 18, flag) != 0) {
+                int err = h.fd < 0 ? EBADF : (errno ? errno : EIO);
+                if (h.slot >= 0) {
+                    SegCacheEntry *e = &g_segcache[h.slot];
+                    durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
+                }
+                segcache_release(&h);
+                errno = err;
+                return -1;
+            }
+        }
         if (h.slot >= 0) {
             SegCacheEntry *e = &g_segcache[h.slot];
             durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
-        } else if (durability_msync_range(h.map, lo, hi + 18 - lo) != 0 ||
-                   fdatasync(h.fd) != 0) {
+        } else if (durability_sync_mapped_range(h.map, lo, hi + 18 - lo,
+                                                h.fd) != 0) {
             int err = errno ? errno : EIO;
             segcache_release(&h);
             errno = err;
@@ -6388,6 +6976,7 @@ struct ReqWindow {
     int             kf_header_changed;
     void           *hook_state;        /* opaque per-window hook state     */
     int             published;         /* marker file exists               */
+    int             marker_slot;       /* ...and it is the shard's slot    */
     int             converged;         /* A/I/K/T completed                */
     int             unlink_succeeded;  /* unlink/ENOENT completed          */
     int             cleared;           /* unlink made durable by dir fsync */
@@ -6789,8 +7378,8 @@ static void bulk_stage_fallback_batch(SlotcaskDb *db, SlotcaskBulkRec *recs,
                 uint32_t lo = (uint32_t)(run[j].key & 0xffffffffu);
                 int last = run[jend - 1].i;
                 uint32_t hi = st[last].target_off + run[jend - 1].cap;
-                int rc = durability_msync_range(h.map, lo, hi - lo);
-                if (rc == 0 && fdatasync(h.fd) != 0) rc = -1;
+                int rc = durability_sync_mapped_range(h.map, lo, hi - lo,
+                                                      h.fd);
                 if (rc != 0) {
                     for (int k = j; k < jend; k++) {
                         int i = run[k].i;
@@ -7369,8 +7958,14 @@ static int bulk_publish_window_marker_locked(BulkMutationTxn *txn,
             free(buf);
             return -1;
         }
-        rc = marker_publish_and_sync_dir(kf_dir, final, buf, len,
-                                         plan->marker_path);
+        /* Slot first (one pwrite + fdatasync); a busy/unusable slot
+           (rc 2) falls back to the marker file. rc 0/1/-1 mean the same
+           as for marker_publish_and_sync_dir. */
+        rc = marker_slot_publish(kf_dir, plan->kf_shard_id, plan->batch_id,
+                                 buf, len, plan->marker_path);
+        if (rc == 2)
+            rc = marker_publish_and_sync_dir(kf_dir, final, buf, len,
+                                             plan->marker_path);
         free(buf);
         if (fail_now && SHARD_TEST_FAIL_POSTLINK && rc == 0) rc = 1;
     }
@@ -7464,8 +8059,7 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
             lo = 0;
             hi = h.map_size;
 #endif
-            int rc = durability_msync_range(h.map, lo, hi - lo) != 0
-                   ? -1 : (fdatasync(h.fd) != 0 ? -1 : 0);
+            int rc = durability_sync_mapped_range(h.map, lo, hi - lo, h.fd);
 #ifdef TEST_BUILD
             if (rc == 0 && a_pass)
                 atomic_fetch_add(&g_slotcask_test_seg_sync_a_pass, 1);
@@ -7962,9 +8556,9 @@ static int bulk_tombstone_abandoned_durable_locked(SlotcaskKfHandle *kh,
     return 0;
 }
 
-static int bulk_apply_and_sync_kf_locked(BulkMutationTxn *txn,
-                                         SlotcaskKfHandle *kh,
-                                         BulkWindowPlan *plan) {
+static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
+                                              SlotcaskKfHandle *kh,
+                                              BulkWindowPlan *plan) {
     BulkMutationShard *shard = plan->shard;
     size_t used_delta = 0;
 
@@ -8026,6 +8620,22 @@ static int bulk_apply_and_sync_kf_locked(BulkMutationTxn *txn,
            and performs one kf sync per dirty shard. */
         ReqWindow *rw = plan->req_window;
         if (!rw) { errno = EINVAL; return -1; }
+        /* A failed K-store pwrite is parked per thread and the sync that
+           would surface it is deferred to the chain barrier; a different
+           window's sync on this thread could consume it first and let THIS
+           window converge with its keyfile stores missing. Fail the window
+           now, while the error is still ours. */
+        {
+            int pw_err = kf_pwrite_take_err();
+            if (pw_err) {
+#ifdef TEST_BUILD
+                __atomic_add_fetch(&g_test_kf_pwrite_surfaced, 1,
+                                   __ATOMIC_RELAXED);
+#endif
+                errno = pw_err;
+                return -1;
+            }
+        }
         if (size_vec_append(&rw->kf_slots, &rw->nkf, &rw->cap_kf,
                             plan->kf_slots, plan->nkf_slots) != 0)
             return -1;
@@ -8039,6 +8649,21 @@ static int bulk_apply_and_sync_kf_locked(BulkMutationTxn *txn,
             SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_K)) rc = -1;
         return rc;
     }
+}
+
+/* A failed window must not leave a K-store pwrite error parked on this
+   thread: an early return (verify failure, allocation) after a failed store
+   would otherwise fail an unrelated later sync on the same pool thread. */
+static int bulk_apply_and_sync_kf_locked(BulkMutationTxn *txn,
+                                         SlotcaskKfHandle *kh,
+                                         BulkWindowPlan *plan) {
+    int rc = bulk_apply_and_sync_kf_locked_impl(txn, kh, plan);
+    if (rc != 0) {
+        int saved = errno;
+        (void)kf_pwrite_take_err();
+        errno = saved;
+    }
+    return rc;
 }
 
 static int bulk_tombstone_old_payloads_locked(BulkMutationTxn *txn,
@@ -8477,8 +9102,33 @@ static int bulk_publish_one_kf_window(BulkMutationTxn *txn,
             goto out;
         }
         uint64_t t0m = now_us();
-        int prc = marker_publish_file_atomic(txn->req->kf_dir, final_name,
+        /* Slot first (durable on return; no directory fsync needed); a busy
+           or unusable slot (2) falls back to the marker file. */
+        int prc = marker_slot_publish(txn->req->kf_dir,
+                                      (int)shard->kf_shard_id,
+                                      rw->plan.batch_id, buf, len,
+                                      rw->marker_path);
+        if (prc == 2) {
+            prc = marker_publish_file_atomic(txn->req->kf_dir, final_name,
                                              buf, len, rw->marker_path);
+        } else if (prc == 0 || prc == 1) {
+            rw->marker_slot = 1;
+            if (prc == 1) {
+                /* Slot written but its fdatasync failed: the intent MAY be
+                   durable. Same outcome as a failed directory fsync of a
+                   marker file: published, durability unconfirmed, finalize
+                   skipped, marker retained for the gate's replay. */
+                snprintf(rw->marker_path, sizeof(rw->marker_path), "%s/%03x.mk",
+                         txn->req->kf_dir, (unsigned)shard->kf_shard_id);
+                ReqShard *urs = &txn->req->shards[shard->kf_shard_id];
+                urs->marker_dir_failed = 1;
+                urs->step_failed = 1;
+                if (!urs->step_errno) urs->step_errno = errno ? errno : EIO;
+                prc = 0;
+            } else {
+                prc = 0;
+            }
+        }
         commit_phase_us_record(&g_commit_marker_publish_us_total, t0m);
         if (prc < 0) goto out;
         rw->published = 1;
@@ -9128,6 +9778,18 @@ static int slotcask_bulk_publish_shard(SlotcaskBulkRequest *req,
             }
         }
         rs->shard.cursor = end;
+        if (rs->marker_dir_failed) {
+            /* This window's slot intent MAY not be durable (fdatasync
+               failed). A later window would publish a marker file whose
+               directory fsync succeeds; after a crash only the later
+               marker would replay, committing behind this window's
+               never-activated flag==0 slots. Fail the rest (retryable). */
+            for (size_t i = end; i < rs->shard.nrecs; i++)
+                if (rs->shard.recs[i].status == 0)
+                    rs->shard.recs[i].status = -1;
+            rs->shard.cursor = rs->shard.nrecs;
+            break;
+        }
     }
     kfcache_release(&kh);
     if (rc != 0) errno = saved_errno ? saved_errno : EIO;
@@ -9303,8 +9965,11 @@ static int bulk_commit_chain_flush_payloads(BulkCommitChain *chain) {
 static int bulk_commit_chain_flush_marker_dir(BulkCommitChain *chain) {
     int any = 0;
     for (size_t m = 0; m < chain->nmembers; m++)
-        for (size_t i = 0; i < chain->members[m].rs->nwindows; i++)
-            any |= chain->members[m].rs->windows[i].published;
+        for (size_t i = 0; i < chain->members[m].rs->nwindows; i++) {
+            const ReqWindow *w = &chain->members[m].rs->windows[i];
+            /* a slot marker was fdatasync'd at publish: no directory entry */
+            any |= w->published && !w->marker_slot;
+        }
     if (!any) return 0;
     int rc = durability_epoch_fsync_dir(chain->kf_dir);
     if (rc == 0 && SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_M)) {
@@ -9594,13 +10259,26 @@ static int bulk_commit_chain_flush_commit(BulkCommitChain *chain) {
     /* 4. Batched clear: unlink every member's converged window's marker
           via its preserved path, then ONE dir fsync. Failed
           (non-converged) windows stay retained. */
-    int any_unlinked = 0;
+    int any_unlinked = 0;       /* marker FILES unlinked: need one dir fsync */
+    int any_slot_cleared = 0;
     int unlink_rc = 0;
     int unlink_errno = 0;
+    uint64_t t0c = now_us();
     for (size_t m = 0; m < chain->nmembers; m++)
         for (size_t i = 0; i < chain->members[m].rs->nwindows; i++) {
             ReqWindow *rw = &chain->members[m].rs->windows[i];
             if (!rw->published || !rw->converged || rw->cleared) continue;
+            if (rw->marker_slot) {
+                /* Slot clear is durable on return (header zeroed + fdatasync) */
+                if (marker_slot_clear(rw->marker_path) != 0) {
+                    if (!unlink_errno) unlink_errno = errno;
+                    unlink_rc = -1;
+                    continue;
+                }
+                rw->unlink_succeeded = 1;
+                any_slot_cleared = 1;
+                continue;
+            }
             if (kfm2_unlink_by_path(rw->marker_path) != 0) {
                 if (!unlink_errno) unlink_errno = errno;
                 unlink_rc = -1;
@@ -9610,12 +10288,11 @@ static int bulk_commit_chain_flush_commit(BulkCommitChain *chain) {
             any_unlinked = 1;
         }
     int dir_rc = 0;
-    uint64_t t0c = now_us();
     if (any_unlinked &&
         durability_epoch_fsync_dir(chain->kf_dir) != 0) dir_rc = -1;
-    if (any_unlinked)
+    if (any_unlinked || any_slot_cleared)
         commit_phase_us_record(&g_commit_marker_clear_us_total, t0c);
-    if (any_unlinked && dir_rc == 0 &&
+    if ((any_unlinked || any_slot_cleared) && dir_rc == 0 &&
         SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_C)) {
         errno = EIO;
         dir_rc = -1;
@@ -9803,6 +10480,9 @@ static int bulk_commit_chain_run(BulkCommitChain *chain) {
         chain_res_cap = mem->rs->res_cap;
         for (size_t w = 0; w < mem->rs->nwindows; w++)
             if (mem->rs->windows[w].holes_unresolved) chain_holes = 1;
+        /* Unconfirmed slot intent: later members must not publish durable
+           markers ahead of it (see slotcask_bulk_publish_shard). */
+        if (mem->rs->marker_dir_failed) chain_holes = 1;
     }
     if (bulk_commit_chain_flush_marker_dir(chain) != 0) rc = -1;
 
@@ -9866,6 +10546,15 @@ static int bulk_commit_chain_run(BulkCommitChain *chain) {
             if (!mem->rs->step_errno)
                 mem->rs->step_errno = errno ? errno : EIO;
             member_finalize_failed = 1;
+        } else if (mem->rs->marker_dir_failed) {
+            /* A slot publish whose fdatasync failed (or a failed dir sync)
+               skips this member's finalize, which returns 0. Its planned
+               slots stay flag==0 holes, so later members must be held back
+               exactly as for a failed finalize (ENG-3). */
+            int any_pub = 0;
+            for (size_t i = 0; i < mem->rs->nwindows; i++)
+                any_pub |= mem->rs->windows[i].published;
+            if (any_pub) member_finalize_failed = 1;
         }
     }
 
@@ -12688,7 +13377,7 @@ int slotcask_lookup_by_hash_try(SlotcaskDb *db, const uint8_t hash16[16],
  *   3. Verify kf still points at (donor_fid, donor_off). If repointed by
  *      an interleaved op (shouldn't happen under objlock_wrlock but harmless
  *      to check), skip. The recipient slot becomes another orphan.
- *   4. kf_repoint_at_slot(recipient_fid, target_off) — atomic 8B store, the
+ *   4. kf_repoint_at_slot(recipient_fid, target_off) — 8B store (pwrite), the
  *      commit point for this record.
  *   5. release kf wrlock. Donor slot stays flag=1; the file is unlinked
  *      wholesale at the end. Stale readers reading donor pre-unlink see
@@ -12971,7 +13660,11 @@ static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
         memset(rh.map + target_off + donor_rec_size, 0, tail_len);
         sync_len = slot_cap;
     }
-    if (durability_msync_range(rh.map, target_off, sync_len) != 0) {
+    if (durability_msync_range(rh.map, target_off, sync_len) != 0
+#ifndef __linux__
+        || shard_fdatasync(rh.fd) != 0     /* msync alone does not reach the drive on macOS */
+#endif
+        ) {
         segcache_release(&rh);
         kfcache_release(&kh);
         c->rc = -1;
@@ -12981,6 +13674,18 @@ static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
 
     kf_repoint_at_slot(&kh, kf_slot_idx, (uint8_t)c->stream_id,
                         (uint16_t)c->recipient_fid, target_off);
+    {
+        /* A failed pwrite left the slot naming the donor: abort before the
+           donor file can be dropped. */
+        int pw_err = kf_pwrite_take_err();
+        if (pw_err) {
+            segcache_release(&rh);
+            kfcache_release(&kh);
+            errno = pw_err;
+            c->rc = -1;
+            return 1;
+        }
+    }
     if (c->touched_shards) c->touched_shards[kfshard] = 1;
     segcache_release(&rh);
     kfcache_release(&kh);
@@ -13145,13 +13850,18 @@ uint64_t slotcask_test_compact_kf_syncs(void) { return atomic_load(&g_compact_kf
    keyfile writeback would leave on-disk entries naming a deleted file
    (AUD-COMPACT-ORDER). Returns 0, or -1 with errno set. */
 static int compact_sync_all_kf(SlotcaskDb *db, const uint8_t *touched_shards) {
+    { int pw_err = kf_pwrite_take_err(); if (pw_err) { errno = pw_err; return -1; } }
     for (int s = 0; s < db->num_shards; s++) {
         if (touched_shards && !touched_shards[s]) continue;
         char kf_path[PATH_MAX];
         kf_path_for(kf_path, db->data_dir, s);
         SlotcaskKfHandle kh;
         if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 1) != 0) return -1;
-        int rc = (kh.hdr && msync(kh.hdr, kh.map_size, MS_SYNC) != 0) ? -1 : 0;
+        int rc = (kh.hdr && (msync(kh.hdr, kh.map_size, MS_SYNC) != 0
+#ifndef __linux__
+                             || (kh.fd >= 0 && shard_fdatasync(kh.fd) != 0)
+#endif
+                             )) ? -1 : 0;
         int saved = errno;
         kfcache_release(&kh);
 #ifdef TEST_BUILD
@@ -13169,12 +13879,17 @@ static int compact_sync_all_kf(SlotcaskDb *db, const uint8_t *touched_shards) {
    test counter and fault. Returns 0, or -1 with errno set. */
 int slotcask_sync_all_kf(SlotcaskDb *db) {
     if (!db) { errno = EINVAL; return -1; }
+    { int pw_err = kf_pwrite_take_err(); if (pw_err) { errno = pw_err; return -1; } }
     for (int s = 0; s < db->num_shards; s++) {
         char kf_path[PATH_MAX];
         kf_path_for(kf_path, db->data_dir, s);
         SlotcaskKfHandle kh;
         if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 1) != 0) return -1;
-        int rc = (kh.hdr && msync(kh.hdr, kh.map_size, MS_SYNC) != 0) ? -1 : 0;
+        int rc = (kh.hdr && (msync(kh.hdr, kh.map_size, MS_SYNC) != 0
+#ifndef __linux__
+                             || (kh.fd >= 0 && shard_fdatasync(kh.fd) != 0)
+#endif
+                             )) ? -1 : 0;
         int saved = errno;
         kfcache_release(&kh);
         if (rc != 0) { errno = saved ? saved : EIO; return -1; }
@@ -13201,7 +13916,7 @@ static int compact_drop_seg_file(SlotcaskDb *db, int stream_id,
     if (slash) {
         *slash = '\0';
         int dfd = open(parent, O_RDONLY | O_DIRECTORY);
-        if (dfd < 0 || fsync(dfd) != 0) dir_rc = -1;
+        if (dfd < 0 || shard_fsync(dfd) != 0) dir_rc = -1;
         if (dfd >= 0) close(dfd);
     }
 
@@ -13436,7 +14151,7 @@ int slotcask_bmfix_disabled_write(const char *data_dir) {
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
     int rc = 0;
-    if (fsync(fd) != 0 && rc == 0) rc = -1;
+    if (shard_fsync(fd) != 0 && rc == 0) rc = -1;
     if (close(fd) != 0 && rc == 0) rc = -1;
     if (rc == 0 && fsync_dir(idx) != 0) rc = -1;
     return rc;

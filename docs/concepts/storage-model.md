@@ -195,6 +195,24 @@ clears it. There is no abort-sidecar path: recovery never rolls a marker back.
 Marker cleanup (unlink + directory sync) is the sole cleanup step; corrupt or
 unparseable marker evidence fails closed rather than being guessed at.
 
+**Per-shard marker slot (2026.12.3).** When a shard has no other marker in
+flight and the marker fits (up to 1 MiB), the intent is published into a
+preallocated slot file `data/kf/<shard %03x>.mk` instead of a new marker file:
+one `pwrite` plus `fdatasync` to publish, and a zeroed header plus
+`fdatasync` to clear, with no file creation, `link`, `unlink` or directory
+sync (about 13 ms down to 1.4 ms per publish and clear on ext4). The slot holds
+at most one window's intent; a window that finds it occupied (a request with
+several windows on one shard) publishes a marker file as before, so no log is
+needed. A slot is a 32-byte header (magic, version, state, batch id, length,
+checksum) followed by the same KFM2 body; it is valid only when the magic,
+state, bounds and checksum all match. **A slot that fails its checksum is
+ignored, not treated as corruption:** a crash in the middle of a publish
+leaves exactly such a record and is normal (nothing after the marker starts
+until its sync returns), and a torn publish cannot be told apart from damage
+to an active record. Corrupt marker *files* still fail closed. Setting
+`SHARD_DB_NO_MARKER_SLOT=1` in the daemon's environment publishes marker files
+only (a diagnostic override; slots left behind stay readable and are replayed).
+
 Each window's caller-facing hooks release exactly once, chosen by on-disk
 truth rather than the batch's return code: if no marker evidence exists
 (pre-marker publication failure, or a window whose every record was

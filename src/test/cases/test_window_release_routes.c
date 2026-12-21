@@ -284,4 +284,4 @@ static int test_window_release_routes(void) {
     route_db_close(&w);
     return t_ctx->failed > 0 ? 1 : 0;
 }
-TEST_REGISTER("test-window-release-routes", test_window_release_routes)
+TEST_REGISTER_FILE_MARKERS("test-window-release-routes", test_window_release_routes)

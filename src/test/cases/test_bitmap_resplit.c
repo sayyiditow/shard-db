@@ -1865,7 +1865,7 @@ TEST_REGISTER("test-bmfix-escape-heals-at-startup", test_bmfix_escape_heals_at_s
 TEST_REGISTER("test-bmfix-escape-flag-write-fails", test_bmfix_escape_flag_write_fails)
 TEST_REGISTER("test-bmfix-flag-without-markers", test_bmfix_flag_without_markers)
 TEST_REGISTER("test-bmfix-reindex-clears-serving-markers", test_bmfix_reindex_clears_serving_markers)
-TEST_REGISTER("test-bmfix-unclean-with-kfm2", test_bmfix_unclean_with_kfm2)
+TEST_REGISTER_FILE_MARKERS("test-bmfix-unclean-with-kfm2", test_bmfix_unclean_with_kfm2)
 TEST_REGISTER("test-bmfix-unclean-repair-fails-with-kfm2", test_bmfix_unclean_repair_fails_with_kfm2)
 TEST_REGISTER("test-bmfix-test-knobs-independent", test_bmfix_test_knobs_independent)
 TEST_REGISTER("test-bitmap-resplit-log-scope", test_bitmap_resplit_log_scope)

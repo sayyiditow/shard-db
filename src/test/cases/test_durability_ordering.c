@@ -2196,10 +2196,10 @@ static int test_win_at_pause_scan_one_version(void) {
     return t_ctx->failed ? 1 : 0;
 }
 
-TEST_REGISTER("test-win-gate-pending-then-success", test_win_gate_pending_then_success)
+TEST_REGISTER_FILE_MARKERS("test-win-gate-pending-then-success", test_win_gate_pending_then_success)
 TEST_REGISTER("test-win-postlink-publication-pending", test_win_postlink_publication_pending)
 TEST_REGISTER("test-win-replay-no-deadlock", test_win_replay_no_deadlock)
-TEST_REGISTER("test-win-window16-two-windows", test_win_window16_two_windows)
+TEST_REGISTER_FILE_MARKERS("test-win-window16-two-windows", test_win_window16_two_windows)
 TEST_REGISTER("test-win-sync-count-matrix", test_win_sync_count_matrix)
 TEST_REGISTER("test-win-crash-matrix", test_win_crash_matrix)
 TEST_REGISTER("test-win-ik-pause-readers-whole-state", test_win_ik_pause_readers_whole_state)
@@ -2210,11 +2210,11 @@ TEST_REGISTER("test-ordering-marker-clean-after-crud", test_ordering_marker_clea
 TEST_REGISTER("test-ordering-delete-marker-free", test_ordering_delete_marker_free)
 TEST_REGISTER("test-durability-clean-shutdown-skips-recovery", test_durability_clean_shutdown_skips_recovery)
 TEST_REGISTER("test-durability-sigkill-marker-after-write-recovers", test_durability_sigkill_marker_after_write_recovers)
-TEST_REGISTER("test-durability-corrupt-update-marker-kf-slot-rejected", test_durability_corrupt_update_marker_kf_slot_rejected)
+TEST_REGISTER_FILE_MARKERS("test-durability-corrupt-update-marker-kf-slot-rejected", test_durability_corrupt_update_marker_kf_slot_rejected)
 TEST_REGISTER("test-durability-corrupt-marker-policy", test_durability_corrupt_marker_policy)
-TEST_REGISTER("test-durability-bulk-marker-recovers", test_durability_bulk_marker_recovers)
+TEST_REGISTER_FILE_MARKERS("test-durability-bulk-marker-recovers", test_durability_bulk_marker_recovers)
 TEST_REGISTER("test-durability-bulk-window-prepared-recovers", test_durability_bulk_window_prepared_recovers)
-TEST_REGISTER("test-durability-bulk-window-applied-recovers", test_durability_bulk_window_applied_recovers)
-TEST_REGISTER("test-durability-bulk-pipeline-multishard-crash", test_durability_bulk_pipeline_multishard_crash)
+TEST_REGISTER_FILE_MARKERS("test-durability-bulk-window-applied-recovers", test_durability_bulk_window_applied_recovers)
+TEST_REGISTER_FILE_MARKERS("test-durability-bulk-pipeline-multishard-crash", test_durability_bulk_pipeline_multishard_crash)
 TEST_REGISTER("test-durability-bulk-window-boundary", test_durability_bulk_window_boundary)
 TEST_REGISTER("test-durability-bulk-window-boundary-mixed-indexes", test_durability_bulk_window_boundary_mixed_indexes)

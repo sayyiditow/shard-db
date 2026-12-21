@@ -201,4 +201,4 @@ static int test_legacy_window_delete_terminal_hooks(void) {
     ldh_db_close(&w);
     return t_ctx->failed > 0 ? 1 : 0;
 }
-TEST_REGISTER("test-legacy-window-delete-terminal-hooks", test_legacy_window_delete_terminal_hooks)
+TEST_REGISTER_FILE_MARKERS("test-legacy-window-delete-terminal-hooks", test_legacy_window_delete_terminal_hooks)

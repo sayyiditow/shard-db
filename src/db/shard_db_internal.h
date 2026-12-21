@@ -55,6 +55,10 @@ typedef struct {
                                     unbooked-tombstone reuse warning; reset at
                                     install so an evicted-and-reopened entry
                                     re-warns (accepted) */
+    _Atomic uint64_t marker_clean_epoch; /* C4: g_file_marker_epoch value at
+                                    this shard's last scan that found no
+                                    retained marker (0 = unknown: scan).
+                                    Zeroed at install like the bits below. */
     _Atomic int cap_reached_warned;   /* ENG-13: one rate-limited
                                     KF_SHARD_CAP ERROR per shard when a stage
                                     refuses at the 2^31-slot growth ceiling;

@@ -451,7 +451,7 @@ static int copy_regular_file_atomic(const char *src, const char *dst,
     /* Power-loss durability: the bytes must reach disk before the rename can
        publish them, and the rename itself must be durable before the caller
        relies on the copy (rollback evidence, restored fields.conf). */
-    if (rc == 0 && fsync(out) != 0) rc = -1;
+    if (rc == 0 && shard_fsync(out) != 0) rc = -1;
     if (close(out) != 0) rc = -1;
     if (rc == 0 && rename(tmp, dst) != 0) rc = -1;
     if (rc == 0 && fsync_parent_dir(dst) != 0) rc = -1;
@@ -474,7 +474,7 @@ static int write_meta(RebuildTxn *txn, const char *dir) {
                      "indexes_may_change=%d\nold_layout=1\n",
                      txn->old_splits, txn->old_streams,
                      txn->indexes_may_change ? 1 : 0) < 0 ? -1 : 0;
-    if (rc == 0 && (fflush(f) != 0 || fsync(fileno(f)) != 0)) rc = -1;
+    if (rc == 0 && (fflush(f) != 0 || shard_fsync(fileno(f)) != 0)) rc = -1;
     if (fclose(f) != 0) rc = -1;
     if (rc == 0 && rename(tmp, meta) != 0) rc = -1;
     if (rc == 0 && fsync_parent_dir(meta) != 0) rc = -1;

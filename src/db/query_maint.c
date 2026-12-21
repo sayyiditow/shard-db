@@ -891,7 +891,7 @@ int cmd_backup(const char *db_root, const char *object) {
             ok = fprintf(mf, "{\"splits\":%d,\"max_key\":%d,\"storage_version\":2,\"streams\":%d,\"layout\":\"packed\",\"files\":1,\"auto_key\":\"%s\"}\n",
                          sch.splits, sch.max_key, sch.streams, ak_esc) > 0;
             if (fflush(mf) != 0) ok = 0;
-            if (ok && fsync(fileno(mf)) != 0) ok = 0;
+            if (ok && shard_fsync(fileno(mf)) != 0) ok = 0;
             if (fclose(mf) != 0) ok = 0;
         }
         if (!ok) { failed = "object.json"; saved_errno = errno; }
@@ -1746,7 +1746,7 @@ int cmd_restore(const char *db_root, const char *object,
     /* SWAP durable before the first rename. */
     if (!pfail) {
         int mfd = open(swap_mark, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        int ok = mfd >= 0 && fsync(mfd) == 0;
+        int ok = mfd >= 0 && shard_fsync(mfd) == 0;
         if (mfd >= 0 && close(mfd) != 0) ok = 0;
         if (ok && fsync_dir(stage) != 0) ok = 0;
         if (!ok) { pfail = "swap marker"; perrno = errno; }
@@ -1815,7 +1815,7 @@ int cmd_restore(const char *db_root, const char *object,
         int ok = 0;
         if (!restore_test_fault(SHARD_TEST_RF_SWAP_RECREATE)) {
             int mfd = open(swap_mark, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            ok = mfd >= 0 && fsync(mfd) == 0;
+            ok = mfd >= 0 && shard_fsync(mfd) == 0;
             if (mfd >= 0 && close(mfd) != 0) ok = 0;
             if (ok && fsync_dir(stage) != 0) ok = 0;
         }

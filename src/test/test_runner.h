@@ -7,6 +7,7 @@
  */
 #ifndef TEST_RUNNER_H
 #define TEST_RUNNER_H
+#include <stdlib.h>
 #include "test_assert.h"
 
 typedef int (*TestFn)(void);
@@ -33,6 +34,23 @@ void test_register(TestCaseEntry *entry);
     }
 
 #define TEST_REGISTER(name_, fn_) TEST_REGISTER_IMPL(name_, fn_, 0, 0)
+
+/* For cases that inspect or corrupt marker FILES by name: runs the case with
+   the per-shard marker slot disabled (SHARD_DB_NO_MARKER_SLOT, inherited by daemons), so every
+   window publishes a marker file exactly as before. Slot behaviour has its
+   own cases (test-marker-slot). */
+#define TEST_REGISTER_FILE_MARKERS(name_, fn_)                       \
+    static int fn_(void);                                            \
+    static int fn_##_filemk(void) {                                  \
+        setenv("SHARD_DB_NO_MARKER_SLOT", "1", 1);              \
+        int r_ = fn_();                                              \
+        unsetenv("SHARD_DB_NO_MARKER_SLOT");                    \
+        return r_;                                                   \
+    }                                                                \
+    static TestCaseEntry _tce_##fn_ = { name_, fn_##_filemk, 0, 0, NULL }; \
+    __attribute__((constructor)) static void _tcr_##fn_(void) {      \
+        test_register(&_tce_##fn_);                                  \
+    }
 
 /* Use only for intentionally high-contention integration cases whose
    deadline is meaningful only when they have the machine to themselves. */
