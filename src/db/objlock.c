@@ -305,10 +305,29 @@ int objlock_wrlock(const char *db_root, const char *object) {
     ObjLockEntry *e = objlock_entry_acquire(db_root, object);
     if (!e) return -1;
     pthread_rwlock_wrlock(&e->rwlock);
+    /* C2: bump, then announce the exclusive holder. Anything stamped before
+       this point is re-proven after the holder releases (its release bumps
+       again); while the counter is non-zero every cache acquire stats. */
+    slotcask_bump_identity_epoch();
+    atomic_fetch_add_explicit(&g_objlock_excl_active, 1, memory_order_seq_cst);
     return 0;
 }
 
 void objlock_wrunlock(const char *db_root, const char *object) {
+    /* C2: bump, then drop the counter, both BEFORE the rwlock is released so a
+       reader admitted by the release cannot see the old epoch with counter 0. */
+    slotcask_bump_identity_epoch();
+    int left = atomic_fetch_sub_explicit(&g_objlock_excl_active, 1,
+                                         memory_order_seq_cst) - 1;
+    if (left < 0) {   /* unpaired unlock: the gate would be weakened later */
+        LOG_ERROR(LOG_SUB_SERVER, "objlock: exclusive-holder counter went negative");
+        /* Sticky: park far below zero so the gate stays closed (always stat)
+           instead of letting later windows count it back to 0. */
+        atomic_store_explicit(&g_objlock_excl_active, INT_MIN / 2, memory_order_seq_cst);
+#ifdef TEST_BUILD
+        abort();
+#endif
+    }
     objlock_entry_release(db_root, object);
 }
 

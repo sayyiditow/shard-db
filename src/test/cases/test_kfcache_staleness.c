@@ -2,6 +2,7 @@
 #include "test_runner.h"
 #include "test_assert.h"
 #include "slotcask.h"
+#include "types.h"
 #include <string.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -51,6 +52,9 @@ static int test_kfcache_staleness_run(void) {
        rename, exactly as slotcask_open()'s per-shard kfcache_acquire
        fan-out can when it lands between slotcask_registry_invalidate and
        the rename. */
+    /* C2: a real rebuild swaps inside an objlock-exclusive window; the cache's
+       identity elision is gated on that (excl-active gate + epoch bumps). */
+    ASSERT_EQ_INT(objlock_wrlock("/tmp", "kfcache_staleness"), 0, "rebuild window opens");
     ret = rename(path, legacy);
     ASSERT_EQ_INT(ret, 0, "rename kf file away, simulating rebuild's data->legacy rename");
 
@@ -63,6 +67,7 @@ static int test_kfcache_staleness_run(void) {
     ASSERT_EQ_INT((int)h2.hdr->total, 0,
         "second acquire must see a fresh file (total=0), not alias the renamed-away file's total=42");
     kfcache_release(&h2);
+    objlock_wrunlock("/tmp", "kfcache_staleness");
 
     slotcask_shutdown();
     system("rm -rf /tmp/shard-db-kfcache-staleness-*");
