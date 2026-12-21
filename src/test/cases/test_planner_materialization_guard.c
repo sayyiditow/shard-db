@@ -15,6 +15,14 @@ extern int plan_keyset_materializes_for_test(const char *db_root, const char *ob
                                              const char *criteria_json);
 extern void set_ordered_find_keyset_max_for_test(size_t v);
 
+static int pmg_row(int i, char *key, size_t kcap, char *val, size_t vcap, void *ctx) {
+    (void)ctx;
+    const char *b = (i < 10) ? "z" : "y";
+    snprintf(key, kcap, "k%03d", i);
+    snprintf(val, vcap, "{\"a\":\"x\",\"b\":\"%s\",\"score\":%d}", b, i);
+    return 0;
+}
+
 static int test_planner_materialization_guard(void) {
     TestEnv env; TestClient *tc; char *resp = NULL;
     if (test_env_start(&env) != 0) { ASSERT_TRUE(0, "spawn"); return 1; }
@@ -32,14 +40,8 @@ static int test_planner_materialization_guard(void) {
     ASSERT_CONTAINS(resp, "\"status\":\"created\"", "create ob"); free(resp); resp=NULL;
 
     /* 300 rows: a=x for all; b=y for 290 (broad), b=z for 10 (selective). */
-    for (int i = 0; i < 300; i++) {
-        char req[256];
-        const char *b = (i < 10) ? "z" : "y";
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"insert\",\"dir\":\"m\",\"object\":\"ob\",\"key\":\"k%03d\","
-            "\"value\":{\"a\":\"x\",\"b\":\"%s\",\"score\":%d}}", i, b, i);
-        tc_request(tc, req, &resp); free(resp); resp=NULL;
-    }
+    ASSERT_EQ_INT(tc_bulk_insert(tc, "m", "ob", 300, pmg_row, NULL), 0,
+                  "bulk-load 300 rows");
 
     /* Lower the cap so 290 counts as "broad". */
     set_ordered_find_keyset_max_for_test(50);

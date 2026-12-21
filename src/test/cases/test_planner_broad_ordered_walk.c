@@ -34,6 +34,21 @@ static const char *order_of(TestEnv *env, const char *obj,
     return order;
 }
 
+static int bw_row(int i, char *key, size_t kcap, char *val, size_t vcap, void *ctx) {
+    (void)ctx;
+    const char *t = (i % 200 == 0) ? "job" : "story";
+    snprintf(key, kcap, "k%04d", i);
+    snprintf(val, vcap, "{\"type\":\"%s\",\"score\":%d}", t, i);
+    return 0;
+}
+
+static int nd_row(int i, char *key, size_t kcap, char *val, size_t vcap, void *ctx) {
+    (void)ctx;
+    snprintf(key, kcap, "k%04d", i);
+    snprintf(val, vcap, "{\"type\":\"story\",\"rank\":%d}", i);
+    return 0;
+}
+
 static int test_planner_broad_ordered_walk(void) {
     TestEnv env; TestClient *tc; char *resp = NULL;
     if (test_env_start(&env) != 0) { ASSERT_TRUE(0, "spawn"); return 1; }
@@ -55,14 +70,8 @@ static int test_planner_broad_ordered_walk(void) {
 
     /* 1000 rows, almost all type=story (broad, k=950 >> N/8=125),
      * a handful type=job (rare/selective). */
-    for (int i = 0; i < 1000; i++) {
-        char req[256];
-        const char *t = (i % 200 == 0) ? "job" : "story";
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"insert\",\"dir\":\"p\",\"object\":\"bw\",\"key\":\"k%04d\","
-            "\"value\":{\"type\":\"%s\",\"score\":%d}}", i, t, i);
-        tc_request(tc, req, &resp); free(resp); resp=NULL;
-    }
+    ASSERT_EQ_INT(tc_bulk_insert(tc, "p", "bw", 1000, bw_row, NULL), 0,
+                  "bulk-load 1000 bw rows");
 
     /* BROAD: type=story covers ~all rows + ORDER BY score → must WALK. */
     ASSERT_EQ_STR(order_of(&env, "p/bw",
@@ -95,13 +104,8 @@ static int test_planner_broad_ordered_walk(void) {
         "\"fields\":[\"type:varchar:8\",\"rank:int\"],"
         "\"indexes\":[\"type:bitmap\"]}", &resp);
     ASSERT_CONTAINS(resp, "\"status\":\"created\"", "create nd"); free(resp); resp=NULL;
-    for (int i = 0; i < 400; i++) {
-        char req[256];
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"insert\",\"dir\":\"p\",\"object\":\"nd\",\"key\":\"k%04d\","
-            "\"value\":{\"type\":\"story\",\"rank\":%d}}", i, i);
-        tc_request(tc, req, &resp); free(resp); resp=NULL;
-    }
+    ASSERT_EQ_INT(tc_bulk_insert(tc, "p", "nd", 400, nd_row, NULL), 0,
+                  "bulk-load 400 nd rows");
     ASSERT_EQ_STR(order_of(&env, "p/nd",
         "[{\"field\":\"type\",\"op\":\"eq\",\"value\":\"story\"}]", "rank"),
         "sort",

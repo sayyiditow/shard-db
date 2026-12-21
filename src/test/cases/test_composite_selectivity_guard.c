@@ -27,6 +27,20 @@ static const char *order_of(TestEnv *env, const char *crit, const char *order_by
     return order;
 }
 
+static int sg_common_row(int i, char *key, size_t kcap, char *val, size_t vcap, void *ctx) {
+    (void)ctx;
+    snprintf(key, kcap, "c%04d", i);
+    snprintf(val, vcap, "{\"type\":\"common\",\"status\":\"common\",\"score\":%d}", i);
+    return 0;
+}
+
+static int sg_rare_row(int i, char *key, size_t kcap, char *val, size_t vcap, void *ctx) {
+    (void)ctx;
+    snprintf(key, kcap, "r%03d", i);
+    snprintf(val, vcap, "{\"type\":\"rare\",\"status\":\"rare\",\"score\":%d}", 900 + i);
+    return 0;
+}
+
 static int test_selectivity_guard(void) {
     TestEnv env; TestClient *tc; char *resp = NULL;
     if (test_env_start(&env) != 0) { ASSERT_TRUE(0, "spawn"); return 1; }
@@ -45,22 +59,10 @@ static int test_selectivity_guard(void) {
        N = 1000 total. selectivity_budget(1000) = N/8 = 125.
        900 common records (> 125 → BROAD seed).
        100 rare records (≤ 125 → SELECTIVE sibling). */
-    for (int i = 0; i < 900; i++) {
-        char req[256];
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"insert\",\"dir\":\"g\",\"object\":\"sg\",\"key\":\"c%04d\","
-            "\"value\":{\"type\":\"common\",\"status\":\"common\",\"score\":%d}}",
-            i, i);
-        tc_request(tc, req, &resp); free(resp); resp=NULL;
-    }
-    for (int i = 0; i < 100; i++) {
-        char req[256];
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"insert\",\"dir\":\"g\",\"object\":\"sg\",\"key\":\"r%03d\","
-            "\"value\":{\"type\":\"rare\",\"status\":\"rare\",\"score\":%d}}",
-            i, 900 + i);
-        tc_request(tc, req, &resp); free(resp); resp=NULL;
-    }
+    ASSERT_EQ_INT(tc_bulk_insert(tc, "g", "sg", 900, sg_common_row, NULL), 0,
+                  "bulk-load 900 common rows");
+    ASSERT_EQ_INT(tc_bulk_insert(tc, "g", "sg", 100, sg_rare_row, NULL), 0,
+                  "bulk-load 100 rare rows");
 
     /* (a) BROAD seed (type=common, 900 > 125 budget) + SELECTIVE sibling
        (status=rare, 100 ≤ 125) + order by score

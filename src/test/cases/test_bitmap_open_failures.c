@@ -3103,7 +3103,11 @@ static void *bmf_race_writer_main(void *arg) {
         size_t off = (size_t)snprintf(req, 1 << 20,
             "{\"mode\":\"bulk-insert\",\"dir\":\"%s\",\"object\":\"%s\","
             "\"records\":{", dir_part, obj_part);
-        long end = cursor + 299 > w->to ? w->to : cursor + 299;
+        /* Large chunks: the burst must finish inside the parked query's
+           deadline, and every request pays a full durable commit window (a
+           full-flush sync per step on macOS), so 300-record requests made
+           the burst outlast the 10 s aggregate timeout there. */
+        long end = cursor + 3999 > w->to ? w->to : cursor + 3999;
         for (long j = cursor; j <= end; j++) {
             char key[BMF_KEY_MAX];
             snprintf(key, sizeof(key), "w%07ld", j);

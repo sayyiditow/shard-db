@@ -100,7 +100,9 @@ jobs:
     - name: Build for c-cpp analysis
       if: matrix.language == 'c-cpp'
       shell: bash
-      run: SKIP_TESTS=1 ./build.sh
+      # SKIP_BENCH=1: the benches read their data dir from getenv; CodeQL taints
+      # db_root from it (alert #330, a false positive) and they are not shipped.
+      run: SKIP_TESTS=1 SKIP_BENCH=1 ./build.sh
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6

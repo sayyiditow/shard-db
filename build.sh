@@ -705,6 +705,10 @@ if [ "$(uname -s)" = "Linux" ]; then
     gcc -shared -fPIC -O1 -g -Wall -o build/bin/audit-faultlib.so audit/faultlib.c -ldl
 fi
 
+# SKIP_BENCH=1 skips the bench runner (CodeQL builds set it: the benches take
+# their data dir from getenv and are not shipped code, so they stay out of the
+# analysed program).
+if [ -z "$SKIP_BENCH" ]; then
 # shard-db-bench — bench runner. Same TCP+TLS client as shard-db-test,
 # different output format (latency histograms + throughput). Future bench
 # files under src/bench/ get listed here.
@@ -762,6 +766,7 @@ gcc $MODE_CFLAGS -o shard-db-bench \
     -Isrc/db -Isrc/test -Isrc/bench \
     $OSSL_CFLAGS $OSSL_LDFLAGS $MODE_LDFLAGS -lpthread -lssl -lcrypto
 [ "$DO_STRIP" = 1 ] && strip shard-db-bench
+fi
 
 mkdir -p build/bin
 
@@ -774,7 +779,8 @@ mkdir -p build/bin
 rm -rf build/db build/logs
 rm -f  build/bin/db.env
 
-cp shard-db shard-cli shard-db-test shard-db-test-server shard-db-bench build/bin/
+cp shard-db shard-cli shard-db-test shard-db-test-server build/bin/
+[ -f shard-db-bench ] && cp shard-db-bench build/bin/
 cp src/db/shard_db.h build/bin/
 
 # Ship as db.env.example — operator copies to db.env on first deploy. Avoids

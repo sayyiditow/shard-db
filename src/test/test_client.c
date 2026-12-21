@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "test_client.h"
+#include "bappend.h"
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
@@ -144,4 +145,33 @@ void tc_close(TestClient *tc) {
     if (tc->ctx) SSL_CTX_free(tc->ctx);
     if (tc->fd >= 0) close(tc->fd);
     free(tc);
+}
+
+int tc_bulk_insert(TestClient *tc, const char *dir, const char *object,
+                   int n, tc_row_fn row, void *ctx) {
+    enum { CHUNK = 2000, KEYCAP = 128, VALCAP = 1024 };
+    size_t cap = 256 + (size_t)CHUNK * (KEYCAP + VALCAP + 8);
+    char *req = malloc(cap);
+    if (!req) return -1;
+    int rc = 0;
+    for (int first = 0; first < n && rc == 0; first += CHUNK) {
+        int last = first + CHUNK < n ? first + CHUNK : n;
+        size_t off = tappendf(req, cap, 0,
+            "{\"mode\":\"bulk-insert\",\"dir\":\"%s\",\"object\":\"%s\",\"records\":{",
+            dir, object);
+        for (int i = first; i < last; i++) {
+            char key[KEYCAP], val[VALCAP];
+            if (row(i, key, sizeof key, val, sizeof val, ctx) != 0) { rc = -1; break; }
+            off = tappendf(req, cap, off, "%s\"%s\":%s", i > first ? "," : "", key, val);
+        }
+        if (rc) break;
+        off = tappendf(req, cap, off, "}}");
+        if (off >= cap) { rc = -1; break; }
+        char *resp = NULL;
+        if (tc_request(tc, req, &resp) != 0 || !resp) { rc = -1; }
+        else if (strstr(resp, "\"error\"")) { fprintf(stderr, "tc_bulk_insert: %.200s\n", resp); rc = -1; }
+        free(resp);
+    }
+    free(req);
+    return rc;
 }

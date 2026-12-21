@@ -24,6 +24,18 @@
 #include <stdio.h>
 #include <time.h>
 
+static int cbi_row(int i, char *key, size_t kcap, char *val, size_t vcap, void *ctx) {
+    (void)ctx;
+    const char *type = (i < 1000) ? "job" : "story";
+    const char *status = "inactive";
+    if (i < 1000) status = (i < 500) ? "active" : "inactive";
+    int score = (i < 1000) ? (1000 - i) : (i - 999); /* desc order for job */
+    snprintf(key, kcap, "k%d", i);
+    snprintf(val, vcap, "{\"type\":\"%s\",\"status\":\"%s\",\"score\":\"%d\"}",
+             type, status, score);
+    return 0;
+}
+
 static int test_cursor_bitmap_intersect_run(void) {
     TestEnv env = {0};
     if (test_env_start(&env) != 0) return 1;
@@ -60,23 +72,8 @@ static int test_cursor_bitmap_intersect_run(void) {
        - 1000 with type=job, 1000 with type=story
        - Of the 1000 job records: 500 have status=active, 500 have status=inactive
        - Scores: 1..1000 */
-    for (int i = 0; i < 2000; i++) {
-        char body[512];
-        const char *type = (i < 1000) ? "job" : "story";
-        const char *status = "inactive";
-        if (i < 1000) {
-            status = (i < 500) ? "active" : "inactive";
-        }
-        int score = (i < 1000) ? (1000 - i) : (i - 999); /* desc order for job */
-        snprintf(body, sizeof(body),
-            "{\"mode\":\"insert\",\"dir\":\"default\",\"object\":\"cbi\","
-            "\"key\":\"k%d\",\"value\":{"
-            "\"type\":\"%s\",\"status\":\"%s\",\"score\":\"%d\"}}",
-            i, type, status, score);
-        tc_request(tc, body, &resp);
-        /* Silently ignore insert responses (empty on success) */
-        free(resp); resp = NULL;
-    }
+    ASSERT_EQ_INT(tc_bulk_insert(tc, "default", "cbi", 2000, cbi_row, NULL), 0,
+                  "bulk-load 2000 cbi records");
 
     /* Query: type=job AND status=active ORDER BY score DESC limit 25
        This should trigger a D1 composite plan (type+score) with bitmap
