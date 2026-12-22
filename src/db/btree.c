@@ -14,6 +14,7 @@ int bt_page_size = 4096;
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -457,7 +458,7 @@ static _Thread_local bt_publish_result g_bt_last_bulk_merge_publish =
 /* Crash seam (db.env BT_TEST_EXIT_AT=<point>[:<skip>]): _exit(137) the
    process at the named point of an in-place btree edit, after <skip> earlier
    arrivals, leaving the mmap stores made so far in the page cache exactly as
-   a SIGKILL would. Points: 1 after a leaf split (parent not yet updated),
+   a SIGKILL would (it is one). Points: 1 after a leaf split (parent not yet updated),
    2 after an internal split, 3 before the header entry counter update. */
 static _Atomic int g_bt_test_exit_at;
 static _Atomic int g_bt_test_exit_skip;
@@ -468,6 +469,8 @@ void btree_test_exit_at(int point, int skip) {
 static void bt_test_exit_point(int point) {
     if (atomic_load(&g_bt_test_exit_at) != point) return;
     if (atomic_fetch_sub(&g_bt_test_exit_skip, 1) > 0) return;
+    /* SIGKILL, not _exit: TSan runs its thread-leak finalizer at _exit. */
+    kill(getpid(), SIGKILL);
     _exit(137);
 }
 #define BT_EXIT_POINT(n) bt_test_exit_point(n)

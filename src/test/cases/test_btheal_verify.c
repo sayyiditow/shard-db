@@ -298,11 +298,11 @@ static int test_verify_tears(void) {
         char k[KEYLEN]; uint8_t h[16];
         uint32_t id = (uint32_t)(((uint64_t)i * 2654435761u) % 1000003u);
         mk_key(k, id); mk_hash(h, id);
-        if (btree_insert(g_path, k, KEYLEN, h) != 0) { free(prev); teardown(); ASSERT_TRUE(0, "insert"); }
+        if (btree_insert(g_path, k, KEYLEN, h) != 0) { free(prev); prev = NULL; teardown(); ASSERT_TRUE(0, "insert"); return 0; }
         btree_sync_path(g_path);
         size_t len;
         uint8_t *cur = vt_read_file(&len);
-        if (!cur) { free(prev); teardown(); ASSERT_TRUE(0, "read after insert"); }
+        if (!cur) { free(prev); prev = NULL; teardown(); ASSERT_TRUE(0, "read after insert"); return 0; }
         if (prev) {
             uint32_t pp = (uint32_t)(plen / PG), cp = (uint32_t)(len / PG);
             uint32_t maxp = cp > pp ? cp : pp;
