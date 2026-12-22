@@ -27,6 +27,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Darwin has no EUCLEAN; btree.c maps it to EIO there. */
+#ifndef EUCLEAN
+#define EUCLEAN EIO
+#endif
+
 #define KEYLEN 180   /* long keys: few entries per page, so height 3 is reachable */
 
 static void mk_key(char *k, uint32_t id) {
