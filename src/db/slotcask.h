@@ -250,6 +250,7 @@ void slotcask_test_kf_pwrite_fail_next(int err);
 void slotcask_test_kf_pwrite_fail_nth(int n, int err);   /* fail the n-th kf pwrite of this thread */
 int  slotcask_test_kf_recount_runs(void);                /* this thread: scans run */
 int  slotcask_test_kf_recount_writes(void);              /* this thread: header rewrites */
+void slotcask_test_marker_durable_fail(int n);          /* fail the next n marker durability confirmations */
 int  slotcask_test_kf_pwrite_parked(void);   /* parked errno on this thread, 0 = none */
 int  slotcask_test_kf_pwrite_surfaced(void);
 #endif

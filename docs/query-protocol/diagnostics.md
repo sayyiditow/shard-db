@@ -21,6 +21,7 @@ Global server snapshot.
   "in_flight_writes": 0,
   "bt_cache":  {"used": 48, "total": 1024, "bytes": 2097152, "hits": 923104, "misses": 847},
   "commit": {"count": 483102, "lock_hold_us_total": 19324080, "lock_hold_us_avg": 40, "sync_us_total": 8213904, "sync_us_avg": 17, "...": "plus windows_total, marker_publish_*, segment_*, bulk_*, index_sync_*, marker_clear_us_total"},
+  "index_heal": {"verify_files_total": 0, "verify_damaged_total": 0, "counters_fixed_total": 0, "heals_total": 0, "heal_failures_total": 0},
   "slow_query": {"threshold_ms": 500, "count": 17, "recent": [
     {"ts_ms":1766000000000,"duration_ms":1347,"mode":"find","dir":"default","object":"orders","query":"{...request JSON...}"}
   ]}
@@ -86,7 +87,7 @@ shard_db_commit_lock_hold_microseconds_total 19324080
 shard_db_commit_sync_microseconds_total 8213904
 ```
 
-The commit-phase counters follow the same naming: `shard_db_commit_windows_total`, `shard_db_commit_marker_publish_microseconds_total` / `_marker_publish_total`, `shard_db_commit_segment_sync_microseconds_total` / `shard_db_commit_segment_p_microseconds_total` / `shard_db_commit_segment_post_microseconds_total`, `shard_db_bulk_parse_microseconds_total`, `shard_db_bulk_stage_microseconds_total`, `shard_db_commit_index_sync_microseconds_total` / `_index_sync_ops_total`, `shard_db_commit_marker_clear_microseconds_total`. There are no `ucache` metrics.
+The commit-phase counters follow the same naming: `shard_db_commit_windows_total`, `shard_db_commit_marker_publish_microseconds_total` / `_marker_publish_total`, `shard_db_commit_segment_sync_microseconds_total` / `shard_db_commit_segment_p_microseconds_total` / `shard_db_commit_segment_post_microseconds_total`, `shard_db_bulk_parse_microseconds_total`, `shard_db_bulk_stage_microseconds_total`, `shard_db_commit_index_sync_microseconds_total` / `_index_sync_ops_total`, `shard_db_commit_marker_clear_microseconds_total`. The startup btree check adds `index_heal` (JSON) and `shard_db_index_verify_files_total`, `_verify_damaged_total`, `_counters_fixed_total`, `_heals_total`, `_heal_failures_total` (Prometheus): index shards verified, found damaged, counter-fixed in place, objects rebuilt, and rebuilds that failed, since process start. There are no `ucache` metrics.
 
 CLI:
 

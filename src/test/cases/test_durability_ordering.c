@@ -1563,6 +1563,74 @@ static int test_win_gate_pending_then_success(void) {
     return t_ctx->failed ? 1 : 0;
 }
 
+/* I1 (self-heal): a marker whose durability could not be confirmed must not
+ * drive in-place index edits. The post-link publication glitch leaves the
+ * marker "published, durability unconfirmed"; the inline replay must first
+ * re-confirm it. When that confirmation fails, nothing is applied and the
+ * marker stays; the next writer on the shard confirms it and replays. */
+static int test_win_marker_durable_before_replay(void) {
+    WinDb w;
+    ASSERT_EQ_INT(win_db_open(&w, 0), 0, "open window test db");
+    if (t_ctx->failed) return 1;
+    uint64_t k1 = 301, k2 = 302;
+    /* The gate is per kf shard: pick a second key on k1's kf shard. */
+    {
+        uint8_t h1[16], h2[16];
+        compute_hash_raw((const char *)&k1, sizeof(k1), h1);
+        int s1 = compute_record_shard(h1, 8);
+        for (k2 = 302; k2 < 5000; k2++) {
+            compute_hash_raw((const char *)&k2, sizeof(k2), h2);
+            if (compute_record_shard(h2, 8) == s1) break;
+        }
+    }
+    char v[8] = "durable";
+    SlotcaskUpsertOpts o;
+    memset(&o, 0, sizeof(o));
+
+    g_shard_test_fail_phase = SHARD_TEST_PHASE_M;
+    g_shard_test_fail_occurrence = 1;
+    g_shard_test_fail_postlink = 1;
+    slotcask_test_marker_durable_fail(1);
+    errno = 0;
+    int rc = slotcask_upsert_with_hooks(&w.db, 0, &k1, 8, v, 7, &o, NULL);
+    ASSERT_TRUE(rc != 0, "unconfirmed marker durability: the write reports pending");
+    g_shard_test_fail_phase = -1;
+    g_shard_test_fail_postlink = 0;
+    slotcask_test_marker_durable_fail(0);
+    void *vo = NULL;
+    size_t vl = 0;
+    ASSERT_TRUE(slotcask_get(&w.db, &k1, 8, &vo, &vl) != 0,
+                "nothing was applied before the marker was durable");
+    free(vo);
+    ASSERT_TRUE(object_has_pending_markers(w.base) > 0,
+                "the unconfirmed marker is kept");
+
+    /* The next writer's gate also refuses to replay an unconfirmed marker. */
+    slotcask_test_marker_durable_fail(1);
+    rc = slotcask_upsert_with_hooks(&w.db, 0, &k2, 8, v, 7, &o, NULL);
+    ASSERT_TRUE(rc != 0, "gate refuses to replay an unconfirmed marker");
+    slotcask_test_marker_durable_fail(0);
+    vo = NULL; vl = 0;
+    ASSERT_TRUE(slotcask_get(&w.db, &k1, 8, &vo, &vl) != 0,
+                "the refused gate applied nothing");
+    free(vo);
+    ASSERT_TRUE(object_has_pending_markers(w.base) > 0, "marker still kept after the refused gate");
+
+    /* Once durability can be confirmed the next writer replays it. */
+    rc = slotcask_upsert_with_hooks(&w.db, 0, &k2, 8, v, 7, &o, NULL);
+    ASSERT_EQ_INT(rc, 0, "next write succeeds");
+    vo = NULL; vl = 0;
+    ASSERT_EQ_INT(slotcask_get(&w.db, &k1, 8, &vo, &vl), 0,
+                  "the kept marker was replayed by the next writer");
+    free(vo);
+    vo = NULL; vl = 0;
+    ASSERT_EQ_INT(slotcask_get(&w.db, &k2, 8, &vo, &vl), 0, "second write is readable");
+    free(vo);
+    ASSERT_EQ_INT(object_has_pending_markers(w.base), 0, "marker cleared after the replay");
+    win_db_close(&w);
+    return t_ctx->failed ? 1 : 0;
+}
+
 static int test_win_postlink_publication_pending(void) {
     WinDb w;
     ASSERT_EQ_INT(win_db_open(&w, 0), 0, "open window test db");
@@ -2198,6 +2266,7 @@ static int test_win_at_pause_scan_one_version(void) {
 
 TEST_REGISTER_FILE_MARKERS("test-win-gate-pending-then-success", test_win_gate_pending_then_success)
 TEST_REGISTER("test-win-postlink-publication-pending", test_win_postlink_publication_pending)
+TEST_REGISTER("test-win-marker-durable-before-replay", test_win_marker_durable_before_replay)
 TEST_REGISTER("test-win-replay-no-deadlock", test_win_replay_no_deadlock)
 TEST_REGISTER_FILE_MARKERS("test-win-window16-two-windows", test_win_window16_two_windows)
 TEST_REGISTER("test-win-sync-count-matrix", test_win_sync_count_matrix)

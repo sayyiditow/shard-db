@@ -21,6 +21,7 @@
         "../src/db/query_find.c",
         "../src/db/server.c",
         "../src/db/btree.c",
+        "../src/db/btheal.c",
         "../src/db/objlock.c",
         "../src/db/keyset.c",
         "../src/db/parallel.c",

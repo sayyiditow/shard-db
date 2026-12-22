@@ -4,6 +4,12 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (btree self-heal, stage 1)
+
+**A crash in the middle of a btree edit no longer leaves a silently torn index.** At startup after an unclean stop, each object with pending commit markers has the index shards those markers route to verified; counter-only drift is fixed in place, and damage is rebuilt (strict reindex) before the server accepts connections, behind a durable `<obj>/indexes/.btheal-pending` flag. A rebuild that fails refuses startup and keeps the flag. Index iterators now fail with `EUCLEAN` when their seek position is damaged instead of returning an empty result.
+- **Marker durability on replay.** Replaying a retained commit marker (gate, startup sweep, single-window replay) first fsyncs the marker slot and its directory; if that fails, the replay is refused and the marker kept. The normal write path adds no sync.
+- **Upgrade note.** Damage left by a crash under an older release is not detected retroactively: run `./shard-db reindex` once after upgrading. New on-disk file `.btheal-pending` (older binaries ignore it, so do not downgrade while `.btheal-pending` exists: the markers of a flagged object are replayed without their btree edits). Runtime quarantine of damage found while serving is not part of this stage.
+
 ## Unreleased (write-path speed audit)
 
 **Faster durable writes (same ACID guarantees).** Measured on ext4 NVMe, interleaved A/B: single insert/update/delete on a warm object are about 70% faster (marker slot, keyfile `pwrite`, one sync per file); bulk insert on a cold-start object up to ~20x faster on ext4 (keyfile slot writes no longer fault on clean pages); bulk-insert record build is 6-14% faster (no per-field schema re-validation).

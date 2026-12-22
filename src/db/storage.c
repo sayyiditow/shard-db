@@ -1,5 +1,6 @@
 #include "typed_index.h"
 #include "types.h"
+#include "btheal.h"
 #include "slotcask.h"
 #include "bitmap.h"
 #include "typed_row.h"
@@ -1633,6 +1634,21 @@ static int storage_recovery_index_diff(const char *db_root, const char *object,
                  "recovery: cannot read index.conf for %s/%s: %s",
                  db_root, object, strerror(e));
         return -1;
+    }
+    if (nidx > 0 && btheal_replay_skip(db_root, object)) {
+        /* Damaged btree/trigram files are rebuilt from the records after the
+           replay: editing them now would only write into a torn tree. The
+           bitmaps still apply. */
+        int keep = 0;
+        for (int i = 0; i < nidx; i++) {
+            if (idx_types[i] != IT_BITMAP) continue;
+            if (keep != i) {
+                memcpy(idx_fields[keep], idx_fields[i], sizeof idx_fields[keep]);
+                idx_types[keep] = idx_types[i];
+            }
+            keep++;
+        }
+        nidx = keep;
     }
     if (nidx == 0) return 0;
     TypedSchema *ts = load_typed_schema(db_root, object);

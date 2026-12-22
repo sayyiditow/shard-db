@@ -232,6 +232,10 @@ directory to already be in a good, recovery-clean state (see
 [release notes](../release-notes/) for the upgrade runbook) — this code no
 longer interprets a prior release's abort-sidecar files.
 
+### Btree damage after a crash
+
+Marker replay re-inserts a window's index entries but does not repair btree structure, so a crash in the middle of a split could leave a tree whose leaves are not all reachable. At startup after an unclean stop, the index shards that a pending marker routes to are verified before replay; a damaged object gets a durable `.btheal-pending` flag, its replay skips btree/trigram edits, and it is rebuilt before serving. Details: [Indexes → Damaged index files](indexes.md#damaged-index-files).
+
 ## Caches
 
 Two LRU caches sit between the engine and disk:
