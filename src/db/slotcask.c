@@ -5458,6 +5458,44 @@ static int kfm2_read_batch_marker(const char *path,
                                   KfMarkerSlot **out_slots,
                                   size_t *out_count);
 
+/* A replay applies index edits in place under a marker, and I1 (self-heal)
+ * needs that marker to be durable before they start: otherwise a crash after
+ * the edits and before the index sync can leave a torn index with no marker
+ * to point at it. Marker publication can leave durability unconfirmed
+ * (slot fdatasync or kf-directory fsync failed), and a marker read back from
+ * the page cache after a process crash was never proven durable either.
+ * Re-run both syncs; any failure keeps the marker and refuses the apply.
+ * Only reached when a marker exists (failure or replay paths): the normal
+ * write path adds no sync. */
+#ifdef TEST_BUILD
+static _Atomic int g_test_marker_durable_fail;
+void slotcask_test_marker_durable_fail(int n) { atomic_store(&g_test_marker_durable_fail, n); }
+#endif
+static int marker_make_durable(const char *kf_dir, int kf_shard) {
+#ifdef TEST_BUILD
+    if (atomic_load(&g_test_marker_durable_fail) > 0) {
+        atomic_fetch_sub(&g_test_marker_durable_fail, 1);
+        errno = EIO;
+        return -1;
+    }
+#endif
+    char slot_path[PATH_MAX];
+    int rc = 0;
+    int saved = 0;
+    if (marker_slot_path(kf_dir, kf_shard, slot_path) == 0) {
+        int fd = open(slot_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd >= 0) {
+            if (shard_fdatasync(fd) != 0) { rc = -1; saved = errno; }
+            close(fd);
+        } else if (errno != ENOENT) {
+            rc = -1; saved = errno;
+        }
+    }
+    if (fsync_dir(kf_dir) != 0) { rc = -1; if (!saved) saved = errno; }
+    if (rc != 0) errno = saved ? saved : EIO;
+    return rc;
+}
+
 /* Gate/startup replay of every retained marker on one shard, via exact
  * refs. kh must be a writer-acquired handle for that shard. */
 static int kf_batch_marker_gate_refs(int kf_shard, SlotcaskKfHandle *kh,
@@ -5490,6 +5528,7 @@ static int kf_batch_marker_gate_refs(int kf_shard, SlotcaskKfHandle *kh,
     }
     int rc = 0;
     int recounted = 0;
+    int made_durable = 0;
     for (size_t i = 0; i < nrefs && rc == 0; i++) {
         KfMarkerSlot *slots = NULL;
         size_t count = 0;
@@ -5509,6 +5548,18 @@ static int kf_batch_marker_gate_refs(int kf_shard, SlotcaskKfHandle *kh,
                 break;
             }
             recounted = 1;
+        }
+        if (!made_durable) {
+            if (marker_make_durable(kf_dir, kf_shard) != 0) {
+                LOG_ERROR(LOG_SUB_DURABILITY,
+                          "kf shard %d: retained marker %s could not be made "
+                          "durable (%s); replay refused, marker kept",
+                          kf_shard, refs[i].path, strerror(errno));
+                free(slots);
+                rc = -1;
+                break;
+            }
+            made_durable = 1;
         }
         for (size_t j = 0; j < count && rc == 0; j++)
             if (kf_marker_replay_entry_locked(eff_root, object, data_dir,
@@ -5570,6 +5621,7 @@ int marker_recovery_sweep_object(const char *eff_root, const char *data_dir, con
         SlotcaskKfHandle kh;
         if (kfcache_acquire(&kh, kf_path, 0, 1) != 0) { rc = -1; break; }
         int recounted = 0;
+        int made_durable = 0;
         for (size_t k = i; k < j && rc == 0; k++) {
             KfMarkerSlot *slots = NULL;
             size_t count = 0;
@@ -5586,6 +5638,18 @@ int marker_recovery_sweep_object(const char *eff_root, const char *data_dir, con
                     break;
                 }
                 recounted = 1;
+            }
+            if (!made_durable) {
+                if (marker_make_durable(kf_dir, shard) != 0) {
+                    LOG_ERROR(LOG_SUB_DURABILITY,
+                              "startup: retained marker %s could not be made "
+                              "durable (%s); replay refused, marker kept",
+                              refs[k].path, strerror(errno));
+                    free(slots);
+                    rc = -1;
+                    break;
+                }
+                made_durable = 1;
             }
             for (size_t x = 0; x < count && rc == 0; x++)
                 if (kf_marker_replay_entry_locked(eff_root, object_name,
@@ -5616,6 +5680,58 @@ int object_has_pending_markers(const char *data_dir) {
     int rc = marker_refs_scan(kf_dir, -1, 0, &refs, &nrefs);
     free(refs);
     return rc == 0 ? (nrefs != 0) : -1;
+}
+
+/* Enumerate the record hash of every entry in every retained marker of one
+ * object, without requiring the segment record to be live (a staged record
+ * is flag 0, a deleted one flag 2). UPSERT names the hash at the new
+ * location, DELETE at the old one. Read-only; run before replay clears the
+ * markers. Returns 0 when every hash was delivered, -1 when a marker or a
+ * record could not be read (errno set); the caller must then treat the
+ * touched index shards as unknown. */
+int marker_pending_record_hashes(const char *data_dir,
+        void (*cb)(const uint8_t hash[16], void *), void *ctx) {
+    char kf_dir[PATH_MAX];
+    MarkerRef *refs = NULL;
+    size_t nrefs = 0;
+    int rc = 0;
+
+    snprintf(kf_dir, sizeof(kf_dir), "%s/data/kf", data_dir);
+    if (marker_refs_scan(kf_dir, -1, 0, &refs, &nrefs) != 0) return -1;
+    for (size_t i = 0; i < nrefs && rc == 0; i++) {
+        KfMarkerSlot *slots = NULL;
+        size_t count = 0;
+        int mrc = kfm2_read_batch_marker(refs[i].path, &slots, &count);
+        if (mrc == 1) continue;
+        if (mrc != 0) { rc = -1; break; }
+        for (size_t k = 0; k < count; k++) {
+            KfMarkerSlot ms;
+            char path[PATH_MAX];
+            SlotcaskSegHandle h;
+            uint8_t sid; uint16_t fid; uint32_t off;
+            memcpy(&ms, (const uint8_t *)slots + k * sizeof(ms), sizeof(ms));
+            if (ms.op == KF_MARKER_OP_DELETE) {
+                sid = ms.old_stream_id; fid = ms.old_file_id; off = ms.old_offset;
+            } else {
+                sid = ms.new_stream_id; fid = ms.new_file_id; off = ms.new_offset;
+            }
+            seg_path_for(path, data_dir, sid, fid);
+            if (segcache_acquire(&h, path, 0, 0, 0) != 0) { rc = -1; break; }
+            if (!seg_rec_extent_ok(h.map, h.map_size, off)) {
+                segcache_release(&h);
+                errno = EILSEQ;
+                rc = -1;
+                break;
+            }
+            uint8_t hash[16];
+            memcpy(hash, h.map + off, 16);
+            segcache_release(&h);
+            cb(hash, ctx);
+        }
+        free(slots);
+    }
+    free(refs);
+    return rc;
 }
 
 /* Repoint EXISTING key's slot. Atomic 8B store on the trailing group keeps
@@ -9068,8 +9184,18 @@ static int bulk_commit_one_kf_window(BulkMutationTxn *txn,
     goto out;
 
 replay:
+    /* prc > 0: the marker is published but its durability is unconfirmed.
+       Confirm it before any in-place index edit (I1); if that fails the
+       marker stays, nothing is applied, and the gate retries later. */
+    if (prc > 0) {
+        char kfd[PATH_MAX];
+        snprintf(kfd, sizeof(kfd), "%s/data/kf", txn->db->data_dir);
+        if (marker_make_durable(kfd, (int)plan.kf_shard_id) != 0)
+            goto replay_refused;
+    }
     if (bulk_replay_window_forward_locked(txn, &kh, &plan) == 0)
         rc = 0;
+replay_refused:
     if (rc != 0) {
         errno = EINPROGRESS;
         bulk_mark_durability_degraded(shard);

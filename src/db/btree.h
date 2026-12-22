@@ -133,6 +133,21 @@ int btree_delete(const char *path, const char *value, size_t vlen,
    marker clear. Not used by index builds/reindex. */
 int btree_sync_path(const char *path);
 
+/* Structural verifier (self-heal). Read-only unless fix_counters: then a
+   COUNTERS result rewrites entry_count from the walk under the writer lock
+   and fdatasyncs the file (returns -1 if that fails). Returns -1 (errno) on
+   open failure, which callers treat as DAMAGED. */
+typedef enum { BT_VERIFY_OK = 0, BT_VERIFY_COUNTERS = 1, BT_VERIFY_DAMAGED = 2 } bt_verify_result;
+typedef struct {
+    uint64_t live_entries, tomb_entries;   /* walked */
+    uint32_t pages_reached, orphan_pages;  /* orphans are allowed (torn-but-harmless split) */
+    int      counters_fixed;
+    char     reason[128];                  /* first failure, for the log */
+} BtVerifyReport;
+int btree_verify_file(const char *path, int fix_counters,
+                      bt_verify_result *out, BtVerifyReport *rep);
+
+
 #ifdef TEST_BUILD
 void btree_test_sync_reset(void);
 int  btree_test_sync_count(void);
@@ -202,6 +217,7 @@ void btree_test_set_after_extract_hook(btree_test_after_extract_fn fn,
 /* Fail the next replacement publication at 1=pre-rename or
    2=post-rename parent-durability reporting. Zero disables the seam. */
 void btree_test_publish_fail_stage(int stage);
+void btree_test_exit_at(int point, int skip);
 
 /* Test-only: reproduce the pre-fix delete path without changing production
    synchronization.  The race regression uses this to prove its bad ordering. */

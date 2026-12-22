@@ -218,6 +218,25 @@ A daemon `abort()` during an unrecoverable rollback is logged as
 aborting, startup recovery finishes the rollback`, and startup refuses the
 object if it cannot finish it (`RESTORE-RECOVER …: startup refused`).
 
+A crash inside a btree edit can leave an index file torn; startup checks it
+(see [Indexes → Damaged index files](../concepts/indexes.md#damaged-index-files)).
+Startup log lines (stderr and the log, subsystem `reindex`):
+
+| Log line | Meaning | Recovery |
+|---|---|---|
+| `BTHEAL <dir>/<obj>: <file> damaged (<reason>)` | A shard that a pending commit marker routes to failed the structural check. The object gets a durable heal flag, its marker replay skips btree/trigram edits, and it is rebuilt before the server accepts connections. | None; automatic. |
+| `BTHEAL <dir>/<obj>: <file> counters fixed in place` | Only the header entry counter lagged (a crash between the leaf store and the counter store); corrected without a rebuild. | None. |
+| `BTHEAL <dir>/<obj>: heal flag present; object will be rebuilt before serving` | A heal flag from an earlier start was found (a rebuild that failed or was cut short). | None; automatic. |
+| `BTHEAL-REBUILD <path>/<obj>: indexes rebuilt, heal flag cleared` | The startup rebuild finished. | None. |
+| `BTHEAL <dir>/<obj>: heal flag could not be made durable (errno=N); startup refused` | The flag could not be written and fsynced, so replaying into a torn tree would be unsafe. Nothing was changed. | Fix the cause (disk space, permissions, I/O) and start again. |
+| `BTHEAL-REBUILD <path>/<obj>: rebuild failed (errno=N); startup refused, heal flag kept for the next start` | The startup rebuild failed. The server does not serve a torn index; the flag stays so the next start retries. | Fix the cause (disk space, I/O, an unreadable segment) and start again. If the rebuild can never succeed, stop the daemon, remove `<obj>/indexes/.btheal-pending`, start (the object is then served with its damaged index: indexed reads fail with `EUCLEAN` or can miss rows), and run `reindex <dir> <obj>` immediately. Do not downgrade the binary while the flag exists. |
+
+| `retained marker <path> could not be made durable (<err>); replay refused, marker kept` | Before replaying a retained commit marker the marker slot and directory are fsynced; that failed, so nothing was replayed and the marker stays. Startup refuses while it persists. | Fix the I/O cause and start again. |
+
+A btree file damaged while the daemon is serving fails the indexed request
+with `EUCLEAN` (an iterator that cannot open its seek position now fails
+instead of returning an empty result); run `reindex <dir> <obj>`.
+
 ### Auth
 
 | `error` | Cause | Recovery |

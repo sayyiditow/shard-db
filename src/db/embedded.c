@@ -1,6 +1,7 @@
 #include "types.h"
 #include "slotcask.h"
 #include "bitmap.h"
+#include "btheal.h"
 #include "query_internal.h"
 #include <dirent.h>
 
@@ -994,15 +995,31 @@ int shard_db_recover_before_stamp(const char *db_root,
            marker can survive a logged commit failure: repair it before
            serving. */
         if (bmfix_recover_all(db_root) != 0) return -1;
+        /* A heal flag survives a startup whose rebuild failed or was cut
+           short: honour it even after a clean stop. */
+        if (btheal_register_flagged(db_root) != 0 ||
+            btheal_startup_heal(db_root) != 0) {
+            btheal_reset();
+            return -1;
+        }
         return 0;
     }
 
     /* Bitmap-remap repair runs before the replay (see bmfix_recover_all). */
     if (bmfix_recover_all(db_root) != 0) return -1;
 
+    /* Btree damage check: runs before the replay clears the markers that name
+       the shards to verify; a flagged object has its btree/trigram replay
+       edits skipped and is rebuilt below, before serving. */
+    if (btheal_register_flagged(db_root) != 0 ||
+        btheal_startup_verify(db_root) != 0) {
+        btheal_reset();
+        return -1;
+    }
+
     StartupSchemaEntry *entries = NULL;
     size_t count = 0;
-    if (startup_read_schema(db_root, &entries, &count) != 0) return -1;
+    if (startup_read_schema(db_root, &entries, &count) != 0) { btheal_reset(); return -1; }
     for (size_t i = 0; i < count; i++) {
         char eff_root[PATH_MAX];
         char data_dir[PATH_MAX];
@@ -1013,6 +1030,7 @@ int shard_db_recover_before_stamp(const char *db_root,
         if (objlock_wrlock(eff_root, entries[i].object) != 0) {
             LOG_ERROR(LOG_SUB_SLOTCASK, "recover: objlock_wrlock failed for '%s'", entries[i].object);
             free(entries);
+            btheal_reset();
             return -1;
         }
         int rc = marker_recovery_sweep_object(eff_root, data_dir,
@@ -1021,10 +1039,15 @@ int shard_db_recover_before_stamp(const char *db_root,
         objlock_wrunlock(eff_root, entries[i].object);
         if (rc != 0) {
             free(entries);
+            btheal_reset();
             return -1;
         }
     }
     free(entries);
+    if (btheal_startup_heal(db_root) != 0) {
+        btheal_reset();
+        return -1;
+    }
     return 0;
 }
 

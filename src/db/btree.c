@@ -454,6 +454,28 @@ static _Thread_local bt_publish_result g_bt_last_bulk_merge_publish =
     BT_PUBLISH_NOT_ATTEMPTED;
 
 #ifdef TEST_BUILD
+/* Crash seam (db.env BT_TEST_EXIT_AT=<point>[:<skip>]): _exit(137) the
+   process at the named point of an in-place btree edit, after <skip> earlier
+   arrivals, leaving the mmap stores made so far in the page cache exactly as
+   a SIGKILL would. Points: 1 after a leaf split (parent not yet updated),
+   2 after an internal split, 3 before the header entry counter update. */
+static _Atomic int g_bt_test_exit_at;
+static _Atomic int g_bt_test_exit_skip;
+void btree_test_exit_at(int point, int skip) {
+    atomic_store(&g_bt_test_exit_skip, skip > 0 ? skip : 0);
+    atomic_store(&g_bt_test_exit_at, point);
+}
+static void bt_test_exit_point(int point) {
+    if (atomic_load(&g_bt_test_exit_at) != point) return;
+    if (atomic_fetch_sub(&g_bt_test_exit_skip, 1) > 0) return;
+    _exit(137);
+}
+#define BT_EXIT_POINT(n) bt_test_exit_point(n)
+#else
+#define BT_EXIT_POINT(n) ((void)0)
+#endif
+
+#ifdef TEST_BUILD
 static _Atomic int g_bt_test_publish_fail_stage;
 
 void btree_test_publish_fail_stage(int stage) {
@@ -2344,6 +2366,7 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
         /* Page full — split */
         *new_child = bt_split_leaf(bt, page_id, promote_val, promote_vlen,
                                     promote_hash);
+        BT_EXIT_POINT(1);
         if (*new_child == 0) {
             /* Defensive refusal (all-tombstoned live == 0): report as a
                failed insert without linking a page or propagating a split. */
@@ -2420,6 +2443,7 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
         /* This internal page is full — split it too */
         *new_child = bt_split_internal(bt, page_id, promote_val, promote_vlen,
                                         promote_hash);
+        BT_EXIT_POINT(2);
 
         page = bt_page(bt, page_id);
         uint8_t *new_pg = bt_page(bt, *new_child);
@@ -2587,6 +2611,7 @@ static int btree_insert_locked(const char *path, const char *value, size_t vlen,
     }
 
     if (result != BT_INSERT_DUPLICATE) {
+        BT_EXIT_POINT(3);
         fh = (BtFileHeader *)bt.map;
         fh->entry_count++;
         fh->insert_count++;
@@ -2671,6 +2696,7 @@ static int btree_insert_batch_locked(const char *path, BtEntry *entries, size_t 
             return -1;
         }
         if (result != BT_INSERT_DUPLICATE) {
+            BT_EXIT_POINT(3);
             fh = (BtFileHeader *)bt.map;
             fh->entry_count++;
             fh->insert_count++;
@@ -2875,6 +2901,189 @@ static uint8_t *guard_checked_page(BtFile *bt, uint32_t id) {
          (size_t)ph->next_leaf >= bt->map_size / (size_t)bt_page_size))
         return NULL;
     return page;
+}
+
+/* ========== Structural verifier (self-heal stage 1) ========== */
+
+typedef struct { const char *v; size_t vl; const uint8_t *h; } VfyKey;
+
+typedef struct {
+    BtFile *bt;
+    BtFileHeader *fh;
+    uint8_t *visited;          /* bitmap over page ids */
+    uint32_t *leaves;          /* leaf page ids in DFS order */
+    uint32_t n_leaves;
+    uint32_t pages_reached;
+    uint64_t live, tomb;
+    char prev_v[BT_MAX_VAL_LEN]; size_t prev_vl; uint8_t prev_h[BT_HASH_SIZE]; int have_prev;
+    BtVerifyReport *rep;
+} VfyCtx;
+
+static int vfy_fail(VfyCtx *c, const char *fmt, uint32_t a, uint32_t b) {
+    if (c->rep && !c->rep->reason[0]) snprintf(c->rep->reason, sizeof c->rep->reason, fmt, a, b);
+    return -1;
+}
+
+static int vfy_key_in(const VfyKey *lo, const VfyKey *hi, const char *v, size_t vl, const uint8_t *h) {
+    if (lo && val_hash_cmp(v, vl, h, lo->v, lo->vl, lo->h) < 0) return 0;
+    if (hi && val_hash_cmp(v, vl, h, hi->v, hi->vl, hi->h) >= 0) return 0;
+    return 1;
+}
+
+/* Returns 0 clean, -1 damaged (reason recorded). */
+static int vfy_node(VfyCtx *c, uint32_t id, uint32_t depth, const VfyKey *lo, const VfyKey *hi) {
+    BtFileHeader *fh = c->fh;
+    if (depth > fh->height || depth > 32) return vfy_fail(c, "page %u deeper than height (depth %u)", id, depth);
+    if (!id || id >= fh->page_count) return vfy_fail(c, "page id %u out of range (page_count %u)", id, fh->page_count);
+    if (c->visited[id >> 3] & (1u << (id & 7))) return vfy_fail(c, "page %u reached twice (via depth %u)", id, depth);
+    c->visited[id >> 3] |= (uint8_t)(1u << (id & 7));
+    uint8_t *page = guard_checked_page(c->bt, id);
+    if (!page) return vfy_fail(c, "page %u fails the page check (depth %u)", id, depth);
+    BtPageHeader *ph = (BtPageHeader *)page;
+    c->pages_reached++;
+
+    if (ph->page_type == 1) {
+        if (depth != fh->height) return vfy_fail(c, "leaf %u at depth %u (height differs)", id, depth);
+        if (c->n_leaves >= fh->page_count) return vfy_fail(c, "leaf %u: more leaves than pages (%u)", id, c->n_leaves);
+        c->leaves[c->n_leaves++] = id;
+        unsigned d0 = bt_tl_damage;
+        LeafIter it; leaf_iter_init(&it, page);
+        uint32_t live = 0;
+        while (leaf_iter_next(&it)) {
+            live++;
+            if (!vfy_key_in(lo, hi, it.key_buf, it.key_len, it.hash))
+                return vfy_fail(c, "leaf %u entry %u outside its parent bounds", id, (uint32_t)it.slot_idx);
+            if (c->have_prev &&
+                val_hash_cmp(c->prev_v, c->prev_vl, c->prev_h, it.key_buf, it.key_len, it.hash) >= 0)
+                return vfy_fail(c, "leaf %u entry %u out of order", id, (uint32_t)it.slot_idx);
+            memcpy(c->prev_v, it.key_buf, it.key_len); c->prev_vl = it.key_len;
+            memcpy(c->prev_h, it.hash, BT_HASH_SIZE); c->have_prev = 1;
+        }
+        if (bt_tl_damage != d0) return vfy_fail(c, "leaf %u: undecodable entries (%u)", id, 0);
+        c->live += live;
+        c->tomb += ph->count - live;
+        return 0;
+    }
+
+    /* Internal page. */
+    if (depth >= fh->height) return vfy_fail(c, "internal page %u at the leaf level (depth %u)", id, depth);
+    VfyKey cur_lo = lo ? *lo : (VfyKey){NULL, 0, NULL};
+    int have_lo = lo != NULL;
+    uint32_t n = ph->count;
+    VfyKey prev_sep = {NULL, 0, NULL};
+    int have_prev_sep = 0;
+    uint32_t child = ph->next_leaf;   /* leftmost */
+    for (uint32_t i = 0; i <= n; i++) {
+        VfyKey sep = {NULL, 0, NULL};
+        const VfyKey *child_hi = hi;
+        if (i < n) {
+            uint8_t *e = page_entry(page, (int)i);
+            sep.v = int_entry_value(e); sep.vl = int_entry_vlen(e); sep.h = int_entry_hash(e);
+            if (have_prev_sep && val_hash_cmp(prev_sep.v, prev_sep.vl, prev_sep.h, sep.v, sep.vl, sep.h) >= 0)
+                return vfy_fail(c, "internal %u separator %u out of order", id, i);
+            if (!vfy_key_in(lo, hi, sep.v, sep.vl, sep.h))
+                return vfy_fail(c, "internal %u separator %u outside its parent bounds", id, i);
+            child_hi = &sep;
+        }
+        if (vfy_node(c, child, depth + 1, have_lo ? &cur_lo : NULL, child_hi) != 0) return -1;
+        if (i < n) {
+            prev_sep = sep; have_prev_sep = 1;
+            cur_lo = sep; have_lo = 1;
+            child = entry_child(page_entry(page, (int)i));
+        }
+    }
+    return 0;
+}
+
+int btree_verify_file(const char *path, int fix_counters,
+                      bt_verify_result *out, BtVerifyReport *rep) {
+    if (rep) memset(rep, 0, sizeof *rep);
+    if (out) *out = BT_VERIFY_DAMAGED;
+    BtFile bt;
+    if (bt_acquire(&bt, path, fix_counters ? 1 : 0) != 0) return -1;
+    BtFileHeader *fh = (BtFileHeader *)bt.map;
+    VfyCtx c; memset(&c, 0, sizeof c);
+    c.bt = &bt; c.fh = fh; c.rep = rep;
+    int rc = 0;
+    bt_verify_result res = BT_VERIFY_DAMAGED;
+
+    if (bt_page_size <= 0 || bt.map_size < (size_t)bt_page_size * 2 || fh->page_count < 2 ||
+        (size_t)fh->page_count * (size_t)bt_page_size > bt.map_size ||
+        !fh->root_page || fh->root_page >= fh->page_count ||
+        !fh->last_leaf_page || fh->last_leaf_page >= fh->page_count ||
+        fh->height < 1 || fh->height > 32) {
+        vfy_fail(&c, "file header out of range (page_count %u, height %u)", fh->page_count, fh->height);
+        goto done;
+    }
+    c.visited = calloc(((size_t)fh->page_count >> 3) + 1, 1);
+    c.leaves = calloc(fh->page_count, sizeof(uint32_t));
+    if (!c.visited || !c.leaves) { rc = -1; errno = ENOMEM; goto done; }
+
+    unsigned d0 = bt_tl_damage;
+    if (vfy_node(&c, fh->root_page, 1, NULL, NULL) != 0) goto done;
+    if (bt_tl_damage != d0) { vfy_fail(&c, "undecodable page met (%u)", 0, 0); goto done; }
+
+    /* Unreferenced pages: harmless if empty or internal (a torn-but-inert split can leave
+       them), but the O_DIRECT leaf scan reads every leaf-typed page physically, so an
+       unreferenced leaf that holds live entries would surface in contains/like/regex/
+       exists results: that is damage. */
+    for (uint32_t id = 1; id < fh->page_count; id++) {
+        if (c.visited[id >> 3] & (1u << (id & 7))) continue;
+        BtPageHeader *oph = (BtPageHeader *)bt_page(&bt, id);
+        if (oph->page_type != 1 || oph->count == 0) continue;
+        uint8_t *opg = guard_checked_page(&bt, id);
+        unsigned od0 = bt_tl_damage;
+        int live_orphan = 1;
+        if (opg) {
+            LeafIter oit; leaf_iter_init(&oit, opg);
+            live_orphan = leaf_iter_next(&oit) || bt_tl_damage != od0;
+        }
+        if (live_orphan) {
+            vfy_fail(&c, "page %u is an unreferenced leaf holding entries (%u)", id, oph->count);
+            goto done;
+        }
+    }
+
+    /* Leaf chain == DFS leaf order. */
+    for (uint32_t i = 0; i < c.n_leaves; i++) {
+        uint8_t *pg = guard_checked_page(&bt, c.leaves[i]);
+        BtPageHeader *ph = (BtPageHeader *)pg;
+        uint32_t want_prev = i ? c.leaves[i - 1] : 0;
+        uint32_t want_next = i + 1 < c.n_leaves ? c.leaves[i + 1] : 0;
+        if (!pg || ph->prev_leaf != want_prev || ph->next_leaf != want_next) {
+            vfy_fail(&c, "leaf %u: chain pointers do not match the tree order (%u)", c.leaves[i], i);
+            goto done;
+        }
+    }
+    if (!c.n_leaves || c.leaves[c.n_leaves - 1] != fh->last_leaf_page) {
+        vfy_fail(&c, "last_leaf_page %u is not the rightmost leaf (%u)", fh->last_leaf_page,
+                 c.n_leaves ? c.leaves[c.n_leaves - 1] : 0);
+        goto done;
+    }
+
+    res = BT_VERIFY_OK;
+    if (fh->entry_count != c.live) {
+        res = BT_VERIFY_COUNTERS;
+        if (rep) snprintf(rep->reason, sizeof rep->reason, "entry_count %llu, walked %llu",
+                          (unsigned long long)fh->entry_count, (unsigned long long)c.live);
+        if (fix_counters) {
+            fh->entry_count = c.live;
+            if (shard_fdatasync(bt.fd) != 0) { rc = -1; goto done; }
+            res = BT_VERIFY_OK;
+            if (rep) rep->counters_fixed = 1;
+        }
+    }
+done:
+    if (rep) {
+        rep->live_entries = c.live; rep->tomb_entries = c.tomb;
+        rep->pages_reached = c.pages_reached;
+        rep->orphan_pages = fh->page_count > 1 && c.pages_reached < fh->page_count - 1
+                                ? fh->page_count - 1 - c.pages_reached : 0;
+    }
+    free(c.visited); free(c.leaves);
+    bt_release(&bt);
+    if (out) *out = res;
+    return rc;
 }
 
 /* 0 = fully enumerated equality range; -1 = unproven (including caller
@@ -3507,7 +3716,19 @@ BtRangeIter *btree_range_iter_open(const char *path,
     it->min_exclusive = min_exclusive;
     it->max_exclusive = max_exclusive;
 
-    if (!desc) iter_seek_fwd(it);
+    if (!desc) {
+        /* The seek decodes pages too: damage met there used to leave an empty
+           or short iterator that read as "no matching entries". Fail the open
+           like any other damaged-shard read. */
+        unsigned damage0 = bt_tl_damage;
+        iter_seek_fwd(it);
+        if (bt_tl_damage != damage0) {
+            bt_release(&it->bt);
+            free(it);
+            errno = EUCLEAN;
+            return NULL;
+        }
+    }
     /* DESC defers the leaf-list collection to the first next() call so that
        trees the caller never reads from skip the up-front cost. */
     return it;

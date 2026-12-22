@@ -1,5 +1,6 @@
 #include "schema_wire.h"
 #include "types.h"
+#include "btheal.h"
 #include "nql.h"
 #include <limits.h>
 #ifndef EMBED_NO_TLS
@@ -1925,6 +1926,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 commit_idxsync_us, commit_idxsync_n, commit_mclear_us,
                 bulk_parse_us, bulk_stage_us);
         } else {
+            uint64_t bh[5];
+            btheal_stats(bh);
             OUT("{\"uptime_ms\":%lu,\"marker_recovery_ran\":%d,\"active_threads\":%d,\"in_flight_writes\":%d,"
                 "\"bt_cache\":{\"used\":%d,\"total\":%d,\"bytes\":%zu,\"hits\":%lu,\"misses\":%lu},"
                 "\"commit\":{\"count\":%lu,\"lock_hold_us_total\":%lu,\"lock_hold_us_avg\":%lu,"
@@ -1934,6 +1937,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 "\"bulk_parse_us_total\":%lu,\"bulk_stage_us_total\":%lu,"
                 "\"index_sync_us_total\":%lu,\"index_sync_ops_total\":%lu,"
                 "\"marker_clear_us_total\":%lu},"
+                "\"index_heal\":{\"verify_files_total\":%lu,\"verify_damaged_total\":%lu,"
+                "\"counters_fixed_total\":%lu,\"heals_total\":%lu,\"heal_failures_total\":%lu},"
                 "\"slow_query\":{\"threshold_ms\":%d,\"count\":%lu,\"recent\":[",
                 uptime, g_marker_recovery_ran, at, in_flight_writes,
                 bc_used, bc_total, bc_bytes, b_hits, b_miss,
@@ -1943,6 +1948,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 bulk_parse_us, bulk_stage_us,
                 commit_idxsync_us, commit_idxsync_n,
                 commit_mclear_us,
+                (unsigned long)bh[0], (unsigned long)bh[1], (unsigned long)bh[2],
+                (unsigned long)bh[3], (unsigned long)bh[4],
                 g_slow_query_ms, slow_n);
             pthread_mutex_lock(&g_slow_query_lock);
             int printed = 0;
@@ -2073,6 +2080,18 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         OUT("# HELP shard_db_commit_marker_clear_microseconds_total Cumulative marker unlink + directory fsync (phase C).\n");
         OUT("# TYPE shard_db_commit_marker_clear_microseconds_total counter\n");
         OUT("shard_db_commit_marker_clear_microseconds_total %lu\n", commit_mclear_us);
+        {
+            uint64_t bh[5];
+            static const char *const nm[5] = {
+                "shard_db_index_verify_files_total", "shard_db_index_verify_damaged_total",
+                "shard_db_index_counters_fixed_total", "shard_db_index_heals_total",
+                "shard_db_index_heal_failures_total" };
+            btheal_stats(bh);
+            for (int i = 0; i < 5; i++) {
+                OUT("# TYPE %s counter\n", nm[i]);
+                OUT("%s %lu\n", nm[i], (unsigned long)bh[i]);
+            }
+        }
 
         free(mode);
         return;

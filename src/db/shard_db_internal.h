@@ -736,6 +736,10 @@ int marker_recovery_sweep_object(const char *eff_root, const char *data_dir, con
    lock required) — used by graceful shutdown to decide whether writing
    .shard-db.clean is safe, without walking every marker's contents. */
 int object_has_pending_markers(const char *data_dir);
+/* Hashes of every record named by the object's retained markers (flag
+ * agnostic); 0 = all delivered, -1 = unreadable (treat shards as unknown). */
+int marker_pending_record_hashes(const char *data_dir,
+        void (*cb)(const uint8_t hash[16], void *), void *ctx);
 
 /* Refuse a DB_ROOT that is not entirely in the packed layout (T1). Runs
    before shard_db_open_internal, so it must not use g_db, LOG_* or any

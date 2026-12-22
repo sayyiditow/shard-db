@@ -84,7 +84,7 @@ clang $CFLAGS $INC -o "$OUT/fuzz_criteria" \
     src/db/query_find.c src/db/query_aggregate.c src/db/query_join.c \
     src/db/query_plan.c src/db/query_bulk.c src/db/query_maint.c \
     src/db/query_schema.c src/db/type_desc.c \
-    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c \
+    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
     src/db/bitmap.c src/db/trigram.c \
@@ -112,7 +112,7 @@ clang $CFLAGS $INC -o "$OUT/fuzz_filename" \
     src/db/query_find.c src/db/query_aggregate.c src/db/query_join.c \
     src/db/query_plan.c src/db/query_bulk.c src/db/query_maint.c \
     src/db/query_schema.c src/db/type_desc.c \
-    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c \
+    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
     src/db/bitmap.c src/db/trigram.c \
@@ -134,7 +134,7 @@ clang $CFLAGS $INC -o "$OUT/fuzz_cursor" \
     src/db/query_find.c src/db/query_aggregate.c src/db/query_join.c \
     src/db/query_plan.c src/db/query_bulk.c src/db/query_maint.c \
     src/db/query_schema.c src/db/type_desc.c \
-    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c \
+    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
     src/db/bitmap.c src/db/trigram.c \
@@ -159,7 +159,7 @@ clang $CFLAGS $INC \
     src/db/query_find.c src/db/query_aggregate.c src/db/query_join.c \
     src/db/query_plan.c src/db/query_bulk.c src/db/query_maint.c \
     src/db/query_schema.c src/db/type_desc.c \
-    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c \
+    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
     src/db/bitmap.c src/db/trigram.c \
@@ -182,7 +182,7 @@ clang $CFLAGS $INC \
     src/db/query_find.c src/db/query_aggregate.c src/db/query_join.c \
     src/db/query_plan.c src/db/query_bulk.c src/db/query_maint.c \
     src/db/query_schema.c src/db/type_desc.c \
-    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c \
+    src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
     src/db/bitmap.c src/db/trigram.c \
