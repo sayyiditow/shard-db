@@ -1,4 +1,5 @@
 #include "types.h"
+#include "btheal.h"
 #include "slotcask.h"
 #include "trigram.h"
 #include "typed_row.h"
@@ -790,6 +791,10 @@ unsupported:
 
 int cmd_backup(const char *db_root, const char *object) {
     char src_dir[PATH_MAX], bak_dir[PATH_MAX], bak_parent[PATH_MAX];
+    if (btheal_state_eff(db_root, object) != BTHEAL_NONE) {
+        OUT("{\"error\":\"backup refused: index rebuild pending for this object; retry later\"}\n");
+        return 1;
+    }
     snprintf(src_dir, sizeof(src_dir), "%s/%s", db_root, object);
     struct stat st;
     if (stat(src_dir, &st) != 0) {
@@ -1840,6 +1845,16 @@ int cmd_restore(const char *db_root, const char *object,
     }
 
     restore_invalidate_all(db_root, object);
+
+    /* Btree self-heal: the restored tree replaces whatever was damaged, so
+       the entry for this object is cleared, unless the restored tree itself
+       carries a heal flag (a backup taken from a damaged object): then it
+       is registered and healed like a startup-flagged object. */
+    btheal_clear_eff(db_root, object);
+    if (btheal_flag_present(db_root, object) &&
+        btheal_register_flagged_eff(db_root, object) != 0 && !install_fail) {
+        install_fail = "the index heal registration"; ierr = errno;
+    }
 
     if (slotcask_bmfix_disabled_exists(obj_dir) != 0) {
         LOG_WARN(LOG_SUB_CONFIG,

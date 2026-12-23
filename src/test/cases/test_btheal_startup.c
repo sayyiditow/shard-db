@@ -350,12 +350,22 @@ static int test_btheal_rebuild_failure(void) {
     char root[256];
     hs_root(h, root, sizeof(root));
     hs_env_append(root, "export BTHEAL_TEST_FAIL_HEAL=5");
-    int st = hs_spawn_expect_exit(root);
-    ASSERT_TRUE(st != -1 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0), "startup refused");
-    ASSERT_TRUE(hs_log_has(h, "refuse.log", "startup refused, heal flag kept"),
-                "refusal logged");
+    /* Stage 2: a failed startup rebuild no longer refuses to start; the object
+       is served DEGRADED (reads by scan, writes refused) with the flag kept. */
+    int up = hs_restart(h) == 0;
+    ASSERT_TRUE(up, "startup continues with the object degraded");
+    if (!up) { test_env_stop(&h->env); free(h); return 1; }
     ASSERT_TRUE(hs_flag_exists(h), "heal flag kept");
+    char *wr = hs_q(h, "{\"mode\":\"insert\",\"dir\":\"hs\",\"object\":\"t\","
+                       "\"key\":\"kz\",\"value\":{\"s\":\"x\"}}");
+    ASSERT_CONTAINS(wr, "object writes paused", "writes refused while degraded");
+    free(wr);
+    ASSERT_EQ_INT(hs_count_all(h), h->acked + 1, "reads still served");
+    ASSERT_TRUE(hs_log_has(h, "daemon-restart.log", "serving by scan"), "degraded start logged");
     hs_env_remove(root, "BTHEAL_TEST_FAIL_HEAL");
+    tc_close(h->tc);
+    h->tc = NULL;
+    test_env_stop_keep(&h->env);
     int started = hs_restart(h) == 0;
     ASSERT_TRUE(started, "restart after the fault clears");
     if (!started) { test_env_stop(&h->env); free(h); return 1; }

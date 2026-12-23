@@ -720,6 +720,45 @@ static int auto_key_generate(const Schema *sc, const char *db_root,
 /* ========== NQL DISPATCH ========== */
 
 static int join_remote_exists(const char *db_root, const char *name);
+/* ---- btree self-heal gate (before any object lock) ----------------------
+   A request on a QUARANTINED object waits here, holding no lock, until the
+   heal finishes. The wait is capped by min(request timeout, 30 s) across
+   every re-gate of one request; the request's own statement timeout is
+   shortened by the time already waited. */
+static int g_worker_cfds_n;
+typedef struct { int init; uint32_t t0, budget, waited; } BthealGate;
+#define BTHEAL_DEGRADED_MSG \
+    "object writes paused: index rebuild failed and is retrying; retry later"
+
+/* 0 proceed; 1 timed out (or over the waiter cap); 2 shutting down. */
+static int btheal_gate_enter(BthealGate *g, const char *dir,
+                             const char *const *objs, int n) {
+    if (!g->init) {
+        g->t0 = resolve_timeout_ms();
+        uint32_t cap_ms = btheal_gate_cap_ms();
+        g->budget = g->t0 ? (g->t0 < cap_ms ? g->t0 : cap_ms) : cap_ms;
+        g->init = 1;
+    }
+    uint32_t remaining = g->budget > g->waited ? g->budget - g->waited : 0;
+    int pool = g_worker_cfds_n > 0 ? g_worker_cfds_n : g_workers;
+    int cap = pool / 2;
+    if (cap < 1) cap = 1;
+    uint32_t w = 0;
+    int rc = btheal_gate_wait(dir, objs, n, remaining, cap, &w);
+    g->waited += w;
+    if (g->waited > 0 && g->t0 > 0)
+        g_request_timeout_ms = g->t0 > g->waited ? g->t0 - g->waited : 1;
+    if (rc == 0) return 0;
+    return errno == ESHUTDOWN ? 2 : 1;
+}
+
+/* Modes the post-lock re-check applies to (the bitmap-escape gate's set). */
+static int btheal_write_mode(const char *mode) {
+    return (mode_is_schema(mode) || mode_is_write(mode)) &&
+           strcasecmp(mode, "put-file") != 0 && strcasecmp(mode, "delete-file") != 0 &&
+           strcasecmp(mode, "sequence") != 0 && strcasecmp(mode, "backup") != 0;
+}
+
 static void dispatch_nql_query(const char *raw_db_root, const char *line,
                                 const char *client_ip) {
     NqlCommand cmd;
@@ -809,6 +848,21 @@ static void dispatch_nql_query(const char *raw_db_root, const char *line,
                      cmd.joins[ji].object);
             lock_objs[nlock] = lock_names[nlock];
             nlock++;
+        }
+    }
+    {
+        /* Btree self-heal gate: wait (no lock held) while an object is quarantined. */
+        BthealGate heal_gate = {0};
+        const char *gate_objs[17];
+        int gate_n = 0;
+        if (use_many) for (int gi = 0; gi < nlock; gi++) gate_objs[gate_n++] = lock_objs[gi];
+        else gate_objs[gate_n++] = cmd.obj;
+        int grc = btheal_gate_enter(&heal_gate, cmd.dir, gate_objs, gate_n);
+        if (grc != 0) {
+            if (grc == 2) OUT("{\"error\":\"server shutting down\"}\n");
+            else OUT("{\"error\":\"query_timeout\"}\n");
+            nql_free_command(&cmd);
+            return;
         }
     }
     int lock_rc = use_many ? objlock_rdlock_many(db_root, lock_objs, nlock)
@@ -1926,8 +1980,9 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 commit_idxsync_us, commit_idxsync_n, commit_mclear_us,
                 bulk_parse_us, bulk_stage_us);
         } else {
-            uint64_t bh[5];
+            uint64_t bh[5], bh2[5];
             btheal_stats(bh);
+            btheal_stats2(bh2);
             OUT("{\"uptime_ms\":%lu,\"marker_recovery_ran\":%d,\"active_threads\":%d,\"in_flight_writes\":%d,"
                 "\"bt_cache\":{\"used\":%d,\"total\":%d,\"bytes\":%zu,\"hits\":%lu,\"misses\":%lu},"
                 "\"commit\":{\"count\":%lu,\"lock_hold_us_total\":%lu,\"lock_hold_us_avg\":%lu,"
@@ -1938,7 +1993,9 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 "\"index_sync_us_total\":%lu,\"index_sync_ops_total\":%lu,"
                 "\"marker_clear_us_total\":%lu},"
                 "\"index_heal\":{\"verify_files_total\":%lu,\"verify_damaged_total\":%lu,"
-                "\"counters_fixed_total\":%lu,\"heals_total\":%lu,\"heal_failures_total\":%lu},"
+                "\"counters_fixed_total\":%lu,\"heals_total\":%lu,\"heal_failures_total\":%lu,"
+                "\"active\":%lu,\"degraded\":%lu,\"quarantines_total\":%lu,"
+                "\"gate_waits_total\":%lu,\"gate_timeouts_total\":%lu},"
                 "\"slow_query\":{\"threshold_ms\":%d,\"count\":%lu,\"recent\":[",
                 uptime, g_marker_recovery_ran, at, in_flight_writes,
                 bc_used, bc_total, bc_bytes, b_hits, b_miss,
@@ -1950,6 +2007,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 commit_mclear_us,
                 (unsigned long)bh[0], (unsigned long)bh[1], (unsigned long)bh[2],
                 (unsigned long)bh[3], (unsigned long)bh[4],
+                (unsigned long)bh2[0], (unsigned long)bh2[1], (unsigned long)bh2[2],
+                (unsigned long)bh2[3], (unsigned long)bh2[4],
                 g_slow_query_ms, slow_n);
             pthread_mutex_lock(&g_slow_query_lock);
             int printed = 0;
@@ -2091,6 +2150,13 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 OUT("# TYPE %s counter\n", nm[i]);
                 OUT("%s %lu\n", nm[i], (unsigned long)bh[i]);
             }
+            uint64_t b2[5];
+            btheal_stats2(b2);
+            OUT("# TYPE shard_db_index_heal_active gauge\nshard_db_index_heal_active %lu\n", (unsigned long)b2[0]);
+            OUT("# TYPE shard_db_index_heal_degraded gauge\nshard_db_index_heal_degraded %lu\n", (unsigned long)b2[1]);
+            OUT("# TYPE shard_db_index_heal_quarantines_total counter\nshard_db_index_heal_quarantines_total %lu\n", (unsigned long)b2[2]);
+            OUT("# TYPE shard_db_index_heal_gate_waits_total counter\nshard_db_index_heal_gate_waits_total %lu\n", (unsigned long)b2[3]);
+            OUT("# TYPE shard_db_index_heal_gate_timeouts_total counter\nshard_db_index_heal_gate_timeouts_total %lu\n", (unsigned long)b2[4]);
         }
 
         free(mode);
@@ -2486,6 +2552,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
     SlotcaskDb *guard_sdb SDB_REG_REF = NULL;
     int took_wrlock = mode_is_schema(mode);
     int took_rdlock = !took_wrlock;
+    BthealGate heal_gate = {0};
+btheal_regate:
     if (join_find_many) {
         join_use_many = 1;
         join_lock_n = 0;
@@ -2504,6 +2572,21 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
             }
             join_lock_objs[join_lock_n++] = join_collect_names[ji];
         }
+    }
+    {
+        const char *gate_objs[17];
+        int gate_n = 0;
+        if (join_use_many) for (int gi = 0; gi < join_lock_n; gi++) gate_objs[gate_n++] = join_lock_objs[gi];
+        else gate_objs[gate_n++] = object;
+        int grc = btheal_gate_enter(&heal_gate, dir, gate_objs, gate_n);
+        if (grc != 0) {
+            if (grc == 2) OUT("{\"error\":\"server shutting down\"}\n");
+            else OUT("{\"error\":\"query_timeout\"}\n");
+            free(guard_json);
+            free(mode); free(dir); free(object);
+            return;
+        }
+        btheal_test_dispatch_park();
     }
     if (took_wrlock) {
         if (objlock_wrlock(db_root, object) != 0) {
@@ -2543,6 +2626,25 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
         free(guard_json);
         free(mode); free(dir); free(object);
         return;
+    }
+    /* Btree self-heal re-check under the lock: the object can be quarantined
+       between the gate and the lock. A QUARANTINED write re-gates; a DEGRADED
+       one is refused before any segment, marker or index change. */
+    if (btheal_write_mode(mode)) {
+        int hs = btheal_object_state(dir, object);
+        if (hs == BTHEAL_QUARANTINED) {
+            dispatch_release_objlocks(db_root, object, took_wrlock, took_rdlock,
+                                      join_use_many, join_lock_objs, join_lock_n);
+            goto btheal_regate;
+        }
+        if (hs == BTHEAL_DEGRADED) {
+            OUT("{\"error\":\"" BTHEAL_DEGRADED_MSG "\"}\n");
+            dispatch_release_objlocks(db_root, object, took_wrlock, took_rdlock,
+                                      join_use_many, join_lock_objs, join_lock_n);
+            free(guard_json);
+            free(mode); free(dir); free(object);
+            return;
+        }
     }
     if (took_wrlock && g_db && g_schema_wrlock_test_delay_ms > 0) {
         /* Synchronous marker: unlike LOG_INFO (written by the async log
@@ -3676,6 +3778,16 @@ void server_process_fast(const char *db_root, const char *line, const char *clie
     int fast_restore = strcasecmp(cmd, "restore") == 0;
     int fast_wr = mode_is_schema(cmd);
     int fast_rd = !fast_wr && !fast_restore;
+    BthealGate fast_gate = {0};
+btheal_fast_regate:
+    if (!fast_restore) {
+        const char *gate_obj = object;
+        int grc = btheal_gate_enter(&fast_gate, dir_arg, &gate_obj, 1);
+        if (grc != 0) {
+            OUT(grc == 2 ? "Error: server shutting down\n" : "Error: query_timeout\n");
+            goto timing;
+        }
+    }
     if (fast_wr) {
         if (objlock_wrlock(eff_root, object) != 0) {
             OUT("Error: lock unavailable\n");
@@ -3702,6 +3814,18 @@ void server_process_fast(const char *db_root, const char *line, const char *clie
         if (fast_wr) objlock_wrunlock(eff_root, object);
         else if (fast_rd) objlock_rdunlock(eff_root, object);
         goto timing;
+    }
+
+    /* Btree self-heal re-check under the lock (text path). */
+    if (!fast_restore && btheal_write_mode(cmd)) {
+        int hs = btheal_object_state(dir_arg, object);
+        if (hs != BTHEAL_NONE) {
+            if (fast_wr) objlock_wrunlock(eff_root, object);
+            else if (fast_rd) objlock_rdunlock(eff_root, object);
+            if (hs == BTHEAL_QUARANTINED) goto btheal_fast_regate;
+            OUT("Error: " BTHEAL_DEGRADED_MSG "\n");
+            goto timing;
+        }
     }
 
     if (strcasecmp(cmd, "get") == 0) {
@@ -4471,6 +4595,7 @@ static void auto_vacuum_sweep_one(const char *dir_name, const char *eff,
     /* A bitmap-escape object must never be vacuumed: the rebuild would
        write the damaged bitmaps. First check before any work (silent). */
     if (slotcask_bmfix_object_disabled(eff, obj_name)) return;
+    if (btheal_object_state(dir_name, obj_name) != BTHEAL_NONE) return;   /* index heal pending */
     /* 64-bit counts: saturated int counts would wrongly recommend (or
        miss) vacuum on objects past INT_MAX records (VC-1). */
     long long count = get_live_count_ll(eff, obj_name);
@@ -4491,10 +4616,11 @@ static void auto_vacuum_sweep_one(const char *dir_name, const char *eff,
     }
     /* Re-check under the lock: the flag can appear while this sweep
        waited (e.g. restore of a backup carrying it). */
-    if (slotcask_bmfix_object_disabled(eff, obj_name)) {
+    if (slotcask_bmfix_object_disabled(eff, obj_name) ||
+        btheal_object_state(dir_name, obj_name) != BTHEAL_NONE) {
         objlock_wrunlock(eff, obj_name);
         LOG_WARN(LOG_SUB_VACUUM,
-                 "auto-vacuum: skipping %s/%s (bitmap repair pending)",
+                 "auto-vacuum: skipping %s/%s (bitmap repair or index heal pending)",
                  dir_name, obj_name);
         return;
     }
@@ -4643,6 +4769,7 @@ static void auto_reshard_sweep_one(const char *dir_name, const char *eff,
     /* A bitmap-escape object must never be resharded: the rebuild would
        write the damaged bitmaps. First check before any work (silent). */
     if (slotcask_bmfix_object_disabled(eff, obj_name)) return;
+    if (btheal_object_state(dir_name, obj_name) != BTHEAL_NONE) return;   /* index heal pending */
     Schema sch = load_schema(eff, obj_name);
     if (sch.splits <= 0) return;  /* mid-create or dropped between the stat() probe and here */
     long long live = get_live_count_ll_for_schema(eff, obj_name, &sch);
@@ -4670,10 +4797,11 @@ static void auto_reshard_sweep_one(const char *dir_name, const char *eff,
     }
     /* Re-check under the lock: the flag can appear while this sweep
        waited (e.g. restore of a backup carrying it). */
-    if (slotcask_bmfix_object_disabled(eff, obj_name)) {
+    if (slotcask_bmfix_object_disabled(eff, obj_name) ||
+        btheal_object_state(dir_name, obj_name) != BTHEAL_NONE) {
         objlock_wrunlock(eff, obj_name);
         LOG_WARN(LOG_SUB_VACUUM,
-                 "auto-reshard: skipping %s/%s (bitmap repair pending)",
+                 "auto-reshard: skipping %s/%s (bitmap repair or index heal pending)",
                  dir_name, obj_name);
         return;
     }
@@ -4847,6 +4975,9 @@ int bg_threads_start(ShardDb *db, BgRuntimeMode mode) {
         }
     }
 
+    if (btheal_healer_start() != 0 && mode == BG_RUNTIME_EMBEDDED)
+        fprintf(stderr, "shard_db_open: background thread btree-healer not started\n");
+
     const char *warmup_mode = db->warmup_mode;
     if (mode == BG_RUNTIME_EMBEDDED && !db->warmup_explicit)
         warmup_mode = "off";
@@ -4882,6 +5013,7 @@ void bg_threads_stop(ShardDb *db) {
     g_db = db;
     atomic_store_explicit(&server_running, 0, memory_order_release);
 
+    btheal_healer_stop();
     if (db->bg_auto_vac_spawned)
         pthread_join(db->bg_auto_vac_tid, NULL);
     if (db->bg_auto_reshard_spawned)

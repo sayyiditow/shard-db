@@ -437,8 +437,44 @@ static int test_verify_bulk_shapes(void) {
     return 0;
 }
 
+static int ow_count_cb(const char *v, size_t vl, const uint8_t h[16], BtOrderedWalkHandle *hd, void *ctx) {
+    (void)v; (void)vl; (void)h; (void)hd;
+    (*(int *)ctx)++;
+    return 0;
+}
+
+/* A damaged leaf in the middle of an ordered k-way walk fails the walk
+   (EUCLEAN); it must not read as a clean end of that range. */
+static int test_ordered_walk_damage(void) {
+    ASSERT_EQ_INT(setup("ordwalk"), 0, "tmp dir");
+    ASSERT_EQ_INT(build(2500), 0, "build");
+    BtOrderedRangeSpec spec = { .path = g_path, .min_val = NULL, .min_len = 0,
+                                .max_val = NULL, .max_len = 0, .tie_id = 0 };
+    int n = 0;
+    ASSERT_EQ_INT(btree_walk_ordered_ranges(&spec, 1, 0, ow_count_cb, &n), 0, "clean walk succeeds");
+    ASSERT_EQ_INT(n, 2500, "clean walk delivers every entry");
+    size_t flen;
+    uint8_t *img = vt_read_file(&flen);
+    ASSERT_NOT_NULL(img, "read");
+    BtFileHeader *fh = (BtFileHeader *)img;
+    uint32_t bad = 0x7ffffff0u;
+    uint64_t off = (uint64_t)fh->last_leaf_page * (size_t)bt_page_size + offsetof(BtPageHeader, count);
+    ASSERT_TRUE(fh->last_leaf_page != fh->root_page, "tree has more than one leaf");
+    ASSERT_EQ_INT(vt_write_at(off, &bad, 4), 0, "damage the last leaf");
+    n = 0;
+    errno = 0;
+    int rc = btree_walk_ordered_ranges(&spec, 1, 0, ow_count_cb, &n);
+    ASSERT_EQ_INT(rc, -1, "the walk fails instead of ending early");
+    ASSERT_EQ_INT(errno, EUCLEAN, "errno is EUCLEAN");
+    ASSERT_TRUE(n < 2500, "and it did not deliver everything");
+    free(img);
+    teardown();
+    return 0;
+}
+
 TEST_REGISTER("test-btheal-verify-clean", test_verify_clean);
 TEST_REGISTER("test-btheal-verify-corrupt", test_verify_corrupt);
 TEST_REGISTER("test-btheal-verify-tears", test_verify_tears);
 TEST_REGISTER("test-btheal-iter-open-damage", test_iter_open_damage);
 TEST_REGISTER("test-btheal-verify-bulk-shapes", test_verify_bulk_shapes);
+TEST_REGISTER("test-btheal-ordered-walk-damage-unit", test_ordered_walk_damage);

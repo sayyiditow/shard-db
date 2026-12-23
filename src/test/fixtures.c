@@ -1253,6 +1253,7 @@ typedef struct {
     int32_t  phase;  /* REACHED: 0=stale snapshot, 1=under kf wrlock; else 0 */
     uint64_t a;      /* SET_GLOBALS: initial slots (0 = default) */
     uint64_t b;      /* SET_GLOBALS: test-only max slots (0 = uncapped) */
+    char     text[96]; /* GET_GLOBALS selector 16: object/path argument */
 } TestHookMessage;
 
 enum {
@@ -1402,6 +1403,22 @@ int test_env_ctl_set_bt_walk_open_fail(TestEnv *env, int shard) {
 int test_env_ctl_reset_pass1_parallel(TestEnv *env) {
     /* phase 12 = TEST_HOOK_SET_GLOBALS_PASS1_RESET (test_control.c). */
     return ctl_set_globals(env, 12, 1, 0);
+}
+
+/* Btree self-heal control (btheal_test_ctl ops; see btheal.c). Returns the
+   op's value, or UINT64_MAX when the channel is unavailable. */
+unsigned long long test_env_ctl_btheal(TestEnv *env, int op, unsigned long long b,
+                                       const char *text) {
+    if (!env || env->test_control_fd < 0) return UINT64_MAX;
+    TestHookMessage msg = { .kind = 7 /* TEST_HOOK_GET_GLOBALS */,
+                            .phase = 16, .a = (uint64_t)op, .b = b };
+    if (text) snprintf(msg.text, sizeof msg.text, "%s", text);
+    if (test_hook_write_full(env->test_control_fd, &msg, sizeof(msg)) != 0)
+        return UINT64_MAX;
+    TestHookMessage rep = {0};
+    if (test_hook_read_full(env->test_control_fd, &rep, sizeof(rep)) != 0)
+        return UINT64_MAX;
+    return rep.kind == 4 ? rep.a : UINT64_MAX;
 }
 
 int test_env_ctl_get_pass1_parallel(TestEnv *env) {

@@ -4,11 +4,22 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (btree self-heal, stage 2)
+
+**Damage to a btree or trigram index file found while serving is now healed without a restart.** A failed btree `fdatasync`, a failed dirty-page flush at cache eviction, damage reported by a page decoder or iterator, and a bulk-merge extract mismatch quarantine the owning object in memory and write the durable `.btheal-pending` flag; a background healer then rebuilds the object (marker sweep, strict reindex, flag removal). See [Indexes → Damaged index files](../concepts/indexes.md#damaged-index-files).
+- **Gate.** Requests on a quarantined object wait (no lock held) for at most `min(request timeout, 30 s)`, then answer `query_timeout`; at most `max(1, workers/2)` wait per object.
+- **DEGRADED.** A failed heal is retried with backoff (60 s up to 1 h). Meanwhile reads are answered by scan (no btree/trigram index is planned; cursor finds report that the order field is not indexed), and writes and schema modes are refused (`object writes paused: ...`). `backup` is refused until healed.
+- **Startup.** A failing startup rebuild no longer refuses to start: the object is served DEGRADED with the flag kept. A flag that cannot be made durable still refuses. A clean stop withholds the clean stamp (`BTHEAL-SHUTDOWN`) if a flag cannot be made durable.
+- **Operator.** `reindex <dir> <obj>` heals a quarantined object; `drop-object`, `create-object` and `restore` clear or re-register the entry.
+- **Stats.** `stats` `index_heal` gains `active`, `degraded`, `quarantines_total`, `gate_waits_total`, `gate_timeouts_total`; Prometheus `shard_db_index_heal_active`, `..._degraded`, `..._quarantines_total`, `..._gate_waits_total`, `..._gate_timeouts_total`.
+- **Hardening.** The leaf and internal-page binary searches and the page-entry accessor no longer trust the page's entry count, slot offsets or entry length: a garbage page was previously able to crash the daemon (SIGSEGV) in `btree_search`; it is now reported as damage (`EUCLEAN`). Range-iterator users (cursor walks, the chunked find walker, group-by and aggregate scans) treat a damaged iterator as an error instead of a clean end of data (previously three callers read uninitialised values and ten aggregate loops ended with a short result).
+- **Test controls (TEST_BUILD only).** The test control channel's message gained a 96-byte text field.
+
 ## Unreleased (btree self-heal, stage 1)
 
 **A crash in the middle of a btree edit no longer leaves a silently torn index.** At startup after an unclean stop, each object with pending commit markers has the index shards those markers route to verified; counter-only drift is fixed in place, and damage is rebuilt (strict reindex) before the server accepts connections, behind a durable `<obj>/indexes/.btheal-pending` flag. A rebuild that fails refuses startup and keeps the flag. Index iterators now fail with `EUCLEAN` when their seek position is damaged instead of returning an empty result.
 - **Marker durability on replay.** Replaying a retained commit marker (gate, startup sweep, single-window replay) first fsyncs the marker slot and its directory; if that fails, the replay is refused and the marker kept. The normal write path adds no sync.
-- **Upgrade note.** Damage left by a crash under an older release is not detected retroactively: run `./shard-db reindex` once after upgrading. New on-disk file `.btheal-pending` (older binaries ignore it, so do not downgrade while `.btheal-pending` exists: the markers of a flagged object are replayed without their btree edits). Runtime quarantine of damage found while serving is not part of this stage.
+- **Upgrade note.** Damage left by a crash under an older release is not detected retroactively: run `./shard-db reindex` once after upgrading. New on-disk file `.btheal-pending` (older binaries ignore it, so do not downgrade while `.btheal-pending` exists: the markers of a flagged object are replayed without their btree edits). Runtime quarantine of damage found while serving is stage 2 (above).
 
 ## Unreleased (write-path speed audit)
 

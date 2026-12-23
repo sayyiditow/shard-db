@@ -1655,6 +1655,9 @@ int reindex_object_checked_ex(const char *eff_root, const char *object,
    (all_requested_shards_published). An unconfirmed build is a failure
    here, never a pass. Users: cmd_reindex (every object, I-2), the reshard
    commit in rebuild_object_v2, and cmd_truncate (T4). */
+int reindex_one_object_locked(const char *eff_root, const char *dir,
+                              const char *obj, int composites_only,
+                              int *out_n, int *out_skipped);
 int reindex_object_durable_checked_ex(const char *eff_root, const char *object,
                                       int composites_only, int *out_count,
                                       int *out_errno, int *out_skipped_specs);

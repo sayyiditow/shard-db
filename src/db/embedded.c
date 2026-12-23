@@ -966,6 +966,7 @@ int shard_db_recover_before_stamp(const char *db_root,
                                   int *out_markers_replayed) {
     if (!out_markers_replayed) return -1;
     *out_markers_replayed = 0;
+    if (btheal_init(db_root) != 0) return -1;
     /* A crash during a restore's directory swap is rolled back before anything
        else reads the object (maint_restore_swap_recover). */
     {
@@ -1002,6 +1003,7 @@ int shard_db_recover_before_stamp(const char *db_root,
             btheal_reset();
             return -1;
         }
+        btheal_runtime_enable();
         return 0;
     }
 
@@ -1048,6 +1050,7 @@ int shard_db_recover_before_stamp(const char *db_root,
         btheal_reset();
         return -1;
     }
+    btheal_runtime_enable();
     return 0;
 }
 
@@ -1066,6 +1069,16 @@ int shard_db_mark_clean_if_safe(const char *db_root) {
         }
     }
     free(entries);
+    /* A quarantined object whose heal flag is not durable would restart with
+       no evidence of the damage: write the flags now, and refuse the clean
+       stamp if one cannot be made durable (the next start then replays
+       markers and verifies as after a crash). */
+    if (btheal_flush_flags() != 0 || !btheal_all_flags_durable()) {
+        LOG_ERROR(LOG_SUB_REINDEX,
+                  "BTHEAL-SHUTDOWN: a heal flag could not be made durable; "
+                  "clean-shutdown stamp withheld");
+        return -1;
+    }
     return clean_flag_write(db_root);
 }
 
@@ -1297,6 +1310,8 @@ void shard_db_set_log_handler(ShardDb *db,
    shutdown can stop logging before freeing the instance used by its writer. */
 void shard_db_destroy_after_storage(ShardDb *db) {
     if (!db) return;
+    btheal_rt_reset();   /* after the clean-stamp decision: hooks off, table freed */
+    btheal_reset();
     g_db = db;
 
     free(db->token_set);

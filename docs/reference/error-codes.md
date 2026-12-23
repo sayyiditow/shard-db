@@ -229,7 +229,24 @@ Startup log lines (stderr and the log, subsystem `reindex`):
 | `BTHEAL <dir>/<obj>: heal flag present; object will be rebuilt before serving` | A heal flag from an earlier start was found (a rebuild that failed or was cut short). | None; automatic. |
 | `BTHEAL-REBUILD <path>/<obj>: indexes rebuilt, heal flag cleared` | The startup rebuild finished. | None. |
 | `BTHEAL <dir>/<obj>: heal flag could not be made durable (errno=N); startup refused` | The flag could not be written and fsynced, so replaying into a torn tree would be unsafe. Nothing was changed. | Fix the cause (disk space, permissions, I/O) and start again. |
-| `BTHEAL-REBUILD <path>/<obj>: rebuild failed (errno=N); startup refused, heal flag kept for the next start` | The startup rebuild failed. The server does not serve a torn index; the flag stays so the next start retries. | Fix the cause (disk space, I/O, an unreadable segment) and start again. If the rebuild can never succeed, stop the daemon, remove `<obj>/indexes/.btheal-pending`, start (the object is then served with its damaged index: indexed reads fail with `EUCLEAN` or can miss rows), and run `reindex <dir> <obj>` immediately. Do not downgrade the binary while the flag exists. |
+
+| `BTHEAL-QUARANTINE <dir>/<obj>: <reason> (errno=N); rebuilding indexes` | A live index file failed a sync, an eviction flush, a decoder check or a merge check. The object is quarantined; the healer rebuilds it. | None; automatic. Requests wait at the gate meanwhile. |
+| `BTHEAL-REBUILD <dir>/<obj>: failed (errno=N); reads by scan, writes refused; retry in S s` | A heal attempt failed (marker sweep, rebuild or flag removal). The object is DEGRADED and retried. | Fix the cause (disk space, I/O); or run `reindex <dir> <obj>`. |
+| `BTHEAL-REBUILD <dir>/<obj>: object no longer exists; entry dropped` | The object was dropped while quarantined. | None. |
+| `BTHEAL-REBUILD <path>/<obj>: rebuild failed (errno=N); serving by scan, writes refused, retrying` | The startup rebuild failed. Startup continues with the object DEGRADED and the flag kept. | As above. |
+| `BTHEAL-FLAG <dir>/<obj>: heal flag write failed (errno=N); retrying` | The healer could not make the flag durable. The object is DEGRADED until a write succeeds. | Fix the I/O cause. |
+| `BTHEAL-SHUTDOWN: a heal flag could not be made durable; clean-shutdown stamp withheld` | At clean stop a flag could not be written; the next start treats the stop as unclean and verifies. | None. |
+| `BTHEAL-OVERFLOW <dir>/<obj>: no table slot to quarantine (<reason>); run reindex <dir> <obj>` | More objects were damaged than the heal table holds (object count + 64). The fault is reported, nothing quarantines the object. | Run `reindex <dir> <obj>`. |
+| `BTHEAL: healer thread not started (<err>); quarantined objects wait for a restart` | The thread could not be created. | Restart; check thread limits. |
+
+Request errors while an object is being healed:
+
+| Reply | Meaning |
+|---|---|
+| `{"error":"query_timeout"}` | The request waited at the heal gate for its whole budget, or more than `max(1, workers/2)` requests were already waiting on the object. Retry. |
+| `{"error":"object writes paused: index rebuild failed and is retrying; retry later"}` | The object is DEGRADED. Writes and schema modes are refused until the rebuild succeeds. |
+| `{"error":"backup refused: index rebuild pending for this object; retry later"}` | `backup` on a quarantined or degraded object. |
+| `{"error":"server shutting down"}` | A request waiting at the gate when the server stopped. |
 
 | `retained marker <path> could not be made durable (<err>); replay refused, marker kept` | Before replaying a retained commit marker the marker slot and directory are fsynced; that failed, so nothing was replayed and the marker stays. Startup refuses while it persists. | Fix the I/O cause and start again. |
 
