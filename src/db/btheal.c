@@ -1026,7 +1026,7 @@ static int ctl_noop_cb(const char *v, size_t l, const uint8_t *h, void *c) {
 /* Test-control entry (db/test_control.c). Returns a value for queries. */
 uint64_t btheal_test_ctl(int op, uint64_t b, const char *text) {
 #ifdef TEST_BUILD
-    if (!g_db) g_db = g_shard_db_instance;     /* the control thread has no instance bound */
+    if (!g_db) g_db = __atomic_load_n(&g_shard_db_instance, __ATOMIC_ACQUIRE);   /* the control thread has no instance bound */
     char dir[256] = "", obj[256] = "";
     const char *sl = text ? strchr(text, '/') : NULL;
     if (sl && (size_t)(sl - text) < sizeof dir) {

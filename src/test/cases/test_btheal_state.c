@@ -3,6 +3,12 @@
    state it touches (server_running, the btheal root and table). */
 #include "test_runner.h"
 #include "test_assert.h"
+#include <errno.h>
+
+/* Darwin has no EUCLEAN; the engine maps it to EIO there. */
+#ifndef EUCLEAN
+#define EUCLEAN EIO
+#endif
 #include "types.h"
 #include "btheal.h"
 #include "shard_db_internal.h"

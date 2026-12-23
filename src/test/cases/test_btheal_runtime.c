@@ -4,6 +4,12 @@
    otherwise. Each case runs its own daemon and tmpdir. */
 #include "test_runner.h"
 #include "test_assert.h"
+#include <errno.h>
+
+/* Darwin has no EUCLEAN; the engine maps it to EIO there. */
+#ifndef EUCLEAN
+#define EUCLEAN EIO
+#endif
 #include "test_client.h"
 #include "fixtures.h"
 #include "types.h"
@@ -521,12 +527,12 @@ static int test_btheal_extract_mismatch(void) {
     /* a large bulk insert merges into the existing tree (extract branch) */
     static char body[262144];
     size_t off = 0;
-    off += (size_t)snprintf(body + off, sizeof body - off,
+    tu_appendf(body, sizeof body, &off,
         "{\"mode\":\"bulk-insert\",\"dir\":\"hs\",\"object\":\"t\",\"records\":{");
     for (int i = 1000; i < 3000; i++)
-        off += (size_t)snprintf(body + off, sizeof body - off,
+        tu_appendf(body, sizeof body, &off,
             "%s\"k%05d\":{\"s\":\"v%05d\",\"n\":%d,\"b\":\"x\"}", i > 1000 ? "," : "", i, i, i);
-    off += (size_t)snprintf(body + off, sizeof body - off, "}}");
+    tu_appendf(body, sizeof body, &off, "}}");
     char *x = NULL;
     tc_request(r->tc, body, &x);
     int quarantined = rt_log_has(r, "extract walk mismatch") || (int)rt_ctl(r, OP_STATE, 0, "hs/t") != 0;
@@ -796,12 +802,12 @@ static int test_btheal_ordered_walk_damage(void) {
     if (rt_open(r, 0) != 0) { free(r); return 1; }
     static char body[400000];
     size_t off = 0;
-    off += (size_t)snprintf(body + off, sizeof body - off,
+    tu_appendf(body, sizeof body, &off,
         "{\"mode\":\"bulk-insert\",\"dir\":\"hs\",\"object\":\"t\",\"records\":{");
     for (int i = 0; i < 4000; i++)
-        off += (size_t)snprintf(body + off, sizeof body - off,
+        tu_appendf(body, sizeof body, &off,
             "%s\"k%05d\":{\"s\":\"v%05d\",\"n\":%d,\"b\":\"x\"}", i ? "," : "", i, i, i);
-    off += (size_t)snprintf(body + off, sizeof body - off, "}}");
+    tu_appendf(body, sizeof body, &off, "}}");
     char *x = NULL;
     tc_request(r->tc, body, &x);
     ASSERT_CONTAINS(x, "4000", "bulk loaded");

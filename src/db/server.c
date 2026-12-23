@@ -5122,7 +5122,8 @@ int cmd_server(const char *db_root, int daemonize) {
     /* Allocate and initialise the ShardDb instance. Must happen before
        any code that uses g_* macros (which are now field accesses via
        the thread-local g_db pointer). */
-    g_shard_db_instance = shard_db_open_internal(db_root);
+    /* Atomic store: the test control thread (started earlier in main) reads it. */
+    __atomic_store_n(&g_shard_db_instance, shard_db_open_internal(db_root), __ATOMIC_RELEASE);
     if (!g_shard_db_instance) {
         fprintf(stderr, "shard-db: shard_db_open_internal failed for DB_ROOT=%s\n",
                 db_root);
