@@ -425,7 +425,7 @@ static int test_btheal_read_fallback(void) {
     }
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/hs/t/indexes/s/000.idx", r->env.db_root);
-    ASSERT_EQ_INT((int)rt_ctl(r, OP_SEARCH, 0, path), 117 /* EUCLEAN */,
+    ASSERT_EQ_INT((int)rt_ctl(r, OP_SEARCH, 0, path), EUCLEAN,
                   "a direct btree search on the live shard fails EUCLEAN");
     char *x = rt_q(r, "{\"mode\":\"find\",\"dir\":\"hs\",\"object\":\"t\",\"criteria\":"
                       "[{\"field\":\"s\",\"op\":\"eq\",\"value\":\"v00007\"}],\"explain\":true}");

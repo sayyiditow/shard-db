@@ -254,6 +254,11 @@ A btree file damaged while the daemon is serving fails the indexed request
 with `EUCLEAN` (an iterator that cannot open its seek position now fails
 instead of returning an empty result); run `reindex <dir> <obj>`.
 
+A bitmap file (`NNN.bm`) whose header or dictionary is inconsistent (unknown
+version or flag, offsets out of order, body past the end of the file, more
+values than the cap, a dictionary that does not fill its region) is refused
+with `EUCLEAN` on open, cold or cached; run `reindex <dir> <obj>`.
+
 ### Auth
 
 | `error` | Cause | Recovery |

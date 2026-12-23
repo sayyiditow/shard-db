@@ -30,6 +30,9 @@ typedef struct {
     _Atomic int dirty;
     _Atomic uint64_t dirty_since_ms;
     _Atomic uint64_t validated_publish_generation;
+    uint64_t dict_hash;   /* checksum of the dictionary region, set at install and
+                             whenever this process replaces the file; re-checked on
+                             every cached open (non-bool files). Guarded by `rwlock`. */
     uint64_t last_access;
 } BmCacheEntry;
 

@@ -104,9 +104,30 @@ void bm_test_fail_invalidate_next(int count) {
     atomic_store_explicit(&g_bm_test_fail_invalidate_count, count,
                           memory_order_release);
 }
+/* One-shot injected failure of the next space reservation (bm_reserve). */
+static _Atomic int g_bm_test_fail_falloc_errno;
+void bm_test_fail_falloc_next(int errno_value) {
+    atomic_store_explicit(&g_bm_test_fail_falloc_errno, errno_value, memory_order_release);
+}
+static int bm_test_consume_falloc_failure(void) {
+    return atomic_exchange_explicit(&g_bm_test_fail_falloc_errno, 0, memory_order_acq_rel);
+}
+/* One-shot injected failure of bm_publish's pre-rename steps: 1 = open the
+   temp, 2 = mmap it. Consumed by the first publish that reaches the step. */
+static _Atomic int g_bm_test_fail_publish_step;
+void bm_test_fail_publish_next(int step) {
+    atomic_store_explicit(&g_bm_test_fail_publish_step, step, memory_order_release);
+}
+static int bm_test_publish_fails_at(int step) {
+    int cur = atomic_load_explicit(&g_bm_test_fail_publish_step, memory_order_acquire);
+    return cur == step &&
+           atomic_compare_exchange_strong(&g_bm_test_fail_publish_step, &cur, 0);
+}
 void bm_test_fail_reset(void) {
     bm_test_fail_close_next(0);
     bm_test_fail_invalidate_next(0);
+    bm_test_fail_publish_next(0);
+    bm_test_fail_falloc_next(0);
 }
 
 /* Consume one positive failure, or preserve a negative persistent failure. */
@@ -471,50 +492,103 @@ static size_t bm_file_size(const struct BmHeader *h) {
     return (size_t)h->bitmaps_off + (size_t)h->n_values * (size_t)h->stride;
 }
 
-/* Remap the handle's fd. If `bm` is cached (slot>=0), the cache entry's
-   map/size are updated in lockstep — caller already holds the wrlock
-   that excludes readers/writers, so no one observes a torn map. */
-static int bm_remap(BitmapShard *bm) {
-    if (bm->mmap_ptr && bm->mmap_size > 0) {
-        munmap(bm->mmap_ptr, bm->mmap_size);
-        bm->mmap_ptr = NULL;
-        bm->mmap_size = 0;
+static int bm_hdr_validate(const struct BmHeader *h, size_t map_size, const uint8_t *map);
+static uint64_t bm_dict_hash(const uint8_t *map, const struct BmHeader *h);
+
+/* Size `fd` to `total` bytes and reserve the blocks. The file body is later
+   written through a shared mapping (rebuild temporaries, new dictionary
+   values, grown tails); a sparse hole there would fault with SIGBUS if the
+   disk filled, whereas a reservation fails here with ENOSPC. Filesystems
+   without fallocate fall back to the plain extend; macOS has no
+   posix_fallocate at all (same policy as bm_slotmap_stage). Sets errno on
+   failure. */
+static int bm_reserve(int fd, size_t total) {
+    if (ftruncate(fd, (off_t)total) != 0) return -1;
+#ifdef TEST_BUILD
+    {
+        int te = bm_test_consume_falloc_failure();
+        if (te != 0) { errno = te; return -1; }
     }
+#endif
+#if defined(__APPLE__)
+    int fr = EOPNOTSUPP;
+#else
+    int fr = posix_fallocate(fd, 0, (off_t)total);
+#endif
+    if (fr != 0 && fr != EOPNOTSUPP && fr != EINVAL) { errno = fr; return -1; }
+    return 0;
+}
+
+/* Atomically replace `bm->path` with `tmp_path`'s contents and switch the
+   handle (and its cache entry) to the new inode.
+
+   Everything that can fail happens BEFORE the rename: the temp is opened,
+   mapped and validated first, so a failure leaves the live file, the handle
+   and the cache entry exactly as they were (the temp is removed). After the
+   rename succeeds only infallible work remains (swap and release the old fd
+   and mapping): a failure window there would leave the cache entry with a
+   closed fd number or an unmapped map. The caller holds the entry's write
+   lock, so no reader observes the swap. */
+static int bm_publish(BitmapShard *bm, const char *tmp_path) {
+    int saved;
     struct stat st;
-    if (fstat(bm->fd, &st) != 0) return -1;
-    if (st.st_size < (off_t)sizeof(struct BmHeader)) return -1;
-    bm->mmap_ptr = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE,
-                        MAP_SHARED, bm->fd, 0);
-    if (bm->mmap_ptr == MAP_FAILED) {
-        bm->mmap_ptr = NULL;
+    struct BmHeader nh;
+    uint8_t *nmap = NULL;
+    int nfd = -1;
+#ifdef TEST_BUILD
+    if (bm_test_publish_fails_at(1)) { errno = EMFILE; nfd = -1; }
+    else
+#endif
+    nfd = open(tmp_path, O_RDWR);
+    if (nfd < 0) { saved = errno; unlink(tmp_path); errno = saved; return -1; }
+    if (fstat(nfd, &st) != 0) {
+        saved = errno;
+        close(nfd); unlink(tmp_path); errno = saved;
         return -1;
     }
-    bm->mmap_size = st.st_size;
-    memcpy(&bm->hdr, bm->mmap_ptr, sizeof(struct BmHeader));
+    if (st.st_size < (off_t)sizeof(struct BmHeader)) {
+        close(nfd); unlink(tmp_path); errno = EUCLEAN;
+        return -1;
+    }
+    void *m;
+#ifdef TEST_BUILD
+    if (bm_test_publish_fails_at(2)) { errno = ENOMEM; m = MAP_FAILED; }
+    else
+#endif
+    m = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, nfd, 0);
+    if (m == MAP_FAILED) {
+        saved = errno;
+        close(nfd); unlink(tmp_path); errno = saved;
+        return -1;
+    }
+    nmap = (uint8_t *)m;
+    memcpy(&nh, nmap, sizeof(nh));
+    if (bm_hdr_validate(&nh, (size_t)st.st_size, nmap) != 0) {
+        saved = errno;
+        munmap(nmap, (size_t)st.st_size); close(nfd); unlink(tmp_path); errno = saved;
+        return -1;
+    }
+    if (rename(tmp_path, bm->path) != 0) {
+        saved = errno;
+        munmap(nmap, (size_t)st.st_size); close(nfd); unlink(tmp_path); errno = saved;
+        return -1;
+    }
 
-    /* Republish to the cache entry so future bm_acquire of this path
-       sees the new map/size. */
+    /* Point of no return: the live path is the new inode. Swap, then release. */
+    if (bm->mmap_ptr && bm->mmap_size > 0) munmap(bm->mmap_ptr, bm->mmap_size);
+    if (bm->fd >= 0) close(bm->fd);
+    bm->fd = nfd;
+    bm->mmap_ptr = nmap;
+    bm->mmap_size = (size_t)st.st_size;
+    bm->hdr = nh;
     if (bm->slot >= 0 && g_bm_cache) {
         BmCacheEntry *e = &g_bm_cache[bm->slot];
         e->fd = bm->fd;
         e->map = bm->mmap_ptr;
         e->map_size = bm->mmap_size;
+        e->dict_hash = bm_dict_hash(nmap, &nh);
     }
     return 0;
-}
-
-/* Atomically replace `bm->path` with `tmp_path`'s contents, then re-mmap.
-   On any failure, leaves the live file unchanged and bm in a sane state. */
-static int bm_publish(BitmapShard *bm, const char *tmp_path) {
-    if (rename(tmp_path, bm->path) != 0) {
-        unlink(tmp_path);
-        return -1;
-    }
-    /* Old fd is now pointing at an unlinked inode — close + reopen. */
-    if (bm->fd >= 0) close(bm->fd);
-    bm->fd = open(bm->path, O_RDWR);
-    if (bm->fd < 0) return -1;
-    return bm_remap(bm);
 }
 
 /* Advance the publication generation and retire a stale target cache entry
@@ -566,28 +640,25 @@ void bm_build_path(char *out, size_t outlen,
              db_root, object, field, shard_idx);
 }
 
-/* Total bytes occupied by the packed dictionary (sum of every entry's
-   2-byte length prefix + value bytes). The region between dict_off and
-   dict_off + dict_used_bytes is the actual data; anything between
-   dict_off + dict_used_bytes and bitmaps_off is alignment padding and
-   must not be read. */
-static uint32_t bm_dict_used_bytes(const BitmapShard *bm) {
-    if (bm->hdr.flags & BM_FLAG_BOOL_FASTPATH) return 6; /* [01 00 00][01 00 01] */
-    const uint8_t *p = (const uint8_t *)bm->mmap_ptr + bm->hdr.dict_off;
-    const uint8_t *end = (const uint8_t *)bm->mmap_ptr + bm->hdr.bitmaps_off;
-    uint32_t off = 0;
-    for (uint32_t i = 0; i < bm->hdr.n_values; i++) {
-        /* n_values is an on-disk header field with no inherent bound;
-           mirror bm_dict_lookup's bounds-checked walk instead of trusting
-           it blindly (CID 1696403). A corrupted/oversized n_values now
-           just truncates the walk at the mapped region's edge instead of
-           reading past it. */
-        if (p + off + 2 > end) break;
-        uint16_t len = (uint16_t)p[off] | ((uint16_t)p[off + 1] << 8);
-        if (p + off + 2 + len > end) break;
-        off += 2u + len;
+static int bm_dict_walk(const uint8_t *map, uint32_t dict_off, uint32_t bitmaps_off,
+                        uint32_t n_values, uint32_t *used);
+
+/* Packed bytes the dictionary really occupies, or -1 (errno EUCLEAN) when the
+   walk does not account for exactly n_values entries ending where the header
+   says the bitmaps start. A dictionary that fails this must never be extended:
+   rebuilding from a short walk would drop the tail values and re-index the
+   rest. */
+static int bm_dict_used_strict(const BitmapShard *bm, uint32_t *used) {
+    if (bm->hdr.flags & BM_FLAG_BOOL_FASTPATH) { *used = 6; return 0; } /* [01 00 00][01 00 01] */
+    uint32_t u;
+    if (bm_dict_walk((const uint8_t *)bm->mmap_ptr, bm->hdr.dict_off, bm->hdr.bitmaps_off,
+                     bm->hdr.n_values, &u) != 0 ||
+        (((uint64_t)bm->hdr.dict_off + u + 7u) & ~(uint64_t)7u) != (uint64_t)bm->hdr.bitmaps_off) {
+        errno = EUCLEAN;
+        return -1;
     }
-    return off;
+    *used = u;
+    return 0;
 }
 
 /* Locate a value in the dictionary. Returns the value index (0..n_values-1)
@@ -613,6 +684,71 @@ static int bm_dict_lookup(const BitmapShard *bm, const uint8_t *value, size_t vl
         p += 2 + len;
     }
     return -1;
+}
+
+/* Walk the packed dictionary at `map + dict_off`. Returns 0 and sets
+   *used (bytes consumed) when exactly n_values entries fit inside
+   [dict_off, bitmaps_off); returns -1 when an entry would overrun. */
+static int bm_dict_walk(const uint8_t *map, uint32_t dict_off, uint32_t bitmaps_off,
+                        uint32_t n_values, uint32_t *used) {
+    const uint8_t *p = map + dict_off;
+    const uint8_t *end = map + bitmaps_off;
+    uint32_t off = 0, n = 0;
+    for (; n < n_values; n++) {
+        if (p + off + 2 > end) break;
+        uint32_t len = (uint32_t)p[off] | ((uint32_t)p[off + 1] << 8);
+        if (p + off + 2 + len > end) break;
+        off += 2u + len;
+    }
+    *used = off;
+    return n == n_values ? 0 : -1;
+}
+
+/* Single definition of "this header describes a usable file". Everything is
+   64-bit arithmetic: bm_stride_for wraps in 32 bits, so the stride is
+   recomputed here. With `map` supplied (and a non-BOOL file) the dictionary
+   is walked once and must end exactly where the header says the bitmaps
+   start (every writer produces bitmaps_off = align8(dict_off + used)), which
+   also catches a shortened entry length that happens to finish n_values
+   entries early inside the real dictionary. Sets errno = EUCLEAN on failure. */
+static int bm_hdr_validate(const struct BmHeader *h, size_t map_size, const uint8_t *map) {
+    if (h->magic != BM_MAGIC || h->version != BM_VERSION ||
+        (h->flags & ~(uint16_t)BM_FLAG_BOOL_FASTPATH) != 0 ||
+        (uint64_t)h->stride != ((uint64_t)h->slots + 7u) / 8u ||
+        h->dict_off < sizeof(struct BmHeader) || h->dict_off > h->bitmaps_off ||
+        (uint64_t)h->bitmaps_off + (uint64_t)h->n_values * (uint64_t)h->stride
+            > (uint64_t)map_size) {
+        errno = EUCLEAN;
+        return -1;
+    }
+    if (h->flags & BM_FLAG_BOOL_FASTPATH) {
+        if (h->n_values != 2) { errno = EUCLEAN; return -1; }
+        return 0;                                /* fixed dictionary, no cap check */
+    }
+    if (h->max_values != 0 && h->n_values > h->max_values) { errno = EUCLEAN; return -1; }
+    if (map) {
+        uint32_t used;
+        if (bm_dict_walk(map, h->dict_off, h->bitmaps_off, h->n_values, &used) != 0 ||
+            (((uint64_t)h->dict_off + used + 7u) & ~(uint64_t)7u) != (uint64_t)h->bitmaps_off) {
+            errno = EUCLEAN;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* FNV-1a over the dictionary region and the header fields that locate it.
+   Detects in-place damage to a cached mapping, including changes that keep
+   the dictionary structurally valid (a value's bytes), which a re-walk would
+   not. Bool files have a fixed dictionary and hash to 0. */
+static uint64_t bm_dict_hash(const uint8_t *map, const struct BmHeader *h) {
+    if (h->flags & BM_FLAG_BOOL_FASTPATH) return 0;
+    uint64_t x = 1469598103934665603ull;
+    const uint32_t meta[3] = { h->dict_off, h->bitmaps_off, h->n_values };
+    const uint8_t *m = (const uint8_t *)meta;
+    for (size_t i = 0; i < sizeof meta; i++) { x ^= m[i]; x *= 1099511628211ull; }
+    for (uint32_t i = h->dict_off; i < h->bitmaps_off; i++) { x ^= map[i]; x *= 1099511628211ull; }
+    return x;
 }
 
 /* ─────────────────────── creation ─────────────────────── */
@@ -651,8 +787,8 @@ static int bm_write_initial(const char *path, uint32_t slots, int bool_fastpath,
 
     /* Compute total size and ftruncate to it. */
     size_t total = bm_file_size(&hdr);
-    if (ftruncate(fd, total) != 0) {
-        close(fd); unlink(tmp); return -1;
+    if (bm_reserve(fd, total) != 0) {
+        int e = errno; close(fd); unlink(tmp); errno = e; return -1;
     }
 
     /* Write header. */
@@ -709,16 +845,11 @@ static int bm_file_open_mmap(const char *path,
         return -1;
     }
     memcpy(out_hdr, map, sizeof(struct BmHeader));
-    if (out_hdr->magic != BM_MAGIC) {
-        munmap(map, st.st_size); close(fd);
-        errno = EUCLEAN;
-        return -1;
-    }
     /* A header that describes more bytes than the file has (a torn in-place
-       rewrite after power loss) must not be mapped: every accessor trusts it. */
-    if (out_hdr->stride != bm_stride_for(out_hdr->slots) ||
-        (size_t)out_hdr->bitmaps_off + (size_t)out_hdr->n_values * (size_t)out_hdr->stride
-            > (size_t)st.st_size) {
+       rewrite after power loss), an unknown version/flag, or a dictionary
+       that does not fill its region must not be mapped: every accessor
+       trusts them. */
+    if (bm_hdr_validate(out_hdr, (size_t)st.st_size, map) != 0) {
         munmap(map, st.st_size); close(fd);
         errno = EUCLEAN;
         return -1;
@@ -855,6 +986,21 @@ retry_bm_acquire:;
                (see btree.c:838-851).
                coverity[missing_unlock] rwlock handoff to caller is intentional
                coverity[atomicity] slot stability guaranteed by rwlock + verify */
+            /* A cached mapping can be damaged in place after it was validated
+               at install: re-check the header (O(1)) before any accessor
+               trusts it, and before the writer-only max_values rewrite below. */
+            {
+                struct BmHeader hh;
+                memcpy(&hh, e->map, sizeof(hh));
+                if (bm_hdr_validate(&hh, e->map_size, NULL) != 0 ||
+                    bm_dict_hash(e->map, &hh) != e->dict_hash) {
+                    int sv = EUCLEAN;
+                    bm_test_note_entry_unlock();
+                    pthread_rwlock_unlock(lock);
+                    errno = sv;
+                    return NULL;
+                }
+            }
             BitmapShard *bm = calloc(1, sizeof(*bm));
             if (!bm) { bm_test_note_entry_unlock(); pthread_rwlock_unlock(lock); return NULL; }
             bm->slot = slot;
@@ -974,6 +1120,7 @@ retry_bm_acquire:;
     e->fd = fd;
     e->map = map;
     e->map_size = sz;
+    e->dict_hash = bm_dict_hash(map, &hdr);
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->validated_publish_generation,
@@ -1153,7 +1300,8 @@ static int bm_dict_add(BitmapShard *bm, const uint8_t *value, size_t vlen) {
 
     /* Actual packed bytes — NOT bitmaps_off - dict_off, which would
        include alignment padding. */
-    uint32_t old_dict_used = bm_dict_used_bytes(bm);
+    uint32_t old_dict_used;
+    if (bm_dict_used_strict(bm, &old_dict_used) != 0) return -1;
     uint32_t new_dict_used = old_dict_used + 2u + (uint32_t)vlen;
 
     /* New bitmaps_off: right after the new dict, 8-byte aligned. */
@@ -1169,7 +1317,7 @@ static int bm_dict_add(BitmapShard *bm, const uint8_t *value, size_t vlen) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", bm->path);
     int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
-    if (ftruncate(fd, total) != 0) { close(fd); unlink(tmp); return -1; }
+    if (bm_reserve(fd, total) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
 
     /* Write header. */
     if (pwrite(fd, &nhdr, sizeof(nhdr), 0) != (ssize_t)sizeof(nhdr)) {
@@ -1326,7 +1474,33 @@ uint32_t bm_count(const BitmapShard *bm, const uint8_t *value, size_t vlen) {
                           (size_t)vidx * (size_t)bm->hdr.stride;
     uint32_t total = 0;
     for (uint32_t i = 0; i < bm->hdr.stride; i++) {
-        total += (uint32_t)__builtin_popcount(bmap[i]);
+        uint8_t b = bmap[i];
+        /* Bits at and above `slots` are padding (bm_walk ignores them too). */
+        if (i + 1 == bm->hdr.stride && (bm->hdr.slots & 7u))
+            b &= (uint8_t)((1u << (bm->hdr.slots & 7u)) - 1u);
+        total += (uint32_t)__builtin_popcount(b);
+    }
+    return total;
+}
+
+uint32_t bm_and_popcount(const uint8_t *const *maps, const uint32_t *slots, int n,
+                         uint32_t stride) {
+    if (!maps || !slots || n <= 0 || stride == 0) return 0;
+    uint32_t min_slots = slots[0];
+    for (int i = 1; i < n; i++)
+        if (slots[i] < min_slots) min_slots = slots[i];
+    /* Byte-level AND + popcount. Byte-level rather than uint64_t for
+       unaligned-safety: stride is rarely a multiple of 8, so bitmaps with a
+       non-zero value index start at unaligned offsets. */
+    uint32_t total = 0;
+    for (uint32_t b = 0; b < stride; b++) {
+        uint8_t and_byte = 0xFF;
+        for (int i = 0; i < n; i++) and_byte &= maps[i][b];
+        /* `stride` is the minimum stride, so the last byte holds the tail of
+           the SHORTEST leaf: anything at or above min_slots is padding. */
+        if (b + 1 == stride && (min_slots & 7u))
+            and_byte &= (uint8_t)((1u << (min_slots & 7u)) - 1u);
+        total += (uint32_t)__builtin_popcount(and_byte);
     }
     return total;
 }
@@ -1404,7 +1578,7 @@ int bm_grow(BitmapShard *bm, uint32_t new_slots) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", bm->path);
     int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
-    if (ftruncate(fd, total) != 0) { close(fd); unlink(tmp); return -1; }
+    if (bm_reserve(fd, total) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
 
     /* Header + dict pass through unchanged. */
     if (pwrite(fd, &nhdr, sizeof(nhdr), 0) != (ssize_t)sizeof(nhdr)) {
@@ -1450,9 +1624,10 @@ int bm_slotmap_prepare(BitmapShard *bm, uint32_t new_slots,
     }
 
     const struct BmHeader *oh = &bm->hdr;
-    size_t old_end = (size_t)oh->bitmaps_off + (size_t)oh->n_values * (size_t)oh->stride;
-    if (oh->stride != bm_stride_for(oh->slots) || old_end > bm->mmap_size ||
-        oh->bitmaps_off < oh->dict_off) {
+    /* Full validation (header and dictionary): a file bm_open would refuse on
+       a cold open must not be remapped, and the EUCLEAN lets the keyfile
+       rebuild skip and retire it rather than abort every growth. */
+    if (bm_hdr_validate(oh, bm->mmap_size, bm->mmap_ptr) != 0) {
         tmp_path[0] = '\0';
         errno = EUCLEAN;
         return -1;
@@ -1545,6 +1720,19 @@ int bm_slotmap_stage(BitmapShard *bm, const char *tmp_path, BmSlotmapStage *st) 
     close(tfd);
     if (src == MAP_FAILED) { errno = saved; return -1; }
 
+    /* Defence in depth: the staged image replaces the live header and dictionary
+       at apply, which cannot fail, so refuse a bad image here, before anything
+       is extended or remapped. */
+    {
+        struct BmHeader sh;
+        memcpy(&sh, src, sizeof(sh));
+        if (bm_hdr_validate(&sh, len, (const uint8_t *)src) != 0) {
+            munmap(src, len);
+            errno = EUCLEAN;
+            return -1;
+        }
+    }
+
     if (len > bm->mmap_size) {
         /* Reserve the blocks now: a later store into a sparse hole could
            otherwise fault with SIGBUS on ENOSPC at apply time. Filesystems
@@ -1605,6 +1793,8 @@ int bm_slotmap_apply(BitmapShard *bm, const BmSlotmapStage *st) {
     }
     memcpy(bm->mmap_ptr, st->src, st->len);
     memcpy(&bm->hdr, bm->mmap_ptr, sizeof(struct BmHeader));
+    if (bm->slot >= 0 && g_bm_cache)
+        g_bm_cache[bm->slot].dict_hash = bm_dict_hash((const uint8_t *)bm->mmap_ptr, &bm->hdr);
     if (msync(bm->mmap_ptr, st->len, MS_SYNC) != 0) return -1;
 #ifndef __linux__
     if (bm->fd >= 0 && shard_fdatasync(bm->fd) != 0) return -1;
@@ -1645,17 +1835,37 @@ void bm_close_many(BitmapShard **h, int n) {
 }
 
 int bm_file_is_corrupt(const char *path) {
+    /* Same predicate bm_open applies on a cold open. Returns 1 only when the
+       file was positively found invalid; 0 when it is valid or when any read
+       fails, so the probe never outranks an acquisition error. Reads with
+       pread (header, then the header+dictionary prefix) rather than mapping
+       the file: a concurrent truncation can then only shorten a read, never
+       fault. */
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
     struct stat st;
     struct BmHeader h;
     int bad = 0;
     if (fstat(fd, &st) == 0) {
-        if (st.st_size < (off_t)sizeof(h)) bad = 1;
-        else if (pread(fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h))
-            bad = h.magic != BM_MAGIC ||
-                  h.stride != bm_stride_for(h.slots) ||
-                  (size_t)h.bitmaps_off + (size_t)h.n_values * (size_t)h.stride > (size_t)st.st_size;
+        if (st.st_size < (off_t)sizeof(struct BmHeader)) {
+            bad = 1;
+        } else if (pread(fd, &h, sizeof h, 0) == (ssize_t)sizeof h) {
+            int saved = errno;
+            if (bm_hdr_validate(&h, (size_t)st.st_size, NULL) != 0) {
+                bad = 1;
+            } else if (!(h.flags & BM_FLAG_BOOL_FASTPATH)) {
+                /* Header is sane, so bitmaps_off <= file size: the prefix read
+                   is bounded by the file. */
+                uint8_t *buf = malloc(h.bitmaps_off ? h.bitmaps_off : 1);
+                if (buf) {
+                    ssize_t n = pread(fd, buf, h.bitmaps_off, 0);
+                    if (n == (ssize_t)h.bitmaps_off)
+                        bad = bm_hdr_validate(&h, (size_t)st.st_size, buf) != 0;
+                    free(buf);
+                }
+            }
+            errno = saved;
+        }
     }
     close(fd);
     return bad;
@@ -1666,14 +1876,16 @@ int bm_handle_cached(const BitmapShard *bm) {
 }
 
 #ifdef TEST_BUILD
+int bm_test_handle_fd(const BitmapShard *bm) { return bm ? bm->fd : -1; }
+
 /* Test-only damage helper for corruption-retirement regressions. Takes the
  * normal writer handle for `path`, rewrites only the mapped header's
  * n_values so the described bitmap body extends past the end of the file,
  * syncs through the same msync path as every other writer, closes, and
  * returns 0 or -1 with errno. It does not unlink, skip or invalidate
  * anything itself: the damage simply makes the next cold open fail with
- * EUCLEAN and a warm cached mapping carry the out-of-bounds description
- * into bm_slotmap_prepare's bounds check. TEST_BUILD only; no production
+ * EUCLEAN, and the next warm open of the cached mapping fail the
+ * header check with EUCLEAN too. TEST_BUILD only; no production
  * disk-format surface. */
 int bm_test_damage_header_bounds(const char *path) {
     BitmapShard *bm = bm_open(path, 0, 0, 0, 0, 1);

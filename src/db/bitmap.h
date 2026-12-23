@@ -158,11 +158,19 @@ void bm_close(BitmapShard *bm);
 void bm_test_fail_close_next(int count);
 void bm_test_fail_invalidate_next(int count);
 void bm_test_fail_reset(void);
+/* One-shot failure of bm_publish before its rename: step 1 = open the temp,
+   step 2 = mmap it. */
+void bm_test_fail_publish_next(int step);
+/* One-shot: the next space reservation (create / new value / grow) fails with
+   errno_value (e.g. ENOSPC). */
+void bm_test_fail_falloc_next(int errno_value);
+/* fd currently backing a handle (-1 for NULL). */
+int  bm_test_handle_fd(const BitmapShard *bm);
 /* Test-only corruption helper (TEST_BUILD builds only): open the normal
  * writer handle for `path` and rewrite only the mapped header's n_values
  * so the described body extends past the file, then msync + close. The
- * next cold open fails with EUCLEAN; a warm cached mapping carries the
- * damaged header into bm_slotmap_prepare's bounds check. Returns 0 or
+ * next cold open fails with EUCLEAN, and so does the next warm open of the
+ * cached mapping (header re-check). Returns 0 or
  * -1 with errno. No production disk-format surface. */
 int bm_test_damage_header_bounds(const char *path);
 #endif
@@ -275,6 +283,12 @@ int  bm_iter_values(const BitmapShard *bm,
 /* Population count for a value's bitmap — used by the query planner
    for selectivity-aware AND ordering. O(stride / 8). */
 uint32_t bm_count(const BitmapShard *bm, const uint8_t *value, size_t vlen);
+
+/* Popcount of the AND of `n` value bitmaps. `stride` is the minimum stride of
+   the inputs; `slots[i]` is each input's slot count. Padding bits at and above
+   the smallest slot count are ignored. */
+uint32_t bm_and_popcount(const uint8_t *const *maps, const uint32_t *slots, int n,
+                         uint32_t stride);
 
 /* Return pointer to the bit-array for `value` in `bm`, or NULL if not
  * found.  Sets *out_stride to the bitmap stride (bytes per value).  The
