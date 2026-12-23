@@ -1,5 +1,6 @@
 #include "typed_index.h"
 #include "types.h"
+#include "btheal.h"
 #include "slotcask.h"
 #include "simd.h"
 #include "bitmap.h"
@@ -3620,6 +3621,8 @@ static int find_exact_covering_composite(const char *db_root, const char *object
                                          SearchCriterion **leaves, int nL,
                                          char *out_name) {
     char names[MAX_FIELDS][256];
+    /* Quarantined/degraded btree files (self-heal): no composite lookup. */
+    if (btheal_state_eff(db_root, object) != BTHEAL_NONE) return 0;
     /* -1 (index.conf unreadable, D16) = no index: the loop does not run. */
     int n = load_index_fields(db_root, object, names, MAX_FIELDS);
     for (int i = 0; i < n; i++) {

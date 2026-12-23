@@ -1,5 +1,6 @@
 #include "schema_wire.h"
 #include "types.h"
+#include "btheal.h"
 #include "type_desc.h"
 #include "slotcask.h"
 #include "bitmap.h"
@@ -1696,6 +1697,9 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
 
     LOG_AUDIT(LOG_SUB_CONFIG, "CREATE-OBJECT %s/%s: splits=%d max_key=%d fields=%d streams=%d",
             dir, object, splits, max_key, nfields, streams);
+    /* A re-created name starts clean; keep the heal table sized for it. */
+    btheal_clear(dir, object);
+    (void)btheal_reserve();
     OUT("{\"status\":\"created\",\"object\":\"%s\",\"dir\":\"%s\",\"splits\":%d,\"max_key\":%d,\"value_size\":%d,\"fields\":%d,\"storage_version\":2,\"streams\":%d}\n",
         object, dir, splits, max_key, total_value_size, nfields, streams);
     return 0;
@@ -1978,6 +1982,8 @@ int cmd_drop_object(const char *db_root, const char *dir, const char *object,
         return 1;
     }
     drop_step_done(3);
+    /* Committed (schema line gone): the object has no heal state any more. */
+    btheal_clear(dir, object);
 
     /* From here the line is gone, so the drop completes (or startup replay
        finishes it); the reply is "dropped" regardless. */

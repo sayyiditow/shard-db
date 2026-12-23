@@ -155,6 +155,8 @@ int test_env_ctl_set_keyset_leaf_fail_alloc(TestEnv *env, int fail_n);
    control channel). */
 int test_env_ctl_reset_pass1_parallel(TestEnv *env);
 int test_env_ctl_get_pass1_parallel(TestEnv *env);
+unsigned long long test_env_ctl_btheal(TestEnv *env, int op, unsigned long long b,
+                                       const char *text);
 /* Growth back-off seam (F7d): override the daemon's bitmap-remap retry
    back-off interval (ms) so fault tests never sleep out a hard-coded 5 s.
    ms <= 0 restores the production default. Requires a test-server daemon

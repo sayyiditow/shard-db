@@ -144,6 +144,12 @@ typedef struct {
     int      counters_fixed;
     char     reason[128];                  /* first failure, for the log */
 } BtVerifyReport;
+/* Runtime self-heal hooks (see btheal.c). */
+void btree_set_live_hooks(int (*blocked)(const char *),
+                          void (*damaged)(const char *, const char *, int),
+                          int (*ensure_flag)(const char *));
+void btree_set_fault_suppress(int on);
+
 int btree_verify_file(const char *path, int fix_counters,
                       bt_verify_result *out, BtVerifyReport *rep);
 
@@ -218,6 +224,9 @@ void btree_test_set_after_extract_hook(btree_test_after_extract_fn fn,
    2=post-rename parent-durability reporting. Zero disables the seam. */
 void btree_test_publish_fail_stage(int stage);
 void btree_test_exit_at(int point, int skip);
+void btree_test_fail_sync(int n, const char *path_substr, int err);
+void btree_test_fail_evict_flush(int n, const char *path_substr);
+int  btree_test_evict_path(const char *path);
 
 /* Test-only: reproduce the pre-fix delete path without changing production
    synchronization.  The race regression uses this to prove its bad ordering. */

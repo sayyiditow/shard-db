@@ -21,7 +21,7 @@ Global server snapshot.
   "in_flight_writes": 0,
   "bt_cache":  {"used": 48, "total": 1024, "bytes": 2097152, "hits": 923104, "misses": 847},
   "commit": {"count": 483102, "lock_hold_us_total": 19324080, "lock_hold_us_avg": 40, "sync_us_total": 8213904, "sync_us_avg": 17, "...": "plus windows_total, marker_publish_*, segment_*, bulk_*, index_sync_*, marker_clear_us_total"},
-  "index_heal": {"verify_files_total": 0, "verify_damaged_total": 0, "counters_fixed_total": 0, "heals_total": 0, "heal_failures_total": 0},
+  "index_heal": {"verify_files_total": 0, "verify_damaged_total": 0, "counters_fixed_total": 0, "heals_total": 0, "heal_failures_total": 0, "active": 0, "degraded": 0, "quarantines_total": 0, "gate_waits_total": 0, "gate_timeouts_total": 0},
   "slow_query": {"threshold_ms": 500, "count": 17, "recent": [
     {"ts_ms":1766000000000,"duration_ms":1347,"mode":"find","dir":"default","object":"orders","query":"{...request JSON...}"}
   ]}

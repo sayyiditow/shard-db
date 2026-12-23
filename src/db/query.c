@@ -1,5 +1,6 @@
 #include "typed_index.h"
 #include "types.h"
+#include "btheal.h"
 #include "slotcask.h"
 #include "simd.h"
 #include "bitmap.h"
@@ -2029,7 +2030,14 @@ static void *chunk_walk_worker(void *raw) {
         int exhausted = 0;
         while (bn < sh->cap) {
             const char *v; size_t vl; const uint8_t *h;
-            if (!btree_range_iter_next(it, &v, &vl, &h)) {
+            int nrc = btree_range_iter_next(it, &v, &vl, &h);
+            if (nrc < 0) {   /* damaged leaf: fail closed, never read v/vl/h */
+                int none = 0;
+                __atomic_compare_exchange_n(&sh->walk_err, &none, EIO, 0,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                break;
+            }
+            if (nrc == 0) {
                 exhausted = 1;
                 break;
             }
@@ -2598,7 +2606,8 @@ static int idx_find_streaming(const char *db_root, const char *object,
     sc.bfb.record_ctx = &sc;
 
     if (sdb && field_index_type(db_root, object, primary_crit->field)
-               == IT_BTREE) {
+               == IT_BTREE &&
+        btheal_state_eff(db_root, object) == BTHEAL_NONE) {
         /* Lock-safe executor: per-worker chunked walkers close their own
          * bt iterator before every blocking kf fetch (AB-BA fix,
          * docs/plans/2026-08-27-bt-kf-lock-inversion-chunked-fetch.md).
@@ -4259,6 +4268,11 @@ int field_has_index_type(const char *db_root, const char *object,
        at startup), so bitmap entries don't count until reindex heals. */
     int bitmap_gated = want == IT_BITMAP &&
                        slotcask_bmfix_object_disabled(db_root, object);
+    /* Btree self-heal: while an object's btree/trigram files are quarantined
+       the planner sees neither (bitmap planning stays available). */
+    if ((want == IT_BTREE || want == IT_TRIGRAM) &&
+        btheal_state_eff(db_root, object) != BTHEAL_NONE)
+        return 0;
     for (int i = 0; i < count; i++) {
         if (bitmap_gated && types[i] == IT_BITMAP) continue;
         if (types[i] == want && strcmp(fields[i], field) == 0) return 1;

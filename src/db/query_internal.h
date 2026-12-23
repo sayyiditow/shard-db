@@ -782,4 +782,11 @@ int typed_query_named_text(const TypedSchema *,const uint8_t *,size_t,uint8_t,co
 int typed_query_columns_into(const uint8_t *,size_t,uint8_t,FieldSchema *,const char **,int,char *,size_t);
 int resolve_join_record(const JoinSpec *,const char *,const TypedSchema *,const uint8_t *,size_t,uint8_t,size_t,RecordRef *);
 int order_walk_bounds_checked(CriteriaNode *,FieldSchema *,const char *,OrderWalkBounds *);
+/* One btree iterator step for loops that test "got an entry": 1 -> true; 0
+   (clean end) -> false; -1 (damaged leaf, object now quarantined) -> runs
+   ONERR so the loop fails closed instead of reading as a short result. */
+#define ITER_STEP(it, v, l, h, ONERR) \
+    ({ int _r = btree_range_iter_next((it), (v), (l), (h)); \
+       if (_r < 0) { ONERR; } _r == 1; })
+
 #endif

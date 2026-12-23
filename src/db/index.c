@@ -1,5 +1,6 @@
 #include "typed_index.h"
 #include "types.h"
+#include "btheal.h"
 
 #ifdef TEST_BUILD
 static _Atomic int g_indexed_abort_fail_after;
@@ -381,6 +382,9 @@ void btree_idx_unlink_all(const char *db_root, const char *object,
 
 int btree_idx_exists(const char *db_root, const char *object,
                      const char *field, int splits) {
+    /* A quarantined/degraded object (btree self-heal) plans no btree/trigram
+       index: every caller then takes its existing scan fallback. */
+    if (btheal_state_eff(db_root, object) != BTHEAL_NONE) return 0;
     int n = index_splits_for(splits);
     for (int s = 0; s < n; s++) {
         char idx_path[PATH_MAX];
@@ -5665,6 +5669,88 @@ static void reindex_clean_legacy(const char *eff_root, const char *object) {
     closedir(d);
 }
 
+/* Rebuild one object's indexes; the caller holds objlock_wrlock(eff_root,
+   obj). Repair-marker handling is the operator reindex's (see cmd_reindex).
+   When the object is quarantined/degraded by the btree self-heal, the rebuild
+   runs with the quarantine lifted for this thread, and a full successful
+   rebuild removes the durable heal flag and clears the entry (a failed flag
+   removal is a failed object: the flag stays). Returns 0 / -1. */
+int reindex_one_object_locked(const char *eff_root, const char *dir,
+                              const char *obj, int composites_only,
+                              int *out_n, int *out_skipped) {
+    int heal_state = btheal_object_state(dir, obj);
+    if (heal_state != BTHEAL_NONE) btheal_set_rebuilding(dir, obj, 1);
+    /* A pending repair marker or escape flag (startup repair failed, or
+       a serving-time commit left a .bmfix marker) requires the strict
+       durable rebuild so the repair state is only cleared once every
+       shard is durably published; a composites-only reindex must leave
+       it untouched. -1 from either scan counts as pending. */
+    char data_dir[PATH_MAX];
+    snprintf(data_dir, sizeof(data_dir), "%s/%s", eff_root, obj);
+    int repair_pending =
+        slotcask_bmfix_marked_shards(data_dir, 0, NULL) != 0 ||
+        slotcask_bmfix_disabled_exists(data_dir) != 0;
+    int n = 0;
+    int obj_skipped = 0;
+    int rebuild_rc;
+    if (repair_pending && !composites_only) {
+        int eno = 0;
+        int removed = 0;
+        rebuild_rc = reindex_object_durable_checked_ex(eff_root, obj,
+                                                       composites_only,
+                                                       &n, &eno,
+                                                       &obj_skipped);
+        if (rebuild_rc == 0) {
+            /* Durably publish the kf directory before the repair
+               markers may be cleared (same rule as the startup
+               repair). A failed fsync counts as a repair failure:
+               the markers stay and the object counts as failed. */
+            char kf_dir[PATH_MAX];
+            snprintf(kf_dir, sizeof(kf_dir), "%s/data/kf", data_dir);
+            if (fsync_dir(kf_dir) != 0) rebuild_rc = -1;
+        }
+        if (rebuild_rc == 0) rebuild_rc = slotcask_bmfix_clear(data_dir);
+        if (rebuild_rc == 0)
+            rebuild_rc = slotcask_bmfix_disabled_remove(data_dir, &removed);
+        if (rebuild_rc == 0) {
+            LOG_WARN(LOG_SUB_REINDEX,
+                     "REINDEX %s/%s: bitmap repair markers cleared%s",
+                     dir, obj,
+                     removed ? "; bitmap planning re-enabled" : "");
+        } else {
+            int E = eno ? eno : errno;
+            LOG_WARN(LOG_SUB_REINDEX,
+                     "REINDEX %s/%s: bitmap repair state not cleared (errno=%d); "
+                     "markers and flag left in place",
+                     dir, obj, E);
+        }
+    } else {
+        /* Strict durable build for every object (I-2): an index set
+           whose publication durability is unconfirmed counts as a
+           failed object, never as reindexed. */
+        rebuild_rc = reindex_object_durable_checked_ex(eff_root, obj,
+                                                       composites_only,
+                                                       &n, NULL,
+                                                       &obj_skipped);
+        if (repair_pending) {
+            LOG_WARN(LOG_SUB_REINDEX,
+                     "REINDEX %s/%s: composites-only reindex leaves bitmap repair pending",
+                     dir, obj);
+        }
+    }
+
+    if (heal_state != BTHEAL_NONE) {
+        if (rebuild_rc == 0 && !composites_only) {
+            if (btheal_remove_flag(eff_root, obj) != 0) rebuild_rc = -1;
+            else btheal_clear(dir, obj);
+        }
+        btheal_set_rebuilding(dir, obj, 0);
+    }
+    *out_n = n;
+    *out_skipped = obj_skipped;
+    return rebuild_rc;
+}
+
 int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_filter, int composites_only) {
     /* A dir-only filter must name a registered dir; an object filter that
        matches no schema.conf line is answered below (X-1). */
@@ -5723,64 +5809,11 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
             objects_failed++;
             continue;
         }
-        /* A pending repair marker or escape flag (startup repair failed, or
-           a serving-time commit left a .bmfix marker) requires the strict
-           durable rebuild so the repair state is only cleared once every
-           shard is durably published; a composites-only reindex must leave
-           it untouched. -1 from either scan counts as pending. */
-        char data_dir[PATH_MAX];
-        snprintf(data_dir, sizeof(data_dir), "%s/%s", eff_root, obj);
-        int repair_pending =
-            slotcask_bmfix_marked_shards(data_dir, 0, NULL) != 0 ||
-            slotcask_bmfix_disabled_exists(data_dir) != 0;
         int n = 0;
         int obj_skipped = 0;
-        int rebuild_rc;
-        if (repair_pending && !composites_only) {
-            int eno = 0;
-            int removed = 0;
-            rebuild_rc = reindex_object_durable_checked_ex(eff_root, obj,
-                                                           composites_only,
-                                                           &n, &eno,
-                                                           &obj_skipped);
-            if (rebuild_rc == 0) {
-                /* Durably publish the kf directory before the repair
-                   markers may be cleared (same rule as the startup
-                   repair). A failed fsync counts as a repair failure:
-                   the markers stay and the object counts as failed. */
-                char kf_dir[PATH_MAX];
-                snprintf(kf_dir, sizeof(kf_dir), "%s/data/kf", data_dir);
-                if (fsync_dir(kf_dir) != 0) rebuild_rc = -1;
-            }
-            if (rebuild_rc == 0) rebuild_rc = slotcask_bmfix_clear(data_dir);
-            if (rebuild_rc == 0)
-                rebuild_rc = slotcask_bmfix_disabled_remove(data_dir, &removed);
-            if (rebuild_rc == 0) {
-                LOG_WARN(LOG_SUB_REINDEX,
-                         "REINDEX %s/%s: bitmap repair markers cleared%s",
-                         dir, obj,
-                         removed ? "; bitmap planning re-enabled" : "");
-            } else {
-                int E = eno ? eno : errno;
-                LOG_WARN(LOG_SUB_REINDEX,
-                         "REINDEX %s/%s: bitmap repair state not cleared (errno=%d); "
-                         "markers and flag left in place",
-                         dir, obj, E);
-            }
-        } else {
-            /* Strict durable build for every object (I-2): an index set
-               whose publication durability is unconfirmed counts as a
-               failed object, never as reindexed. */
-            rebuild_rc = reindex_object_durable_checked_ex(eff_root, obj,
-                                                           composites_only,
-                                                           &n, NULL,
-                                                           &obj_skipped);
-            if (repair_pending) {
-                LOG_WARN(LOG_SUB_REINDEX,
-                         "REINDEX %s/%s: composites-only reindex leaves bitmap repair pending",
-                         dir, obj);
-            }
-        }
+        int rebuild_rc = reindex_one_object_locked(eff_root, dir, obj,
+                                                   composites_only, &n,
+                                                   &obj_skipped);
         objlock_wrunlock(eff_root, obj);
         skipped_specs += obj_skipped;
         if (rebuild_rc != 0) {

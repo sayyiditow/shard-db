@@ -2238,7 +2238,9 @@ static void *wfc_worker(void *arg) {
         }
 
         while (!exhausted && bn < WFC_BATCH) {
-            if (!btree_range_iter_next(it, &val, &vlen, &hash16)) {
+            int nrc = btree_range_iter_next(it, &val, &vlen, &hash16);
+            if (nrc < 0) { w->predicate_error = EIO; break; }   /* damaged leaf */
+            if (nrc == 0) {
                 exhausted = 1;
                 break;
             }
@@ -2427,7 +2429,7 @@ static void *agg_walk_worker(void *raw) {
         return NULL;
     }
     const char *val; size_t vlen; const uint8_t *hash16;
-    while (btree_range_iter_next(it, &val, &vlen, &hash16) == 1) {
+    while (ITER_STEP(it, &val, &vlen, &hash16, a->err = EIO)) {
         if (query_deadline_tick(a->dl, &a->dl_counter)) { a->timed_out = 1; break; }
         if (a->ks && !keyset_contains(a->ks, hash16)) continue;
         int r = agg_num_offer_key(a->spec, (const uint8_t *)val, vlen, &a->num, &env);
@@ -4113,7 +4115,7 @@ static int agg_minmax_text_indexed(const char *db_root, const char *object,
                                                AGG_VALUE_TIER_CEIL, 1, 1, desc);
         if (!it) { error = EIO; break; }
         const char *value; size_t vlen; const uint8_t *hash;
-        while (btree_range_iter_next(it, &value, &vlen, &hash) == 1) {
+        while (ITER_STEP(it, &value, &vlen, &hash, error = EIO)) {
             char text[1024]; size_t len = 0;
             if (vlen >= sizeof text) { error = E2BIG; break; }
             if (decode_index_key_to_text(tf, (const uint8_t *)value, vlen,
@@ -4457,7 +4459,7 @@ static void *sec_map_build_worker(void *arg) {
         return NULL;
     }
     const char *val; size_t vlen; const uint8_t *hash16;
-    while (btree_range_iter_next(it, &val, &vlen, &hash16) == 1) {
+    while (ITER_STEP(it, &val, &vlen, &hash16, w->err = EIO; w->aborted = 1)) {
         if (query_deadline_tick(w->dl, &w->dl_counter)) {
             w->aborted = 1; break;
         }
@@ -4576,7 +4578,7 @@ static void *igb_pass1_worker(void *arg) {
     int prev_null = 0;
     struct AggBucket *prev_bkt = NULL;
     const char *val; size_t vlen; const uint8_t *hash16;
-    while (btree_range_iter_next(it, &val, &vlen, &hash16) == 1) {
+    while (ITER_STEP(it, &val, &vlen, &hash16, w->open_errno = EIO; w->aborted = 1)) {
         if (query_deadline_tick(w->local.deadline, &w->dl_counter)) {
             w->aborted = 1; break;
         }
@@ -4954,7 +4956,7 @@ static void vs_flush_pending(SlotcaskDb *sdb,
         int restored = 0;
         for (int guard = 0; guard < 4096 && !restored; guard++) {
             const char *v; size_t vl; const uint8_t *h;
-            if (btree_range_iter_next(iters[s], &v, &vl, &h) != 1) {
+            if (!ITER_STEP(iters[s], &v, &vl, &h, if (!lc->err) lc->err = EIO)) {
                 has_cur[s] = 0;
                 break;
             }
@@ -6244,7 +6246,7 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
                the merge like any key and commit as the tagged NULL group
                (§2.4.5/Task 8) — skipping them here would drop the NULL
                group from a limited aggregate the scan path reports. */
-            while (btree_range_iter_next(iters[s], &v, &vl, &h) == 1) {
+            while (ITER_STEP(iters[s], &v, &vl, &h, vs_open_fail = 1)) {
                 if (vl == 0) continue;
                 size_t cap = (vl > BT_MAX_VAL_LEN) ? BT_MAX_VAL_LEN : vl;
                 memcpy(cur_keys[s], v, cap);
@@ -6333,7 +6335,7 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
                     total_count++;
                     const char *v; size_t vl; const uint8_t *h;
                     int advanced = 0;
-                    while (btree_range_iter_next(iters[s], &v, &vl, &h) == 1) {
+                    while (ITER_STEP(iters[s], &v, &vl, &h, ctx.agg_error = EIO; aborted = 1)) {
                         if (vl == 0) continue;
                         size_t cap = (vl > BT_MAX_VAL_LEN) ? BT_MAX_VAL_LEN : vl;
                         memcpy(cur_keys[s], v, cap);
@@ -7492,7 +7494,7 @@ sec_aborted_label:
                 }
                 const char *val; size_t vlen; const uint8_t *hash16;
                 prev_enc_len = 0; prev_bkt = NULL;
-                while (btree_range_iter_next(it, &val, &vlen, &hash16) == 1) {
+                while (ITER_STEP(it, &val, &vlen, &hash16, ctx.agg_error = EIO; aborted = 1)) {
                     if (query_deadline_tick(&dl, &dl_counter)) { aborted = 1; break;
                     }
                     /* BTRI: the primary component comes from the tiered
@@ -7663,7 +7665,7 @@ sec_aborted_label:
                         /* Refill the ring (copies hash16 + key — iter pointers
                            are invalidated on the next iter_next call). */
                         while (filled < PFB) {
-                            if (btree_range_iter_next(it, &val, &vlen, &hash16) != 1) break;
+                            if (!ITER_STEP(it, &val, &vlen, &hash16, ctx.agg_error = EIO; aborted = 1)) break;
                             if (query_deadline_tick(&dl, &dl_counter)) { aborted = 1; break;
                     }
                             if (vlen == 0 || vlen > sizeof ring[0].key) continue;

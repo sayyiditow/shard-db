@@ -24,6 +24,7 @@
 #include "shard_test_ctl.h"
 #include "test_control.h"
 #include "btree.h"
+#include "btheal.h"
 /* query.c (TEST_BUILD): find-side per-leaf KeySet alloc-fault injection. */
 void build_keyset_leaf_test_set_fail_alloc(int fail_n);
 void find_test_arm_timeout_after_row(int on);
@@ -111,6 +112,9 @@ enum {
    selector still replies UINT64_MAX). */
 #define TEST_HOOK_GET_IDX_SYNC_LOG_COUNT 12
 #define TEST_HOOK_GET_IDX_SYNC_LOG_PATH_HASH 13
+/* Btree self-heal control (btheal_test_ctl): .a = op, .b = number, .text =
+   "dir/obj" or a path fragment; the reply .a is the op's value. */
+#define TEST_HOOK_GET_BTHEAL_CTL 16
 /* Restore park sites (INSTALL .phase): SWAPPED = after the renames, before
    the commit fsyncs; COMMITTED = after the commit, before the stage delete. */
 #define TEST_HOOK_KIND_RESTORE_PARK_SWAPPED 5
@@ -121,6 +125,7 @@ typedef struct {
     int32_t  phase;  /* REACHED: 0=stale snapshot, 1=under kf wrlock; else 0 */
     uint64_t a;      /* SET_GLOBALS: initial slots (0 = default) */
     uint64_t b;      /* SET_GLOBALS: test-only max slots (0 = uncapped) */
+    char     text[96]; /* GET_GLOBALS selector 16: object/path argument */
 } TestHookMessage;
 
 typedef struct {
@@ -514,6 +519,10 @@ static void *test_control_thread_main(void *arg) {
                     val = (uint64_t)index_sync_test_log_count();
                 else if (msg.phase == TEST_HOOK_GET_IDX_SYNC_LOG_PATH_HASH)
                     val = index_sync_test_log_hash((int)(int64_t)msg.a);
+                else if (msg.phase == TEST_HOOK_GET_BTHEAL_CTL) {
+                    msg.text[sizeof msg.text - 1] = '\0';
+                    val = btheal_test_ctl((int)msg.a, msg.b, msg.text);
+                }
                 TestHookMessage rep2 = { .kind = TEST_HOOK_ACK,
                                          .phase = 0, .a = val };
                 if (test_control_write_full(c->fd, &rep2, sizeof(rep2)) != 0)

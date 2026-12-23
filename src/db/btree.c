@@ -76,9 +76,89 @@ static inline uint16_t *page_slots(uint8_t *page) {
 static __thread unsigned bt_tl_damage;
 static inline void bt_note_damage(void) { bt_tl_damage++; }
 
-/* Get entry pointer within a page */
+/* Runtime self-heal hooks (btheal.c registers them from a constructor).
+   `blocked`: the object owning this live index file is quarantined; the
+   acquire fails EUCLEAN. `damaged`: I/O-free fault report, safe under any
+   btree/cache lock. `ensure_flag`: makes the durable heal flag (does I/O;
+   only called where no btree lock is held, except the rare eviction-flush
+   failure below). While bt_tl_suppress is set (verifier, healer rebuild)
+   no hook is called. */
+static int  (*bt_hook_blocked)(const char *path);
+static void (*bt_hook_damaged)(const char *path, const char *reason, int err);
+static int  (*bt_hook_ensure_flag)(const char *path);
+static __thread int bt_tl_suppress;
+
+void btree_set_live_hooks(int (*blocked)(const char *),
+                          void (*damaged)(const char *, const char *, int),
+                          int (*ensure_flag)(const char *)) {
+    bt_hook_blocked = blocked;
+    bt_hook_damaged = damaged;
+    bt_hook_ensure_flag = ensure_flag;
+}
+void btree_set_fault_suppress(int on) { bt_tl_suppress = on ? 1 : 0; }
+static inline void bt_fault(const char *path, const char *reason, int err) {
+    int saved = errno;
+    if (bt_hook_damaged && !bt_tl_suppress && path) bt_hook_damaged(path, reason, err);
+    errno = saved;
+}
+#ifdef TEST_BUILD
+/* btree_test_fail_evict_flush(n, substr): the next n eviction flushes of
+   matching live index paths fail as if msync had reported an error. */
+static _Atomic int bt_test_evict_fail_n;
+static char bt_test_evict_fail_substr[200];
+static pthread_mutex_t bt_test_evict_fail_mu = PTHREAD_MUTEX_INITIALIZER;
+void btree_test_fail_evict_flush(int n, const char *path_substr) {
+    pthread_mutex_lock(&bt_test_evict_fail_mu);
+    snprintf(bt_test_evict_fail_substr, sizeof bt_test_evict_fail_substr, "%s",
+             path_substr ? path_substr : "");
+    atomic_store(&bt_test_evict_fail_n, n > 0 ? n : 0);
+    pthread_mutex_unlock(&bt_test_evict_fail_mu);
+}
+static int bt_test_evict_fail_take(const char *path) {
+    if (atomic_load(&bt_test_evict_fail_n) <= 0) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&bt_test_evict_fail_mu);
+    if (atomic_load(&bt_test_evict_fail_n) > 0 &&
+        (!bt_test_evict_fail_substr[0] || strstr(path, bt_test_evict_fail_substr))) {
+        atomic_fetch_sub(&bt_test_evict_fail_n, 1);
+        errno = EIO;
+        hit = 1;
+    }
+    pthread_mutex_unlock(&bt_test_evict_fail_mu);
+    return hit;
+}
+#else
+#define bt_test_evict_fail_take(p) 0
+#endif
+static inline void bt_fault_flag(const char *path) {
+    int saved = errno;
+    if (bt_hook_ensure_flag && !bt_tl_suppress && path) (void)bt_hook_ensure_flag(path);
+    errno = saved;
+}
+
+/* Get entry pointer within a page. The slot index, the slot's offset and the
+   entry's length all come from the file; a value that escapes the page notes
+   damage and yields an inert entry (valid length, child id far past the mapping) instead
+   of a pointer outside the mapping, so no decoder reads out of bounds and the
+   public wrappers report EUCLEAN. */
+__attribute__((cold, noinline)) static uint8_t *page_entry_bad(void) {
+    static _Thread_local uint8_t inert[64];               /* data_len = 40, child = out of range */
+    bt_store_u16(inert, 40);
+    { uint32_t far = 0x7FFFFFFFu; memcpy(inert + 2 + 40 - 4, &far, 4); }   /* child far past the mapping: bt_page yields an empty leaf */
+    bt_note_damage();
+    return inert;
+}
 static inline uint8_t *page_entry(uint8_t *page, int slot_idx) {
-    return page + page_slots(page)[slot_idx];
+    size_t pg = (size_t)bt_page_size;
+    size_t min_dlen = ((BtPageHeader *)page)->page_type == 1 ? 1 + BT_HASH_SIZE : BT_HASH_SIZE + 4;
+    if (slot_idx < 0 || (size_t)slot_idx >= (pg - sizeof(BtPageHeader)) / sizeof(uint16_t))
+        return page_entry_bad();
+    size_t off = page_slots(page)[slot_idx];
+    if (off < sizeof(BtPageHeader) || off + 2 > pg) return page_entry_bad();
+    uint8_t *e = page + off;
+    size_t dlen = bt_load_u16(e) & 0x7FFF;
+    if (dlen < min_dlen || off + 2 + dlen > pg) return page_entry_bad();
+    return e;
 }
 
 /* Entry layout:
@@ -152,7 +232,9 @@ static size_t leaf_max_entries(void) {
 static size_t page_free_space(uint8_t *page) {
     BtPageHeader *ph = (BtPageHeader *)page;
     size_t slots_end = sizeof(BtPageHeader) + (ph->count + 1) * sizeof(uint16_t);
-    if (ph->data_end <= slots_end) return 0;
+    /* data_end past the page is damage: report no room so the writer never
+       reserves space outside the page (the split path rebuilds the page). */
+    if (ph->data_end <= slots_end || ph->data_end > (size_t)bt_page_size) return 0;
     return ph->data_end - slots_end;
 }
 
@@ -291,8 +373,24 @@ static int leaf_iter_seek(LeafIter *it, int target_slot) {
 
 /* ========== Binary search ========== */
 
+/* The bsearch family trusts nothing in the page either: the entry count, the
+   slot offset and the entry length come from the file. A bad page notes
+   damage (the public wrappers turn that into EUCLEAN and a quarantine) and
+   the search answers "position 0" instead of reading outside the mapping. */
+static inline int bt_count_ok(const uint8_t *page, int leaf) {
+    uint32_t c = ((const BtPageHeader *)page)->count;
+    size_t cap = leaf ? leaf_max_entries()
+                      : ((size_t)bt_page_size > sizeof(BtPageHeader)
+                             ? ((size_t)bt_page_size - sizeof(BtPageHeader)) /
+                                   (2 + 2 + BT_HASH_SIZE + 4)
+                             : 0);
+    if (c > cap) { bt_note_damage(); return 0; }
+    return 1;
+}
+
 static int page_bsearch_leaf(uint8_t *page, const char *target, size_t tlen) {
     BtPageHeader *ph = (BtPageHeader *)page;
+    if (!bt_count_ok(page, 1)) return 0;
     int n = ph->count;
     if (n == 0) return 0;
     int K = BT_LEAF_RESTART_K;
@@ -339,6 +437,7 @@ static int page_bsearch_leaf(uint8_t *page, const char *target, size_t tlen) {
 static int page_bsearch_leaf_vh(uint8_t *page, const char *target, size_t tlen,
                                  const uint8_t *target_hash) {
     BtPageHeader *ph = (BtPageHeader *)page;
+    if (!bt_count_ok(page, 1)) return 0;
     int n = ph->count;
     if (n == 0) return 0;
     int K = BT_LEAF_RESTART_K;
@@ -383,6 +482,7 @@ static int page_bsearch_leaf_vh(uint8_t *page, const char *target, size_t tlen,
    directly to the unique target leaf in O(log fanout) without walking. */
 static int page_bsearch_internal(uint8_t *page, const char *target, size_t tlen) {
     BtPageHeader *ph = (BtPageHeader *)page;
+    if (!bt_count_ok(page, 0)) return 0;
     int lo = 0, hi = ph->count;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
@@ -407,6 +507,7 @@ static int page_bsearch_internal(uint8_t *page, const char *target, size_t tlen)
 static int page_bsearch_internal_vh(uint8_t *page, const char *target, size_t tlen,
                                      const uint8_t *target_hash) {
     BtPageHeader *ph = (BtPageHeader *)page;
+    if (!bt_count_ok(page, 0)) return 0;
     int lo = 0, hi = ph->count;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
@@ -702,9 +803,18 @@ static int bt_cache_evict_slot(int slot, CacheDropReason reason, int wait,
         return BT_EVICT_BUSY;
     }
     if (reason == CACHE_DROP_EVICT && e->map && e->map_size > 0 &&
-        durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
-                               e->map, e->map_size) < 0) {
+        (bt_test_evict_fail_take(expected_path) ||
+         durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
+                                e->map, e->map_size) < 0)) {
+        /* msync consumed the writeback error: a later fdatasync of this file
+           could report success while dirty pages were lost. Quarantine (every
+           later acquire, sync included, now fails) and make the heal flag
+           durable; rare path, so the flag I/O under bt_cache_lock is accepted. */
+        int ferr = errno ? errno : EIO;
+        bt_fault(expected_path, "dirty page flush failed", ferr);
+        bt_fault_flag(expected_path);
         pthread_rwlock_unlock(&e->rwlock);
+        errno = ferr;
         return -1;
     }
     *out_fd = e->fd;
@@ -730,6 +840,27 @@ static void bt_dispose_mapping(int fd, uint8_t *map, size_t map_size) {
     if (map) munmap(map, map_size);
     if (fd >= 0) close(fd);
 }
+
+#ifdef TEST_BUILD
+/* Runs the cache's eviction path (including its dirty flush) on the live entry
+   for `path`, exactly as an LRU eviction in bt_acquire_impl would. 0 evicted,
+   -1 the flush failed (errno), 1 not cached / busy. */
+int btree_test_evict_path(const char *path) {
+    int rc = 1;
+    int vic_fd = -1; uint8_t *vic_map = NULL; size_t vic_sz = 0;
+    pthread_mutex_lock(&bt_cache_lock);
+    for (int i = 0; i < bt_cache_slots; i++) {
+        if (bt_cache[i].used != BT_CACHE_LIVE || strcmp(bt_cache[i].path, path) != 0) continue;
+        int d = bt_cache_evict_slot(i, CACHE_DROP_EVICT, 0, &vic_fd, &vic_map, &vic_sz);
+        rc = d == BT_EVICT_DETACHED ? 0 : (d < 0 ? -1 : 1);
+        break;
+    }
+    pthread_mutex_unlock(&bt_cache_lock);
+    bt_dispose_mapping(vic_fd, vic_map, vic_sz);
+    return rc;
+}
+
+#endif
 
 /* Synchronous wrapper for callers whose teardown is not hot (invalidate).
    NOTE: still does syscalls under bt_cache_lock at those call sites; they
@@ -1087,6 +1218,11 @@ static int bt_acquire_impl(BtFile *bt, const char *path, int writer,
     bt->map = NULL;
     bt->map_size = 0;
     int recached_retries = 0;   /* survives the goto: bounds the re-probe loop */
+
+    if (!init_temp && bt_hook_blocked && !bt_tl_suppress && bt_hook_blocked(path)) {
+        errno = EUCLEAN;
+        return -1;
+    }
 
 retry_bt_acquire:
     if (!bt_cache) {
@@ -1489,7 +1625,7 @@ void btree_cache_invalidate(const char *path) {
 
 /* Get page pointer */
 static inline uint8_t *bt_page(BtFile *bt, uint32_t page_id) {
-    if (__builtin_expect((size_t)(page_id + 1) * (size_t)bt_page_size > bt->map_size, 0)) {
+    if (__builtin_expect(((size_t)page_id + 1) * (size_t)bt_page_size > bt->map_size, 0)) {
         /* A child/next-leaf pointer from the file names a page that is not in
            the mapping. Hand back an empty leaf so the walk ends; the entry
            point reports EUCLEAN. */
@@ -1509,6 +1645,14 @@ static inline uint8_t *bt_page(BtFile *bt, uint32_t page_id) {
     }
     return bt->map + (size_t)page_id * bt_page_size;
 }
+
+/* Hop bound for descents and leaf-chain scans: a cyclic child/next_leaf
+   pointer inside the mapping must end the walk, not spin under the rdlock
+   (which would also block the healer's objlock_wrlock). Height plus chain
+   length cannot exceed page_count + a small slack. Trips as damage. */
+#define BT_HOP_LIMIT(bt) (((BtFileHeader *)(bt)->map)->page_count + 64u)
+#define BT_HOP_TRIPPED(bt, hops) \
+    (__builtin_expect(++(hops) > BT_HOP_LIMIT(bt), 0) ? (bt_note_damage(), 1) : 0)
 
 /* Allocate a new page. Returns page_id. Grows file in chunks to avoid per-page remap.
    When the file grows we munmap+remap; the caller holds wrlock on the cache slot
@@ -1698,7 +1842,16 @@ static int leaf_decode_value_at(uint8_t *page, int slot_idx,
             memcpy(buf, leaf_entry_suffix(e), blen);
         } else {
             size_t klen = (size_t)prefix_len + suffix_len;
-            if (klen > BT_MAX_VAL_LEN) klen = BT_MAX_VAL_LEN;
+            if (prefix_len > blen || klen > BT_MAX_VAL_LEN) {
+                /* Damaged chain: the suffix would overflow buf (or the prefix
+                   reaches past the previous key). Clamp and report. */
+                bt_note_damage();
+                if (prefix_len > blen) prefix_len = (uint8_t)blen;
+                /* prefix_len <= 255 < BT_MAX_VAL_LEN, so this cannot underflow. */
+                if ((size_t)prefix_len + suffix_len > BT_MAX_VAL_LEN)
+                    suffix_len = BT_MAX_VAL_LEN - prefix_len;
+                klen = (size_t)prefix_len + suffix_len;
+            }
             memcpy(buf + prefix_len, leaf_entry_suffix(e), suffix_len);
             blen = klen;
         }
@@ -2332,6 +2485,10 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
                          char *promote_val, size_t *promote_vlen,
                          uint8_t promote_hash[BT_HASH_SIZE],
                          uint32_t *new_child, int *failed) {
+    /* A cyclic child pointer must not recurse until the stack is gone. A
+       real tree is a handful of levels deep. */
+    static __thread int ins_depth;
+    if (ins_depth >= 64) { bt_note_damage(); *failed = 1; return BT_INSERT_NO_SPLIT; }
     uint8_t *page = bt_page(bt, page_id);
     BtPageHeader *ph = (BtPageHeader *)page;
 
@@ -2427,9 +2584,11 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
         uint8_t sub_promote_hash[BT_HASH_SIZE];
         uint32_t sub_new_child;
 
+        ins_depth++;
         int result = bt_insert_rec(bt, child_id, value, vlen, hash,
                                    sub_promote, &sub_promote_len,
                                    sub_promote_hash, &sub_new_child, failed);
+        ins_depth--;
         if (result != BT_INSERT_SPLIT) return result; /* no split or duplicate below */
 
         /* Child split — insert promoted (value, hash, child) into this page */
@@ -2628,7 +2787,7 @@ static int btree_insert_impl(const char *path, const char *value, size_t vlen, c
 int btree_insert(const char *path, const char *value, size_t vlen, const uint8_t hash[BT_HASH_SIZE]) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_insert_impl(path, value, vlen, hash);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_insert_impl(const char *path, const char *value, size_t vlen,
@@ -2715,7 +2874,7 @@ static int btree_insert_batch_impl(const char *path, BtEntry *entries, size_t co
 int btree_insert_batch(const char *path, BtEntry *entries, size_t count) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_insert_batch_impl(path, entries, count);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_insert_batch_impl(const char *path, BtEntry *entries, size_t count) {
@@ -2741,10 +2900,12 @@ static int btree_delete_locked(const char *path, const char *value, size_t vlen,
        descent lands directly on the unique leaf containing the target
        (value, hash) entry. No leaf-chain walk needed. */
     uint32_t page_id = fh->root_page;
+    uint32_t hops = 0;
     while (1) {
         uint8_t *page = bt_page(&bt, page_id);
         BtPageHeader *ph = (BtPageHeader *)page;
         if (ph->page_type == 1) break;
+        if (BT_HOP_TRIPPED(&bt, hops)) { bt_release(&bt); return -1; }
         int pos = page_bsearch_internal_vh(page, value, vlen, hash);
         if (pos == 0) page_id = ph->next_leaf;
         else page_id = entry_child(page_entry(page, pos - 1));
@@ -2789,6 +2950,34 @@ static int btree_test_delete_gate_is_bypassed(void) {
 }
 
 #include <stdatomic.h>
+#ifdef TEST_BUILD
+/* btree_test_fail_sync(n, path_substr, err): the next n btree fdatasync
+   results on matching paths are turned into failures. */
+static _Atomic int bt_test_sync_fail_n;
+static int bt_test_sync_fail_errno = EIO;
+static char bt_test_sync_fail_substr[200];
+static pthread_mutex_t bt_test_sync_fail_mu = PTHREAD_MUTEX_INITIALIZER;
+void btree_test_fail_sync(int n, const char *path_substr, int err) {
+    pthread_mutex_lock(&bt_test_sync_fail_mu);
+    snprintf(bt_test_sync_fail_substr, sizeof bt_test_sync_fail_substr, "%s",
+             path_substr ? path_substr : "");
+    bt_test_sync_fail_errno = err ? err : EIO;
+    atomic_store(&bt_test_sync_fail_n, n > 0 ? n : 0);
+    pthread_mutex_unlock(&bt_test_sync_fail_mu);
+}
+static int bt_test_sync_fail_take(const char *path) {
+    if (atomic_load(&bt_test_sync_fail_n) <= 0) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&bt_test_sync_fail_mu);
+    if (atomic_load(&bt_test_sync_fail_n) > 0 &&
+        (!bt_test_sync_fail_substr[0] || strstr(path, bt_test_sync_fail_substr))) {
+        atomic_fetch_sub(&bt_test_sync_fail_n, 1);
+        hit = 1;
+    }
+    pthread_mutex_unlock(&bt_test_sync_fail_mu);
+    return hit;
+}
+#endif
 static _Atomic int g_test_btree_sync_count;
 void btree_test_sync_reset(void) { atomic_store(&g_test_btree_sync_count, 0); }
 int  btree_test_sync_count(void) { return atomic_load(&g_test_btree_sync_count); }
@@ -2799,7 +2988,7 @@ static int btree_delete_impl(const char *path, const char *value, size_t vlen, c
 int btree_delete(const char *path, const char *value, size_t vlen, const uint8_t hash[BT_HASH_SIZE]) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_delete_impl(path, value, vlen, hash);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_delete_impl(const char *path, const char *value, size_t vlen,
@@ -2834,7 +3023,15 @@ static int btree_sync_path_raw(const char *path, void *ctx) {
     BtFile bt;
     if (bt_acquire(&bt, path, 1) != 0) return -1;
     int rc = shard_fdatasync(bt.fd);
+#ifdef TEST_BUILD
+    if (rc == 0 && bt_test_sync_fail_take(path)) { errno = bt_test_sync_fail_errno; rc = -1; }
+#endif
+    int serr = errno;
     bt_release(&bt);
+    if (rc != 0) {
+        bt_fault(path, "fdatasync failed", serr);   /* the flusher only; peers see the entry */
+        errno = serr;
+    }
     return rc;
 }
 
@@ -2844,11 +3041,14 @@ int btree_sync_path(const char *path) {
     int rc = durability_epoch_sync_cb(path, DUREPOCH_DOMAIN_BTREE,
                                       btree_sync_path_raw, NULL, &synced);
     if (synced) atomic_fetch_add(&g_test_btree_sync_count, 1);
-    return rc;
 #else
-    return durability_epoch_sync_cb(path, DUREPOCH_DOMAIN_BTREE,
-                                    btree_sync_path_raw, NULL, NULL);
+    int rc = durability_epoch_sync_cb(path, DUREPOCH_DOMAIN_BTREE,
+                                      btree_sync_path_raw, NULL, NULL);
 #endif
+    /* A failed sync must have its durable heal flag before the window can
+       react (nothing else is reliable evidence after a failed fdatasync). */
+    if (rc != 0) bt_fault_flag(path);
+    return rc;
 }
 
 /* Validate a page before the existing unchecked decode/search helpers
@@ -3096,7 +3296,7 @@ static int btree_guard_eq_impl(const char *path, const char *value, size_t vlen,
 int btree_guard_eq(const char *path, const char *value, size_t vlen, bt_result_cb cb, void *ctx) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_guard_eq_impl(path, value, vlen, cb, ctx);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_guard_eq_impl(const char *path, const char *value, size_t vlen,
@@ -3147,7 +3347,7 @@ static int btree_search_impl(const char *path, const char *value, size_t vlen, b
 int btree_search(const char *path, const char *value, size_t vlen, bt_result_cb cb, void *ctx) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_search_impl(path, value, vlen, cb, ctx);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_search_impl(const char *path, const char *value, size_t vlen,
@@ -3166,10 +3366,12 @@ static int btree_search_impl(const char *path, const char *value, size_t vlen,
 
     /* Traverse to leaf */
     uint32_t page_id = fh->root_page;
+    uint32_t hops = 0;
     while (1) {
         uint8_t *page = bt_page(&bt, page_id);
         BtPageHeader *ph = (BtPageHeader *)page;
         if (ph->page_type == 1) break;
+        if (BT_HOP_TRIPPED(&bt, hops)) { page_id = 0; break; }
         int pos = page_bsearch(page, value, vlen);
         if (pos == 0) page_id = ph->next_leaf;
         else page_id = entry_child(page_entry(page, pos - 1));
@@ -3177,6 +3379,7 @@ static int btree_search_impl(const char *path, const char *value, size_t vlen,
 
     /* Scan leaf chain for all matching entries */
     while (page_id != 0) {
+        if (BT_HOP_TRIPPED(&bt, hops)) break;
         uint8_t *page = bt_page(&bt, page_id);
         BtPageHeader *ph = (BtPageHeader *)page;
         int pos = page_bsearch(page, value, vlen);
@@ -3201,7 +3404,7 @@ static int btree_range_ex_impl(const char *path, const char *min_val, size_t min
 int btree_range_ex(const char *path, const char *min_val, size_t min_len, int min_exclusive, const char *max_val, size_t max_len, int max_exclusive, bt_result_cb cb, void *ctx) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_range_ex_impl(path, min_val, min_len, min_exclusive, max_val, max_len, max_exclusive, cb, ctx);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_range_ex_impl(const char *path,
@@ -3219,10 +3422,12 @@ static int btree_range_ex_impl(const char *path,
 
     /* Traverse to leaf for min_val */
     uint32_t page_id = fh->root_page;
+    uint32_t hops = 0;
     while (1) {
         uint8_t *page = bt_page(&bt, page_id);
         BtPageHeader *ph = (BtPageHeader *)page;
         if (ph->page_type == 1) break;
+        if (BT_HOP_TRIPPED(&bt, hops)) { page_id = 0; break; }
         int pos = page_bsearch(page, min_val, min_len);
         if (pos == 0) page_id = ph->next_leaf;
         else page_id = entry_child(page_entry(page, pos - 1));
@@ -3230,6 +3435,7 @@ static int btree_range_ex_impl(const char *path,
 
     /* Scan leaf chain from min to max */
     while (page_id != 0) {
+        if (BT_HOP_TRIPPED(&bt, hops)) break;
         uint8_t *page = bt_page(&bt, page_id);
         BtPageHeader *ph = (BtPageHeader *)page;
         int start = page_bsearch(page, min_val, min_len);
@@ -3273,7 +3479,7 @@ static int btree_range_desc_ex_impl(const char *path, const char *min_val, size_
 int btree_range_desc_ex(const char *path, const char *min_val, size_t min_len, int min_exclusive, const char *max_val, size_t max_len, int max_exclusive, bt_result_cb cb, void *ctx) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_range_desc_ex_impl(path, min_val, min_len, min_exclusive, max_val, max_len, max_exclusive, cb, ctx);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_range_desc_ex_impl(const char *path,
@@ -3296,14 +3502,17 @@ static int btree_range_desc_ex_impl(const char *path,
     size_t leaf_count = 0, leaf_cap = 0;
 
     uint32_t page_id = fh->root_page;
+    uint32_t hops = 0;
     while (1) {
         uint8_t *page = bt_page(&bt, page_id);
         BtPageHeader *ph = (BtPageHeader *)page;
         if (ph->page_type == 1) break;
+        if (BT_HOP_TRIPPED(&bt, hops)) { page_id = 0; break; }
         /* Internal node: next_leaf stores the leftmost child. */
         page_id = ph->next_leaf;
     }
     while (page_id != 0) {
+        if (BT_HOP_TRIPPED(&bt, hops)) break;
         if (leaf_count >= leaf_cap) {
             leaf_cap = leaf_cap ? leaf_cap * 2 : 1024;
             uint32_t *nl = realloc(leaves, leaf_cap * sizeof(uint32_t));
@@ -3389,6 +3598,7 @@ static int btree_range_desc_ex_impl(const char *path,
 
 struct BtRangeIter {
     BtFile bt;
+    char   path[PATH_MAX];   /* for the self-heal damage hook */
     int    valid;            /* 0 once finished — bt has been released */
     int    desc;
     /* Bounds */
@@ -3405,6 +3615,7 @@ struct BtRangeIter {
     uint8_t yield_hash[BT_HASH_SIZE];
     /* ASC state — straight forward leaf-chain walk. */
     uint32_t fwd_page_id;    /* current leaf page (0 = exhausted) */
+    uint32_t fwd_hops;       /* descent + chain hops so far (cycle bound) */
     LeafIter fwd_leaf;       /* prefix-decode state for the current page */
     int      fwd_pending;    /* leaf_iter is positioned AT a valid entry — yield
                                 without advancing (set by initial seek and by
@@ -3426,16 +3637,20 @@ struct BtRangeIter {
 static void iter_seek_fwd(BtRangeIter *it) {
     BtFileHeader *fh = (BtFileHeader *)it->bt.map;
     uint32_t page_id = fh->root_page;
+    uint32_t hops = 0;
     while (1) {
         uint8_t *page = bt_page(&it->bt, page_id);
         BtPageHeader *ph = (BtPageHeader *)page;
         if (ph->page_type == 1) break;
+        if (BT_HOP_TRIPPED(&it->bt, hops)) { page_id = 0; break; }
         int pos = page_bsearch(page, it->min_val, it->min_len);
         if (pos == 0) page_id = ph->next_leaf;
         else page_id = entry_child(page_entry(page, pos - 1));
     }
+    it->fwd_hops = hops;
     /* Walk forward across leaves until we find one with an in-range slot. */
     while (page_id != 0) {
+        if (BT_HOP_TRIPPED(&it->bt, it->fwd_hops)) { page_id = 0; break; }
         uint8_t *page = bt_page(&it->bt, page_id);
         int start = page_bsearch(page, it->min_val, it->min_len);
         leaf_iter_init(&it->fwd_leaf, page);
@@ -3463,7 +3678,10 @@ static int iter_next_fwd(BtRangeIter *it) {
             /* Page exhausted — advance to next leaf and retry. */
             BtPageHeader *ph = (BtPageHeader *)bt_page(&it->bt, it->fwd_page_id);
             uint32_t next = ph->next_leaf;
-            if (next == 0) { it->fwd_page_id = 0; return 0; }
+            if (next == 0 || BT_HOP_TRIPPED(&it->bt, it->fwd_hops)) {
+                it->fwd_page_id = 0;
+                return 0;
+            }
             it->fwd_page_id = next;
             leaf_iter_init(&it->fwd_leaf, bt_page(&it->bt, next));
             /* Slot 0 of every leaf is an anchor (full-key suffix), so the
@@ -3696,6 +3914,7 @@ BtRangeIter *btree_range_iter_open(const char *path,
         LOG_ERROR(LOG_SUB_BTREE, "btree_range_iter_open %s: calloc(BtRangeIter) failed", path);
         return NULL;
     }
+    snprintf(it->path, sizeof it->path, "%s", path);
     int acq = bt_acquire_shard_reader(&it->bt, path);
     if (acq < 0) { free(it); return NULL; }
     if (acq == 0) {
@@ -3726,6 +3945,7 @@ BtRangeIter *btree_range_iter_open(const char *path,
         unsigned damage0 = bt_tl_damage;
         iter_seek_fwd(it);
         if (bt_tl_damage != damage0) {
+            bt_fault(path, "decoder damage at seek", EUCLEAN);
             bt_release(&it->bt);
             free(it);
             errno = EUCLEAN;
@@ -3742,7 +3962,7 @@ static int btree_range_iter_next_impl(BtRangeIter *it, const char **value, size_
 int btree_range_iter_next(BtRangeIter *it, const char **value, size_t *vlen, const uint8_t **hash16) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_range_iter_next_impl(it, value, vlen, hash16);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(it->path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_range_iter_next_impl(BtRangeIter *it,
@@ -3776,7 +3996,7 @@ static int btree_walk_all_values_impl(const char *path, bt_value_only_cb cb, voi
 int btree_walk_all_values(const char *path, bt_value_only_cb cb, void *ctx) {
     unsigned damage0 = bt_tl_damage;
     int rc = btree_walk_all_values_impl(path, cb, ctx);
-    if (bt_tl_damage != damage0) { errno = EUCLEAN; return -1; }
+    if (bt_tl_damage != damage0) { bt_fault(path, "decoder damage", EUCLEAN); errno = EUCLEAN; return -1; }
     return rc;
 }
 static int btree_walk_all_values_impl(const char *path, bt_value_only_cb cb, void *ctx) {
@@ -3819,6 +4039,7 @@ static int btree_walk_all_values_impl(const char *path, bt_value_only_cb cb, voi
            (CID 1696448 / CID 1696465): page_id descends via on-disk
            next_leaf pointers with no inherent bound. */
         if (page_id >= walk_page_count || ++walk_hops > walk_page_count) {
+            bt_note_damage();
             if (set_seq) madvise(bt.map, bt.map_size, MADV_RANDOM);
             bt_release(&bt); return 0;
         }
@@ -3841,10 +4062,12 @@ static int btree_walk_all_values_impl(const char *path, bt_value_only_cb cb, voi
         /* Same corrupted-pointer / cycle guard as above: page_id advances
            via ph->next_leaf with no inherent bound (CID 1696448). */
         if (page_id >= walk_page_count || ++chain_hops > walk_page_count) {
+            bt_note_damage();
             break;
         }
         uint8_t *page = bt_page(&bt, page_id);
         BtPageHeader *ph = (BtPageHeader *)page;
+        if (!bt_count_ok(page, 1)) break;   /* notes damage */
         int cnt = ph->count;
         for (int slot = 0; slot < cnt; slot++) {
             uint8_t *e = page_entry(page, slot);
@@ -3853,9 +4076,11 @@ static int btree_walk_all_values_impl(const char *path, bt_value_only_cb cb, voi
             if ((slot & (BT_LEAF_RESTART_K - 1)) == 0) {
                 /* Anchor — full key in suffix bytes. */
                 key_len = slen;
+                if (plen != 0) bt_note_damage();
                 if (key_len > BT_MAX_VAL_LEN) key_len = BT_MAX_VAL_LEN;
                 memcpy(key_buf, leaf_entry_suffix(e), key_len);
             } else {
+                if ((size_t)plen > key_len) bt_note_damage();
                 /* Prefix-compressed: keep first plen bytes of previous
                    key, append this slot's suffix. */
                 /* plen ≤ 255 (uint8_t) and BT_MAX_VAL_LEN is 544, so
@@ -4641,6 +4866,7 @@ extract_failed:
     free(entries);
     bt_release(&bt);
     *out_failed = 1;
+    if (saved_errno == EINVAL) bt_fault(path, "extract walk mismatch", EINVAL);
     errno = saved_errno;
 #undef BT_EXTRACT_FAIL
     return NULL;
@@ -4815,6 +5041,7 @@ typedef struct {
     size_t  vlen;
     uint8_t hash[BT_HASH_SIZE];
     int     has_entry;
+    int     failed;       /* the iterator hit a damaged leaf: the walk must fail, not end */
     int     tie_id;       /* caller-supplied tie-breaker (shard id or IN index) */
 } OrderedRangeCursor;
 
@@ -4859,7 +5086,9 @@ static void or_pull(OrderedRangeCursor *c) {
     const char *v;
     size_t vl;
     const uint8_t *h;
-    if (btree_range_iter_next(c->iter, &v, &vl, &h)) {
+    int nrc = btree_range_iter_next(c->iter, &v, &vl, &h);
+    if (nrc < 0) { c->failed = 1; c->has_entry = 0; return; }   /* damage: the walk fails (EUCLEAN) */
+    if (nrc == 1) {
         c->vlen = vl > BT_MAX_VAL_LEN ? BT_MAX_VAL_LEN : vl;
         memcpy(c->value, v, c->vlen);
         memcpy(c->hash, h, BT_HASH_SIZE);
@@ -4949,6 +5178,7 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
                 break;
             }
             or_pull(&cursors[s]);
+            if (cursors[s].failed) { walk_rc = -1; errno = EUCLEAN; break; }
             if (cursors[s].has_entry) heap[nh++] = s;
         }
         if (walk_rc != 0) break;
@@ -4964,6 +5194,7 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
                 int already_delivered = desc ? (hc >= 0) : (hc <= 0);
                 if (already_delivered) {
                     or_pull(bc);
+                    if (bc->failed) { walk_rc = -1; errno = EUCLEAN; break; }
                     if (bc->has_entry) or_merge_sift_down(heap, nh, 0, cursors, desc);
                     else {
                         resume[sid].done = 1;
@@ -4994,6 +5225,7 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
 
             int had_iter = (bc->iter != NULL);
             or_pull(bc);
+            if (bc->failed) { walk_rc = -1; errno = EUCLEAN; break; }
             if (bc->has_entry) {
                 or_merge_sift_down(heap, nh, 0, cursors, desc);
             } else {
@@ -5002,7 +5234,7 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
                 if (nh > 0) or_merge_sift_down(heap, nh, 0, cursors, desc);
             }
         }
-        if (!h.released) break;
+        if (walk_rc != 0 || !h.released) break;
     }
 
     int saved_errno = errno;
