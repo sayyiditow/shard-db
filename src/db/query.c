@@ -4102,16 +4102,9 @@ static void *bm_intersect_shard_worker(void *raw) {
         }
     }
 
-    /* Byte-level AND + popcount.  Byte-level rather than uint64_t for
-     * unaligned-safety: stride is rarely a multiple of 8, so vidx>0
-     * bitmaps start at unaligned offsets.  Matches bm_count's pattern. */
-    size_t local = 0;
-    for (uint32_t b = 0; b < min_stride; b++) {
-        uint8_t and_byte = 0xFF;
-        for (int i = 0; i < a->n_leaves; i++)
-            and_byte &= bmap_bytes[i][b];
-        local += (size_t)__builtin_popcount(and_byte);
-    }
+    uint32_t leaf_slots[MAX_INTERSECT_LEAVES];
+    for (int i = 0; i < a->n_leaves; i++) leaf_slots[i] = bm_slots(bm[i]);
+    size_t local = bm_and_popcount(bmap_bytes, leaf_slots, a->n_leaves, min_stride);
     a->count = local;
 
 cleanup:

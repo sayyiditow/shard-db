@@ -4,6 +4,17 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (bitmap hardening, self-heal stage 3a)
+
+**A bitmap file whose header or dictionary does not describe a usable file is now rejected with `EUCLEAN` instead of being read out of bounds or answering wrong.** The repair is `reindex` (runtime quarantine and automatic heal for bitmaps is stage 3b).
+- **Validation.** One validator (`bm_hdr_validate`) replaces the ad-hoc checks: magic, version, flags, stride (computed in 64 bits; the old 32-bit helper wrapped for `slots` near 2^32), `dict_off`/`bitmaps_off` order, body inside the file, `n_values` within `max_values` (not for bool files, whose dictionary is fixed at two values), and, on a cold open, a dictionary walk that must end exactly where the bitmaps start. A cached file's header is re-checked on every open (O(1)), so in-place damage behind a live mapping no longer reads past it. The dictionary is walked on a cold open and when a keyfile rebuild remaps the file; every cached open also compares a per-entry checksum of the dictionary region (recomputed whenever this process replaces the file), so in-place damage to a value or length behind a live mapping fails with `EUCLEAN` instead of silently mis-answering.
+- **Keyfile rebuilds.** A bitmap with a damaged dictionary is skipped and retired during growth or compaction (as a damaged header already was) instead of aborting every growth of that shard; `bm_file_is_corrupt` now applies the same full check.
+- **Dictionary.** Adding a value to a dictionary whose walk is short or inexact is refused, so a poisoned dictionary can no longer drop values or re-index the rest.
+- **Publish.** Replacing a bitmap file opens, maps and validates the new file before the rename; a failure leaves the live file, the handle and the cache entry untouched (previously a failed `open`/`mmap` after the rename could leave a closed fd or an unmapped map in the cache entry).
+- **Full disk.** New dictionary values, grown tails and rebuild temporaries reserve their blocks (`posix_fallocate`), so ENOSPC fails the operation instead of faulting with SIGBUS on the first bit store. A failure surfaces from a write as a generic window failure. On filesystems without native fallocate (glibc then emulates it by writing every block) each of these operations writes its full file instead of a sparse extend.
+- **Counts.** `bm_count` and the AND-popcount ignore padding bits above `slots`.
+- **Upgrade note.** No on-disk format change; every file the engine writes passes the validator. A file that loaded before despite an out-of-range field now fails to open with `EUCLEAN`; run `reindex`.
+
 ## Unreleased (btree self-heal, stage 2)
 
 **Damage to a btree or trigram index file found while serving is now healed without a restart.** A failed btree `fdatasync`, a failed dirty-page flush at cache eviction, damage reported by a page decoder or iterator, and a bulk-merge extract mismatch quarantine the owning object in memory and write the durable `.btheal-pending` flag; a background healer then rebuilds the object (marker sweep, strict reindex, flag removal). See [Indexes → Damaged index files](../concepts/indexes.md#damaged-index-files).

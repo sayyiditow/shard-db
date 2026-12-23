@@ -62,6 +62,8 @@ For `bool` and `enum` fields, declare the bitmap explicitly — `field:bitmap` o
 
 Bitmap's per-shard dict cap is 256 by default (override `bitmap(N)` up to 65535). When the cap is exceeded the wire layer surfaces an actionable error pointing at btree — the operator should switch the field's index type.
 
+A bitmap file is validated whenever it is opened: header fields and body bounds, plus the dictionary (walked on a cold open; checksummed on every cached open). A file that fails is refused with `EUCLEAN` rather than read out of bounds, and `reindex <dir> <obj>` rebuilds it. A keyfile growth or compaction skips and retires a damaged bitmap instead of aborting. Space for new dictionary values, grown tails and rebuild temporaries is reserved up front, so a full disk fails the operation with `ENOSPC` instead of faulting.
+
 ## Single and composite indexes
 
 ### Single-field
