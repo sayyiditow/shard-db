@@ -1650,6 +1650,22 @@ static int storage_recovery_index_diff(const char *db_root, const char *object,
         }
         nidx = keep;
     }
+    if (nidx > 0 && btheal_replay_skip_bitmap(db_root, object, kf_shard)) {
+        /* Only a heal attempt that has just made its heal marker for this kf
+           shard durable skips the bitmap edit: the shard's bitmaps are
+           rebuilt from the records before anything trusts them again. The
+           live writer gate never reaches here with the skip set. */
+        int keep = 0;
+        for (int i = 0; i < nidx; i++) {
+            if (idx_types[i] == IT_BITMAP) continue;
+            if (keep != i) {
+                memcpy(idx_fields[keep], idx_fields[i], sizeof idx_fields[keep]);
+                idx_types[keep] = idx_types[i];
+            }
+            keep++;
+        }
+        nidx = keep;
+    }
     if (nidx == 0) return 0;
     TypedSchema *ts = load_typed_schema(db_root, object);
     if (!ts) {

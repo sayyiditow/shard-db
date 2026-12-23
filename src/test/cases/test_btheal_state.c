@@ -66,13 +66,13 @@ static int test_state(void) {
     /* path shape rule: negatives first, none creates an entry */
     const char *bad[] = {
         "/tmp/x/000.idx", "d/o/indexes/f/000.idx.bak",
-        "d/o/indexes/f/001.bm", "d/o/indexes/f/0g1.idx",
+        "d/o/indexes/f/001.bm.new.1", "d/o/indexes/f/0g1.idx",
         "d/o/indexes/f/1.idx", "d/o/indexes/f/00A.idx",
         "d/o/foo/f/001.idx", "d/o/indexes/f/001.idx.new.1", "d/o/indexes//001.idx",
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         const char *pth = bad[i][0] == '/' ? bad[i] : ipath(bad[i]);
-        ASSERT_EQ_INT(btheal_path_shape(pth, dir, sizeof dir, obj, sizeof obj), 0, bad[i]);
+        ASSERT_EQ_INT(btheal_path_shape(pth, dir, sizeof dir, obj, sizeof obj, NULL, NULL), 0, bad[i]);
         btheal_quarantine_path(pth, "t", EIO);
     }
     ASSERT_EQ_INT(btheal_object_state("d", "o"), 0, "no entry from bad paths");
@@ -81,7 +81,7 @@ static int test_state(void) {
     /* positive, hex shard id; quarantine and block */
     char good[PATH_MAX];
     snprintf(good, sizeof good, "%s", ipath("d/o/indexes/f/00a.idx"));
-    ASSERT_EQ_INT(btheal_path_shape(good, dir, sizeof dir, obj, sizeof obj), 1, "00a.idx shape");
+    ASSERT_EQ_INT(btheal_path_shape(good, dir, sizeof dir, obj, sizeof obj, NULL, NULL), 1, "00a.idx shape");
     ASSERT_TRUE(!strcmp(dir, "d") && !strcmp(obj, "o"), "dir and object parsed");
     btheal_quarantine_path(good, "unit test", EUCLEAN);
     ASSERT_EQ_INT(btheal_object_state("d", "o"), BTHEAL_QUARANTINED, "quarantined");

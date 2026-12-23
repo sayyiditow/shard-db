@@ -520,6 +520,17 @@ void req_bitmap_file_path(char *out, size_t outlen,
 int  slotcask_bmfix_marked_shards(const char *data_dir, int splits,
                                   uint8_t *out_mask);
 int  slotcask_bmfix_clear(const char *data_dir);
+int  slotcask_bmfix_clear_covered(const char *data_dir, int splits, const uint8_t *covered);
+/* Stage 3b heal marker `.bmfix-q<shard>` / `.bmfix-qall` (see slotcask.c):
+   durable create (file + indexes/ fsync), idempotent; shard < 0 = all. */
+int  slotcask_bmfix_heal_marker_write(const char *data_dir, int shard);
+/* kf shards named by the object's pending KFM2 markers; -1 on scan failure. */
+int  slotcask_marker_pending_kf_shards(const char *data_dir, int splits,
+                                       uint8_t *out_mask);
+#ifdef TEST_BUILD
+void slotcask_test_fail_heal_marker_n(int n, const char *path_substr);
+void slotcask_test_fail_bmclear_n(int n);
+#endif
 /* Remove leftover "<NNN>.bm.remap" temporaries only (startup, no marker). 0 / -1. */
 int  slotcask_bmfix_sweep(const char *data_dir);
 

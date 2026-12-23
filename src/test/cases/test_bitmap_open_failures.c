@@ -930,9 +930,12 @@ static int bmf_daemon_start(BmfDaemon *d, const char *qbuf_mb) {
     bmf_budget_total_ms = BMF_WORK_BUDGET_MS + BMF_CLEANUP_RESERVE_MS;
     int64_t prev = test_fixture_set_start_deadline_ms(
         bmf_budget_anchor + BMF_WORK_BUDGET_MS);
+    /* These tests pin the stage-3a contract (a damaged required source fails
+     * the read); keep the stage-3b runtime heal off so it cannot repair it. */
+    setenv("BT_TEST_NO_RUNTIME_HEAL", "1", 1);
     int rc = qbuf_mb ? test_env_start_ex(&d->env, qbuf_mb) : test_env_start(&d->env);
     test_fixture_set_start_deadline_ms(prev);
-    if (rc != 0) return 1;
+    if (rc != 0) { unsetenv("BT_TEST_NO_RUNTIME_HEAL"); return 1; }
     TestClientCfg cfg = { .port = d->env.port };
     d->tc = tc_connect(&cfg);
     if (!d->tc) return 2;
@@ -945,6 +948,7 @@ static void bmf_daemon_stop(BmfDaemon *d) {
     if (d->tc) tc_close(d->tc);
     d->tc = NULL;
     test_env_stop(&d->env);
+    unsetenv("BT_TEST_NO_RUNTIME_HEAL");
     bmf_budget_anchor = 0;
     bmf_budget_total_ms = BMF_WORK_BUDGET_MS;
 }
@@ -1356,7 +1360,8 @@ static int bmf_check_group_counts(BmfDaemon *d, const BmfOracle *o,
         return 0;
     }
     free(resp);
-    int mismatch = (n != 4);
+    /* Exact buckets: a group with a zero oracle count has no bucket. */
+    int mismatch = (n < 0 || n > 4);
     for (int v = 0; v < 4 && !mismatch; v++) {
         char want[8];
         snprintf(want, sizeof(want), "%d", v);
@@ -1368,7 +1373,16 @@ static int bmf_check_group_counts(BmfDaemon *d, const BmfOracle *o,
                 break;
             }
         }
-        if (!found) mismatch = 1;
+        if (!found && counts[v] != 0) mismatch = 1;
+    }
+    for (int b = 0; b < n && !mismatch; b++) {
+        int known = 0;
+        for (int v = 0; v < 4; v++) {
+            char want[8];
+            snprintf(want, sizeof(want), "%d", v);
+            if (strcmp(labels[b], want) == 0) known = 1;
+        }
+        if (!known) mismatch = 1;
     }
     if (mismatch) {
         TAP_DIAG("# %s: group buckets are not the exact oracle\n", label);
@@ -2467,8 +2481,10 @@ static int test_bitmap_read_error_propagation_run(void) {
 
     /* Complement prefilter (majority criteria) via top-N aggregate. */
     {
-        long comp[4];
-        bmf_oracle_group_counts(&d.o, 1, comp);
+        long comp[4] = {0, 0, 0, 0};   /* f1 groups among f0 == 0 rows */
+        for (long i = 1; i <= d.o.seeded; i++)
+            if (!bmf_is_deleted(i) && bmf_f0_for(i) == 0)
+                comp[bmf_f1_for(i)]++;
         failures += bmf_check_group_counts(&d, &d.o,
             "\"aggregates\":[{\"fn\":\"count\"}],"
             "\"criteria\":[{\"field\":\"f0\",\"op\":\"eq\",\"value\":\"0\"}],"

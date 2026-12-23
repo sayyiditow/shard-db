@@ -384,7 +384,7 @@ int btree_idx_exists(const char *db_root, const char *object,
                      const char *field, int splits) {
     /* A quarantined/degraded object (btree self-heal) plans no btree/trigram
        index: every caller then takes its existing scan fallback. */
-    if (btheal_state_eff(db_root, object) != BTHEAL_NONE) return 0;
+    if (btheal_kinds_eff(db_root, object) & BTHEAL_K_BTREE) return 0;
     int n = index_splits_for(splits);
     for (int s = 0; s < n; s++) {
         char idx_path[PATH_MAX];
@@ -5741,7 +5741,12 @@ int reindex_one_object_locked(const char *eff_root, const char *dir,
 
     if (heal_state != BTHEAL_NONE) {
         if (rebuild_rc == 0 && !composites_only) {
-            if (btheal_remove_flag(eff_root, obj) != 0) rebuild_rc = -1;
+            /* claim cleared and epoch bumped before the flag goes away, and
+               again after the attempt, whether or not it succeeded */
+            btheal_claim_remove_begin(dir, obj);
+            int flag_rc = btheal_remove_flag(eff_root, obj);
+            btheal_claim_remove_end(dir, obj);
+            if (flag_rc != 0) rebuild_rc = -1;
             else btheal_clear(dir, obj);
         }
         btheal_set_rebuilding(dir, obj, 0);

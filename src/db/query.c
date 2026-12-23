@@ -2607,7 +2607,7 @@ static int idx_find_streaming(const char *db_root, const char *object,
 
     if (sdb && field_index_type(db_root, object, primary_crit->field)
                == IT_BTREE &&
-        btheal_state_eff(db_root, object) == BTHEAL_NONE) {
+        !(btheal_kinds_eff(db_root, object) & BTHEAL_K_BTREE)) {
         /* Lock-safe executor: per-worker chunked walkers close their own
          * bt iterator before every blocking kf fetch (AB-BA fix,
          * docs/plans/2026-08-27-bt-kf-lock-inversion-chunked-fetch.md).
@@ -4259,12 +4259,14 @@ int field_has_index_type(const char *db_root, const char *object,
     /* A bitmap-disabled object plans no bitmap: while the escape flag is
        set the .bm files may still name old kf slots (bmfix repair failed
        at startup), so bitmap entries don't count until reindex heals. */
+    int heal_kinds = btheal_kinds_eff(db_root, object);
     int bitmap_gated = want == IT_BITMAP &&
-                       slotcask_bmfix_object_disabled(db_root, object);
-    /* Btree self-heal: while an object's btree/trigram files are quarantined
-       the planner sees neither (bitmap planning stays available). */
-    if ((want == IT_BTREE || want == IT_TRIGRAM) &&
-        btheal_state_eff(db_root, object) != BTHEAL_NONE)
+                       (slotcask_bmfix_object_disabled(db_root, object) ||
+                        (heal_kinds & BTHEAL_K_BITMAP));
+    /* Self-heal, per kind: while an object's btree/trigram files are
+       quarantined the planner sees neither; while its bitmaps are, it sees no
+       bitmap (the other family stays available). */
+    if ((want == IT_BTREE || want == IT_TRIGRAM) && (heal_kinds & BTHEAL_K_BTREE))
         return 0;
     for (int i = 0; i < count; i++) {
         if (bitmap_gated && types[i] == IT_BITMAP) continue;
@@ -4317,10 +4319,25 @@ enum IndexType field_index_type(const char *db_root, const char *object,
     enum IndexType types[MAX_FIELDS];
     /* -1 (index.conf unreadable, D16) = no index: scan fallback. */
     int count = load_index_specs(db_root, object, fields, types, MAX_FIELDS);
+    /* Not gated by the bitmap self-heal state for a bitmap-only field: this is
+       the executor's view. A request planned before the object quarantined
+       must reach the bitmap walk and fail EUCLEAN there; gating it here would
+       send such a field into the btree dispatch, which reads no files and
+       answers an empty set. A field that also has a btree index follows the
+       planner to the btree (below). The planner gate is field_has_index_type. */
     int bitmap_gated = slotcask_bmfix_object_disabled(db_root, object);
     for (int i = 0; i < count; i++) {
         if (bitmap_gated && types[i] == IT_BITMAP) continue;
-        if (strcmp(fields[i], field) == 0) return types[i];
+        if (strcmp(fields[i], field) != 0) continue;
+        if (types[i] == IT_BITMAP && !field_has_index_type(db_root, object, field, IT_BITMAP)) {
+            /* Bitmap quarantined/degraded: the planner chose the btree for a
+               field declared with both. Follow it; a bitmap-only field keeps
+               its bitmap answer (and fails EUCLEAN) rather than falling into
+               the btree dispatch, which would read nothing. */
+            for (int j = 0; j < count; j++)
+                if (types[j] == IT_BTREE && strcmp(fields[j], field) == 0) return IT_BTREE;
+        }
+        return types[i];
     }
     return IT_BTREE;
 }

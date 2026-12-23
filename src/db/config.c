@@ -523,6 +523,15 @@ int load_db_root(char *out, size_t outlen) {
             /* Test-only knob: the btree-heal flag write fails with this
                errno (0 disarms). Not a documented production setting. */
             btheal_test_fail_flag_write(atoi(p + 28));
+        } else if (strncmp(p, "BTHEAL_TEST_BACKOFF_MS=", 23) == 0) {
+            /* Test-only knob: fixed initial runtime-heal backoff in ms, set
+               before startup creates entries (0 = default). Not a documented
+               production setting. */
+            btheal_test_set_backoff_ms(atoi(p + 23));
+        } else if (strncmp(p, "BTHEAL_TEST_FAIL_FLAG_REMOVE=", 29) == 0) {
+            /* Test-only knob: the next N btree-heal flag removals fail after
+               the unlink (0 disarms). Not a documented production setting. */
+            btheal_test_fail_flag_remove_n(atoi(p + 29));
         } else if (strncmp(p, "BTHEAL_TEST_FAIL_HEAL=", 22) == 0) {
             /* Test-only knob: the startup btree rebuild fails with this
                errno (0 disarms). Not a documented production setting. */

@@ -719,7 +719,9 @@ static int test_bitmap_resplit_corrupt_bitmap(void) {
     Br *b = calloc(1, sizeof(*b));
     ASSERT_NOT_NULL(b, "alloc");
     if (!b) return 1;
-    if (br_open(b) != 0) { free(b); return 1; }
+    /* pins the stage-3a skip-and-keep-marker contract: no runtime heal */
+    setenv("BT_TEST_NO_RUNTIME_HEAL", "1", 1);
+    if (br_open(b) != 0) { unsetenv("BT_TEST_NO_RUNTIME_HEAL"); free(b); return 1; }
     ASSERT_EQ_INT(br_bulk(b, 0, 300), 0, "load before the damage");
     ASSERT_EQ_INT(br_bulk_delete(b, 2), 0, "delete every 2nd row (shards now have tombstones)");
     char root[256], bm[600];
@@ -742,6 +744,7 @@ static int test_bitmap_resplit_corrupt_bitmap(void) {
     ASSERT_EQ_INT(br_restart_kill(b, 0), 0, "restart");
     br_check(b, "after startup repair");
     ASSERT_TRUE(!br_marker_exists(b), "startup repair cleared the marker");
+    unsetenv("BT_TEST_NO_RUNTIME_HEAL");
     br_close(b);
     free(b);
     return t_ctx->failed > 0 ? 1 : 0;
