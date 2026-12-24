@@ -330,6 +330,9 @@ static int test_bmheal_degraded_run(void) {
     rt_ctl(r, OP_FAIL_HEAL_N, 1, "");
     rt_ctl(r, OP_QUARANTINE_PATH, 0, p);
     ASSERT_TRUE(rt_wait_state(r, 2, 15000), "rebuild forced to fail: DEGRADED");
+    /* Park the retry before its lock so a slow (TSan/coverage) run of the
+       checks below cannot outlast the 700 ms backoff and heal first. */
+    rt_ctl(r, OP_HOLD, 1, "");
     ASSERT_EQ_INT((int)rt_ctl(r, OP_ENTRY, E_KINDS, "hs/t"), 2, "BITMAP kind");
     for (int c = 0; c < 6; c++)
         ASSERT_EQ_INT(rt_count_color(r, COLORS[c]), expect_color(c), "bitmap-field count answers by scan while DEGRADED");
@@ -342,6 +345,7 @@ static int test_bmheal_degraded_run(void) {
                       "[{\"field\":\"s\",\"op\":\"eq\",\"value\":\"v00007\"}]}");
     ASSERT_TRUE(g && atoi(g) == 1, "a btree-field query still answers");
     free(g);
+    rt_ctl(r, OP_RELEASE, 0, "");
     ASSERT_TRUE(rt_wait_state(r, 0, 20000), "the retry heals");
     ASSERT_EQ_INT(any_bmfix(r), 0, "no marker left");
     w = rt_q(r, "{\"mode\":\"insert\",\"dir\":\"hs\",\"object\":\"t\",\"key\":\"kd\","
@@ -896,12 +900,13 @@ static int test_bmheal_replay_other_shard_run(void) {
     Rt *r = calloc(1, sizeof *r);
     if (rt_open(r) != 0) { free(r); return 1; }
     char req[8192];
-    int off = snprintf(req, sizeof req, "{\"mode\":\"bulk-insert\",\"dir\":\"hs\",\"object\":\"t\",\"records\":[");
+    size_t off = 0;
+    tu_appendf(req, sizeof req, &off, "{\"mode\":\"bulk-insert\",\"dir\":\"hs\",\"object\":\"t\",\"records\":[");
     for (int i = NREC; i < NREC + 40; i++)
-        off += snprintf(req + off, sizeof req - (size_t)off,
-                        "%s{\"key\":\"k%05d\",\"value\":{\"s\":\"v%05d\",\"n\":%d,\"c\":\"%s\"}}",
-                        i == NREC ? "" : ",", i, i, i, COLORS[i % 6]);
-    snprintf(req + off, sizeof req - (size_t)off, "],\"timeout_ms\":3000}");
+        tu_appendf(req, sizeof req, &off,
+                   "%s{\"key\":\"k%05d\",\"value\":{\"s\":\"v%05d\",\"n\":%d,\"c\":\"%s\"}}",
+                   i == NREC ? "" : ",", i, i, i, COLORS[i % 6]);
+    tu_appendf(req, sizeof req, &off, "],\"timeout_ms\":3000}");
     rt_ctl(r, OP_FAIL_BM_SYNC, EIO, "");
     char *w = NULL;
     if (tc_request(r->tc, req, &w) != 0) { free(w); w = NULL; }
