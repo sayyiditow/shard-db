@@ -160,7 +160,12 @@ static uint64_t fnv_file(const char *p) {
 }
 static long mtime_ns(const char *p) {
     struct stat st;
-    return stat(p, &st) == 0 ? (long)st.st_mtime * 1000000000L + st.st_mtim.tv_nsec : -1;
+    if (stat(p, &st) != 0) return -1;
+#ifdef __APPLE__
+    return (long)st.st_mtime * 1000000000L + st.st_mtimespec.tv_nsec;
+#else
+    return (long)st.st_mtime * 1000000000L + st.st_mtim.tv_nsec;
+#endif
 }
 
 /* Damage shard `shard`'s bitmap header while the daemon is stopped; restart. */
@@ -326,13 +331,12 @@ static int test_bmheal_degraded_run(void) {
     int sh = rt_pick_shard(r);
     char p[PATH_MAX];
     idx_path(r, p, sizeof p, "c", sh, "bm");
-    rt_ctl(r, OP_BACKOFF, 700, "");
+    /* The backoff must outlast the checks below on slow (TSan/coverage) runs,
+       or the retry heals before the "write refused" check. */
+    rt_ctl(r, OP_BACKOFF, 6000, "");
     rt_ctl(r, OP_FAIL_HEAL_N, 1, "");
     rt_ctl(r, OP_QUARANTINE_PATH, 0, p);
     ASSERT_TRUE(rt_wait_state(r, 2, 15000), "rebuild forced to fail: DEGRADED");
-    /* Park the retry before its lock so a slow (TSan/coverage) run of the
-       checks below cannot outlast the 700 ms backoff and heal first. */
-    rt_ctl(r, OP_HOLD, 1, "");
     ASSERT_EQ_INT((int)rt_ctl(r, OP_ENTRY, E_KINDS, "hs/t"), 2, "BITMAP kind");
     for (int c = 0; c < 6; c++)
         ASSERT_EQ_INT(rt_count_color(r, COLORS[c]), expect_color(c), "bitmap-field count answers by scan while DEGRADED");
@@ -345,8 +349,7 @@ static int test_bmheal_degraded_run(void) {
                       "[{\"field\":\"s\",\"op\":\"eq\",\"value\":\"v00007\"}]}");
     ASSERT_TRUE(g && atoi(g) == 1, "a btree-field query still answers");
     free(g);
-    rt_ctl(r, OP_RELEASE, 0, "");
-    ASSERT_TRUE(rt_wait_state(r, 0, 20000), "the retry heals");
+    ASSERT_TRUE(rt_wait_state(r, 0, 30000), "the retry heals");
     ASSERT_EQ_INT(any_bmfix(r), 0, "no marker left");
     w = rt_q(r, "{\"mode\":\"insert\",\"dir\":\"hs\",\"object\":\"t\",\"key\":\"kd\","
                 "\"value\":{\"s\":\"vd\",\"n\":2,\"c\":\"red\"}}");
