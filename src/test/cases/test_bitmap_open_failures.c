@@ -3972,9 +3972,10 @@ static int bmf_floor_budget_child(void) {
     }
 
     /* Shared-budget: floor does not fit the remaining budget, ordinary does.
-     * Floor charge for m=100: 8192 slots; ordinary: 256 slots. A limit
-     * between them refuses only the floor. */
-    size_t per = sizeof(uint8_t[16]) + sizeof(uint32_t) + sizeof(KeySet);
+     * Floor charge for m=100: 8192 slots; ordinary: a few hundred (128 seen).
+     * The limit below is sized from a 256-slot charge, above any ordinary
+     * allocation and far below the floor, so it refuses only the floor. */
+    size_t per = sizeof(uint8_t[16]) + sizeof(uint32_t);   /* arrays only, as keyset_allocation_bytes charges */
     size_t floor_charge = sizeof(KeySet) + 8192 * per;
     size_t ordinary_charge = sizeof(KeySet) + 256 * per;
     (void)floor_charge; (void)ordinary_charge;
@@ -3993,6 +3994,7 @@ static int bmf_floor_budget_child(void) {
     unsigned last_slots = 0, overflows = 0, fallbacks = 0, peak = 0;
     query_test_candidate_stats(&last_slots, &overflows, &fallbacks, &peak);
     BMF_CHECK(fallbacks == 0, 12, "no fallback: ordinary sizing is not overflow");
+    BMF_CHECK(last_slots > 0 && last_slots < 8192, 13, "an ordinary allocation was used, not the 8192-slot floor");
     query_test_prepared_budget_limit(0);
 
     /* Neither size fits: the existing pre-emission buffer error. */

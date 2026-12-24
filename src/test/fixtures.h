@@ -150,6 +150,11 @@ int test_env_ctl_set_bt_walk_open_fail(TestEnv *env, int shard);
    find-side keyset builds; the bt range-open seam does not reach their
    shard walks). fail_n = 0 disarms. */
 int test_env_ctl_set_keyset_leaf_fail_alloc(TestEnv *env, int fail_n);
+/* Set the daemon's cap on a find prefilter KeySet (g_ordered_find_keyset_max),
+   and read how many cursor finds skipped the build (the test binary's own
+   copies are a different process). */
+int  test_env_ctl_set_keyset_max(TestEnv *env, size_t cap);
+long test_env_ctl_get_cursor_prefilter_skips(TestEnv *env);
 /* Reset / read the daemon-side Pass-1 parallel-route counter (the test
    binary's own copy is a different process — always go through the
    control channel). */

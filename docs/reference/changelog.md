@@ -4,6 +4,13 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (read-path performance)
+
+**Cursor finds no longer build a prefilter set that is certain to be thrown away.** The cursor path used to build a candidate set from a broad single btree seed and then free it for exceeding the keyset cap (`g_ordered_find_keyset_max`, 100 000). It now skips that build when the planner's capped estimate walk saturated the seed (more than N/`RANDOM_SEQ_COST_RATIO` index entries, default 8), the order-index walk was chosen, and that budget already reaches the cap, so the old code would always have discarded the set. The response is identical; only the wasted build goes away. Unestimable seeds (btree `contains`, `like`, `regex`, `exists`, `len_*`), trigram seeds, bitmap seeds, seeds below the cap, composite, intersect and union plans, and any request with `total` keep the previous path. With the default ratio the effect shows from about 800 000 records up.
+- **Keyset counter.** The KeySet filled-count is split over eight 64-byte-aligned stripes, one per inserting thread (round robin), so parallel index walks no longer bounce one cache line, nor the line that holds the read-mostly `keys`/`state`/`mask` fields. `KeySet` is now allocated 64-byte aligned.
+- **Benchmark.** `shard-db-bench run bench-read-path` times point reads, count, find, cursor, aggregate, join, scan and get-during-bulk-write for A/B comparison with `scripts/bench-ab.py`; `SHARD_BENCH_RECORDS`, `SHARD_BENCH_ONLY` and `SHARD_BENCH_SKIP_SCAN` narrow a run.
+- **Audits.** `docs/plans/2026-12-24-write-path-mmap-vs-pwrite-audit.md` and `2026-12-24-read-path-audit.md` record which stores use `pwrite` versus the mapping and which reads use the mapping, `pread` or `O_DIRECT`. They were written against the tree before these two changes.
+
 ## Unreleased (bitmap self-heal, stage 3b)
 
 **Damage to a bitmap file found while serving is now healed without a restart, shard by shard.** Stage 3a made every bitmap open reject a damaged header or dictionary with `EUCLEAN`; nothing reacted to it. Now the owning object is quarantined (one table entry per object, with a kind mask: btree/trigram and/or bitmap), the damaged kf shards are recorded, and the background healer rebuilds only those shards' bitmaps from the keyfile and segments. See [Indexes → Damaged index files](../concepts/indexes.md#damaged-index-files).

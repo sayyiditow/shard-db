@@ -269,6 +269,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_cursor_total_and_offset.c \
     src/test/cases/test_small_prefilter_orderby.c \
     src/test/cases/test_cursor_bitmap_intersect.c \
+    src/test/cases/test_cursor_prefilter_skip.c \
     src/test/cases/test_float_field_type.c \
     src/test/cases/test_all_field_types.c \
     src/test/cases/test_case_sensitivity.c \
@@ -736,6 +737,7 @@ gcc $MODE_CFLAGS -o shard-db-bench \
     src/bench/bench_incremental.c \
     src/bench/bench_btree.c \
     src/bench/bench_single_write.c \
+    src/bench/bench_read_path.c \
     src/bench/bench_bulk_insert.c \
     src/bench/bench_bulk_update.c \
     src/bench/bench_bitmap_vs_btree.c \

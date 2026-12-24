@@ -6047,6 +6047,14 @@ typedef struct {
        a known offset+limit; left at 0 for count/aggregate or hybrid cases
        that genuinely need every candidate. */
     int target_count;
+    /* target_count > 0 runs the OR children one after another, but the shard
+       walks inside ONE child call the callback concurrently. The set holds
+       `base` entries when the child starts (earlier children have joined; read
+       in or_child_worker) and only this child inserts, so base + added is
+       exactly the old keyset_size() check without summing every counter stripe
+       per insert. */
+    size_t base;
+    _Atomic size_t added;
     int predicate_error;
     _Atomic CandidateBuildFailure reason;
 } OrChildWorkerCtx;
@@ -6067,20 +6075,24 @@ static int or_collect_cb(const char *val, size_t vlen, const uint8_t *hash16, vo
                                                  memory_order_relaxed);
         return -1;
     }
-    if (bm_ks_counted_insert(w->ks, hash16) < 0) {
+    int ins = bm_ks_counted_insert(w->ks, hash16);
+    if (ins < 0) {
         LOG_WARN(LOG_SUB_QUERY, "or_collect_cb: destination keyset capacity exhausted");
         w->reason = CBF_INSERT_CAPACITY;
         return -1;
     }
-    if (w->target_count > 0 &&
-        atomic_load_explicit(&w->ks->n, memory_order_relaxed) >= (size_t)w->target_count) {
-        return -1;
+    if (w->target_count > 0) {
+        size_t n = ins > 0
+            ? atomic_fetch_add_explicit(&w->added, 1, memory_order_relaxed) + 1
+            : atomic_load_explicit(&w->added, memory_order_relaxed);
+        if (w->base + n >= (size_t)w->target_count) return -1;
     }
     return 0;
 }
 
 static void *or_child_worker(void *arg) {
     OrChildWorkerCtx *w = (OrChildWorkerCtx *)arg;
+    if (w->target_count > 0) w->base = keyset_size(w->ks);
     TypedSchema *ts = load_typed_schema(w->db_root, w->object);
     if(btree_dispatch_checked(w->db_root, w->object, w->leaf->field, w->splits,
                    (SearchCriterion *)w->leaf,
@@ -6168,6 +6180,7 @@ KeySet *build_or_keyset_ck(const char *db_root, const char *object, int splits,
         ctxs[i].deadline = dl;
         ctxs[i].target_count = target_count;
         atomic_init(&ctxs[i].reason, CBF_NONE);
+        atomic_init(&ctxs[i].added, 0);
     }
 
     /* Parallel across OR children via parallel_for. or_child_worker calls
@@ -6188,7 +6201,7 @@ KeySet *build_or_keyset_ck(const char *db_root, const char *object, int splits,
     } else {
         for (int i = 0; i < n; i++) {
             if (target_count > 0 &&
-                atomic_load_explicit(&ks->n, memory_order_relaxed) >= (size_t)target_count) {
+                keyset_size(ks) >= (size_t)target_count) {
                 break;
             }
             or_child_worker(&ctxs[i]);
@@ -9094,6 +9107,62 @@ int plan_keyset_materializes_for_test(const char *db_root, const char *object,
 }
 #endif
 
+extern size_t g_ordered_find_keyset_max;
+#ifdef TEST_BUILD
+_Atomic long g_cursor_prefilter_skips;
+long cursor_prefilter_skips_for_test(void) { return atomic_load(&g_cursor_prefilter_skips); }
+#endif
+
+/* True when the cursor path's prefilter KeySet is certain to be discarded, so
+   building it is pure waste. The planner marks a seed `seed_broad` only when
+   its capped estimate walk saturated, i.e. the seed has more than
+   selectivity_budget(N) index entries; when that budget already reaches
+   g_ordered_find_keyset_max, the set built from it would exceed the cap and be
+   freed right after the build (the over-cap discard below). Skipping the build
+   then returns exactly what the discard returned, minus the build. Not
+   skipped: unestimable seeds, trigram seeds (their estimate is only an upper
+   bound), bitmap seeds (own popcount guard), seeds below the cap (the set is
+   used), and any request for a total (it reuses the set). */
+static int cursor_prefilter_wasted(const FilterPlan *fp, int want_total,
+                                   const char *db_root, const char *object,
+                                   size_t N) {
+    if (want_total || fp->kind != FP_PRIMARY_LEAF || fp->source_is_bitmap ||
+        fp->order != FP_ORDER_INDEX_WALK || !fp->seed_broad || fp->n_source < 1)
+        return 0;
+    if (selectivity_budget(N) < __atomic_load_n(&g_ordered_find_keyset_max, __ATOMIC_RELAXED)) return 0;
+    if (pick_index_for_leaf(db_root, object, fp->source_leaves[0]) == IT_TRIGRAM)
+        return 0;
+    return 1;
+}
+
+#ifdef TEST_BUILD
+/* 1 if a cursor find on `criteria` ordered by `order_by` with `limit` skips
+   its prefilter KeySet (no total requested), 0 if it still builds one. */
+int cursor_prefilter_wasted_for_test(const char *db_root, const char *object,
+                                     const char *criteria_json,
+                                     const char *order_by, int limit) {
+    snprintf(g_db_root, PATH_MAX, "%s", db_root);
+    char eff_root[PATH_MAX], bare[256];
+    const char *slash = strchr(object, '/');
+    if (slash) { size_t d=(size_t)(slash-object);
+        snprintf(eff_root,sizeof(eff_root),"%s/%.*s",db_root,(int)d,object);
+        snprintf(bare,sizeof(bare),"%s",slash+1);
+    } else { snprintf(eff_root,sizeof(eff_root),"%s",db_root);
+        snprintf(bare,sizeof(bare),"%s",object); }
+    const char *err = NULL;
+    CriteriaNode *tree = parse_criteria_tree(criteria_json, &err);
+    if (!tree) return -1;
+    Schema sc = load_schema(eff_root, bare);
+    FieldSchema fs; init_field_schema(&fs, eff_root, bare);
+    size_t N = (size_t)get_live_count(eff_root, bare);
+    FilterPlan fp = plan_filter(tree, eff_root, bare, &fs, sc.splits, N,
+                                order_by, 1 /*fetching*/, limit);
+    int wasted = cursor_prefilter_wasted(&fp, 0, eff_root, bare, N);
+    free_criteria_tree(tree);
+    return wasted;
+}
+#endif
+
 /* ============================================================
    D2 executor: fetch-and-sort with streaming top-N.
 
@@ -9520,7 +9589,7 @@ static KeySet *build_keyset_from_plan_ck(const FilterPlan *fp,
                                                     leaf, tf, ts);
             }
             if (pop == SIZE_MAX) return bm_build_fail(out, CBF_HARD, errno);
-            if (pop > g_ordered_find_keyset_max)
+            if (pop > __atomic_load_n(&g_ordered_find_keyset_max, __ATOMIC_RELAXED))
                 return bm_build_fail(out, CBF_NONE, 0);
         }
         return build_keyset_from_leaf_ck(db_root, object, sch->splits,
@@ -9552,7 +9621,7 @@ static KeySet *build_keyset_from_plan_ck(const FilterPlan *fp,
                                                (SearchCriterion **)fp->source_leaves,
                                                fp->n_source, ts, dl);
             if (pop == SIZE_MAX) return bm_build_fail(out, CBF_HARD, errno);
-            if (pop > g_ordered_find_keyset_max)
+            if (pop > __atomic_load_n(&g_ordered_find_keyset_max, __ATOMIC_RELAXED))
                 return bm_build_fail(out, CBF_NONE, 0);
         }
         int small_primary = 0;
@@ -10471,14 +10540,21 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         FilterPlan cursor_fp = plan_filter(tree, db_root, object, &driver_fs,
                                             sch.splits, cursor_N_live,
                                             order_by, 1 /*fetching*/, limit);
-        KeySet *cursor_prefilter_ks = build_keyset_from_plan(&cursor_fp,
-                                                            db_root, object,
-                                                            &sch, &cdl);
+        KeySet *cursor_prefilter_ks = NULL;
+        if (cursor_prefilter_wasted(&cursor_fp, want_total, db_root, object,
+                                    cursor_N_live)) {
+#ifdef TEST_BUILD
+            atomic_fetch_add(&g_cursor_prefilter_skips, 1);
+#endif
+        } else {
+            cursor_prefilter_ks = build_keyset_from_plan(&cursor_fp, db_root,
+                                                         object, &sch, &cdl);
+        }
         /* Optional probe: any failure (hard or budget) discards the whole
            optimization and the walk matches full records instead. */
         if (!cursor_prefilter_ks) errno = 0;
         if (cursor_prefilter_ks &&
-            keyset_size(cursor_prefilter_ks) > g_ordered_find_keyset_max) {
+            keyset_size(cursor_prefilter_ks) > __atomic_load_n(&g_ordered_find_keyset_max, __ATOMIC_RELAXED)) {
             keyset_free(cursor_prefilter_ks);
             cursor_prefilter_ks = NULL;
         }
@@ -11358,7 +11434,7 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                and the walk matches full records instead. */
             if (!prefilter_ks) errno = 0;
             if (prefilter_ks &&
-                keyset_size(prefilter_ks) > g_ordered_find_keyset_max) {
+                keyset_size(prefilter_ks) > __atomic_load_n(&g_ordered_find_keyset_max, __ATOMIC_RELAXED)) {
                 keyset_free(prefilter_ks);
                 prefilter_ks = NULL;
             }

@@ -27,6 +27,8 @@
 #include "btheal.h"
 /* query.c (TEST_BUILD): find-side per-leaf KeySet alloc-fault injection. */
 void build_keyset_leaf_test_set_fail_alloc(int fail_n);
+void set_ordered_find_keyset_max_for_test(size_t v);
+long cursor_prefilter_skips_for_test(void);
 void find_test_arm_timeout_after_row(int on);
 void find_test_set_defer_budget(size_t v);
 /* query_aggregate.c (TEST_BUILD): one-shot bitmap-group deadline seam. */
@@ -106,6 +108,8 @@ enum {
 #define TEST_HOOK_SET_GLOBALS_FIND_TIMEOUT_AFTER_ROW 17
 #define TEST_HOOK_SET_GLOBALS_DEFER_BUDGET 18
 #define TEST_HOOK_SET_GLOBALS_AGG_BITMAP_TIMEOUT 19
+/* a = new g_ordered_find_keyset_max (the cap on a find prefilter KeySet). */
+#define TEST_HOOK_SET_GLOBALS_KEYSET_MAX 20
 /* GET_GLOBALS selectors: 12 replies .a = retained path count; 13 takes
    .a = entry index (0 = oldest retained) and replies .a = XXH64 of the
    exact path bytes (0 when the index is out of range; an unknown
@@ -115,6 +119,8 @@ enum {
 /* Btree self-heal control (btheal_test_ctl): .a = op, .b = number, .text =
    "dir/obj" or a path fragment; the reply .a is the op's value. */
 #define TEST_HOOK_GET_BTHEAL_CTL 16
+/* GET_GLOBALS: how many cursor finds skipped their prefilter KeySet build. */
+#define TEST_HOOK_GET_CURSOR_PREFILTER_SKIPS 17
 /* Restore park sites (INSTALL .phase): SWAPPED = after the renames, before
    the commit fsyncs; COMMITTED = after the commit, before the stage delete. */
 #define TEST_HOOK_KIND_RESTORE_PARK_SWAPPED 5
@@ -489,6 +495,8 @@ static void *test_control_thread_main(void *arg) {
             } else if (msg.phase ==
                        TEST_HOOK_SET_GLOBALS_AGG_BITMAP_TIMEOUT) {
                 agg_test_arm_bitmap_timeout((int)msg.a);
+            } else if (msg.phase == TEST_HOOK_SET_GLOBALS_KEYSET_MAX) {
+                set_ordered_find_keyset_max_for_test((size_t)msg.a);
             }
             /* an unknown selector is ignored (still ACKed): it must never
                fall through into the kf seams */
@@ -519,6 +527,8 @@ static void *test_control_thread_main(void *arg) {
                     val = (uint64_t)index_sync_test_log_count();
                 else if (msg.phase == TEST_HOOK_GET_IDX_SYNC_LOG_PATH_HASH)
                     val = index_sync_test_log_hash((int)(int64_t)msg.a);
+                else if (msg.phase == TEST_HOOK_GET_CURSOR_PREFILTER_SKIPS)
+                    val = (uint64_t)cursor_prefilter_skips_for_test();
                 else if (msg.phase == TEST_HOOK_GET_BTHEAL_CTL) {
                     msg.text[sizeof msg.text - 1] = '\0';
                     val = btheal_test_ctl((int)msg.a, msg.b, msg.text);

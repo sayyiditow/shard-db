@@ -505,12 +505,20 @@ typedef struct {
     _Atomic size_t peak;
 } KeySetBudget;
 
+#define KEYSET_STRIPES 8
+
 typedef struct {
     uint8_t  (*keys)[16];    /* cap buckets of 16-byte xxh128 */
     uint32_t *state;          /* 0=empty, 1=filling, 2=filled */
     size_t   cap;             /* power of two */
     size_t   mask;            /* cap - 1 */
-    _Atomic size_t n;         /* filled count (approximate until all threads join) */
+    /* Filled count, striped so parallel inserters do not bounce one cache line:
+       each stripe sits on its own 64-byte line (the alignment is on the element,
+       so this struct needs a 64-byte-aligned allocation: see keyset_new), each
+       thread bumps its own stripe, keyset_size sums them (approximate until all
+       threads join). The array also sits off the line that holds the read-mostly
+       keys/state/mask fields. */
+    struct { _Atomic size_t v; } __attribute__((aligned(64))) n[KEYSET_STRIPES];
     KeySetBudget *budget;     /* charged budget, NULL when unbudgeted */
     size_t   budget_charge;   /* exact bytes released by keyset_free */
 } KeySet;

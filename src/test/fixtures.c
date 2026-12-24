@@ -1478,6 +1478,25 @@ int test_env_ctl_set_agg_bitmap_timeout(TestEnv *env, int on) {
     return ctl_set_globals(env, 19, (uint64_t)(on ? 1 : 0), 0);
 }
 
+int test_env_ctl_set_keyset_max(TestEnv *env, size_t cap) {
+    /* phase 20 = TEST_HOOK_SET_GLOBALS_KEYSET_MAX (test_control.c). */
+    return ctl_set_globals(env, 20, (uint64_t)cap, 0);
+}
+
+long test_env_ctl_get_cursor_prefilter_skips(TestEnv *env) {
+    /* kind 7 = TEST_HOOK_GET_GLOBALS, phase 17: the daemon's ACK carries
+       the cursor-prefilter skip counter in .a. */
+    if (!env || env->test_control_fd < 0) return -1;
+    TestHookMessage msg = { .kind = 7 /* TEST_HOOK_GET_GLOBALS */,
+                            .phase = 17, .a = 0, .b = 0 };
+    if (test_hook_write_full(env->test_control_fd, &msg, sizeof(msg)) != 0)
+        return -1;
+    TestHookMessage rep = {0};
+    if (test_hook_read_full(env->test_control_fd, &rep, sizeof(rep)) != 0)
+        return -1;
+    return rep.kind == 4 /* TEST_HOOK_ACK */ ? (long)rep.a : -1;
+}
+
 int test_env_ctl_reset_pathlog(TestEnv *env) {
     /* phase 16 = TEST_HOOK_SET_GLOBALS_IDX_SYNC_LOG_RESET
        (test_control.c). */
