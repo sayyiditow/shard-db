@@ -4,6 +4,13 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (read-path performance)
+
+**Cursor finds with a broad range on the sort field no longer build a prefilter set they would discard.** When the planner picks the order-index walk for a single btree seed (it matches more than N/8 rows), the cursor path now walks the index and stops at the limit, as the non-cursor ordered find already did. A cursor `find` with `order_by` and a broad range on that field, limit 100, over 200k records went from 44 ms to 1.65 ms. Results are unchanged; a requested `total`, bitmap seeds and composite, intersect and union plans keep their previous path.
+- **Keyset counter.** The shared filled-count of a KeySet is striped across eight cache lines, so parallel index walks stop contending on one counter (aggregate avg over a btree range, 48 ms to 37 ms).
+- **Benchmark.** `shard-db-bench run bench-read-path` times point reads, count, find, cursor, aggregate, join, scan and get-during-bulk-write for A/B comparison with `scripts/bench-ab.py`.
+- **Audits.** `docs/plans/2026-12-24-write-path-mmap-vs-pwrite-audit.md` and `2026-12-24-read-path-audit.md` record which stores use `pwrite` versus the mapping and which reads use the mapping, `pread` or `O_DIRECT`. No defects found.
+
 ## Unreleased (bitmap self-heal, stage 3b)
 
 **Damage to a bitmap file found while serving is now healed without a restart, shard by shard.** Stage 3a made every bitmap open reject a damaged header or dictionary with `EUCLEAN`; nothing reacted to it. Now the owning object is quarantined (one table entry per object, with a kind mask: btree/trigram and/or bitmap), the damaged kf shards are recorded, and the background healer rebuilds only those shards' bitmaps from the keyfile and segments. See [Indexes → Damaged index files](../concepts/indexes.md#damaged-index-files).

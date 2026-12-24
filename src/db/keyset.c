@@ -77,7 +77,7 @@ KeySet *keyset_new(size_t capacity_hint) {
     ks->mask = cap - 1;
     ks->keys  = calloc(cap, sizeof(*ks->keys));
     ks->state = calloc(cap, sizeof(*ks->state));
-    atomic_init(&ks->n, 0);
+    for (int i = 0; i < KEYSET_STRIPES; i++) atomic_init(&ks->n[i].v, 0);
     if (!ks->keys || !ks->state) {
         LOG_ERROR(LOG_SUB_PLANNER, "keyset_new: calloc failed for keys/state arrays (cap=%zu)", cap);
         free(ks->keys); free(ks->state); free(ks);
@@ -158,6 +158,15 @@ void keyset_free(KeySet *ks) {
     free(ks);
 }
 
+/* Per-thread counter stripe, handed out round-robin on first use. */
+static inline unsigned keyset_stripe(void) {
+    static _Atomic unsigned next;
+    static __thread unsigned mine = (unsigned)-1;
+    if (mine == (unsigned)-1)
+        mine = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) % KEYSET_STRIPES;
+    return mine;
+}
+
 int keyset_insert(KeySet *ks, const uint8_t hash[16]) {
     if (!ks) return -1;
     size_t start = bucket_hash(hash) & ks->mask;
@@ -173,7 +182,7 @@ int keyset_insert(KeySet *ks, const uint8_t hash[16]) {
                 memcpy(ks->keys[b], hash, 16);
                 atomic_store_explicit((_Atomic uint32_t *)&ks->state[b], 2,
                                       memory_order_release);
-                atomic_fetch_add_explicit(&ks->n, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&ks->n[keyset_stripe()].v, 1, memory_order_relaxed);
                 return 1;
             }
             /* CAS lost — another thread took this slot. Re-read state. */
@@ -211,7 +220,10 @@ int keyset_contains(const KeySet *ks, const uint8_t hash[16]) {
 
 size_t keyset_size(const KeySet *ks) {
     if (!ks) return 0;
-    return atomic_load_explicit(&ks->n, memory_order_acquire);
+    size_t total = 0;
+    for (int i = 0; i < KEYSET_STRIPES; i++)
+        total += atomic_load_explicit(&ks->n[i].v, memory_order_acquire);
+    return total;
 }
 
 void keyset_iter(const KeySet *ks,

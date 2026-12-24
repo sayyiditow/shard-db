@@ -6073,7 +6073,7 @@ static int or_collect_cb(const char *val, size_t vlen, const uint8_t *hash16, vo
         return -1;
     }
     if (w->target_count > 0 &&
-        atomic_load_explicit(&w->ks->n, memory_order_relaxed) >= (size_t)w->target_count) {
+        keyset_size(w->ks) >= (size_t)w->target_count) {
         return -1;
     }
     return 0;
@@ -6188,7 +6188,7 @@ KeySet *build_or_keyset_ck(const char *db_root, const char *object, int splits,
     } else {
         for (int i = 0; i < n; i++) {
             if (target_count > 0 &&
-                atomic_load_explicit(&ks->n, memory_order_relaxed) >= (size_t)target_count) {
+                keyset_size(ks) >= (size_t)target_count) {
                 break;
             }
             or_child_worker(&ctxs[i]);
@@ -9094,6 +9094,49 @@ int plan_keyset_materializes_for_test(const char *db_root, const char *object,
 }
 #endif
 
+/* True when the cursor path's prefilter KeySet would be built for nothing.
+   The planner picks the order-index walk (D3) for a single btree seed only
+   when that seed matches more than N/g_random_seq_ratio rows, so the walk
+   fills `limit` within about limit*ratio entries (the non-cursor path takes
+   D3 without any KeySet for the same reason). Materialising a set of that size
+   costs far more than the walk it would save, and past
+   g_ordered_find_keyset_max the set is discarded anyway. Skipped only when
+   no total was requested: a cursor total reuses the set. Bitmap seeds keep
+   their own popcount guard; composite, intersect and union plans are
+   unchanged. */
+static int cursor_prefilter_wasted(const FilterPlan *fp, int want_total) {
+    return !want_total && fp->kind == FP_PRIMARY_LEAF && !fp->source_is_bitmap &&
+           fp->order == FP_ORDER_INDEX_WALK;
+}
+
+#ifdef TEST_BUILD
+/* 1 if a cursor find on `criteria` ordered by `order_by` with `limit` skips
+   its prefilter KeySet (no total requested), 0 if it still builds one. */
+int cursor_prefilter_wasted_for_test(const char *db_root, const char *object,
+                                     const char *criteria_json,
+                                     const char *order_by, int limit) {
+    snprintf(g_db_root, PATH_MAX, "%s", db_root);
+    char eff_root[PATH_MAX], bare[256];
+    const char *slash = strchr(object, '/');
+    if (slash) { size_t d=(size_t)(slash-object);
+        snprintf(eff_root,sizeof(eff_root),"%s/%.*s",db_root,(int)d,object);
+        snprintf(bare,sizeof(bare),"%s",slash+1);
+    } else { snprintf(eff_root,sizeof(eff_root),"%s",db_root);
+        snprintf(bare,sizeof(bare),"%s",object); }
+    const char *err = NULL;
+    CriteriaNode *tree = parse_criteria_tree(criteria_json, &err);
+    if (!tree) return -1;
+    Schema sc = load_schema(eff_root, bare);
+    FieldSchema fs; init_field_schema(&fs, eff_root, bare);
+    size_t N = (size_t)get_live_count(eff_root, bare);
+    FilterPlan fp = plan_filter(tree, eff_root, bare, &fs, sc.splits, N,
+                                order_by, 1 /*fetching*/, limit);
+    int wasted = cursor_prefilter_wasted(&fp, 0);
+    free_criteria_tree(tree);
+    return wasted;
+}
+#endif
+
 /* ============================================================
    D2 executor: fetch-and-sort with streaming top-N.
 
@@ -10471,9 +10514,9 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
         FilterPlan cursor_fp = plan_filter(tree, db_root, object, &driver_fs,
                                             sch.splits, cursor_N_live,
                                             order_by, 1 /*fetching*/, limit);
-        KeySet *cursor_prefilter_ks = build_keyset_from_plan(&cursor_fp,
-                                                            db_root, object,
-                                                            &sch, &cdl);
+        KeySet *cursor_prefilter_ks = cursor_prefilter_wasted(&cursor_fp, want_total)
+            ? NULL
+            : build_keyset_from_plan(&cursor_fp, db_root, object, &sch, &cdl);
         /* Optional probe: any failure (hard or budget) discards the whole
            optimization and the walk matches full records instead. */
         if (!cursor_prefilter_ks) errno = 0;
