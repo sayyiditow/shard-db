@@ -4242,6 +4242,7 @@ order_overlay:
                 CardEst se = est[prim];
                 fp.order = pick_sort_or_walk(db_root, object, order_by, se, N, 0, limit,
                                             (prim >= 0) ? (prim_it == IT_BITMAP) : 0);
+                fp.seed_broad = se.estimable && se.saturated;
             }
         } else if (composite_index_exists(db_root, object,
                                     fp.source_leaves[0]->field, order_by)
@@ -4266,6 +4267,7 @@ order_overlay:
             CardEst se = (prim >= 0) ? est[prim] : (CardEst){0, 0, 0, 0};
             fp.order = pick_sort_or_walk(db_root, object, order_by, se, N, 0, limit,
                                         (prim >= 0) ? (prim_it == IT_BITMAP) : 0);
+            fp.seed_broad = se.estimable && se.saturated;
         }
     }
     return fp;
@@ -4409,6 +4411,6 @@ int order_walk_bounds_for_test(const char *db_root, const char *object,
 
 #ifdef TEST_BUILD
 extern size_t g_ordered_find_keyset_max;
-void set_ordered_find_keyset_max_for_test(size_t v) { g_ordered_find_keyset_max = v; }
-size_t get_ordered_find_keyset_max_for_test(void)   { return g_ordered_find_keyset_max; }
+void set_ordered_find_keyset_max_for_test(size_t v) { __atomic_store_n(&g_ordered_find_keyset_max, v, __ATOMIC_RELAXED); }
+size_t get_ordered_find_keyset_max_for_test(void)   { return __atomic_load_n(&g_ordered_find_keyset_max, __ATOMIC_RELAXED); }
 #endif

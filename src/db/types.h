@@ -513,9 +513,12 @@ typedef struct {
     size_t   cap;             /* power of two */
     size_t   mask;            /* cap - 1 */
     /* Filled count, striped so parallel inserters do not bounce one cache line:
-       each thread bumps its own stripe; keyset_size sums them (approximate
-       until all threads join). */
-    struct { _Atomic size_t v; } n[KEYSET_STRIPES] __attribute__((aligned(64)));
+       each stripe sits on its own 64-byte line (the alignment is on the element,
+       so this struct needs a 64-byte-aligned allocation: see keyset_new), each
+       thread bumps its own stripe, keyset_size sums them (approximate until all
+       threads join). The array also sits off the line that holds the read-mostly
+       keys/state/mask fields. */
+    struct { _Atomic size_t v; } __attribute__((aligned(64))) n[KEYSET_STRIPES];
     KeySetBudget *budget;     /* charged budget, NULL when unbudgeted */
     size_t   budget_charge;   /* exact bytes released by keyset_free */
 } KeySet;

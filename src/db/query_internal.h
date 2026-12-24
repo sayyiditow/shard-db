@@ -224,6 +224,8 @@ typedef struct FilterPlan {
     size_t           prefilter_card;  /* estimated lower-bound cardinality for cursor prefilter sizing;
                                          0 = unknown (use keyset_size directly) */
     SearchCriterion *prefilter_source_leaf; /* the leaf that gave prefilter_card (NULL = no narrow leaf) */
+    int              seed_broad;      /* the single seed is estimable AND saturated: it matches more than
+                                         selectivity_budget(N) index entries (not merely unestimable) */
 } FilterPlan;
 
 /* Shared types */

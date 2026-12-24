@@ -68,9 +68,15 @@ KeySet *keyset_new(size_t capacity_hint) {
         LOG_ERROR(LOG_SUB_PLANNER, "keyset_new: capacity overflow (capacity_hint=%zu)", capacity_hint);
         return NULL;
     }
-    KeySet *ks = calloc(1, sizeof(KeySet));
+    /* KeySet carries 64-byte-aligned counter stripes: plain calloc only
+       guarantees 16-byte alignment. */
+    KeySet *ks = NULL;
+    int arc = posix_memalign((void **)&ks, 64, sizeof(KeySet));
+    if (arc != 0) ks = NULL;
+    if (ks) memset(ks, 0, sizeof(KeySet));
     if (!ks) {
-        LOG_ERROR(LOG_SUB_PLANNER, "keyset_new: calloc failed for KeySet struct (capacity_hint=%zu)", capacity_hint);
+        LOG_ERROR(LOG_SUB_PLANNER, "keyset_new: allocation failed for KeySet struct (capacity_hint=%zu)", capacity_hint);
+        errno = arc ? arc : ENOMEM;   /* posix_memalign does not set errno; set it after the log call */
         return NULL;
     }
     ks->cap = cap;

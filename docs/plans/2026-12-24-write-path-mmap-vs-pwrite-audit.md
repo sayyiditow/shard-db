@@ -1,6 +1,6 @@
 # Write-path audit: which stores use `pwrite`, which use the `mmap` mapping
 
-Date: 2026-12-24. Audit only; no engine code changed. Base: branch `fix/bitmap-heal-stage3b`
+Date: 2026-12-24. Audit only: no write-path code was changed by it. Base: branch `fix/bitmap-heal-stage3b`
 (PR #452 pending). Method: read every `mmap(`, `pwrite(`, `write(`, `msync(`, `fdatasync(`
 call site in `src/db/*.c` and the existing design notes
 (`2026-12-20-kf-pwrite-design.md`, `2026-12-20-bitmap-pwrite-design.md`,

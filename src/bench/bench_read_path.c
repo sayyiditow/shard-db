@@ -70,13 +70,13 @@ static void report(const char *label, BenchHist *h) {
            (double)p50 / 1000.0, (double)p90 / 1000.0);
 }
 
-/* Cheap deterministic key spread so the timed gets do not walk in insert order. */
 /* SHARD_BENCH_ONLY=<substr>: run only the battery phases whose label contains it. */
 static int phase_wanted(const char *label) {
     const char *o = getenv("SHARD_BENCH_ONLY");
     return !o || !*o || strstr(label, o) != NULL;
 }
 
+/* Cheap deterministic key spread so the timed gets do not walk in insert order. */
 static int pick(int i, int records) {
     return (int)(((unsigned long long)i * 2654435761ULL) % (unsigned)records);
 }
@@ -168,7 +168,12 @@ static int bench_read_path_run(void) {
     }
     free(big);
 
-    uint64_t *buf = malloc((size_t)n * sizeof(uint64_t));
+    /* Largest histogram any phase asks for: the battery phases use n/3 and n/10
+       with floors of 100 and 30, the scan phase at least 20, the point phases n. */
+    size_t bufn = (size_t)n;
+    if (bufn < 100) bufn = 100;
+    uint64_t *buf = malloc(bufn * sizeof(uint64_t));
+    if (!buf) { fprintf(stderr, "bench-read-path: out of memory\n"); shard_db_close(db); return 1; }
     BenchHist h;
     int fail = 0;
 
@@ -266,7 +271,8 @@ static int bench_read_path_run(void) {
         Writer w = { .db = db, .base = records + 1000000 };
         atomic_init(&w.stop, 0);
         pthread_t th;
-        pthread_create(&th, NULL, writer_main, &w);
+        int started = pthread_create(&th, NULL, writer_main, &w) == 0;
+        if (!started) { fprintf(stderr, "bench-read-path: writer thread failed\n"); fail = 1; }
         usleep(50000);
         bench_hist_init(&h, buf, (size_t)n);
         for (int i = 0; i < n && !fail; i++) {
@@ -277,7 +283,7 @@ static int bench_read_path_run(void) {
             bench_hist_add(&h, bench_now_ns() - t0);
         }
         atomic_store(&w.stop, 1);
-        pthread_join(th, NULL);
+        if (started) pthread_join(th, NULL);
         report("get_bulk", &h);
     }
 

@@ -1,7 +1,7 @@
 # Read-path audit: mmap vs pread vs O_DIRECT, and what each read depends on
 
-Date: 2026-12-24. Audit only; no engine code changed (code changes start after PR #452
-merges). Companion to `2026-12-24-write-path-mmap-vs-pwrite-audit.md`. Method: read the
+Date: 2026-12-24. Audit only: written against the tree before PR #453 (which changes the
+cursor prefilter and the KeySet counter; see the changelog). Companion to `2026-12-24-write-path-mmap-vs-pwrite-audit.md`. Method: read the
 read-side call sites (`mmap`, `pread`, `O_DIRECT`, `madvise`, lock acquisition) in
 `src/db/slotcask.c`, `io_direct.c`, `btree.c`, `bitmap.c`, `index.c`, `query*.c`, and the
 comments that state each path's contract. Symbols, not line numbers. This is a call-site
