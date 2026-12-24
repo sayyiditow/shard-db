@@ -1007,6 +1007,11 @@ int shard_db_recover_before_stamp(const char *db_root,
         return 0;
     }
 
+    /* Bitmaps that pending KFM2 markers will touch are checked first: a
+       damaged one gets a heal marker, so bmfix_recover_all rebuilds it before
+       the replay opens it. */
+    if (btheal_startup_verify_bitmaps(db_root) != 0) { btheal_reset(); return -1; }
+
     /* Bitmap-remap repair runs before the replay (see bmfix_recover_all). */
     if (bmfix_recover_all(db_root) != 0) return -1;
 
@@ -1057,6 +1062,13 @@ int shard_db_recover_before_stamp(const char *db_root,
 int shard_db_mark_clean_if_safe(const char *db_root) {
     StartupSchemaEntry *entries = NULL;
     size_t count = 0;
+    /* Heal evidence first: writing it early is always safe, and it must exist
+       on every shutdown path, including the one the pending-marker check
+       below refuses (kept commit markers are likely exactly then). */
+    /* Flush cached bitmaps first: a failure records a heal marker, and the
+       flag flush below then retries any marker that write missed. */
+    int bm_rc = bm_cache_flush_all();
+    int flush_rc = btheal_flush_flags();
     if (startup_read_schema(db_root, &entries, &count) != 0) return -1;
     for (size_t i = 0; i < count; i++) {
         char data_dir[PATH_MAX];
@@ -1073,7 +1085,15 @@ int shard_db_mark_clean_if_safe(const char *db_root) {
        no evidence of the damage: write the flags now, and refuse the clean
        stamp if one cannot be made durable (the next start then replays
        markers and verifies as after a crash). */
-    if (btheal_flush_flags() != 0 || !btheal_all_flags_durable()) {
+    if (bm_rc != 0) {
+        if (flush_rc != 0)
+            LOG_ERROR(LOG_SUB_REINDEX,
+                      "BMHEAL-SHUTDOWN: no heal marker could be made durable for the failed bitmap flush; run reindex");
+        LOG_ERROR(LOG_SUB_REINDEX,
+                  "BMHEAL-SHUTDOWN: a bitmap flush failed; clean-shutdown stamp withheld");
+        return -1;
+    }
+    if (flush_rc != 0 || !btheal_all_flags_durable()) {
         LOG_ERROR(LOG_SUB_REINDEX,
                   "BTHEAL-SHUTDOWN: a heal flag could not be made durable; "
                   "clean-shutdown stamp withheld");

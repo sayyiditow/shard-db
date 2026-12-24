@@ -1980,7 +1980,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 commit_idxsync_us, commit_idxsync_n, commit_mclear_us,
                 bulk_parse_us, bulk_stage_us);
         } else {
-            uint64_t bh[5], bh2[5];
+            uint64_t bh[5], bh2[7];
             btheal_stats(bh);
             btheal_stats2(bh2);
             OUT("{\"uptime_ms\":%lu,\"marker_recovery_ran\":%d,\"active_threads\":%d,\"in_flight_writes\":%d,"
@@ -1995,7 +1995,8 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 "\"index_heal\":{\"verify_files_total\":%lu,\"verify_damaged_total\":%lu,"
                 "\"counters_fixed_total\":%lu,\"heals_total\":%lu,\"heal_failures_total\":%lu,"
                 "\"active\":%lu,\"degraded\":%lu,\"quarantines_total\":%lu,"
-                "\"gate_waits_total\":%lu,\"gate_timeouts_total\":%lu},"
+                "\"gate_waits_total\":%lu,\"gate_timeouts_total\":%lu,"
+                "\"bitmap_quarantines_total\":%lu,\"bitmap_heals_total\":%lu},"
                 "\"slow_query\":{\"threshold_ms\":%d,\"count\":%lu,\"recent\":[",
                 uptime, g_marker_recovery_ran, at, in_flight_writes,
                 bc_used, bc_total, bc_bytes, b_hits, b_miss,
@@ -2009,6 +2010,7 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 (unsigned long)bh[3], (unsigned long)bh[4],
                 (unsigned long)bh2[0], (unsigned long)bh2[1], (unsigned long)bh2[2],
                 (unsigned long)bh2[3], (unsigned long)bh2[4],
+                (unsigned long)bh2[5], (unsigned long)bh2[6],
                 g_slow_query_ms, slow_n);
             pthread_mutex_lock(&g_slow_query_lock);
             int printed = 0;
@@ -2150,13 +2152,15 @@ void dispatch_json_query(const char *raw_db_root, const char *json, const char *
                 OUT("# TYPE %s counter\n", nm[i]);
                 OUT("%s %lu\n", nm[i], (unsigned long)bh[i]);
             }
-            uint64_t b2[5];
+            uint64_t b2[7];
             btheal_stats2(b2);
             OUT("# TYPE shard_db_index_heal_active gauge\nshard_db_index_heal_active %lu\n", (unsigned long)b2[0]);
             OUT("# TYPE shard_db_index_heal_degraded gauge\nshard_db_index_heal_degraded %lu\n", (unsigned long)b2[1]);
             OUT("# TYPE shard_db_index_heal_quarantines_total counter\nshard_db_index_heal_quarantines_total %lu\n", (unsigned long)b2[2]);
             OUT("# TYPE shard_db_index_heal_gate_waits_total counter\nshard_db_index_heal_gate_waits_total %lu\n", (unsigned long)b2[3]);
             OUT("# TYPE shard_db_index_heal_gate_timeouts_total counter\nshard_db_index_heal_gate_timeouts_total %lu\n", (unsigned long)b2[4]);
+            OUT("# TYPE shard_db_index_heal_bitmap_quarantines_total counter\nshard_db_index_heal_bitmap_quarantines_total %lu\n", (unsigned long)b2[5]);
+            OUT("# TYPE shard_db_index_heal_bitmap_heals_total counter\nshard_db_index_heal_bitmap_heals_total %lu\n", (unsigned long)b2[6]);
         }
 
         free(mode);

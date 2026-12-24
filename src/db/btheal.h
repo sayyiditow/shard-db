@@ -37,8 +37,9 @@ int btheal_replay_skip(const char *eff_root, const char *object);
  * place, objects rebuilt, rebuild failures}; process lifetime. */
 void btheal_stats(uint64_t out[5]);
 /* Runtime: {objects quarantined now, objects degraded now, quarantines total,
-   gate waits total, gate timeouts total}. */
-void btheal_stats2(uint64_t out[5]);
+   gate waits total, gate timeouts total, bitmap quarantines total, bitmap
+   heals total}. */
+void btheal_stats2(uint64_t out[7]);
 
 /* Drop all state (tests, shutdown). */
 void btheal_reset(void);
@@ -56,10 +57,21 @@ void btheal_test_fail_heal(int en);
 
 enum { BTHEAL_NONE = 0, BTHEAL_QUARANTINED = 1, BTHEAL_DEGRADED = 2 };
 
+/* Damage kinds of a table entry (a mask). kinds == 0 reads as all kinds. */
+enum { BTHEAL_K_BTREE = 1, BTHEAL_K_BITMAP = 2 };
+#define BTHEAL_MAX_SHARD_LIST 8
+#define BTHEAL_MASK_BYTES 512          /* MAX_SPLITS / 8 */
+
 typedef struct {
     int state;
     uint64_t gen;
     int flag_durable;
+    uint8_t kinds;
+    uint8_t bm_all;
+    uint16_t bm_n;
+    uint16_t bm_shards[BTHEAL_MAX_SHARD_LIST];
+    uint64_t dmg_seq;
+    uint64_t claim_epoch;
     uint64_t next_attempt_ms;
     int fail_count;
     int err;
@@ -69,6 +81,16 @@ typedef struct {
 } BthealSnap;
 
 typedef struct { char dir[256]; char obj[256]; uint64_t gen; } BthealKey;
+
+/* One attempt's claim of the entry's damage (btheal_claim). mask is a bit
+ * array over kf shards (bit s = shard s). */
+typedef struct {
+    uint8_t kinds;
+    uint8_t all;
+    uint8_t mask[BTHEAL_MASK_BYTES];
+    uint64_t dmg_seq;
+    uint64_t claim_epoch;
+} BthealClaim;
 
 /* Copies the db root (normalised), clears the runtime table and sizes it to
  * the schema's object count + 64. 0 ok, -1 out of memory. Hooks stay off
@@ -80,11 +102,12 @@ int  btheal_reserve(void);              /* keep capacity >= objects + 64; 0 / -1
 
 /* Shape of a live index path under the db root; 1 and fills dir/obj. */
 int  btheal_path_shape(const char *path, char *dir, size_t dcap,
-                       char *obj, size_t ocap);
+                       char *obj, size_t ocap, int *kind, unsigned *shard);
 int  btheal_path_blocked(const char *path);                 /* btree acquire */
 int  btheal_object_state(const char *dir, const char *object);
 void btheal_quarantine_path(const char *path, const char *reason, int err);
 int  btheal_ensure_flag(const char *path);   /* durable flag for path's object */
+int  btheal_ensure_bm_marker(const char *path);   /* synchronous heal marker (failed bm_sync) */
 int  btheal_flush_flags(void);               /* -1 if any is still missing */
 int  btheal_all_flags_durable(void);
 
@@ -99,7 +122,27 @@ int  btheal_snapshot(const char *dir, const char *object, BthealSnap *out);
 int  btheal_list_all(BthealKey **out);        /* malloc'd; caller frees; -1 OOM */
 int  btheal_list(BthealKey *out, int max);   /* entries, for the healer */
 void btheal_finish(const char *dir, const char *object, uint64_t gen, int ok);
-void btheal_set_flag_durable(const char *dir, const char *object, uint64_t gen);
+void btheal_set_flag_durable(const char *dir, const char *object, uint64_t gen,
+                             uint64_t epoch);
+/* Claim epoch around a flag removal (reindex_one_object_locked): both store
+ * flag_durable=0 and bump the epoch, whether or not the removal succeeded. */
+void btheal_claim_remove_begin(const char *dir, const char *object);
+void btheal_claim_remove_end(const char *dir, const char *object);
+/* Merge on-disk heal/resplit marker shards (byte mask of `splits` bytes) into
+ * the entry and fill *out. 0 ok, 1 gen mismatch or gone. Never bumps dmg_seq. */
+int  btheal_claim(const char *dir, const char *object, uint64_t gen,
+                  const uint8_t *disk_mask, int splits, BthealClaim *out);
+/* Finish by damage sequence: see the stage 3b plan. */
+void btheal_finish_seq(const char *dir, const char *object, uint64_t gen,
+                       uint64_t seq, int ok);
+/* Damage kinds of the object's entry (0 = no entry). */
+int  btheal_kinds_eff(const char *eff_root, const char *object);
+/* 1 only on the healer thread, inside an attempt, for a claimed kf shard. */
+int  btheal_replay_skip_bitmap(const char *eff_root, const char *object,
+                               int kf_shard);
+/* Startup: record heal markers for bitmaps that pending KFM2 markers touch
+ * and that are damaged. 0 ok, -1 refuse startup. */
+int  btheal_startup_verify_bitmaps(const char *db_root);
 void btheal_set_logged(const char *dir, const char *object, uint64_t gen);
 void btheal_set_state(const char *dir, const char *object, uint64_t gen, int st);
 void btheal_set_rebuilding(const char *dir, const char *object, int on);
@@ -116,6 +159,7 @@ uint64_t btheal_now_ms(void);
 void btheal_test_fail_flag_write_n(int n, const char *path_substr);
 void btheal_test_set_backoff_ms(int ms);
 void btheal_test_quarantine(const char *dir, const char *object);
+void btheal_test_fail_flag_remove_n(int n);
 
 /* Removes the durable flag (unlink + directory fsync); 0 / -1. */
 int  btheal_flag_present(const char *eff_root, const char *object);

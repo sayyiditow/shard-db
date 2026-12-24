@@ -93,7 +93,69 @@ static int bm_next_pow2(int n) { int p = 1; while (p < n) p <<= 1; return p; }
    the generation at which their open inode was validated. */
 static _Atomic uint64_t g_bm_publish_generation = 1;
 
+/* Live self-heal hooks (stage 3b), registered by btheal.c. `blocked`: the
+   object owning this live bitmap file is quarantined for it; the open fails
+   EUCLEAN before the cache lookup. `damaged`: fault report with no file I/O
+   (only a BTHEAL-OVERFLOW log line when the table is full), safe under
+   g_bm_cache_lock and the entry locks. `ensure`: durable heal marker
+   for the path's shard (does I/O; only called where the caller already
+   fails and nothing later would record the damage: a failed bm_sync or a
+   failed dirty flush at cache eviction/invalidation). */
+static int  (*bm_hook_blocked)(const char *path);
+static void (*bm_hook_damaged)(const char *path, const char *reason, int err);
+static int  (*bm_hook_ensure)(const char *path);
+
+void bm_set_live_hooks(int (*blocked)(const char *),
+                       void (*damaged)(const char *, const char *, int),
+                       int (*ensure)(const char *)) {
+    bm_hook_blocked = blocked;
+    bm_hook_damaged = damaged;
+    bm_hook_ensure = ensure;
+}
+
+/* errno is preserved: callers (kf_bmfix_prepare) test errno == EUCLEAN after
+   the failed open this reports. */
+static void bm_fault(const char *path, const char *reason, int err) {
+    int saved = errno;
+    if (bm_hook_damaged && path) bm_hook_damaged(path, reason, err);
+    errno = saved;
+}
+
 #ifdef TEST_BUILD
+static _Atomic int g_bm_test_fail_sync_errno;
+void bm_test_fail_sync_next(int errno_value) {
+    atomic_store_explicit(&g_bm_test_fail_sync_errno, errno_value, memory_order_release);
+}
+/* Next dirty-flush in bm_cache_drop_slot fails with this errno. */
+static _Atomic int g_bm_test_fail_flush_errno;
+void bm_test_fail_flush_next(int errno_value) {
+    atomic_store_explicit(&g_bm_test_fail_flush_errno, errno_value, memory_order_release);
+}
+static int bm_test_consume_sync_failure(void) {
+    return atomic_exchange_explicit(&g_bm_test_fail_sync_errno, 0, memory_order_acq_rel);
+}
+/* Next bm_slotmap_apply whose path contains the substring (empty = any)
+   takes its msync-failure branch after the in-place copy. */
+static _Atomic int g_bm_test_fail_apply_errno;
+static char g_bm_test_fail_apply_substr[200];
+static pthread_mutex_t g_bm_test_fail_apply_mu = PTHREAD_MUTEX_INITIALIZER;
+void bm_test_fail_apply_next(int errno_value, const char *path_substr) {
+    pthread_mutex_lock(&g_bm_test_fail_apply_mu);
+    snprintf(g_bm_test_fail_apply_substr, sizeof g_bm_test_fail_apply_substr, "%s",
+             path_substr ? path_substr : "");
+    atomic_store_explicit(&g_bm_test_fail_apply_errno, errno_value, memory_order_release);
+    pthread_mutex_unlock(&g_bm_test_fail_apply_mu);
+}
+static int bm_test_consume_apply_failure(const char *path) {
+    if (atomic_load_explicit(&g_bm_test_fail_apply_errno, memory_order_acquire) == 0) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&g_bm_test_fail_apply_mu);
+    if (atomic_load_explicit(&g_bm_test_fail_apply_errno, memory_order_acquire) != 0 &&
+        (!g_bm_test_fail_apply_substr[0] || strstr(path, g_bm_test_fail_apply_substr)))
+        hit = atomic_exchange_explicit(&g_bm_test_fail_apply_errno, 0, memory_order_acq_rel);
+    pthread_mutex_unlock(&g_bm_test_fail_apply_mu);
+    return hit;
+}
 static _Atomic int g_bm_test_fail_close_count;
 static _Atomic int g_bm_test_fail_invalidate_count;
 void bm_test_fail_close_next(int count) {
@@ -128,6 +190,9 @@ void bm_test_fail_reset(void) {
     bm_test_fail_invalidate_next(0);
     bm_test_fail_publish_next(0);
     bm_test_fail_falloc_next(0);
+    bm_test_fail_sync_next(0);
+    bm_test_fail_flush_next(0);
+    bm_test_fail_apply_next(0, "");
 }
 
 /* Consume one positive failure, or preserve a negative persistent failure. */
@@ -370,11 +435,29 @@ static int bm_cache_drop_slot(int slot, int wait) {
         pthread_rwlock_unlock(&e->rwlock);
         return 0;
     }
-    if (e->map && e->map_size > 0 &&
+    int flush_failed = 0, ferr = 0;
+#ifdef TEST_BUILD
+    {
+        int te = atomic_exchange_explicit(&g_bm_test_fail_flush_errno, 0, memory_order_acq_rel);
+        if (te) { flush_failed = 1; ferr = te; }
+    }
+#endif
+    if (!flush_failed && e->map && e->map_size > 0 &&
         durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
                                e->map, e->map_size) < 0) {
+        flush_failed = 1;
+        ferr = errno;
+    }
+    if (flush_failed) {
+        bm_fault(expected_path, "dirty bitmap flush failed", ferr);
+        /* msync consumed the writeback error, so a later bm_sync of this
+           file can report success while dirty pages were lost: record the
+           damage durably now (the healer's own evidence write may be far off
+           when the object is already in backoff). */
+        if (bm_hook_ensure) (void)bm_hook_ensure(expected_path);
         bm_test_note_entry_unlock();
         pthread_rwlock_unlock(&e->rwlock);
+        errno = ferr;
         return -1;
     }
     /* A failed munmap leaves a live mapping owned by this entry. Preserve the
@@ -405,6 +488,22 @@ static int bm_cache_drop_slot(int slot, int wait) {
         return -1;
     }
     return 1;
+}
+
+/* Flush and release every cached bitmap before the clean-shutdown stamp. A
+   failed flush leaves a durable heal marker (bm_cache_drop_slot) and returns
+   -1 so the caller withholds the stamp: bm_cache_shutdown's own msync runs
+   after the stamp and cannot report. */
+int bm_cache_flush_all(void) {
+    if (!g_bm_cache) return 0;
+    int bad = 0;
+    pthread_mutex_lock(&g_bm_cache_lock);
+    for (int i = 0; g_bm_cache && i < g_bm_cache_slots; i++) {
+        if (!g_bm_cache[i].used) continue;
+        if (bm_cache_drop_slot(i, 1) < 0) bad = 1;
+    }
+    pthread_mutex_unlock(&g_bm_cache_lock);
+    return bad ? -1 : 0;
 }
 
 int bm_cache_invalidate_checked(const char *path) {
@@ -833,6 +932,7 @@ static int bm_file_open_mmap(const char *path,
     }
     if (st.st_size < (off_t)sizeof(struct BmHeader)) {
         close(fd);
+        bm_fault(path, "short bitmap file", EUCLEAN);
         errno = EUCLEAN;
         return -1;
     }
@@ -851,6 +951,7 @@ static int bm_file_open_mmap(const char *path,
        trusts them. */
     if (bm_hdr_validate(out_hdr, (size_t)st.st_size, map) != 0) {
         munmap(map, st.st_size); close(fd);
+        bm_fault(path, "bitmap header or dictionary rejected", EUCLEAN);
         errno = EUCLEAN;
         return -1;
     }
@@ -873,6 +974,10 @@ static void bm_admission_backoff(void) {
 static BitmapShard *bm_open_impl(const char *path, uint32_t slots, int create,
                                  int bool_fastpath, uint32_t max_values,
                                  int writer) {
+    if (bm_hook_blocked && bm_hook_blocked(path)) {
+        errno = EUCLEAN;
+        return NULL;
+    }
     if (writer && !g_bm_cache) {
         errno = ENODEV;
         return NULL;
@@ -997,6 +1102,7 @@ retry_bm_acquire:;
                     int sv = EUCLEAN;
                     bm_test_note_entry_unlock();
                     pthread_rwlock_unlock(lock);
+                    bm_fault(path, "cached bitmap header or dictionary mismatch", EUCLEAN);
                     errno = sv;
                     return NULL;
                 }
@@ -1215,8 +1321,23 @@ int bm_sync(BitmapShard *bm) {
     if (!bm || !bm->writer || bm->fd < 0) { errno = EINVAL; return -1; }
 #ifdef TEST_BUILD
     atomic_fetch_add(&g_test_bm_sync_count, 1);
+    int inj = bm_test_consume_sync_failure();
+    if (inj) {
+        errno = inj;
+        bm_fault(bm->path, "bitmap fdatasync failed", inj);
+        if (bm_hook_ensure) (void)bm_hook_ensure(bm->path);
+        errno = inj;
+        return -1;
+    }
 #endif
-    return shard_fdatasync(bm->fd);
+    int rc = shard_fdatasync(bm->fd);
+    if (rc != 0) {
+        int serr = errno;
+        bm_fault(bm->path, "bitmap fdatasync failed", serr);
+        if (bm_hook_ensure) (void)bm_hook_ensure(bm->path);
+        errno = serr;
+    }
+    return rc;
 }
 
 int bm_close_checked(BitmapShard *bm) {
@@ -1301,7 +1422,10 @@ static int bm_dict_add(BitmapShard *bm, const uint8_t *value, size_t vlen) {
     /* Actual packed bytes — NOT bitmaps_off - dict_off, which would
        include alignment padding. */
     uint32_t old_dict_used;
-    if (bm_dict_used_strict(bm, &old_dict_used) != 0) return -1;
+    if (bm_dict_used_strict(bm, &old_dict_used) != 0) {
+        bm_fault(bm->path, "bitmap dictionary rejected", EUCLEAN);
+        return -1;
+    }
     uint32_t new_dict_used = old_dict_used + 2u + (uint32_t)vlen;
 
     /* New bitmaps_off: right after the new dict, 8-byte aligned. */
@@ -1629,6 +1753,7 @@ int bm_slotmap_prepare(BitmapShard *bm, uint32_t new_slots,
        rebuild skip and retire it rather than abort every growth. */
     if (bm_hdr_validate(oh, bm->mmap_size, bm->mmap_ptr) != 0) {
         tmp_path[0] = '\0';
+        bm_fault(bm->path, "bitmap rejected by slot remap", EUCLEAN);
         errno = EUCLEAN;
         return -1;
     }
@@ -1795,10 +1920,22 @@ int bm_slotmap_apply(BitmapShard *bm, const BmSlotmapStage *st) {
     memcpy(&bm->hdr, bm->mmap_ptr, sizeof(struct BmHeader));
     if (bm->slot >= 0 && g_bm_cache)
         g_bm_cache[bm->slot].dict_hash = bm_dict_hash((const uint8_t *)bm->mmap_ptr, &bm->hdr);
-    if (msync(bm->mmap_ptr, st->len, MS_SYNC) != 0) return -1;
-#ifndef __linux__
-    if (bm->fd >= 0 && shard_fdatasync(bm->fd) != 0) return -1;
+    int aerr = 0;
+#ifdef TEST_BUILD
+    aerr = bm_test_consume_apply_failure(bm->path);
 #endif
+    if (!aerr && msync(bm->mmap_ptr, st->len, MS_SYNC) != 0) aerr = errno;
+#ifndef __linux__
+    if (!aerr && bm->fd >= 0 && shard_fdatasync(bm->fd) != 0) aerr = errno;
+#endif
+    if (aerr) {
+        /* The resplit keeps its .bmfix-<shard> marker (kf_bmfix_commit < 0):
+           that is the durable evidence; report so the object quarantines. */
+        errno = aerr;
+        bm_fault(bm->path, "remap msync failed", aerr);
+        errno = aerr;
+        return -1;
+    }
     return 0;
 }
 
@@ -1832,6 +1969,10 @@ void bm_close_many(BitmapShard **h, int n) {
     for (int i = 0; i < n; i++)
         if (uniq[i]) bm_close(h[i]);
     for (int i = 0; i < n; i++) h[i] = NULL;
+}
+
+int bm_path_quarantined(const char *path) {
+    return bm_hook_blocked && path && bm_hook_blocked(path) ? 1 : 0;
 }
 
 int bm_file_is_corrupt(const char *path) {

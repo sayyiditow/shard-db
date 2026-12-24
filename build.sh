@@ -370,6 +370,8 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_btheal_startup.c \
     src/test/cases/test_btheal_state.c \
     src/test/cases/test_btheal_runtime.c \
+    src/test/cases/test_bmheal_unit.c \
+    src/test/cases/test_bmheal_runtime.c \
     src/test/cases/test_marker_slot.c \
     src/test/cases/test_kfcache_reader_eviction.c \
     src/test/cases/test_deferred_window_faults.c \

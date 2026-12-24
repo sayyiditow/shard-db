@@ -108,6 +108,7 @@ void bm_cache_shutdown(void);
    Caller must ensure no OTHER thread holds the entry's rwlock. The void form
    deliberately discards the result. */
 int bm_cache_invalidate_checked(const char *path);
+int bm_cache_flush_all(void);
 void bm_cache_invalidate(const char *path);
 
 /* Publish a complete, closed temporary bitmap at target. */
@@ -158,6 +159,13 @@ void bm_close(BitmapShard *bm);
 void bm_test_fail_close_next(int count);
 void bm_test_fail_invalidate_next(int count);
 void bm_test_fail_reset(void);
+/* The next live bm_sync fails with errno_value (and reports the damage). */
+void bm_test_fail_sync_next(int errno_value);
+/* The next dirty flush in the cache drop/eviction path fails with errno_value. */
+void bm_test_fail_flush_next(int errno_value);
+/* The next bm_slotmap_apply on a path containing path_substr (empty = any)
+   takes its msync-failure branch after the in-place copy. */
+void bm_test_fail_apply_next(int errno_value, const char *path_substr);
 /* One-shot failure of bm_publish before its rename: step 1 = open the temp,
    step 2 = mmap it. */
 void bm_test_fail_publish_next(int step);
@@ -231,6 +239,13 @@ int  bm_test_set_cache_cap(int cap);
 /* Synchronously fdatasync the bitmap file. `bm` must be opened with
    writer=1. Used by the marker-governed CRUD path. */
 int bm_sync(BitmapShard *bm);
+
+/* Stage 3b live self-heal hooks (btheal.c registers them; NULL = off). See
+   bitmap.c. `blocked` is consulted first in every open; `damaged` is an
+   I/O-free fault report; `ensure` writes the durable heal marker. */
+void bm_set_live_hooks(int (*blocked)(const char *),
+                       void (*damaged)(const char *, const char *, int),
+                       int (*ensure)(const char *));
 
 #ifdef TEST_BUILD
 void bm_test_sync_reset(void);
@@ -357,6 +372,11 @@ int  bm_handle_cached(const BitmapShard *bm);
 /* 1 if `path` exists but its header does not describe a file of that size
    (bm_open refuses such a file with EUCLEAN); 0 otherwise. */
 int  bm_file_is_corrupt(const char *path);
+/* 1 when the self-heal table currently blocks opens of this bitmap file (its
+   kf shard is quarantined). A keyfile rebuild may skip such a file exactly as
+   it skips a corrupt one: the heal rebuilds every bitmap of a listed shard
+   from the keyfile after the rebuild, and the kept marker records it. */
+int  bm_path_quarantined(const char *path);
 
 /* Observability — used by tests + describe-object debugging paths. */
 uint32_t bm_n_values(const BitmapShard *bm);

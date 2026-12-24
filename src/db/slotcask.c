@@ -3171,7 +3171,7 @@ static int kf_bmfix_prepare(KfBmFix *fix, const char *kf_path, const KfRemapCtx 
                be skipped; the disk probe confirms it but never outranks an
                acquisition error (EDEADLK/EINVAL/EIO/EBUSY/ENOMEM abort). */
             int oe = errno ? errno : EIO;
-            if (oe == EUCLEAN && bm_file_is_corrupt(paths[i])) {
+            if (oe == EUCLEAN && (bm_file_is_corrupt(paths[i]) || bm_path_quarantined(paths[i]))) {
                 /* Retire any cached mapping of the damaged file before the
                    skip, so no stale mapping keeps serving it; a retirement
                    failure abandons the rebuild instead. */
@@ -3181,7 +3181,7 @@ static int kf_bmfix_prepare(KfBmFix *fix, const char *kf_path, const KfRemapCtx 
                     break;
                 }
                 LOG_WARN(LOG_SUB_SLOTCASK,
-                         "KF_BMFIX_SKIP path=%s: corrupt bitmap left for the startup rebuild (open: %s)",
+                         "KF_BMFIX_SKIP path=%s: corrupt or quarantined bitmap left for the runtime heal / startup rebuild (open: %s)",
                          paths[i], strerror(oe));
                 fix->skipped++;
                 continue;
@@ -3226,7 +3226,7 @@ static int kf_bmfix_prepare(KfBmFix *fix, const char *kf_path, const KfRemapCtx 
                     break;
                 }
                 LOG_WARN(LOG_SUB_SLOTCASK,
-                         "KF_BMFIX_SKIP path=%s: corrupt bitmap left for the startup rebuild (prepare: %s)",
+                         "KF_BMFIX_SKIP path=%s: corrupt or quarantined bitmap left for the runtime heal / startup rebuild (prepare: %s)",
                          paths[i], strerror(pe));
                 fix->skipped++;
                 continue;
@@ -14407,6 +14407,34 @@ int slotcask_compact_segs(SlotcaskDb *db, int *out_dropped) {
     return slotcask_compact_segs_ex(db, out_dropped, NULL);
 }
 
+/* Shard named by a marker suffix (the part after ".bmfix-"): a resplit
+   marker (1-8 lowercase hex digits) or a heal marker ("q" + exactly three
+   lowercase hex digits) below `splits` names one shard; every other name
+   (".bmfix-qall", stray, out-of-range) returns -1, meaning every shard. */
+static int bmfix_name_shard(const char *sfx, int splits) {
+    size_t sl = strlen(sfx);
+    unsigned long v = 0;
+    int strict = (sl >= 1 && sl <= 8);
+    for (size_t i = 0; strict && i < sl; i++) {
+        char c = sfx[i];
+        if (c < '0' || (c > '9' && c < 'a') || c > 'f') { strict = 0; break; }
+        v = v * 16 + (unsigned long)(c <= '9' ? c - '0' : c - 'a' + 10);
+    }
+    if (!strict && sl == 4 && sfx[0] == 'q') {
+        unsigned long qv = 0;
+        int qok = 1;
+        for (int i = 1; i < 4; i++) {
+            char c = sfx[i];
+            if (c < '0' || (c > '9' && c < 'a') || c > 'f') { qok = 0; break; }
+            qv = qv * 16 + (unsigned long)(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        if (qok && splits > 0 && qv < (unsigned long)splits) return (int)qv;
+        return -1;
+    }
+    if (strict && splits > 0 && v < (unsigned long)splits) return (int)v;
+    return -1;
+}
+
 /* Count the pending bitmap-remap repair markers under <data_dir>/indexes,
    optionally filling a per-shard selection mask. `.bmfix-disabled` (the
    escape flag) is never a marker. A marker whose suffix is 1-8 lowercase
@@ -14436,23 +14464,88 @@ int slotcask_bmfix_marked_shards(const char *data_dir, int splits,
         if (strcmp(de->d_name, ".bmfix-disabled") == 0) continue;
         found++;
         if (!out_mask) continue;
-        const char *sfx = de->d_name + 7;
-        size_t sl = strlen(sfx);
-        unsigned long v = 0;
-        int strict = (sl >= 1 && sl <= 8);
-        for (size_t i = 0; strict && i < sl; i++) {
-            char c = sfx[i];
-            if (c < '0' || (c > '9' && c < 'a') || c > 'f') { strict = 0; break; }
-            v = v * 16 + (unsigned long)(c <= '9' ? c - '0' : c - 'a' + 10);
-        }
-        if (strict && splits > 0 && v < (unsigned long)splits)
-            out_mask[v] = 1;
-        else
-            for (int s = 0; s < splits; s++) out_mask[s] = 1;
+        int one = bmfix_name_shard(de->d_name + 7, splits);
+        if (one >= 0) out_mask[one] = 1;
+        else for (int s = 0; s < splits; s++) out_mask[s] = 1;
     }
     closedir(d);
     if (!scan_ok) return -1;
     return found;
+}
+
+#ifdef TEST_BUILD
+static _Atomic int g_test_fail_heal_marker_n;
+static char g_test_fail_heal_marker_substr[200];
+static pthread_mutex_t g_test_fail_heal_marker_mu = PTHREAD_MUTEX_INITIALIZER;
+void slotcask_test_fail_heal_marker_n(int n, const char *path_substr) {
+    pthread_mutex_lock(&g_test_fail_heal_marker_mu);
+    snprintf(g_test_fail_heal_marker_substr, sizeof g_test_fail_heal_marker_substr, "%s",
+             path_substr ? path_substr : "");
+    atomic_store(&g_test_fail_heal_marker_n, n > 0 ? n : 0);
+    pthread_mutex_unlock(&g_test_fail_heal_marker_mu);
+}
+static int test_heal_marker_fails(const char *path) {
+    if (atomic_load(&g_test_fail_heal_marker_n) <= 0) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&g_test_fail_heal_marker_mu);
+    if (atomic_load(&g_test_fail_heal_marker_n) > 0 &&
+        (!g_test_fail_heal_marker_substr[0] || strstr(path, g_test_fail_heal_marker_substr))) {
+        atomic_fetch_sub(&g_test_fail_heal_marker_n, 1);
+        hit = 1;
+    }
+    pthread_mutex_unlock(&g_test_fail_heal_marker_mu);
+    return hit;
+}
+static _Atomic int g_test_fail_bmclear_n;
+void slotcask_test_fail_bmclear_n(int n) { atomic_store(&g_test_fail_bmclear_n, n > 0 ? n : 0); }
+static int test_bmclear_fails(void) {
+    int v = atomic_load(&g_test_fail_bmclear_n);
+    while (v > 0)
+        if (atomic_compare_exchange_weak(&g_test_fail_bmclear_n, &v, v - 1)) return 1;
+    return 0;
+}
+#endif
+
+/* Durable heal marker (stage 3b): <data_dir>/indexes/.bmfix-q%03x for one kf
+   shard, or .bmfix-qall for shard < 0. Idempotent (an existing file is
+   success) but always fsynced, file then indexes/. 0 / -1 with errno. The
+   name is separate from the resplit's .bmfix-%03x on purpose: resplit's
+   finish/abort unlink the marker they created and must never reach this one. */
+int slotcask_bmfix_heal_marker_write(const char *data_dir, int shard) {
+    char p[PATH_MAX], idx[PATH_MAX];
+    int n;
+    if (shard >= 0 && shard < 4096)
+        n = snprintf(p, sizeof(p), "%s/indexes/.bmfix-q%03x", data_dir, (unsigned)shard);
+    else
+        n = snprintf(p, sizeof(p), "%s/indexes/.bmfix-qall", data_dir);
+    if (n < 0 || (size_t)n >= sizeof(p)) { errno = ENAMETOOLONG; return -1; }
+    n = snprintf(idx, sizeof(idx), "%s/indexes", data_dir);
+    if (n < 0 || (size_t)n >= sizeof(idx)) { errno = ENAMETOOLONG; return -1; }
+#ifdef TEST_BUILD
+    if (test_heal_marker_fails(p)) { errno = EIO; return -1; }
+#endif
+    int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    if (fsync(fd) != 0) { int e = errno; close(fd); errno = e; return -1; }
+    close(fd);
+    return fsync_dir(idx);
+}
+
+/* kf shards named by the object's pending KFM2 commit markers (read-only):
+   out_mask[s] = 1 for each shard s < splits. 0 ok, -1 on a scan failure
+   (the caller must then treat every shard as touched). */
+int slotcask_marker_pending_kf_shards(const char *data_dir, int splits,
+                                      uint8_t *out_mask) {
+    char kf_dir[PATH_MAX];
+    snprintf(kf_dir, sizeof(kf_dir), "%s/data/kf", data_dir);
+    MarkerRef *refs = NULL;
+    size_t nrefs = 0;
+    if (marker_refs_scan(kf_dir, -1, 0, &refs, &nrefs) != 0) return -1;
+    for (size_t i = 0; i < nrefs; i++)
+        if (refs[i].kf_shard >= 0 && refs[i].kf_shard < splits && out_mask)
+            out_mask[refs[i].kf_shard] = 1;
+    free(refs);
+    return 0;
 }
 
 /* ---- Escape flag (.bmfix-disabled) helpers ------------------------------
@@ -14576,6 +14669,47 @@ int slotcask_bmfix_clear(const char *data_dir) {
     closedir(d);
     if (bmfix_unlink_remaps(idx) != 0) rc = -1;
     if (fsync_dir(idx) != 0) rc = -1;
+#ifdef TEST_BUILD
+    if (rc == 0 && test_bmclear_fails()) { errno = EIO; rc = -1; }   /* fails after the unlink */
+#endif
+    return rc;
+}
+
+/* Like slotcask_bmfix_clear, but removes only the markers whose every named
+   shard is flagged in `covered` (the shards the caller just rebuilt durably).
+   A marker written meanwhile for another shard (a failed cache-eviction flush
+   outside the object lock) is kept, so its durable evidence survives. */
+int slotcask_bmfix_clear_covered(const char *data_dir, int splits,
+                                 const uint8_t *covered) {
+    char idx[PATH_MAX];
+    int n = snprintf(idx, sizeof(idx), "%s/indexes", data_dir);
+    if (n < 0 || (size_t)n >= sizeof(idx) || !covered || splits <= 0) return -1;
+    DIR *d = opendir(idx);
+    if (!d) return errno == ENOENT ? 0 : -1;
+    int rc = 0;
+    struct dirent *de;
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (!de) { if (errno != 0) rc = -1; break; }
+        if (strncmp(de->d_name, ".bmfix-", 7) != 0) continue;
+        if (strcmp(de->d_name, ".bmfix-disabled") == 0) continue;
+        int one = bmfix_name_shard(de->d_name + 7, splits);
+        int ok = 1;
+        if (one >= 0) ok = covered[one] != 0;
+        else for (int s = 0; s < splits; s++) if (!covered[s]) { ok = 0; break; }
+        if (!ok) continue;
+        char p[PATH_MAX];
+        n = snprintf(p, sizeof(p), "%s/%s", idx, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(p)) { rc = -1; continue; }
+        if (unlink(p) != 0 && errno != ENOENT) rc = -1;
+    }
+    closedir(d);
+    if (bmfix_unlink_remaps(idx) != 0) rc = -1;
+    if (fsync_dir(idx) != 0) rc = -1;
+#ifdef TEST_BUILD
+    if (rc == 0 && test_bmclear_fails()) { errno = EIO; rc = -1; }
+#endif
     return rc;
 }
 
