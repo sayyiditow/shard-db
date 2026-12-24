@@ -15,6 +15,11 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Linux exposes EUCLEAN for detected on-disk corruption; Darwin does not. */
+#ifndef EUCLEAN
+#define EUCLEAN EIO
+#endif
+
 #define BTHEAL_FLAG ".btheal-pending"
 
 typedef struct {
