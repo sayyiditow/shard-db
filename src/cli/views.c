@@ -15,114 +15,44 @@
    Tiny JSON parser
    ============================================================ */
 
-const char *cli_json_skip_ws(const char *p) {
-    while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
-    return p;
+/* Decode a JSON string slice into out (see cli_json_unescape). */
+static void json_string_into(const char *vstart, size_t vlen, char *out, size_t out_sz) {
+    cli_json_unescape(vstart, vlen, out, out_sz);
 }
 
-/* If *p is at a JSON value, advance *p past the entire value (string/number/
-   bool/null/object/array). Returns the start byte offset (so caller can copy
-   the slice). Updates *p to one past the value. */
-const char *cli_json_skip_value(const char **p) {
-    *p = cli_json_skip_ws(*p);
-    const char *start = *p;
-    if (**p == '"') {
-        (*p)++;
-        while (**p && **p != '"') {
-            if (**p == '\\' && *(*p + 1)) (*p)++;
-            (*p)++;
-        }
-        if (**p == '"') (*p)++;
-    } else if (**p == '{' || **p == '[') {
-        char open = **p, close = (open == '{' ? '}' : ']');
-        int depth = 0;
-        do {
-            if (**p == '"') {
-                (*p)++;
-                while (**p && **p != '"') {
-                    if (**p == '\\' && *(*p + 1)) (*p)++;
-                    (*p)++;
-                }
-                if (**p == '"') (*p)++;
-                continue;
-            }
-            if (**p == open) depth++;
-            else if (**p == close) depth--;
-            if (**p) (*p)++;
-        } while (depth > 0 && **p);
-    } else {
-        while (**p && **p != ',' && **p != '}' && **p != ']' &&
-               **p != ' ' && **p != '\n' && **p != '\t' && **p != '\r')
-            (*p)++;
-    }
-    return start;
+/* Object key slice (no quotes, escapes intact) -> malloc'd decoded text. */
+static char *key_dup(const char *ks, size_t kl) {
+    char *tmp = malloc(kl + 3);
+    if (!tmp) return NULL;
+    tmp[0] = '"'; memcpy(tmp + 1, ks, kl); tmp[kl + 1] = '"'; tmp[kl + 2] = '\0';
+    char *out = cli_json_unescape_alloc(tmp, kl + 2);
+    free(tmp);
+    return out;
 }
 
-/* Find a top-level "key" inside a JSON object string. Returns pointer to the
-   value start (just past the colon's whitespace), or NULL. *value_len is set
-   to the length of the value's verbatim slice. */
-const char *cli_json_find_key(const char *json, const char *key, size_t *value_len) {
-    size_t klen = strlen(key);
-    const char *p = cli_json_skip_ws(json);
-    if (*p != '{') return NULL;
-    p++;
-    while (*p) {
-        p = cli_json_skip_ws(p);
-        if (*p == '}') return NULL;
-        if (*p != '"') return NULL;
-        p++;
-        const char *kstart = p;
-        while (*p && *p != '"') p++;
-        size_t this_klen = p - kstart;
-        if (*p == '"') p++;
-        p = cli_json_skip_ws(p);
-        if (*p != ':') return NULL;
-        p++;
-        p = cli_json_skip_ws(p);
-        const char *vstart = p;
-        cli_json_skip_value(&p);
-        if (this_klen == klen && memcmp(kstart, key, klen) == 0) {
-            *value_len = (size_t)(p - vstart);
-            return vstart;
-        }
-        p = cli_json_skip_ws(p);
-        if (*p == ',') p++;
-    }
-    return NULL;
+/* A value slice as display text: strings decoded, anything else verbatim. */
+static char *cell_from_json(const char *v, size_t vl) {
+    if (vl > 0 && v[0] == '"') return cli_json_unescape_alloc(v, vl);
+    char *c = malloc(vl + 1);
+    if (!c) return NULL;
+    memcpy(c, v, vl);
+    c[vl] = '\0';
+    return c;
 }
 
-/* Copy an unescaped JSON string value into out (max out_sz-1 bytes). The
-   value at vstart is `"...."` with quotes; this strips them and unescapes
-   common escapes. Returns 0 on success. */
-static int json_string_into(const char *vstart, size_t vlen, char *out, size_t out_sz) {
-    if (vlen < 2 || vstart[0] != '"') {
-        /* Not a string — emit verbatim slice. */
-        size_t n = vlen < out_sz - 1 ? vlen : out_sz - 1;
-        memcpy(out, vstart, n);
-        out[n] = '\0';
-        return 0;
-    }
-    const char *p = vstart + 1;
-    const char *end = vstart + vlen - 1; /* points at closing quote */
-    size_t o = 0;
-    while (p < end && o < out_sz - 1) {
-        if (*p == '\\' && p + 1 < end) {
-            switch (p[1]) {
-                case 'n': out[o++] = '\n'; break;
-                case 't': out[o++] = '\t'; break;
-                case 'r': out[o++] = '\r'; break;
-                case '"': out[o++] = '"';  break;
-                case '\\': out[o++] = '\\'; break;
-                case '/': out[o++] = '/';  break;
-                default:  out[o++] = p[1]; break;
-            }
-            p += 2;
-        } else {
-            out[o++] = *p++;
-        }
-    }
-    out[o] = '\0';
-    return 0;
+/* Line index of a text body: *n lines, starts[i] .. starts[i+1] (starts has n+1
+   entries, the last is the body length). NULL on OOM. */
+static int *split_lines(const char *body, int *n_out) {
+    size_t blen = strlen(body), n = 1;
+    for (size_t i = 0; i < blen; i++) if (body[i] == '\n') n++;
+    int *st = malloc((n + 1) * sizeof(int));
+    if (!st) return NULL;
+    size_t k = 0;
+    st[k++] = 0;
+    for (size_t i = 0; i < blen; i++) if (body[i] == '\n') st[k++] = (int)i + 1;
+    st[k] = (int)blen;
+    *n_out = (int)n;
+    return st;
 }
 
 /* Iterate elements of a JSON array slice (vstart includes the [ ]). Calls
@@ -152,16 +82,9 @@ static void json_array_iter(const char *vstart, size_t vlen,
 int tui_preview_json(const char *title, const char *body) {
     int rows, cols;
     int top = 0;
-    int blen = (int)strlen(body);
-    int line_starts[4096];
     int nlines = 0;
-    int pos = 0;
-    line_starts[nlines++] = 0;
-    while (pos < blen && nlines < 4095) {
-        if (body[pos] == '\n') line_starts[nlines++] = pos + 1;
-        pos++;
-    }
-    line_starts[nlines] = blen;
+    int *line_starts = split_lines(body, &nlines);
+    if (!line_starts) { tui_alert("preview", "out of memory"); return 0; }
 
     for (;;) {
         getmaxyx(stdscr, rows, cols);
@@ -177,7 +100,7 @@ int tui_preview_json(const char *title, const char *body) {
             int e = line_starts[top + i + 1];
             int len = e - s;
             if (len > 0 && body[s + len - 1] == '\n') len--;
-            if (len > cols - 4) len = cols - 4;
+            if (cols > 4 && len > cols - 4) len = (int)cli_utf8_trim(body + s, (size_t)(cols - 4));
             mvprintw(2 + i, 2, "%.*s", len, body + s);
         }
         attron(COLOR_PAIR(3));
@@ -202,10 +125,13 @@ int tui_preview_json(const char *title, const char *body) {
             case 'g': case KEY_HOME: top = 0; break;
             case 'G': case KEY_END:  top = nlines - 1; break;
             case 'r': case '\n': case '\r': case KEY_ENTER:
+                free(line_starts);
                 return 1;
             case 'e':
+                free(line_starts);
                 return 2;
             case 'q': case 27: case KEY_LEFT: case 'h':
+                free(line_starts);
                 return 0;
         }
     }
@@ -362,21 +288,13 @@ char *format_explain_text(const char *json) {
 
 void tui_show_text(const char *title, const char *body) {
     int rows, cols;
-    getmaxyx(stdscr, rows, cols);
     int top = 0;
-    /* Pre-split the body into lines for vertical scroll. */
-    int line_starts[4096];
     int nlines = 0;
-    int pos = 0;
-    line_starts[nlines++] = 0;
-    int blen = (int)strlen(body);
-    while (pos < blen && nlines < 4095) {
-        if (body[pos] == '\n') line_starts[nlines++] = pos + 1;
-        pos++;
-    }
-    line_starts[nlines] = blen;
+    int *line_starts = split_lines(body, &nlines);
+    if (!line_starts) { tui_alert("text", "out of memory"); return; }
 
     for (;;) {
+        getmaxyx(stdscr, rows, cols);
         erase();
         attron(COLOR_PAIR(1) | A_BOLD);
         mvprintw(0, 0, " %s ", title ? title : "");
@@ -389,7 +307,7 @@ void tui_show_text(const char *title, const char *body) {
             int e = line_starts[top + i + 1];
             int len = e - s;
             if (len > 0 && body[s + len - 1] == '\n') len--;
-            if (len > cols - 4) len = cols - 4;
+            if (cols > 4 && len > cols - 4) len = (int)cli_utf8_trim(body + s, (size_t)(cols - 4));
             mvprintw(2 + i, 2, "%.*s", len, body + s);
         }
         attron(COLOR_PAIR(3));
@@ -412,8 +330,42 @@ void tui_show_text(const char *title, const char *body) {
                 break;
             case 'g': case KEY_HOME: top = 0; break;
             case 'G': case KEY_END:  top = nlines - 1; break;
-            case 'q': case 27: return;
+            case 'q': case 27:
+                free(line_starts);
+                return;
         }
+    }
+}
+
+/* ============================================================
+   Generic object walk (shared by every renderer below)
+   ============================================================ */
+
+typedef int (*kv_cb)(void *ctx, const char *k, size_t kl, const char *v, size_t vl);
+
+/* Call cb(key slice, value slice) for each member of the object slice o[0..len).
+   Keys are raw (escapes intact, no quotes). Stops when cb returns nonzero. */
+static void walk_object(const char *o, size_t len, kv_cb cb, void *ctx) {
+    if (!o || len < 2 || o[0] != '{') return;
+    const char *p = o + 1;
+    const char *end = (o[len - 1] == '}') ? o + len - 1 : o + len;
+    while (p < end) {
+        p = cli_json_skip_ws(p);
+        if (p >= end || *p != '"') break;
+        p++;
+        const char *ks = p;
+        p = cli_json_str_end(p, end);
+        size_t kl = (size_t)(p - ks);
+        if (p < end) p++;
+        p = cli_json_skip_ws(p);
+        if (p >= end || *p != ':') break;
+        p++;
+        p = cli_json_skip_ws(p);
+        const char *vs = p;
+        cli_json_skip_value(&p);
+        if (cb(ctx, ks, kl, vs, (size_t)(p - vs))) return;
+        p = cli_json_skip_ws(p);
+        if (p < end && *p == ',') p++;
     }
 }
 
@@ -430,22 +382,24 @@ typedef struct {
     char *cells[MAX_ROWS][MAX_COLS];  /* malloc'd */
     int   nrows;
     int   widths[MAX_COLS];
-    /* Per-row drill-down JSON. Populated only by Shape 6 when a value is a
-       JSON array/object — the cell text is replaced with "[N items, → drill]"
-       and Enter/→ on that row recurses into tui_show_table with the raw
-       JSON, giving operators a way to inspect long nested results
+    int   rows_capped;            /* more rows than MAX_ROWS arrived */
+    int   cols_capped;            /* more columns than MAX_COLS arrived */
+    /* Per-row drill-down JSON. Populated only by the plain-object shape when a
+       value is a JSON array/object — the cell text is replaced with
+       "[N items, → drill]" and Enter on that row recurses into tui_show_table
+       with the raw JSON, giving operators a way to inspect long nested results
        (shard_list, joined records, etc) that would otherwise be truncated.
        NULL on rows whose values were scalars. malloc'd; freed by table_free. */
     char *drilldown[MAX_ROWS];
 } Table;
 
 static int table_col_index(Table *t, const char *name, size_t len) {
-    if (len >= sizeof(t->cols[0])) len = sizeof(t->cols[0]) - 1;
+    if (len >= sizeof(t->cols[0])) len = cli_utf8_trim(name, sizeof(t->cols[0]) - 1);
     for (int i = 0; i < t->ncols; i++) {
         if (strncmp(t->cols[i], name, len) == 0 && t->cols[i][len] == '\0')
             return i;
     }
-    if (t->ncols >= MAX_COLS) return -1;
+    if (t->ncols >= MAX_COLS) { t->cols_capped = 1; return -1; }
     int idx = t->ncols++;
     memcpy(t->cols[idx], name, len);
     t->cols[idx][len] = '\0';
@@ -453,101 +407,60 @@ static int table_col_index(Table *t, const char *name, size_t len) {
     return idx;
 }
 
-static int row_collect_cb(const char *elem, size_t len, void *ctx) {
-    Table *t = (Table *)ctx;
-    if (t->nrows >= MAX_ROWS) return 1;
-    if (len < 2 || elem[0] != '{') return 0;
-    /* For "key" responses (find): {"key":"..","value":{...}} — flatten value
-       into top-level columns. */
+/* Start a row; -1 when the table is full. */
+static int table_new_row(Table *t) {
+    if (t->nrows >= MAX_ROWS) { t->rows_capped = 1; return -1; }
     int row = t->nrows++;
     for (int i = 0; i < MAX_COLS; i++) t->cells[row][i] = NULL;
+    t->drilldown[row] = NULL;
+    return row;
+}
 
-    /* Walk keys */
-    const char *p = elem + 1;
-    const char *end = elem + len - 1;
-    while (p < end) {
-        p = cli_json_skip_ws(p);
-        if (*p != '"') break;
-        p++;
-        const char *kstart = p;
-        while (p < end && *p != '"') p++;
-        size_t klen = (size_t)(p - kstart);
-        if (p < end) p++;
-        p = cli_json_skip_ws(p);
-        if (*p != ':') break;
-        p++;
-        p = cli_json_skip_ws(p);
-        const char *vstart = p;
-        cli_json_skip_value(&p);
-        size_t vlen = (size_t)(p - vstart);
-
-        if (klen == 5 && memcmp(kstart, "value", 5) == 0 &&
-            vlen > 0 && vstart[0] == '{') {
-            /* Recurse into value object as flat columns. */
-            const char *vp = vstart + 1;
-            const char *vend = vstart + vlen - 1;
-            while (vp < vend) {
-                vp = cli_json_skip_ws(vp);
-                if (*vp != '"') break;
-                vp++;
-                const char *kk = vp;
-                while (vp < vend && *vp != '"') vp++;
-                size_t kkl = (size_t)(vp - kk);
-                if (vp < vend) vp++;
-                vp = cli_json_skip_ws(vp);
-                if (*vp != ':') break;
-                vp++;
-                vp = cli_json_skip_ws(vp);
-                const char *vv = vp;
-                cli_json_skip_value(&vp);
-                size_t vvl = (size_t)(vp - vv);
-                int col = table_col_index(t, kk, kkl);
-                if (col >= 0) {
-                    char *cell;
-                    if (vvl > 0 && vv[0] == '"') {
-                        cell = malloc(vvl);
-                        json_string_into(vv, vvl, cell, vvl);
-                    } else {
-                        cell = malloc(vvl + 1);
-                        memcpy(cell, vv, vvl);
-                        cell[vvl] = '\0';
-                    }
-                    t->cells[row][col] = cell;
-                    int w = (int)strlen(cell);
-                    if (w > t->widths[col]) t->widths[col] = (w > 32 ? 32 : w);
-                }
-                vp = cli_json_skip_ws(vp);
-                if (*vp == ',') vp++;
-            }
-        } else {
-            int col = table_col_index(t, kstart, klen);
-            if (col >= 0) {
-                char *cell;
-                if (vlen > 0 && vstart[0] == '"') {
-                    cell = malloc(vlen);
-                    json_string_into(vstart, vlen, cell, vlen);
-                } else {
-                    cell = malloc(vlen + 1);
-                    memcpy(cell, vstart, vlen);
-                    cell[vlen] = '\0';
-                }
-                t->cells[row][col] = cell;
-                int w = (int)strlen(cell);
-                if (w > t->widths[col]) t->widths[col] = (w > 32 ? 32 : w);
-            }
-        }
-        p = cli_json_skip_ws(p);
-        if (*p == ',') p++;
-    }
-    return 0;
+/* Store a malloc'd cell (takes ownership; a replaced cell is freed). */
+static void table_put(Table *t, int row, int col, char *cell, int wmax) {
+    if (!cell || col < 0 || col >= MAX_COLS) { free(cell); return; }
+    free(t->cells[row][col]);
+    t->cells[row][col] = cell;
+    int w = (int)strlen(cell);
+    if (w > wmax) w = wmax;
+    if (w > t->widths[col]) t->widths[col] = w;
 }
 
 static void table_free(Table *t) {
     for (int r = 0; r < t->nrows; r++) {
-        for (int c = 0; c < t->ncols; c++)
-            free(t->cells[r][c]);
+        for (int c = 0; c < MAX_COLS; c++) free(t->cells[r][c]);
         free(t->drilldown[r]);
     }
+}
+
+/* One member of a row object -> a cell in the column named by the key. */
+typedef struct { Table *t; int row; } RowCtx;
+
+static int row_member_cb(void *ctx, const char *k, size_t kl, const char *v, size_t vl) {
+    RowCtx *rc = ctx;
+    int col = table_col_index(rc->t, k, kl);
+    if (col >= 0) table_put(rc->t, rc->row, col, cell_from_json(v, vl), 32);
+    return 0;
+}
+
+static int row_collect_member_cb(void *ctx, const char *k, size_t kl, const char *v, size_t vl) {
+    RowCtx *rc = ctx;
+    /* find results are {"key":..,"value":{...}}: flatten the record into columns. */
+    if (kl == 5 && memcmp(k, "value", 5) == 0 && vl > 0 && v[0] == '{')
+        walk_object(v, vl, row_member_cb, rc);
+    else
+        row_member_cb(rc, k, kl, v, vl);
+    return 0;
+}
+
+static int row_collect_cb(const char *elem, size_t len, void *ctx) {
+    Table *t = (Table *)ctx;
+    if (len < 2 || elem[0] != '{') return 0;
+    int row = table_new_row(t);
+    if (row < 0) return 1;
+    RowCtx rc = { t, row };
+    walk_object(elem, len, row_collect_member_cb, &rc);
+    return 0;
 }
 
 /* Callback: row entry is a single scalar (string/number/bool). Used by
@@ -555,21 +468,9 @@ static void table_free(Table *t) {
    table. Header is set by tui_show_table before iterating. */
 static int row_collect_string_cb(const char *elem, size_t len, void *ctx) {
     Table *t = (Table *)ctx;
-    if (t->nrows >= MAX_ROWS) return 1;
-    int row = t->nrows++;
-    for (int i = 0; i < MAX_COLS; i++) t->cells[row][i] = NULL;
-    char *cell;
-    if (len > 0 && elem[0] == '"') {
-        cell = malloc(len);
-        json_string_into(elem, len, cell, len);
-    } else {
-        cell = malloc(len + 1);
-        memcpy(cell, elem, len);
-        cell[len] = '\0';
-    }
-    t->cells[row][0] = cell;
-    int w = (int)strlen(cell);
-    if (w > t->widths[0]) t->widths[0] = (w > 64 ? 64 : w);
+    int row = table_new_row(t);
+    if (row < 0) return 1;
+    table_put(t, row, 0, cell_from_json(elem, len), 64);
     return 0;
 }
 
@@ -578,10 +479,9 @@ static int row_collect_string_cb(const char *elem, size_t len, void *ctx) {
    column; mismatched lengths fill missing cells with empty strings. */
 static int row_collect_array_cb(const char *elem, size_t len, void *ctx) {
     Table *t = (Table *)ctx;
-    if (t->nrows >= MAX_ROWS) return 1;
     if (len < 2 || elem[0] != '[') return 0;
-    int row = t->nrows++;
-    for (int i = 0; i < MAX_COLS; i++) t->cells[row][i] = NULL;
+    int row = table_new_row(t);
+    if (row < 0) return 1;
 
     const char *p = elem + 1;
     const char *end = elem + len - 1;
@@ -591,19 +491,7 @@ static int row_collect_array_cb(const char *elem, size_t len, void *ctx) {
         if (*p == ']') break;
         const char *vstart = p;
         cli_json_skip_value(&p);
-        size_t vlen = (size_t)(p - vstart);
-        char *cell;
-        if (vlen > 0 && vstart[0] == '"') {
-            cell = malloc(vlen);
-            json_string_into(vstart, vlen, cell, vlen);
-        } else {
-            cell = malloc(vlen + 1);
-            memcpy(cell, vstart, vlen);
-            cell[vlen] = '\0';
-        }
-        t->cells[row][col] = cell;
-        int w = (int)strlen(cell);
-        if (w > t->widths[col]) t->widths[col] = (w > 32 ? 32 : w);
+        table_put(t, row, col, cell_from_json(vstart, (size_t)(p - vstart)), 32);
         col++;
         p = cli_json_skip_ws(p);
         if (*p == ',') p++;
@@ -611,122 +499,91 @@ static int row_collect_array_cb(const char *elem, size_t len, void *ctx) {
     return 0;
 }
 
-/* Returns 1 if json is a JSON object whose first non-null value is itself a
-   JSON object — the signature of a multi-get dict-of-dicts response. */
-static int is_dict_of_dicts(const char *json) {
-    if (!json || *json != '{') return 0;
-    const char *p = cli_json_skip_ws(json + 1);
-    while (*p && *p != '}') {
-        if (*p != '"') return 0;
-        p++;
-        while (*p && *p != '"') p++;
-        if (*p == '"') p++;
-        p = cli_json_skip_ws(p);
-        if (*p != ':') return 0;
-        p++;
-        p = cli_json_skip_ws(p);
-        /* skip null entries when deciding */
-        if (strncmp(p, "null", 4) == 0) {
-            p += 4;
-            p = cli_json_skip_ws(p);
-            if (*p == ',') p++;
-            continue;
-        }
-        return (*p == '{');
-    }
-    return 0;  /* empty or all-null — fall through to Shape 6 */
+/* Multi-get dict-of-dicts {"k1":{...},"k2":null}: is the first non-null value an
+   object? */
+typedef struct { int decided, is_dict; } DictProbe;
+
+static int dict_probe_cb(void *ctx, const char *k, size_t kl, const char *v, size_t vl) {
+    (void)k; (void)kl;
+    DictProbe *d = ctx;
+    if (vl == 4 && memcmp(v, "null", 4) == 0) return 0;
+    d->decided = 1;
+    d->is_dict = (vl > 0 && v[0] == '{');
+    return 1;
 }
 
-/* Render a dict-of-dicts into the table: top-level key becomes the first
-   column ("key"), inner object fields become additional columns. */
+static int is_dict_of_dicts(const char *json) {
+    if (!json || *json != '{') return 0;
+    DictProbe d = {0, 0};
+    walk_object(json, strlen(json), dict_probe_cb, &d);
+    return d.decided && d.is_dict;     /* empty or all-null falls through */
+}
+
+/* Render a dict-of-dicts: top-level key becomes the first column ("key"), inner
+   object fields become additional columns. */
+static int dict_row_cb(void *ctx, const char *k, size_t kl, const char *v, size_t vl) {
+    Table *t = ctx;
+    int row = table_new_row(t);
+    if (row < 0) return 1;
+    int kcol = table_col_index(t, "key", 3);
+    table_put(t, row, kcol, key_dup(k, kl), 32);
+    if (vl >= 2 && v[0] == '{') {
+        RowCtx rc = { t, row };
+        walk_object(v, vl, row_member_cb, &rc);
+    }                                   /* null: a missing key keeps only its key cell */
+    return 0;
+}
+
 static void render_dict_of_dicts(const char *json, Table *t) {
-    /* First pass: collect column names from inner objects. */
-    static const char key_col[] = "key";
-    int key_idx = table_col_index(t, key_col, sizeof(key_col) - 1);
-    (void)key_idx;
+    table_col_index(t, "key", 3);
+    walk_object(json, strlen(json), dict_row_cb, t);
+}
 
-    const char *p = cli_json_skip_ws(json + 1);
-    while (*p && *p != '}' && t->nrows < MAX_ROWS) {
-        p = cli_json_skip_ws(p);
-        if (*p != '"') break;
-        p++;
-        const char *ks = p;
-        while (*p && *p != '"') p++;
-        size_t klen = (size_t)(p - ks);
-        if (*p == '"') p++;
-        p = cli_json_skip_ws(p);
-        if (*p != ':') break;
-        p++;
-        p = cli_json_skip_ws(p);
-        const char *vs = p;
-        cli_json_skip_value(&p);
-        size_t vlen = (size_t)(p - vs);
+/* Plain object -> metric/value rows; nested arrays/objects get a drill-down. */
+static int metric_row_cb(void *ctx, const char *k, size_t kl, const char *v, size_t vl) {
+    Table *t = ctx;
+    int row = table_new_row(t);
+    if (row < 0) return 1;
+    table_put(t, row, 0, key_dup(k, kl), 32);
 
-        int row = t->nrows++;
-        for (int i = 0; i < MAX_COLS; i++) t->cells[row][i] = NULL;
-        t->drilldown[row] = NULL;
-
-        /* Column 0: the lookup key. */
-        int kcol = table_col_index(t, "key", 3);
-        if (kcol >= 0) {
-            t->cells[row][kcol] = malloc(klen + 1);
-            memcpy(t->cells[row][kcol], ks, klen);
-            t->cells[row][kcol][klen] = '\0';
-            if ((int)klen > t->widths[kcol]) t->widths[kcol] = (klen > 32 ? 32 : (int)klen);
-        }
-
-        if (vlen == 4 && strncmp(vs, "null", 4) == 0) {
-            /* Missing key — row has only the key column, others null. */
-        } else if (vlen >= 2 && vs[0] == '{') {
-            /* Inner object: walk its fields as columns. */
-            const char *ip = vs + 1;
-            const char *iend = vs + vlen - 1;
-            while (ip < iend) {
-                ip = cli_json_skip_ws(ip);
-                if (*ip != '"') break;
-                ip++;
-                const char *fks = ip;
-                while (ip < iend && *ip != '"') ip++;
-                size_t fkl = (size_t)(ip - fks);
-                if (ip < iend) ip++;
-                ip = cli_json_skip_ws(ip);
-                if (*ip != ':') break;
-                ip++;
-                ip = cli_json_skip_ws(ip);
-                const char *fvs = ip;
-                cli_json_skip_value(&ip);
-                size_t fvl = (size_t)(ip - fvs);
-                int col = table_col_index(t, fks, fkl);
-                if (col >= 0) {
-                    char *cell;
-                    if (fvl > 0 && fvs[0] == '"') {
-                        cell = malloc(fvl);
-                        json_string_into(fvs, fvl, cell, fvl);
-                    } else {
-                        cell = malloc(fvl + 1);
-                        memcpy(cell, fvs, fvl);
-                        cell[fvl] = '\0';
-                    }
-                    t->cells[row][col] = cell;
-                    int w = (int)strlen(cell);
-                    if (w > t->widths[col]) t->widths[col] = (w > 32 ? 32 : w);
+    int is_array  = (vl > 0 && v[0] == '[');
+    int is_object = (vl > 0 && v[0] == '{');
+    if (is_array || is_object) {
+        t->drilldown[row] = malloc(vl + 1);
+        if (t->drilldown[row]) { memcpy(t->drilldown[row], v, vl); t->drilldown[row][vl] = '\0'; }
+        /* Cheap item count for the placeholder — counts top-level commas at
+           depth 0. Good enough for a UI hint. */
+        int depth = 0, items = (vl > 2) ? 1 : 0;
+        for (size_t i = 1; i + 1 < vl; i++) {
+            char c = v[i];
+            if (c == '"') {
+                i++;
+                while (i + 1 < vl && v[i] != '"') {
+                    if (v[i] == '\\' && i + 2 < vl) i++;
+                    i++;
                 }
-                ip = cli_json_skip_ws(ip);
-                if (*ip == ',') ip++;
-            }
+            } else if (c == '[' || c == '{') depth++;
+            else if (c == ']' || c == '}') depth--;
+            else if (c == ',' && depth == 0) items++;
         }
-
-        p = cli_json_skip_ws(p);
-        if (*p == ',') p++;
+        char hint[64];
+        snprintf(hint, sizeof(hint), "[%d %s, %s drill]",
+                 items, is_array ? "items" : "fields", "→");
+        table_put(t, row, 1, strdup(hint), 64);
+    } else {
+        table_put(t, row, 1, cell_from_json(v, vl), 64);
     }
+    return 0;
 }
 
 /* tui_show_table returns 0 on close (q/←/ESC), 1 if user pressed 'e' to
    request CSV export. Callers that pass a JSON response can re-issue the
    underlying request with format:"csv" and write the result to a file. */
 int tui_show_table(const char *title, const char *json) {
-    Table t;
-    memset(&t, 0, sizeof(t));
+    Table *tp = calloc(1, sizeof(*tp));          /* ~0.5 MB: heap, drill-down recurses */
+    if (!tp) { tui_alert(title ? title : "table", "out of memory"); return 0; }
+    Table *t = tp;
+    int result = 0;
 
     /* tui_show_table is the single render path for every data-returning
        JSON response. Eight shapes the daemon emits today, all handled here:
@@ -750,19 +607,14 @@ int tui_show_table(const char *title, const char *json) {
     /* Shape 8 — bare scalar response. Catch before the {/[ checks: digit/-,
        t/f/n for true/false/null, " for string. Show in a modal alert. */
     {
-        const char *p = json;
-        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        const char *p = cli_json_skip_ws(json);
         if (*p && *p != '{' && *p != '[') {
-            char body[256];
+            char body[1024];
             if (*p == '"') {
-                /* Strip surrounding quotes for cleaner display. */
-                const char *s = p + 1;
-                const char *e = s;
-                while (*e && *e != '"') e++;
-                size_t n = (size_t)(e - s);
-                if (n >= sizeof(body)) n = sizeof(body) - 1;
-                memcpy(body, s, n);
-                body[n] = '\0';
+                const char *e = p + 1;
+                const char *end = e + strlen(e);
+                const char *q = cli_json_str_end(e, end);
+                cli_json_unescape(p, (size_t)(q - p) + (*q == '"' ? 1 : 0), body, sizeof(body));
             } else {
                 size_t n = strlen(p);
                 while (n > 0 && (p[n-1] == '\n' || p[n-1] == '\r' ||
@@ -772,6 +624,7 @@ int tui_show_table(const char *title, const char *json) {
                 body[n] = '\0';
             }
             tui_alert(title, body);
+            free(tp);
             return 0;
         }
     }
@@ -789,7 +642,7 @@ int tui_show_table(const char *title, const char *json) {
             /* Shape 1: explicit columns + array rows. */
             const char *cp = cols_v + 1;
             const char *cend = cols_v + cols_len - 1;
-            while (cp < cend && t.ncols < MAX_COLS) {
+            while (cp < cend && t->ncols < MAX_COLS) {
                 cp = cli_json_skip_ws(cp);
                 if (*cp == ']') break;
                 const char *vstart = cp;
@@ -800,125 +653,60 @@ int tui_show_table(const char *title, const char *json) {
                     json_string_into(vstart, vlen, tmp, sizeof(tmp));
                 else
                     snprintf(tmp, sizeof(tmp), "%.*s", (int)vlen, vstart);
-                int idx = t.ncols++;
-                snprintf(t.cols[idx], sizeof(t.cols[0]), "%s", tmp);
-                t.widths[idx] = (int)strlen(tmp);
+                int idx = t->ncols++;
+                snprintf(t->cols[idx], sizeof(t->cols[0]), "%s", tmp);
+                t->widths[idx] = (int)strlen(t->cols[idx]);
                 cp = cli_json_skip_ws(cp);
                 if (*cp == ',') cp++;
             }
-            json_array_iter(rows_v, rows_len, row_collect_array_cb, &t);
+            if (cp < cend && t->ncols >= MAX_COLS) {
+                const char *rest = cli_json_skip_ws(cp);
+                if (*rest != ']' && rest < cend) t->cols_capped = 1;
+            }
+            json_array_iter(rows_v, rows_len, row_collect_array_cb, t);
             rendered = 1;
         } else if (res_v) {       /* Shape 2: unwrap and re-point. */
             arr = res_v;
         } else if (rows_v) {       /* Shape 3: unwrap and re-point. */
             arr = rows_v;
         }
-        if (!rendered && *json == '{' && !cols_v && !rows_v && !res_v &&
-            is_dict_of_dicts(json)) {
-            /* Shape 7: dict-of-dicts — multi-get result {"k1":{...},"k2":{...}}.
-               Render as a table: "key" column + union of inner-object fields. */
-            render_dict_of_dicts(json, &t);
+        if (!rendered && !cols_v && !rows_v && !res_v && is_dict_of_dicts(json)) {
+            /* Shape 7: multi-get result {"k1":{...},"k2":{...}}. */
+            render_dict_of_dicts(json, t);
             rendered = 1;
         }
-        if (!rendered && *json == '{' && !cols_v && !rows_v && !res_v) {
+        if (!rendered && !cols_v && !rows_v && !res_v) {
             /* Shape 6: plain object → 2-column metric/value table. */
-            snprintf(t.cols[0], sizeof(t.cols[0]), "metric");
-            snprintf(t.cols[1], sizeof(t.cols[0]), "value");
-            t.widths[0] = 6; t.widths[1] = 5;
-            t.ncols = 2;
-
-            const char *p = cli_json_skip_ws(json) + 1;  /* past leading { */
-            while (*p && t.nrows < MAX_ROWS) {
-                p = cli_json_skip_ws(p);
-                if (*p == '}') break;
-                if (*p != '"') break;
-                p++;
-                const char *ks = p;
-                while (*p && *p != '"') p++;
-                size_t klen = (size_t)(p - ks);
-                if (*p == '"') p++;
-                p = cli_json_skip_ws(p);
-                if (*p != ':') break;
-                p++;
-                p = cli_json_skip_ws(p);
-                const char *vs = p;
-                cli_json_skip_value(&p);
-                size_t vlen = (size_t)(p - vs);
-
-                int row = t.nrows++;
-                t.cells[row][0] = malloc(klen + 1);
-                memcpy(t.cells[row][0], ks, klen);
-                t.cells[row][0][klen] = '\0';
-                if ((int)klen > t.widths[0]) t.widths[0] = klen > 32 ? 32 : (int)klen;
-
-                /* If the value is a nested array or object, store the raw
-                   JSON in drilldown[row] so Enter/→ can recurse to view
-                   it as a sub-table. The visible cell becomes a hint. */
-                int is_array  = (vlen > 0 && vs[0] == '[');
-                int is_object = (vlen > 0 && vs[0] == '{');
-                if (is_array || is_object) {
-                    t.drilldown[row] = malloc(vlen + 1);
-                    memcpy(t.drilldown[row], vs, vlen);
-                    t.drilldown[row][vlen] = '\0';
-                    /* Cheap item count for the placeholder — counts top-level
-                       commas at depth 0. Good enough for a UI hint. */
-                    int depth = 0, items = (vlen > 2) ? 1 : 0;
-                    for (size_t i = 1; i + 1 < vlen; i++) {
-                        char c = vs[i];
-                        if (c == '"') {
-                            i++;
-                            while (i + 1 < vlen && vs[i] != '"') {
-                                if (vs[i] == '\\' && i + 2 < vlen) i++;
-                                i++;
-                            }
-                        } else if (c == '[' || c == '{') depth++;
-                        else if (c == ']' || c == '}') depth--;
-                        else if (c == ',' && depth == 0) items++;
-                    }
-                    char hint[64];
-                    snprintf(hint, sizeof(hint), "[%d %s, %s drill]",
-                             items, is_array ? "items" : "fields", "→");
-                    t.cells[row][1] = strdup(hint);
-                } else {
-                    t.cells[row][1] = malloc(vlen + 1);
-                    if (vlen > 0 && vs[0] == '"') {
-                        json_string_into(vs, vlen, t.cells[row][1], vlen + 1);
-                    } else {
-                        memcpy(t.cells[row][1], vs, vlen);
-                        t.cells[row][1][vlen] = '\0';
-                    }
-                }
-                int w = (int)strlen(t.cells[row][1]);
-                if (w > t.widths[1]) t.widths[1] = (w > 64 ? 64 : w);
-
-                p = cli_json_skip_ws(p);
-                if (*p == ',') p++;
-            }
+            snprintf(t->cols[0], sizeof(t->cols[0]), "metric");
+            snprintf(t->cols[1], sizeof(t->cols[0]), "value");
+            t->widths[0] = 6; t->widths[1] = 5;
+            t->ncols = 2;
+            walk_object(json, strlen(json), metric_row_cb, t);
             rendered = 1;
         }
     }
 
     if (!rendered && *arr == '[') {
         /* Peek the first element to choose object-row vs string-row path. */
-        const char *q = arr + 1;
-        while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++;
+        const char *q = cli_json_skip_ws(arr + 1);
         if (*q == '{') {
             /* Shape 4: array of objects — auto-detect columns from keys. */
-            json_array_iter(arr, strlen(arr), row_collect_cb, &t);
+            json_array_iter(arr, strlen(arr), row_collect_cb, t);
         } else if (*q == ']') {
             /* Empty array. */
         } else {
             /* Shape 5: array of scalars → single-column "value" table. */
-            snprintf(t.cols[0], sizeof(t.cols[0]), "value");
-            t.widths[0] = 5;
-            t.ncols = 1;
-            json_array_iter(arr, strlen(arr), row_collect_string_cb, &t);
+            snprintf(t->cols[0], sizeof(t->cols[0]), "value");
+            t->widths[0] = 5;
+            t->ncols = 1;
+            json_array_iter(arr, strlen(arr), row_collect_string_cb, t);
         }
     }
 
-    if (t.ncols == 0 || t.nrows == 0) {
+    if (t->ncols == 0 || t->nrows == 0) {
         tui_show_text(title, "(no rows)");
-        table_free(&t);
+        table_free(t);
+        free(tp);
         return 0;
     }
 
@@ -929,18 +717,27 @@ int tui_show_table(const char *title, const char *json) {
         erase();
         attron(COLOR_PAIR(1) | A_BOLD);
         mvprintw(0, 0, " %s [%d row%s × %d col%s] ",
-                 title ? title : "", t.nrows, t.nrows == 1 ? "" : "s",
-                 t.ncols, t.ncols == 1 ? "" : "s");
+                 title ? title : "", t->nrows, t->nrows == 1 ? "" : "s",
+                 t->ncols, t->ncols == 1 ? "" : "s");
         attroff(COLOR_PAIR(1) | A_BOLD);
-        mvhline(1, 0, ACS_HLINE, cols);
+        if (t->rows_capped || t->cols_capped) {
+            attron(COLOR_PAIR(4) | A_BOLD);
+            mvprintw(1, 2, "%s%s%s — export CSV (e) for everything",
+                     t->rows_capped ? "showing only the first 4096 rows" : "",
+                     t->rows_capped && t->cols_capped ? ", " : "",
+                     t->cols_capped ? "only the first 16 columns" : "");
+            attroff(COLOR_PAIR(4) | A_BOLD);
+        } else {
+            mvhline(1, 0, ACS_HLINE, cols);
+        }
 
         /* Header */
         int x = 2 - hscroll;
         attron(A_BOLD | COLOR_PAIR(1));
-        for (int c = 0; c < t.ncols; c++) {
-            int w = t.widths[c] + 2;
+        for (int c = 0; c < t->ncols; c++) {
+            int w = t->widths[c] + 2;
             if (x >= 0 && x < cols)
-                mvprintw(2, x, " %-*.*s|", t.widths[c], t.widths[c], t.cols[c]);
+                mvprintw(2, x, " %-*.*s|", t->widths[c], t->widths[c], t->cols[c]);
             x += w + 1;
         }
         attroff(A_BOLD | COLOR_PAIR(1));
@@ -948,14 +745,15 @@ int tui_show_table(const char *title, const char *json) {
 
         /* Rows */
         int view = rows - 6;
-        for (int i = 0; i < view && top + i < t.nrows; i++) {
+        if (view < 1) view = 1;
+        for (int i = 0; i < view && top + i < t->nrows; i++) {
             int row = top + i;
             x = 2 - hscroll;
-            for (int c = 0; c < t.ncols; c++) {
-                int w = t.widths[c] + 2;
-                const char *cell = t.cells[row][c] ? t.cells[row][c] : "";
+            for (int c = 0; c < t->ncols; c++) {
+                int w = t->widths[c] + 2;
+                const char *cell = t->cells[row][c] ? t->cells[row][c] : "";
                 if (x >= 0 && x < cols)
-                    mvprintw(4 + i, x, " %-*.*s|", t.widths[c], t.widths[c], cell);
+                    mvprintw(4 + i, x, " %-*.*s|", t->widths[c], t->widths[c], cell);
                 x += w + 1;
             }
         }
@@ -963,16 +761,16 @@ int tui_show_table(const char *title, const char *json) {
         /* Drill hint: only show when the current row has a nested value the
            user can drill into. Keeps the status line uncluttered for the
            common scalar-only case. */
-        int can_drill = (top < t.nrows && t.drilldown[top] != NULL);
+        int can_drill = (top < t->nrows && t->drilldown[top] != NULL);
         attron(COLOR_PAIR(3));
         if (can_drill) {
             mvprintw(rows - 2, 4,
                      "↑↓/jk row  ←→/hl scroll-x  ENTER drill  e export-csv  q/ESC close   row %d/%d",
-                     top + 1, t.nrows);
+                     top + 1, t->nrows);
         } else {
             mvprintw(rows - 2, 4,
                      "↑↓/jk row  ←→/hl scroll-x  e export-csv  q/ESC close   row %d/%d",
-                     top + 1, t.nrows);
+                     top + 1, t->nrows);
         }
         attroff(COLOR_PAIR(3));
         refresh();
@@ -980,11 +778,11 @@ int tui_show_table(const char *title, const char *json) {
         int ch = getch();
         switch (ch) {
             case KEY_UP: case 'k':    if (top > 0) top--; break;
-            case KEY_DOWN: case 'j':  if (top < t.nrows - 1) top++; break;
+            case KEY_DOWN: case 'j':  if (top < t->nrows - 1) top++; break;
             case KEY_PPAGE: case 'b': top -= view; if (top < 0) top = 0; break;
-            case KEY_NPAGE: case ' ': top += view; if (top > t.nrows - 1) top = t.nrows - 1; break;
+            case KEY_NPAGE: case ' ': top += view; if (top > t->nrows - 1) top = t->nrows - 1; break;
             case 'g': case KEY_HOME:  top = 0; break;
-            case 'G': case KEY_END:   top = t.nrows - 1; break;
+            case 'G': case KEY_END:   top = t->nrows - 1; break;
             case KEY_LEFT: case 'h':  hscroll -= 8; if (hscroll < 0) hscroll = 0; break;
             /* Enter on a drillable row recurses into a sub-table view of the
                nested JSON. Right-arrow stays bound to horizontal scroll for
@@ -994,17 +792,22 @@ int tui_show_table(const char *title, const char *json) {
                 if (can_drill) {
                     char sub_title[160];
                     snprintf(sub_title, sizeof(sub_title), "%s → %s",
-                             title ? title : "drill", t.cells[top][0]);
+                             title ? title : "drill",
+                             t->cells[top][0] ? t->cells[top][0] : "");
                     /* Discard return code — sub-view's `e` shouldn't bubble
                        up as an export of the parent. */
-                    (void)tui_show_table(sub_title, t.drilldown[top]);
+                    (void)tui_show_table(sub_title, t->drilldown[top]);
                 }
                 break;
             case KEY_RIGHT: case 'l': hscroll += 8; break;
-            case 'e':                 table_free(&t); return 1;
-            case 'q': case 27:        table_free(&t); return 0;
+            case 'e':                 result = 1; goto done;
+            case 'q': case 27:        result = 0; goto done;
         }
     }
+done:
+    table_free(t);
+    free(tp);
+    return result;
 }
 
 /* ============================================================
@@ -1019,94 +822,62 @@ typedef struct {
     char value[64];
 } StatRow;
 
-/* Emit one StatRow with `prefix.child = value` formatting, scalar values
-   only — caller flattens nested objects manually. */
-static int emit_row(StatRow *rows, int n, int max_rows,
-                    const char *prefix,
-                    const char *kstart, size_t klen,
-                    const char *vstart, size_t vlen) {
-    if (n >= max_rows) return n;
-    char metric[64];
-    if (prefix && prefix[0])
-        snprintf(metric, sizeof(metric), "%s.%.*s", prefix, (int)klen, kstart);
-    else
-        snprintf(metric, sizeof(metric), "%.*s", (int)klen, kstart);
-    snprintf(rows[n].metric, sizeof(rows[n].metric), "%s", metric);
-    if (vlen > 0 && vstart[0] == '"')
-        json_string_into(vstart, vlen, rows[n].value, sizeof(rows[n].value));
-    else if (vlen > 0 && vstart[0] == '[')
-        snprintf(rows[n].value, sizeof(rows[n].value), "<array>");
+#define STATS_MAX_ROWS 2048
+
+typedef struct { StatRow *rows; int n; char prefix[64]; } StatCtx;
+
+/* Emit one row `prefix.key = value`; arrays show as <array>. */
+static void stat_emit(StatCtx *sc, const char *k, size_t kl, const char *v, size_t vl) {
+    if (sc->n >= STATS_MAX_ROWS) return;
+    StatRow *r = &sc->rows[sc->n++];
+    char *key = key_dup(k, kl);
+    if (sc->prefix[0]) snprintf(r->metric, sizeof(r->metric), "%s.%s", sc->prefix, key ? key : "");
+    else snprintf(r->metric, sizeof(r->metric), "%s", key ? key : "");
+    free(key);
+    if (vl > 0 && v[0] == '"')
+        json_string_into(v, vl, r->value, sizeof(r->value));
+    else if (vl > 0 && v[0] == '[')
+        snprintf(r->value, sizeof(r->value), "<array>");
     else {
-        size_t L = vlen < sizeof(rows[n].value) - 1 ? vlen : sizeof(rows[n].value) - 1;
-        memcpy(rows[n].value, vstart, L);
-        rows[n].value[L] = '\0';
+        size_t L = vl < sizeof(r->value) - 1 ? vl : sizeof(r->value) - 1;
+        memcpy(r->value, v, L);
+        r->value[L] = '\0';
     }
-    return n + 1;
 }
 
-static int parse_stats_into(const char *json, StatRow *rows, int max_rows) {
-    int n = 0;
-    const char *p = cli_json_skip_ws(json);
-    if (*p != '{') return 0;
-    p++;
-    while (*p && n < max_rows) {
-        p = cli_json_skip_ws(p);
-        if (*p == '}') break;
-        if (*p != '"') break;
-        p++;
-        const char *ks = p;
-        while (*p && *p != '"') p++;
-        size_t klen = (size_t)(p - ks);
-        if (*p == '"') p++;
-        p = cli_json_skip_ws(p);
-        if (*p != ':') break;
-        p++;
-        p = cli_json_skip_ws(p);
-        const char *vs = p;
-        cli_json_skip_value(&p);
-        size_t vlen = (size_t)(p - vs);
+static int stat_inner_cb(void *ctx, const char *k, size_t kl, const char *v, size_t vl) {
+    stat_emit(ctx, k, kl, v, vl);
+    return ((StatCtx *)ctx)->n >= STATS_MAX_ROWS;
+}
 
-        /* Flatten one level of nested object: bt_cache → bt_cache.used,
-           bt_cache.total, … (much more readable than dumping the JSON). */
-        if (vlen > 0 && vs[0] == '{') {
-            char prefix[64];
-            snprintf(prefix, sizeof(prefix), "%.*s", (int)klen, ks);
-            const char *np = vs + 1;
-            const char *nend = vs + vlen - 1;
-            while (np < nend && n < max_rows) {
-                np = cli_json_skip_ws(np);
-                if (*np == '}' || np >= nend) break;
-                if (*np != '"') break;
-                np++;
-                const char *nks = np;
-                while (np < nend && *np != '"') np++;
-                size_t nklen = (size_t)(np - nks);
-                if (np < nend) np++;
-                np = cli_json_skip_ws(np);
-                if (*np != ':') break;
-                np++;
-                np = cli_json_skip_ws(np);
-                const char *nvs = np;
-                cli_json_skip_value(&np);
-                size_t nvlen = (size_t)(np - nvs);
-                n = emit_row(rows, n, max_rows, prefix, nks, nklen, nvs, nvlen);
-                np = cli_json_skip_ws(np);
-                if (*np == ',') np++;
-            }
-        } else {
-            n = emit_row(rows, n, max_rows, NULL, ks, klen, vs, vlen);
-        }
-        p = cli_json_skip_ws(p);
-        if (*p == ',') p++;
+static int stat_outer_cb(void *ctx, const char *k, size_t kl, const char *v, size_t vl) {
+    StatCtx *sc = ctx;
+    /* Flatten one level of nested object: bt_cache → bt_cache.used,
+       bt_cache.total, … (much more readable than dumping the JSON). */
+    if (vl > 0 && v[0] == '{') {
+        char *pre = key_dup(k, kl);
+        snprintf(sc->prefix, sizeof(sc->prefix), "%s", pre ? pre : "");
+        free(pre);
+        walk_object(v, vl, stat_inner_cb, sc);
+        sc->prefix[0] = '\0';
+    } else {
+        stat_emit(sc, k, kl, v, vl);
     }
-    return n;
+    return sc->n >= STATS_MAX_ROWS;
+}
+
+static int parse_stats_into(const char *json, StatRow *rows) {
+    StatCtx sc = { rows, 0, "" };
+    walk_object(json, strlen(json), stat_outer_cb, &sc);
+    return sc.n;
 }
 
 void tui_stats_live(CliConn *c, int interval_sec) {
     int rows, cols;
     halfdelay(interval_sec * 10);  /* deciseconds */
     int tick = 0;
-    StatRow stat_rows[64];
+    StatRow *stat_rows = malloc(STATS_MAX_ROWS * sizeof(StatRow));
+    if (!stat_rows) { tui_alert("stats", "out of memory"); return; }
     int top = 0;
 
     for (;;) {
@@ -1122,10 +893,10 @@ void tui_stats_live(CliConn *c, int interval_sec) {
 
         if (rc != 0 || !resp) {
             attron(COLOR_PAIR(4));
-            mvprintw(3, 4, "connection error");
+            mvprintw(3, 4, "connection error — retrying every %ds", interval_sec);
             attroff(COLOR_PAIR(4));
         } else {
-            int n = parse_stats_into(resp, stat_rows, 64);
+            int n = parse_stats_into(resp, stat_rows);
             free(resp);
 
             /* Compute column widths. */
@@ -1147,6 +918,9 @@ void tui_stats_live(CliConn *c, int interval_sec) {
             mvhline(3, 4, ACS_HLINE, wm + wv + 7);
 
             int view = rows - 7;
+            if (view < 1) view = 1;
+            if (top > n - view) top = n - view;
+            if (top < 0) top = 0;
             for (int i = 0; i < view && top + i < n; i++) {
                 int r = top + i;
                 mvprintw(4 + i, 4, " %-*.*s | %*.*s ",
@@ -1166,8 +940,9 @@ void tui_stats_live(CliConn *c, int interval_sec) {
         int ch = getch();
         if (ch == 'q' || ch == 27 || ch == KEY_LEFT || ch == 'h') break;
         if (ch == KEY_UP   || ch == 'k') { if (top > 0) top--; }
-        if (ch == KEY_DOWN || ch == 'j') top++;
+        if (ch == KEY_DOWN || ch == 'j') top++;     /* clamped at draw time */
     }
+    free(stat_rows);
     cbreak();  /* leave halfdelay mode */
 }
 
@@ -1175,14 +950,35 @@ void tui_stats_live(CliConn *c, int interval_sec) {
    describe-object → ObjectInfo cache
    ============================================================ */
 
+static int field_member_cb(void *ctx, const char *k, size_t kl, const char *v, size_t vl) {
+    CachedField *fld = ctx;
+    char tmp[64];
+    if (kl == 4 && memcmp(k, "name", 4) == 0)
+        json_string_into(v, vl, fld->name, sizeof(fld->name));
+    else if (kl == 4 && memcmp(k, "type", 4) == 0)
+        json_string_into(v, vl, fld->type, sizeof(fld->type));
+    else if (kl == 4 && memcmp(k, "size", 4) == 0) {
+        json_string_into(v, vl, tmp, sizeof(tmp));
+        fld->size = atoi(tmp);
+    } else if (kl == 5 && memcmp(k, "scale", 5) == 0) {
+        json_string_into(v, vl, tmp, sizeof(tmp));
+        fld->scale = atoi(tmp);
+    }
+    return 0;
+}
+
 int describe_object(CliConn *c, const char *dir, const char *object, ObjectInfo *oi) {
-    char req[512];
-    snprintf(req, sizeof(req),
-             "{\"mode\":\"describe-object\",\"dir\":\"%s\",\"object\":\"%s\"}",
-             dir, object);
+    char *edir = cli_json_escape_alloc(dir), *eobj = cli_json_escape_alloc(object);
+    char *req = (edir && eobj)
+        ? cli_asprintf("{\"mode\":\"describe-object\",\"dir\":\"%s\",\"object\":\"%s\"}", edir, eobj)
+        : NULL;
+    free(edir); free(eobj);
+    if (!req) return -1;
     char *resp = NULL;
     size_t rlen = 0;
-    if (cli_query(c, req, &resp, &rlen) != 0 || !resp) {
+    int qrc = cli_query(c, req, &resp, &rlen);
+    free(req);
+    if (qrc != 0 || !resp) {
         if (resp) free(resp);
         return -1;
     }
@@ -1210,51 +1006,7 @@ int describe_object(CliConn *c, const char *dir, const char *object, ObjectInfo 
             if (*p != '{') break;
             const char *fstart = p;
             cli_json_skip_value(&p);
-            size_t flen = (size_t)(p - fstart);
-            CachedField *fld = &oi->fields[oi->nfields];
-            const char *fv;
-            size_t fvlen;
-            char tmp[256];
-            if ((fv = cli_json_find_key(fstart, "name", &fvlen))) {
-                /* cli_json_find_key here works because cli_json_skip_value left fstart..p as
-                   a complete object; passing fstart with NUL after isn't safe,
-                   but cli_json_find_key only looks for keys, stops at }. Need a
-                   bounded variant — write our own walk below. */
-                (void)fvlen;
-            }
-            /* Walk fstart..fstart+flen as an object directly. */
-            const char *fp = fstart + 1;
-            const char *fend = fstart + flen - 1;
-            while (fp < fend) {
-                fp = cli_json_skip_ws(fp);
-                if (*fp != '"') break;
-                fp++;
-                const char *kk = fp;
-                while (fp < fend && *fp != '"') fp++;
-                size_t kkl = (size_t)(fp - kk);
-                if (fp < fend) fp++;
-                fp = cli_json_skip_ws(fp);
-                if (*fp != ':') break;
-                fp++;
-                fp = cli_json_skip_ws(fp);
-                const char *vv = fp;
-                cli_json_skip_value(&fp);
-                size_t vvl = (size_t)(fp - vv);
-                if (kkl == 4 && memcmp(kk, "name", 4) == 0)
-                    json_string_into(vv, vvl, fld->name, sizeof(fld->name));
-                else if (kkl == 4 && memcmp(kk, "type", 4) == 0)
-                    json_string_into(vv, vvl, fld->type, sizeof(fld->type));
-                else if (kkl == 4 && memcmp(kk, "size", 4) == 0) {
-                    json_string_into(vv, vvl, tmp, sizeof(tmp));
-                    fld->size = atoi(tmp);
-                }
-                else if (kkl == 5 && memcmp(kk, "scale", 5) == 0) {
-                    json_string_into(vv, vvl, tmp, sizeof(tmp));
-                    fld->scale = atoi(tmp);
-                }
-                fp = cli_json_skip_ws(fp);
-                if (*fp == ',') fp++;
-            }
+            walk_object(fstart, (size_t)(p - fstart), field_member_cb, &oi->fields[oi->nfields]);
             oi->nfields++;
             p = cli_json_skip_ws(p);
             if (*p == ',') p++;
@@ -1344,70 +1096,18 @@ static int prompt_one_criterion(const ObjectInfo *oi, CritRow *out) {
     return 0;
 }
 
-/* Pack accumulated rows into a JSON array string. Caller frees.
-   Pre-grow heuristic now sums every variable string (fld + op + val) so
-   the SB_APPEND that follows always has room — CodeQL flagged the prior
-   `off += snprintf(...)` advance as potentially overflowing.            */
+/* Pack accumulated rows into a JSON array string (escaped, never truncated).
+   Caller frees. */
 static char *pack_criteria(const CritRow *rows, int n) {
-    size_t cap = 1024;
-    char *out = malloc(cap);
-    if (!out) return NULL;
-    size_t off = 0;
-    SB_APPEND(out, off, cap, "[");
-    for (int i = 0; i < n; i++) {
-        const char *fld = rows[i].field;
-        const char *op  = rows[i].op;
-        const char *val = rows[i].value;
-        size_t need = 64 + strlen(fld) + strlen(op) + strlen(val);
-        if (off + need >= cap) {
-            while (cap < off + need + 1) cap *= 2;
-            char *nb = realloc(out, cap);
-            if (!nb) { free(out); return NULL; }
-            out = nb;
-        }
-        if (i) SB_APPEND(out, off, cap, ",");
-
-        if (strcmp(op, "between") == 0 || strcmp(op, "len_between") == 0) {
-            char vbuf[1024];
-            snprintf(vbuf, sizeof(vbuf), "%s", val);
-            char *comma = strchr(vbuf, ',');
-            const char *lo = vbuf, *hi = "";
-            if (comma) { *comma = '\0'; hi = comma + 1; }
-            SB_APPEND(out, off, cap,
-                "{\"field\":\"%s\",\"op\":\"%s\",\"value\":\"%s\",\"value2\":\"%s\"}",
-                fld, op, lo, hi);
-        } else if (strcmp(op, "exists") == 0 || strcmp(op, "not_exists") == 0) {
-            SB_APPEND(out, off, cap,
-                "{\"field\":\"%s\",\"op\":\"%s\"}", fld, op);
-        } else if (strcmp(op, "in") == 0 || strcmp(op, "not_in") == 0) {
-            SB_APPEND(out, off, cap,
-                "{\"field\":\"%s\",\"op\":\"%s\",\"value\":[", fld, op);
-            const char *p = val;
-            int first = 1;
-            while (*p) {
-                while (*p == ' ' || *p == ',') p++;
-                if (!*p) break;
-                const char *s = p;
-                while (*p && *p != ',') p++;
-                size_t L = (size_t)(p - s);
-                if (off + L + 8 >= cap) {
-                    while (cap < off + L + 9) cap *= 2;
-                    char *nb = realloc(out, cap);
-                    if (!nb) { free(out); return NULL; }
-                    out = nb;
-                }
-                SB_APPEND(out, off, cap,
-                    "%s\"%.*s\"", first ? "" : ",", (int)L, s);
-                first = 0;
-            }
-            SB_APPEND(out, off, cap, "]}");
-        } else {
-            SB_APPEND(out, off, cap,
-                "{\"field\":\"%s\",\"op\":\"%s\",\"value\":\"%s\"}",
-                fld, op, val);
-        }
+    const char **f = calloc((size_t)n + 1, sizeof(*f));
+    const char **o = calloc((size_t)n + 1, sizeof(*o));
+    const char **v = calloc((size_t)n + 1, sizeof(*v));
+    char *out = NULL;
+    if (f && o && v) {
+        for (int i = 0; i < n; i++) { f[i] = rows[i].field; o[i] = rows[i].op; v[i] = rows[i].value; }
+        out = cli_pack_criteria(n, f, o, v);
     }
-    SB_APPEND(out, off, cap, "]");
+    free(f); free(o); free(v);
     return out;
 }
 

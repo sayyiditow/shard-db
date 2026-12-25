@@ -11,6 +11,10 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <spawn.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <libgen.h>
+#include <sys/stat.h>
 
 /* ---- helpers ---- */
 
@@ -26,32 +30,155 @@ static CliConn *get_conn(void) {
     return g_conn;
 }
 
-/* Build a sibling JSON request with format:"csv" injected. The user's `req`
-   was built without "format" — splice it in just before the closing brace.
-   Caller frees the returned malloc'd string. */
-static char *with_format_csv(const char *req) {
-    size_t L = strlen(req);
-    if (L < 2 || req[L - 1] != '}') return strdup(req);
-    char *out = malloc(L + 32);
-    if (!out) return NULL;
-    snprintf(out, L + 32, "%.*s,\"format\":\"csv\"}", (int)(L - 1), req);
+/* Allocation for the small pick-list views: out of memory ends the program
+   cleanly (terminal restored) rather than dereferencing NULL. */
+static void *xmalloc(size_t n) {
+    void *p = calloc(1, n ? n : 1);
+    if (!p) {
+        tui_shutdown();
+        fputs("shard-cli: out of memory\n", stderr);
+        exit(1);
+    }
+    return p;
+}
+
+/* Escape typed text for splicing into a request. Returns a pointer into a small
+   ring of heap strings (valid until 16 further calls), so it can sit inline in a
+   printf argument list. The TUI is single-threaded. On OOM it returns "". */
+static const char *esc(const char *s) {
+    static char *ring[16];
+    static unsigned next;
+    unsigned i = next++ % 16;
+    free(ring[i]);
+    ring[i] = cli_json_escape_alloc(s ? s : "");
+    if (!ring[i]) {                 /* never send a request with a value silently blanked */
+        tui_shutdown();
+        fputs("shard-cli: out of memory\n", stderr);
+        exit(1);
+    }
+    return ring[i];
+}
+
+/* CSV delimiter from a form value: the first UTF-8 character, or a TAB for the
+   two typed characters \t (a real TAB key moves between form rows). */
+static const char *esc_delim(const char *v) {
+    if (strcmp(v, "\\t") == 0) return esc("\t");
+    size_t n = 1;
+    while (v[n] && ((unsigned char)v[n] & 0xC0) == 0x80) n++;
+    char one[8] = "";
+    if (v[0]) { memcpy(one, v, n < 7 ? n : 7); one[n < 7 ? n : 7] = '\0'; }
+    return esc(one);
+}
+
+/* Format a request into a fixed buffer. Truncation would send malformed JSON, so
+   it empties the buffer (cli_query refuses an empty request) and says so. */
+#define REQ_PRINTF(buf, ...) do {                                              \
+    int _rn = snprintf((buf), sizeof(buf), __VA_ARGS__);                       \
+    if (_rn < 0 || (size_t)_rn >= sizeof(buf)) {                               \
+        (buf)[0] = '\0';                                                       \
+        tui_alert("error", "request too long — shorten the values");           \
+    }                                                                          \
+} while (0)
+
+/* ["name",...] of the fields whose sel[i] is set. Caller frees; NULL on OOM. */
+static char *names_array_json(const ObjectInfo *oi, const int *sel) {
+    const char **n = calloc((size_t)oi->nfields + 1, sizeof(*n));
+    if (!n) return NULL;
+    int k = 0;
+    for (int i = 0; i < oi->nfields; i++)
+        if (sel && sel[i]) n[k++] = oi->fields[i].name;
+    char *r = cli_build_keys_array(k, n);
+    free(n);
+    return r;
+}
+
+/* Projection list for find/fetch: "[]" (all fields) unless a proper subset is picked. */
+static char *projection_json(const ObjectInfo *oi, const int *sel) {
+    int picked = 0;
+    for (int i = 0; i < oi->nfields; i++) if (sel && sel[i]) picked++;
+    if (picked > 0 && picked < oi->nfields) return names_array_json(oi, sel);
+    return strdup("[]");
+}
+
+/* Typed list -> ["a","b"]. Items are separated by ';' when the text has one (a
+   definition such as numeric:10,2 or enum(a,b) contains commas), else by ','.
+   Items are trimmed; empty ones skipped. Caller frees; NULL on OOM. */
+static char *list_to_json(const char *text) {
+    char sep = strchr(text, ';') ? ';' : ',';
+    size_t cap = 8, n = 0;
+    char **items = calloc(cap, sizeof(*items));
+    if (!items) return NULL;
+    const char *p = text;
+    char *out = NULL;
+    int oom = 0;
+    while (*p && !oom) {
+        while (*p == sep || *p == ' ') p++;
+        if (!*p) break;
+        const char *st = p;
+        while (*p && *p != sep) p++;
+        size_t L = (size_t)(p - st);
+        while (L > 0 && st[L - 1] == ' ') L--;
+        if (n == cap) {
+            char **t = realloc(items, cap * 2 * sizeof(*items));
+            if (!t) { oom = 1; break; }
+            memset(t + cap, 0, cap * sizeof(*t));
+            items = t; cap *= 2;
+        }
+        items[n] = strndup(st, L);
+        if (!items[n]) { oom = 1; break; }
+        n++;
+    }
+    if (!oom) out = cli_build_keys_array((int)n, (const char *const *)items);
+    for (size_t i = 0; i < n; i++) free(items[i]);
+    free(items);
     return out;
 }
 
+/* Re-run a request with "explain":true and show the plan. */
+static void run_explain(CliConn *c, const char *req, const char *title) {
+    char *req_exp = cli_json_add_member(req, "\"explain\":true");
+    if (!req_exp) { tui_alert("explain", "out of memory"); return; }
+    char *resp = NULL; size_t rlen = 0;
+    int rc = cli_query(c, req_exp, &resp, &rlen);
+    free(req_exp);
+    if (rc != 0 || !resp) { tui_alert("explain", "explain failed"); free(resp); return; }
+    char *fmt = format_explain_text(resp);
+    tui_show_text(title, fmt ? fmt : resp);
+    free(fmt);
+    free(resp);
+}
+
 /* Re-issue the request with format:"csv" and write the response body to
-   `path`. Returns 0 on success. */
-static int export_csv(CliConn *c, const char *req, const char *path) {
-    char *csv_req = with_format_csv(req);
+   `path`. Returns 0 on success; on failure *why (static text) says what went
+   wrong. The file is created 0600 and a symlink at `path` is refused, so an export
+   of database contents cannot be redirected or read by other users. */
+static int export_csv(CliConn *c, const char *req, const char *path, const char **why) {
+    *why = "request failed";
+    char *csv_req = cli_json_add_member(req, "\"format\":\"csv\"");
     if (!csv_req) return -1;
     char *resp = NULL; size_t rlen = 0;
     int rc = cli_query(c, csv_req, &resp, &rlen);
     free(csv_req);
     if (rc != 0 || !resp) { free(resp); return -1; }
-    FILE *f = fopen(path, "w");
-    if (!f) { free(resp); return -1; }
-    fwrite(resp, 1, rlen, f);
-    fclose(f);
+    const char *p = cli_json_skip_ws(resp);
+    if (strncmp(p, "{\"error\"", 8) == 0) {      /* the daemon refused: not CSV */
+        *why = "the server returned an error";
+        free(resp);
+        return -1;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) { *why = "cannot open the file (is the path writable, not a symlink?)"; free(resp); return -1; }
+    (void)fchmod(fd, 0600);          /* an existing file keeps its old mode otherwise */
+    size_t off = 0;
+    int ok = 1;
+    while (off < rlen) {
+        ssize_t w = write(fd, resp + off, rlen - off);
+        if (w < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0) ok = 0;
     free(resp);
+    if (!ok) { *why = "write failed (disk full?)"; return -1; }
     return 0;
 }
 
@@ -59,14 +186,18 @@ static int export_csv(CliConn *c, const char *req, const char *path) {
 static void prompt_and_export_csv(CliConn *c, const char *req) {
     FormField fs[1] = {0};
     fs[0].label = "output path"; fs[0].kind = FF_TEXT;
-    snprintf(fs[0].value, sizeof(fs[0].value), "/tmp/shard-cli-export.csv");
-    if (tui_form("export → CSV file", fs, 1) != 0) return;
+    snprintf(fs[0].value, sizeof(fs[0].value), "shard-cli-export.csv");
+    if (tui_form("export → CSV file (mode 0600; ./ is the current directory)", fs, 1) != 0) return;
     if (!fs[0].value[0]) { tui_alert("export", "path required"); return; }
-    if (export_csv(c, req, fs[0].value) != 0) {
-        tui_alert("export", "failed — check path is writable");
+    if (access(fs[0].value, F_OK) == 0 && !tui_confirm("file exists — overwrite it?")) return;
+    const char *why = "";
+    if (export_csv(c, req, fs[0].value, &why) != 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "export failed: %s", why);
+        tui_alert("export", msg);
         return;
     }
-    char msg[512];
+    char msg[4200];
     snprintf(msg, sizeof(msg), "exported to %s", fs[0].value);
     tui_alert("export", msg);
 }
@@ -81,9 +212,41 @@ static void show_response(const char *title, const char *json) {
     tui_show_table(title, json);
 }
 
-/* Run ./shard-db with an explicit argv (no shell, no injection) and capture
-   its stdout+stderr. argv[0] should be "./shard-db"; argv must be NULL-
-   terminated. Returns a heap NUL-terminated string (caller frees), or NULL. */
+/* Where the daemon binary lives: next to shard-cli, else ./shard-db, else PATH. */
+static const char *g_argv0 = NULL;
+
+static const char *shard_db_exe(void) {
+    static char path[PATH_MAX];
+    if (g_argv0 && strchr(g_argv0, '/')) {
+        char tmp[PATH_MAX];
+        snprintf(tmp, sizeof(tmp), "%s", g_argv0);
+        snprintf(path, sizeof(path), "%s/shard-db", dirname(tmp));
+        if (access(path, X_OK) == 0) return path;
+    }
+    if (access("./shard-db", X_OK) == 0) return "./shard-db";
+    return NULL;                                  /* fall back to PATH lookup */
+}
+
+/* The spawned ./shard-db talks to the daemon on THIS machine named by its own
+   db.env (its client never reads HOST/PORT/TOKEN); it cannot follow a --host
+   pointing elsewhere. Say so instead of acting on the wrong server. */
+static int local_only(const char *what) {
+    int loopback = strcmp(g_cli_host, "127.0.0.1") == 0 || strcmp(g_cli_host, "localhost") == 0 ||
+                   strcmp(g_cli_host, "::1") == 0;
+    if (loopback && g_cli_port == g_cli_dbenv_port) return 1;
+    char msg[512];
+    snprintf(msg, sizeof(msg),
+             "%s runs ./shard-db on this machine, against the daemon named by its db.env "
+             "(port %d) — not %.200s:%d, which this session is connected to. "
+             "Run it against that instance directly.",
+             what, g_cli_dbenv_port, g_cli_host, g_cli_port);
+    tui_alert("local only", msg);
+    return 0;
+}
+
+/* Run shard-db with an explicit argv (no shell, no injection) and capture its
+   stdout+stderr. argv[0] is replaced by the resolved binary; argv must be
+   NULL-terminated. Returns a heap NUL-terminated string (caller frees), or NULL. */
 static char *run_capture_argv(char *const argv[]) {
     int pipefd[2];
     if (pipe(pipefd) != 0) return strdup("(pipe failed)");
@@ -96,30 +259,38 @@ static char *run_capture_argv(char *const argv[]) {
     posix_spawn_file_actions_addclose(&fa, pipefd[1]);
 
     extern char **environ;
+    const char *exe = shard_db_exe();
     pid_t pid;
-    int rc = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+    int rc = exe ? posix_spawn(&pid, exe, &fa, NULL, argv, environ)
+                 : posix_spawnp(&pid, "shard-db", &fa, NULL, argv, environ);
     posix_spawn_file_actions_destroy(&fa);
     close(pipefd[1]);
-    if (rc != 0) { close(pipefd[0]); return strdup("(spawn failed)"); }
+    if (rc != 0) { close(pipefd[0]); return strdup("(spawn failed: shard-db not found next to shard-cli, in ./, or on PATH)"); }
 
     size_t cap = 4096, len = 0;
     char *buf = malloc(cap);
-    if (!buf) { close(pipefd[0]); return NULL; }
+    if (!buf) { close(pipefd[0]); waitpid(pid, NULL, 0); return NULL; }
     ssize_t n;
     char tmp[4096];
-    while ((n = read(pipefd[0], tmp, sizeof(tmp))) > 0) {
+    while ((n = read(pipefd[0], tmp, sizeof(tmp))) > 0 || (n < 0 && errno == EINTR)) {
+        if (n < 0) continue;
         if (len + (size_t)n + 1 > cap) {
             while (len + (size_t)n + 1 > cap) cap *= 2;
             char *nb = realloc(buf, cap);
-            if (!nb) { free(buf); close(pipefd[0]); return NULL; }
+            if (!nb) { free(buf); close(pipefd[0]); waitpid(pid, NULL, 0); return NULL; }
             buf = nb;
         }
         memcpy(buf + len, tmp, (size_t)n);
         len += (size_t)n;
     }
     close(pipefd[0]);
-    int status; waitpid(pid, &status, 0);
+    int status = 0;
+    waitpid(pid, &status, 0);
     buf[len] = '\0';
+    if (len == 0 && WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        free(buf);
+        return cli_asprintf("(shard-db exited with status %d and no output)", WEXITSTATUS(status));
+    }
     return buf;
 }
 
@@ -135,6 +306,7 @@ static void menu_server(void) {
         };
         int choice = tui_menu_at("Server", items, 3, &sel);
         if (choice < 0) return;
+        if (!local_only("Server start/stop/status")) continue;
         /* Close our connection BEFORE start/stop. Stop especially needs this:
            the daemon's shutdown waits for worker threads to exit, and a
            worker blocked on fgets reading our idle TUI connection would
@@ -169,8 +341,8 @@ static void menu_server(void) {
 /* ---- Browse menu ---- */
 
 static void browse_object(CliConn *c, const char *dir, const char *object) {
-    char req[512];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
              "{\"mode\":\"describe-object\",\"dir\":\"%s\",\"object\":\"%s\"}",
              dir, object);
     char *resp = NULL;
@@ -268,8 +440,8 @@ fail:
    closes back to the object pick. Each level loops until user backs out. */
 static void menu_browse_object_list(CliConn *c, const char *dir) {
     for (;;) {
-        char req[256];
-        snprintf(req, sizeof(req), "{\"mode\":\"list-objects\",\"dir\":\"%s\"}", dir);
+        char req[8192];
+        REQ_PRINTF(req, "{\"mode\":\"list-objects\",\"dir\":\"%s\"}", dir);
         char *resp = NULL;
         size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) {
@@ -287,11 +459,11 @@ static void menu_browse_object_list(CliConn *c, const char *dir) {
         free(resp);
         char title[128];
         snprintf(title, sizeof(title), "%s — pick object", dir);
-        const char **view = malloc(n * sizeof(*view));
+        const char **view = xmalloc(n * sizeof(*view));
         for (int i = 0; i < n; i++) view[i] = objs[i];
         const char *picked = tui_pick(title, view, n);
         free(view);
-        char obj_copy[64] = "";
+        char obj_copy[CLI_NAME_MAX] = "";
         if (picked) snprintf(obj_copy, sizeof(obj_copy), "%s", picked);
         for (int i = 0; i < n; i++) free(objs[i]);
         free(objs);
@@ -321,11 +493,11 @@ static void menu_browse(void) {
             return;
         }
         free(resp);
-        const char **view = malloc(n * sizeof(*view));
+        const char **view = xmalloc(n * sizeof(*view));
         for (int i = 0; i < n; i++) view[i] = dirs[i];
         const char *picked = tui_pick("Browse — pick tenant", view, n);
         free(view);
-        char dir_copy[64] = "";
+        char dir_copy[CLI_NAME_MAX] = "";
         if (picked) snprintf(dir_copy, sizeof(dir_copy), "%s", picked);
         for (int i = 0; i < n; i++) free(dirs[i]);
         free(dirs);
@@ -351,11 +523,11 @@ static int pick_object(CliConn *c, ObjectInfo *oi) {
         free(resp);
         if (ndirs == 0) { tui_alert("query", "no tenants — add to dirs.conf"); return -1; }
 
-        const char **vd = malloc(ndirs * sizeof(*vd));
+        const char **vd = xmalloc(ndirs * sizeof(*vd));
         for (int i = 0; i < ndirs; i++) vd[i] = dirs[i];
         const char *dir = tui_pick("pick tenant", vd, ndirs);
         free(vd);
-        char dir_copy[64] = "";
+        char dir_copy[CLI_NAME_MAX] = "";
         if (dir) snprintf(dir_copy, sizeof(dir_copy), "%s", dir);
         for (int i = 0; i < ndirs; i++) free(dirs[i]);
         free(dirs);
@@ -363,8 +535,8 @@ static int pick_object(CliConn *c, ObjectInfo *oi) {
 
         /* Object pick loop: ← here re-shows tenant pick. */
         for (;;) {
-            char req[256];
-            snprintf(req, sizeof(req), "{\"mode\":\"list-objects\",\"dir\":\"%s\"}", dir_copy);
+            char req[8192];
+            REQ_PRINTF(req, "{\"mode\":\"list-objects\",\"dir\":\"%s\"}", dir_copy);
             if (cli_query(c, req, &resp, &rlen) != 0) {
                 tui_alert("error", "list-objects failed");
                 return -1;
@@ -374,11 +546,11 @@ static int pick_object(CliConn *c, ObjectInfo *oi) {
             free(resp);
             if (nobjs == 0) { tui_alert(dir_copy, "(no objects)"); break; }
 
-            const char **vo = malloc(nobjs * sizeof(*vo));
+            const char **vo = xmalloc(nobjs * sizeof(*vo));
             for (int i = 0; i < nobjs; i++) vo[i] = objs[i];
             const char *obj = tui_pick("pick object", vo, nobjs);
             free(vo);
-            char obj_copy[64] = "";
+            char obj_copy[CLI_NAME_MAX] = "";
             if (obj) snprintf(obj_copy, sizeof(obj_copy), "%s", obj);
             for (int i = 0; i < nobjs; i++) free(objs[i]);
             free(objs);
@@ -400,7 +572,8 @@ static void query_insert(CliConn *c) {
     /* Form: key + one row per writable field. Sticky across re-runs so the
        user can change just the key (or one field) and submit again. */
     int nf = oi.nfields + 1;
-    FormField *fs = calloc(nf, sizeof(*fs));
+    FormField *fs = calloc((size_t)nf, sizeof(*fs));
+    if (!fs) { tui_alert("error", "out of memory"); return; }
     fs[0].label = "key";
     fs[0].kind  = FF_TEXT;
     for (int i = 0; i < oi.nfields; i++) {
@@ -409,6 +582,7 @@ static void query_insert(CliConn *c) {
     }
     char title[128];
     snprintf(title, sizeof(title), "insert into %s/%s", oi.dir, oi.object);
+    tui_status("empty = default   <null> = store NULL   <empty> = store an empty string");
 
     for (;;) {
         if (tui_form(title, fs, nf) != 0) { free(fs); return; }
@@ -448,11 +622,10 @@ static void query_single_key(CliConn *c, const char *mode, const char *result_ti
         if (tui_form(title, fs, 1) != 0) return;  /* ← in form → exit op */
         if (!fs[0].value[0]) { tui_alert(mode, "key required"); continue; }
 
-        char ekey[8192]; cli_json_key(fs[0].value, ekey, sizeof(ekey));
-        char req[9300];
-        snprintf(req, sizeof(req),
+        char req[8192];
+        REQ_PRINTF(req,
             "{\"mode\":\"%s\",\"dir\":\"%s\",\"object\":\"%s\",\"key\":\"%s\"}",
-            mode, oi.dir, oi.object, ekey);
+            mode, oi.dir, oi.object, esc(fs[0].value));
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) { tui_alert("error", mode); continue; }
         show_response(result_title, resp);
@@ -483,50 +656,31 @@ static void query_keys_op(CliConn *c, const char *mode, const char *result_title
     for (;;) {
         if (tui_list_input(title, "key", keys, 64, &n_keys) != 0) return;
 
-        /* Build keys JSON array from the accumulated list. */
-        char keys_json[8192];
-        size_t off = 0;
-        SB_APPEND(keys_json, off, sizeof(keys_json), "[");
-        for (int i = 0; i < n_keys; i++) {
-            /* Basic JSON-string escape for embedded quotes/backslashes. */
-            const char *s = keys[i];
-            SB_APPEND(keys_json, off, sizeof(keys_json),
-                "%s\"", i ? "," : "");
-            /* Reserve 3 bytes for the trailing `"]\0` so the byte-by-byte
-               escape loop never fills the buffer all the way to the end. */
-            for (; *s && off + 3 < sizeof(keys_json); s++) {
-                if (*s == '"' || *s == '\\') {
-                    if (off + 4 < sizeof(keys_json)) {
-                        keys_json[off++] = '\\';
-                        keys_json[off++] = *s;
-                    }
-                } else {
-                    keys_json[off++] = *s;
-                }
-            }
-            if (off + 2 < sizeof(keys_json)) keys_json[off++] = '"';
-        }
-        if (off + 1 < sizeof(keys_json)) keys_json[off++] = ']';
-        keys_json[off < sizeof(keys_json) ? off : sizeof(keys_json) - 1] = '\0';
-
-        char req[16384];
-        snprintf(req, sizeof(req),
-            "{\"mode\":\"%s\",\"dir\":\"%s\",\"object\":\"%s\",\"keys\":%s}",
-            mode, oi.dir, oi.object, keys_json);
+        /* Build keys JSON array from the accumulated list (escaped, never truncated). */
+        const char *key_ptrs[64];
+        for (int i = 0; i < n_keys; i++) key_ptrs[i] = keys[i];
+        char *keys_json = cli_build_keys_array(n_keys, key_ptrs);
+        char *req = keys_json
+            ? cli_asprintf("{\"mode\":\"%s\",\"dir\":\"%s\",\"object\":\"%s\",\"keys\":%s}",
+                           mode, oi.dir, oi.object, keys_json)
+            : NULL;
+        free(keys_json);
+        if (!req) { tui_alert("error", "out of memory"); continue; }
 
         char preview_title[128];
         snprintf(preview_title, sizeof(preview_title),
                  "%s multiple — query JSON (r=run  ←=back to edit)", mode);
         int act = tui_preview_json(preview_title, req);
-        if (act != 1) continue;
+        if (act != 1) { free(req); continue; }
 
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) {
-            tui_alert("error", mode); continue;
+            tui_alert("error", mode); free(req); continue;
         }
         int act_after = tui_show_table(result_title, resp);
         free(resp);
         if (act_after == 1) prompt_and_export_csv(c, req);
+        free(req);
     }
 }
 
@@ -547,11 +701,10 @@ static void query_delete(CliConn *c) {
         snprintf(prompt, sizeof(prompt), "delete '%s' from %s/%s?",
                  fs[0].value, oi.dir, oi.object);
         if (!tui_confirm(prompt)) continue;
-        char ekey[8192]; cli_json_key(fs[0].value, ekey, sizeof(ekey));
-        char req[9300];
-        snprintf(req, sizeof(req),
+        char req[8192];
+        REQ_PRINTF(req,
             "{\"mode\":\"delete\",\"dir\":\"%s\",\"object\":\"%s\",\"key\":\"%s\"}",
-            oi.dir, oi.object, ekey);
+            oi.dir, oi.object, esc(fs[0].value));
         char *resp = NULL; size_t rlen = 0;
         if (cli_query(c, req, &resp, &rlen) != 0) { tui_alert("error", "delete failed"); continue; }
         show_response("delete result", resp);
@@ -566,7 +719,8 @@ static void query_update(CliConn *c) {
     ObjectInfo oi;
     if (pick_object(c, &oi) != 0) return;
     int nf = oi.nfields + 1;
-    FormField *fs = calloc(nf, sizeof(*fs));
+    FormField *fs = calloc((size_t)nf, sizeof(*fs));
+    if (!fs) { tui_alert("error", "out of memory"); return; }
     fs[0].label = "key"; fs[0].kind = FF_TEXT;
     for (int i = 0; i < oi.nfields; i++) {
         fs[1 + i].label = oi.fields[i].name;
@@ -574,6 +728,7 @@ static void query_update(CliConn *c) {
     }
     char title[128];
     snprintf(title, sizeof(title), "update %s/%s", oi.dir, oi.object);
+    tui_status("empty = keep current value   <null> = set NULL   <empty> = set empty string");
 
     for (;;) {
         if (tui_form(title, fs, nf) != 0) { free(fs); return; }
@@ -606,8 +761,8 @@ static void query_keys(CliConn *c) {
     fs[1].label = "limit";  fs[1].kind = FF_NUMBER; snprintf(fs[1].value, sizeof(fs[1].value), "100");
     for (;;) {
         if (tui_form("keys — paging", fs, 2) != 0) return;
-        char req[512];
-        snprintf(req, sizeof(req),
+        char req[8192];
+        REQ_PRINTF(req,
             "{\"mode\":\"keys\",\"dir\":\"%s\",\"object\":\"%s\","
             "\"offset\":%d,\"limit\":%d}",
             oi.dir, oi.object, atoi(fs[0].value), atoi(fs[1].value));
@@ -642,27 +797,15 @@ static void query_fetch(CliConn *c) {
         if (tui_multi_pick("fields to project (space toggle, ⏎ confirm)",
                            fld_choices, oi.nfields, fld_sel) != 0) continue;
 
-        char fields_json[1024] = "[]";
-        int picked = 0;
-        for (int i = 0; i < oi.nfields; i++) if (fld_sel[i]) picked++;
-        if (picked > 0 && picked < oi.nfields) {
-            size_t off = 0;
-            SB_APPEND(fields_json, off, sizeof(fields_json), "[");
-            int first = 1;
-            for (int i = 0; i < oi.nfields; i++) {
-                if (!fld_sel[i]) continue;
-                SB_APPEND(fields_json, off, sizeof(fields_json),
-                    "%s\"%s\"", first ? "" : ",", oi.fields[i].name);
-                first = 0;
-            }
-            SB_APPEND(fields_json, off, sizeof(fields_json), "]");
-        }
+        char *fields_json = projection_json(&oi, fld_sel);
+        if (!fields_json) { tui_alert("error", "out of memory"); continue; }
 
-        char req[2048];
-        snprintf(req, sizeof(req),
+        char req[8192];
+        REQ_PRINTF(req,
             "{\"mode\":\"fetch\",\"dir\":\"%s\",\"object\":\"%s\","
             "\"offset\":%d,\"limit\":%d,\"fields\":%s}",
             oi.dir, oi.object, atoi(fs[0].value), atoi(fs[1].value), fields_json);
+        free(fields_json);
         int act = tui_preview_json("fetch — query JSON (r=run  ←=back to edit)", req);
         if (act != 1) continue;
         char *resp = NULL; size_t rlen = 0;
@@ -677,8 +820,8 @@ static void query_fetch(CliConn *c) {
    need a field; sum/avg/min/max do. List-with-actions UX same as criteria. */
 typedef struct {
     char fn[16];
-    char field[64];
-    char alias[64];
+    char field[CLI_NAME_MAX];
+    char alias[CLI_NAME_MAX];
 } AggRow;
 
 #define MAX_AGG_ROWS 8
@@ -725,29 +868,24 @@ static int prompt_one_agg(const ObjectInfo *oi, AggRow *out) {
 
 static char *pack_aggs(const AggRow *rows, int n) {
     if (n <= 0) return strdup("[]");
-    size_t cap = 1024;
-    char *out = malloc(cap);
-    size_t off = 0;
-    off += snprintf(out + off, cap - off, "[");
-    for (int i = 0; i < n; i++) {
-        if (off + 256 >= cap) {
-            cap *= 2;
-            char *t = xrealloc_or_free(out, cap);
-            if (!t) return NULL;
-            out = t;
-        }
-        if (strcmp(rows[i].field, "(none)") == 0 || rows[i].field[0] == '\0') {
-            off += snprintf(out + off, cap - off,
-                "%s{\"fn\":\"%s\",\"alias\":\"%s\"}",
-                i ? "," : "", rows[i].fn, rows[i].alias);
-        } else {
-            off += snprintf(out + off, cap - off,
-                "%s{\"fn\":\"%s\",\"field\":\"%s\",\"alias\":\"%s\"}",
-                i ? "," : "", rows[i].fn, rows[i].field, rows[i].alias);
-        }
+    char *out = strdup("[");
+    for (int i = 0; out && i < n; i++) {
+        char *item;
+        if (strcmp(rows[i].field, "(none)") == 0 || rows[i].field[0] == '\0')
+            item = cli_asprintf("{\"fn\":\"%s\",\"alias\":\"%s\"}",
+                                esc(rows[i].fn), esc(rows[i].alias));
+        else
+            item = cli_asprintf("{\"fn\":\"%s\",\"field\":\"%s\",\"alias\":\"%s\"}",
+                                esc(rows[i].fn), esc(rows[i].field), esc(rows[i].alias));
+        char *next = item ? cli_asprintf("%s%s%s", out, i ? "," : "", item) : NULL;
+        free(item);
+        free(out);
+        out = next;
     }
-    off += snprintf(out + off, cap - off, "]");
-    return out;
+    if (!out) return NULL;
+    char *fin = cli_asprintf("%s]", out);
+    free(out);
+    return fin;
 }
 
 /* Sticky variant — caller owns rows[]/n_io so the spec list survives
@@ -957,62 +1095,32 @@ static void query_aggregate(CliConn *c) {
                         goto next_group;  /* ← in form → re-show group_by */
 
                     /* Build group_by JSON array. */
-                    char grp_json[512] = "[]";
-                    int grp_picked = 0;
-                    for (int i = 0; i < oi.nfields; i++) if (grp_sel[i]) grp_picked++;
-                    if (grp_picked > 0) {
-                        size_t off = 0;
-                        SB_APPEND(grp_json, off, sizeof(grp_json), "[");
-                        int first = 1;
-                        for (int i = 0; i < oi.nfields; i++) {
-                            if (!grp_sel[i]) continue;
-                            SB_APPEND(grp_json, off, sizeof(grp_json),
-                                "%s\"%s\"", first ? "" : ",", oi.fields[i].name);
-                            first = 0;
-                        }
-                        SB_APPEND(grp_json, off, sizeof(grp_json), "]");
-                    }
+                    char *grp_json = names_array_json(&oi, grp_sel);
 
                     int limv = atoi(fs[0].value);
                     if (limv < 0) limv = 0;
 
                     /* order_by is optional. (none) → omit the field. */
-                    char ob_clause[128] = "";
+                    char *ob_clause = NULL;
                     if (strcmp(fs[1].value, "(none)") != 0 && fs[1].value[0])
-                        snprintf(ob_clause, sizeof(ob_clause),
-                                 ",\"order_by\":\"%s\"", fs[1].value);
+                        ob_clause = cli_asprintf(",\"order_by\":\"%s\"", esc(fs[1].value));
 
-                    char *req = malloc(strlen(crit) + strlen(specs) + strlen(having_json)
-                                       + strlen(grp_json) + strlen(ob_clause)
-                                       + strlen(oi.dir) + strlen(oi.object) + 1024);
-                    if (!req) continue;
-                    sprintf(req,
-                        "{\"mode\":\"aggregate\",\"dir\":\"%s\",\"object\":\"%s\","
-                        "\"criteria\":%s,\"aggregates\":%s,\"group_by\":%s,"
-                        "\"having\":%s%s,\"order\":\"%s\",\"limit\":%d}",
-                        oi.dir, oi.object, crit, specs, grp_json,
-                        having_json, ob_clause, fs[2].value, limv);
+                    char *req = (grp_json)
+                        ? cli_asprintf(
+                            "{\"mode\":\"aggregate\",\"dir\":\"%s\",\"object\":\"%s\","
+                            "\"criteria\":%s,\"aggregates\":%s,\"group_by\":%s,"
+                            "\"having\":%s%s,\"order\":\"%s\",\"limit\":%d}",
+                            oi.dir, oi.object, crit, specs, grp_json,
+                            having_json, ob_clause ? ob_clause : "", esc(fs[2].value), limv)
+                        : NULL;
+                    free(grp_json);
+                    free(ob_clause);
+                    if (!req) { tui_alert("error", "out of memory"); continue; }
 
                     int act = tui_preview_json(
                         "aggregate — query JSON (r=run  ←=back to edit)", req);
                     if (act == 2) {
-                        /* explain: append flag and re-query */
-                        size_t req_len = strlen(req);
-                        if (req[req_len - 1] == '}') {
-                            char *req_exp = malloc(req_len + 20);
-                            memcpy(req_exp, req, req_len - 1);
-                            sprintf(req_exp + req_len - 1, ",\"explain\":true}");
-
-                            char *resp = NULL; size_t rlen = 0;
-                            int rc = cli_query(c, req_exp, &resp, &rlen);
-                            if (rc == 0 && resp) {
-                                char *fmt = format_explain_text(resp);
-                                tui_show_text("explain — aggregate plan", fmt ? fmt : resp);
-                                free(fmt);
-                                free(resp);
-                            }
-                            free(req_exp);
-                        }
+                        run_explain(c, req, "explain — aggregate plan");
                         free(req);
                         continue;
                     }
@@ -1058,32 +1166,15 @@ static void query_count(CliConn *c) {
         char *crit = NULL;
         if (tui_criteria_builder(&oi, crit_rows, &crit_n, &crit) != 0) return;
 
-        char *req = malloc(strlen(crit) + strlen(oi.dir) + strlen(oi.object) + 256);
-        if (!req) { free(crit); continue; }
-        sprintf(req,
+        char *req = cli_asprintf(
             "{\"mode\":\"count\",\"dir\":\"%s\",\"object\":\"%s\",\"criteria\":%s}",
             oi.dir, oi.object, crit);
         free(crit);
+        if (!req) { tui_alert("error", "out of memory"); continue; }
 
         int act = tui_preview_json("count — query JSON (r=run  ←=back to edit)", req);
         if (act == 2) {
-            /* explain: append flag and re-query */
-            size_t req_len = strlen(req);
-            if (req[req_len - 1] == '}') {
-                char *req_exp = malloc(req_len + 20);
-                memcpy(req_exp, req, req_len - 1);
-                sprintf(req_exp + req_len - 1, ",\"explain\":true}");
-
-                char *resp = NULL; size_t rlen = 0;
-                int rc = cli_query(c, req_exp, &resp, &rlen);
-                if (rc == 0 && resp) {
-                    char *fmt = format_explain_text(resp);
-                    tui_show_text("explain — count plan", fmt ? fmt : resp);
-                    free(fmt);
-                    free(resp);
-                }
-                free(req_exp);
-            }
+            run_explain(c, req, "explain — count plan");
             free(req);
             continue;
         }
@@ -1156,65 +1247,34 @@ static void query_find(CliConn *c) {
 
             /* Build fields JSON array. Empty selection → empty array (= all
                fields in the response). */
-            char fields_json[1024] = "[]";
-            int picked = 0;
-            for (int i = 0; i < oi.nfields; i++) if (fld_sel[i]) picked++;
-            if (picked > 0 && picked < oi.nfields) {
-                size_t off = 0;
-                SB_APPEND(fields_json, off, sizeof(fields_json), "[");
-                int first = 1;
-                for (int i = 0; i < oi.nfields; i++) {
-                    if (!fld_sel[i]) continue;
-                    SB_APPEND(fields_json, off, sizeof(fields_json),
-                        "%s\"%s\"", first ? "" : ",", oi.fields[i].name);
-                    first = 0;
-                }
-                SB_APPEND(fields_json, off, sizeof(fields_json), "]");
-            }
+            char *fields_json = projection_json(&oi, fld_sel);
+            if (!fields_json) { tui_alert("error", "out of memory"); continue; }
 
             int offv = atoi(fs[0].value);
             int limv = atoi(fs[1].value);
             if (limv <= 0) limv = 50;
 
             /* order_by is optional. (none) → omit. */
-            char ob_clause[160] = "";
-            if (strcmp(fs[2].value, "(none)") != 0 && fs[2].value[0]) {
-                snprintf(ob_clause, sizeof(ob_clause),
-                    ",\"order_by\":\"%s\",\"order\":\"%s\"",
-                    fs[2].value, fs[3].value);
-            }
+            char *ob_clause = NULL;
+            if (strcmp(fs[2].value, "(none)") != 0 && fs[2].value[0])
+                ob_clause = cli_asprintf(",\"order_by\":\"%s\",\"order\":\"%s\"",
+                                         esc(fs[2].value), esc(fs[3].value));
 
             /* No format hint — tui_show_table handles every shape the
                daemon emits today (default array-of-objects, format=rows
                envelope, scalars, plain objects). One render path for all
                data-returning queries. */
-            char *req = malloc(strlen(crit) + strlen(fields_json) + strlen(ob_clause)
-                               + strlen(oi.dir) + strlen(oi.object) + 1024);
-            if (!req) continue;
-            sprintf(req,
+            char *req = cli_asprintf(
                 "{\"mode\":\"find\",\"dir\":\"%s\",\"object\":\"%s\",\"criteria\":%s,"
                 "\"offset\":%d,\"limit\":%d,\"fields\":%s%s}",
-                oi.dir, oi.object, crit, offv, limv, fields_json, ob_clause);
+                oi.dir, oi.object, crit, offv, limv, fields_json, ob_clause ? ob_clause : "");
+            free(fields_json);
+            free(ob_clause);
+            if (!req) { tui_alert("error", "out of memory"); continue; }
 
             int act = tui_preview_json("find — query JSON (r=run  ←=back to edit)", req);
             if (act == 2) {
-                /* explain: append flag and re-query */
-                size_t req_len = strlen(req);
-                if (req[req_len - 1] == '}') {
-                    char *req_exp = malloc(req_len + 20);
-                    memcpy(req_exp, req, req_len - 1);
-                    sprintf(req_exp + req_len - 1, ",\"explain\":true}");
-
-                    char *resp = NULL; size_t rlen = 0;
-                    int rc = cli_query(c, req_exp, &resp, &rlen);
-                    if (rc == 0 && resp) {
-                        char *fmt = format_explain_text(resp);
-                        tui_show_text("explain — find plan", fmt ? fmt : resp);
-                        free(fmt);
-                        free(resp);
-                    }
-                    free(req_exp);
-                }
+                run_explain(c, req, "explain — find plan");
                 free(req);
                 continue;
             }
@@ -1310,7 +1370,7 @@ static void schema_create_object(CliConn *c) {
     fs[0].label = "object";  fs[0].kind = FF_TEXT;
     fs[1].label = "splits";  fs[1].kind = FF_NUMBER; snprintf(fs[1].value, sizeof(fs[1].value), "16");
     fs[2].label = "max_key"; fs[2].kind = FF_NUMBER; snprintf(fs[2].value, sizeof(fs[2].value), "64");
-    fs[3].label = "fields";  fs[3].kind = FF_TEXT;   /* comma-separated, e.g. "name:varchar:64,age:int" */
+    fs[3].label = "fields";  fs[3].kind = FF_TEXT;   /* e.g. "name:varchar:64,age:int"; use ; when a definition has commas */
     fs[4].label = "indexes"; fs[4].kind = FF_TEXT;   /* comma-separated */
     if (tui_form("create-object", fs, 5) != 0) { free(dir); return; }
     if (!fs[0].value[0] || !fs[3].value[0]) {
@@ -1318,45 +1378,23 @@ static void schema_create_object(CliConn *c) {
         free(dir); return;
     }
 
-    /* Build fields[] and indexes[] arrays from CSV inputs. */
-    char fields_json[4096] = "[", indexes_json[1024] = "[";
-    {
-        size_t off = 1;
-        const char *p = fs[3].value; int first = 1;
-        while (*p) {
-            while (*p == ' ' || *p == ',') p++;
-            if (!*p) break;
-            const char *s = p;
-            while (*p && *p != ',') p++;
-            size_t L = (size_t)(p - s);
-            SB_APPEND(fields_json, off, sizeof(fields_json),
-                "%s\"%.*s\"", first ? "" : ",", (int)L, s);
-            first = 0;
-        }
-        SB_APPEND(fields_json, off, sizeof(fields_json), "]");
-    }
-    {
-        size_t off = 1;
-        const char *p = fs[4].value; int first = 1;
-        while (*p) {
-            while (*p == ' ' || *p == ',') p++;
-            if (!*p) break;
-            const char *s = p;
-            while (*p && *p != ',') p++;
-            size_t L = (size_t)(p - s);
-            SB_APPEND(indexes_json, off, sizeof(indexes_json),
-                "%s\"%.*s\"", first ? "" : ",", (int)L, s);
-            first = 0;
-        }
-        SB_APPEND(indexes_json, off, sizeof(indexes_json), "]");
+    /* Build fields[] and indexes[] arrays from the typed lists. */
+    char *fields_json = list_to_json(fs[3].value);
+    char *indexes_json = list_to_json(fs[4].value);
+    if (!fields_json || !indexes_json) {
+        tui_alert("error", "out of memory");
+        free(fields_json); free(indexes_json); free(dir);
+        return;
     }
 
     char req[8192];
-    snprintf(req, sizeof(req),
+    REQ_PRINTF(req,
         "{\"mode\":\"create-object\",\"dir\":\"%s\",\"object\":\"%s\","
-        "\"splits\":%s,\"max_key\":%s,\"fields\":%s,\"indexes\":%s}",
-        dir, fs[0].value, fs[1].value, fs[2].value, fields_json, indexes_json);
+        "\"splits\":%d,\"max_key\":%d,\"fields\":%s,\"indexes\":%s}",
+        esc(dir), esc(fs[0].value), atoi(fs[1].value), atoi(fs[2].value), fields_json, indexes_json);
     free(dir);
+    free(fields_json);
+    free(indexes_json);
 
     char *resp = NULL; size_t rlen = 0;
     if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "create-object failed");
@@ -1369,8 +1407,8 @@ static void schema_drop_object(CliConn *c) {
     char prompt[128];
     snprintf(prompt, sizeof(prompt), "drop %s/%s — delete all data?", oi.dir, oi.object);
     if (!tui_confirm(prompt)) return;
-    char req[256];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"drop-object\",\"dir\":\"%s\",\"object\":\"%s\"}", oi.dir, oi.object);
     char *resp = NULL; size_t rlen = 0;
     if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "drop failed");
@@ -1382,28 +1420,17 @@ static void schema_add_field(CliConn *c) {
     if (pick_object(c, &oi) != 0) return;
     FormField fs[1] = {0};
     fs[0].label = "fields"; fs[0].kind = FF_TEXT;  /* CSV, e.g. "city:varchar:32,age:int" */
-    if (tui_form("add-field (CSV: name:type[:size])", fs, 1) != 0) return;
+    if (tui_form("add-field (list; use ; when a definition has commas)", fs, 1) != 0) return;
     if (!fs[0].value[0]) return;
 
-    char fields_json[2048] = "[";
-    size_t off = 1;
-    const char *p = fs[0].value; int first = 1;
-    while (*p) {
-        while (*p == ' ' || *p == ',') p++;
-        if (!*p) break;
-        const char *s = p;
-        while (*p && *p != ',') p++;
-        size_t L = (size_t)(p - s);
-        SB_APPEND(fields_json, off, sizeof(fields_json),
-            "%s\"%.*s\"", first ? "" : ",", (int)L, s);
-        first = 0;
-    }
-    SB_APPEND(fields_json, off, sizeof(fields_json), "]");
+    char *fields_json = list_to_json(fs[0].value);
+    if (!fields_json) { tui_alert("error", "out of memory"); return; }
 
-    char req[3072];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"add-field\",\"dir\":\"%s\",\"object\":\"%s\",\"fields\":%s}",
         oi.dir, oi.object, fields_json);
+    free(fields_json);
     char *resp = NULL; size_t rlen = 0;
     if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "add-field failed");
     else { show_response("add-field", resp); free(resp); }
@@ -1411,7 +1438,7 @@ static void schema_add_field(CliConn *c) {
 
 static const char *pick_field(const ObjectInfo *oi, const char *title) {
     if (oi->nfields == 0) { tui_alert(title, "(no fields)"); return NULL; }
-    const char **vf = malloc(oi->nfields * sizeof(*vf));
+    const char **vf = xmalloc(oi->nfields * sizeof(*vf));
     for (int i = 0; i < oi->nfields; i++) vf[i] = oi->fields[i].name;
     const char *picked = tui_pick(title, vf, oi->nfields);
     free(vf);
@@ -1427,10 +1454,10 @@ static void schema_remove_field(CliConn *c) {
     snprintf(prompt, sizeof(prompt), "tombstone field '%s'?", fld);
     if (!tui_confirm(prompt)) return;
 
-    char req[1024];
+    char req[8192];
     char *efld = cli_json_escape_alloc(fld);
     if (!efld) return;
-    snprintf(req, sizeof(req),
+    REQ_PRINTF(req,
         "{\"mode\":\"remove-field\",\"dir\":\"%s\",\"object\":\"%s\",\"fields\":[\"%s\"]}",
         oi.dir, oi.object, efld);
     free(efld);
@@ -1444,17 +1471,17 @@ static void schema_rename_field(CliConn *c) {
     if (pick_object(c, &oi) != 0) return;
     const char *old = pick_field(&oi, "rename — old name");
     if (!old) return;
-    char old_copy[64]; snprintf(old_copy, sizeof(old_copy), "%s", old);
+    char old_copy[CLI_NAME_MAX]; snprintf(old_copy, sizeof(old_copy), "%s", old);
 
     FormField fs[1] = {0};
     fs[0].label = "new name"; fs[0].kind = FF_TEXT;
     if (tui_form("rename-field", fs, 1) != 0) return;
     if (!fs[0].value[0]) return;
 
-    char req[1024];
+    char req[8192];
     char *eold = cli_json_escape_alloc(old_copy), *enew = cli_json_escape_alloc(fs[0].value);
     if (!eold || !enew) { free(eold); free(enew); return; }
-    snprintf(req, sizeof(req),
+    REQ_PRINTF(req,
         "{\"mode\":\"rename-field\",\"dir\":\"%s\",\"object\":\"%s\",\"old\":\"%s\",\"new\":\"%s\"}",
         oi.dir, oi.object, eold, enew);
     free(eold); free(enew);
@@ -1471,10 +1498,10 @@ static void schema_add_index(CliConn *c) {
     if (tui_form("add-index", fs, 1) != 0) return;
     if (!fs[0].value[0]) return;
 
-    char req[1024];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"add-index\",\"dir\":\"%s\",\"object\":\"%s\",\"field\":\"%s\"}",
-        oi.dir, oi.object, fs[0].value);
+        oi.dir, oi.object, esc(fs[0].value));
     char *resp = NULL; size_t rlen = 0;
     if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "add-index failed");
     else { show_response("add-index", resp); free(resp); }
@@ -1489,19 +1516,19 @@ static void schema_reindex(CliConn *c) {
     int sel = tui_menu("reindex scope", items, 3);
     if (sel < 0) return;
 
-    char req[1024];
+    char req[8192];
     if (sel == 0) {
         if (!tui_confirm("reindex EVERYTHING — this can take minutes")) return;
-        snprintf(req, sizeof(req), "{\"mode\":\"reindex\"}");
+        REQ_PRINTF(req, "{\"mode\":\"reindex\"}");
     } else if (sel == 1) {
         char *dir = pick_tenant(c);
         if (!dir) return;
-        snprintf(req, sizeof(req), "{\"mode\":\"reindex\",\"dir\":\"%s\"}", dir);
+        REQ_PRINTF(req, "{\"mode\":\"reindex\",\"dir\":\"%s\"}", dir);
         free(dir);
     } else {
         ObjectInfo oi;
         if (pick_object(c, &oi) != 0) return;
-        snprintf(req, sizeof(req),
+        REQ_PRINTF(req,
             "{\"mode\":\"reindex\",\"dir\":\"%s\",\"object\":\"%s\"}",
             oi.dir, oi.object);
     }
@@ -1514,15 +1541,15 @@ static void schema_remove_index(CliConn *c) {
     ObjectInfo oi;
     if (pick_object(c, &oi) != 0) return;
     if (oi.nindexes == 0) { tui_alert("remove-index", "(no indexes)"); return; }
-    const char **vi = malloc(oi.nindexes * sizeof(*vi));
+    const char **vi = xmalloc(oi.nindexes * sizeof(*vi));
     for (int i = 0; i < oi.nindexes; i++) vi[i] = oi.indexes[i];
     const char *picked = tui_pick("remove which index", vi, oi.nindexes);
     free(vi);
     if (!picked) return;
-    char picked_copy[64]; snprintf(picked_copy, sizeof(picked_copy), "%s", picked);
+    char picked_copy[CLI_NAME_MAX]; snprintf(picked_copy, sizeof(picked_copy), "%s", picked);
 
-    char req[1024];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"remove-index\",\"dir\":\"%s\",\"object\":\"%s\",\"field\":\"%s\"}",
         oi.dir, oi.object, picked_copy);
     char *resp = NULL; size_t rlen = 0;
@@ -1574,8 +1601,8 @@ static void simple_op(CliConn *c, const char *mode, const char *title, int confi
         snprintf(p, sizeof(p), "%s %s/%s — proceed?", mode, oi.dir, oi.object);
         if (!tui_confirm(p)) return;
     }
-    char req[512];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"%s\",\"dir\":\"%s\",\"object\":\"%s\"}",
         mode, oi.dir, oi.object);
     char *resp = NULL; size_t rlen = 0;
@@ -1618,8 +1645,8 @@ static void maintenance_vacuum(CliConn *c) {
         if (!tui_confirm(p)) return;
     }
 
-    char req[512];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"vacuum\",\"dir\":\"%s\",\"object\":\"%s\"%s%s}",
         oi.dir, oi.object, compact_frag, splits_frag);
 
@@ -1696,7 +1723,7 @@ static void auth_add_token(CliConn *c) {
     snprintf(fs0[0].value, sizeof(fs0[0].value), "global");
     if (tui_form("add-token: pick scope (←→ cycle)", fs0, 1) != 0) return;
 
-    char chosen_dir[64] = "", chosen_obj[64] = "";
+    char chosen_dir[CLI_NAME_MAX] = "", chosen_obj[CLI_NAME_MAX] = "";
 
     /* Step 2: tenant + (optionally) object pickers when scope demands. */
     if (strcmp(fs0[0].value, "tenant") == 0) {
@@ -1723,17 +1750,17 @@ static void auth_add_token(CliConn *c) {
         tui_alert("add-token", "could not read /dev/urandom"); return;
     }
 
-    char req[2048];
+    char req[8192];
     if (chosen_dir[0] && chosen_obj[0]) {
-        snprintf(req, sizeof(req),
+        REQ_PRINTF(req,
             "{\"mode\":\"add-token\",\"token\":\"%s\",\"dir\":\"%s\",\"object\":\"%s\",\"perm\":\"%s\"}",
             tok, chosen_dir, chosen_obj, fs1[0].value);
     } else if (chosen_dir[0]) {
-        snprintf(req, sizeof(req),
+        REQ_PRINTF(req,
             "{\"mode\":\"add-token\",\"token\":\"%s\",\"dir\":\"%s\",\"perm\":\"%s\"}",
             tok, chosen_dir, fs1[0].value);
     } else {
-        snprintf(req, sizeof(req),
+        REQ_PRINTF(req,
             "{\"mode\":\"add-token\",\"token\":\"%s\",\"perm\":\"%s\"}",
             tok, fs1[0].value);
     }
@@ -1840,8 +1867,8 @@ static void auth_remove_token(CliConn *c) {
     char prompt[128];
     snprintf(prompt, sizeof(prompt), "remove token '%s' ?", fp);
     if (!tui_confirm(prompt)) { free(fp); return; }
-    char req[256];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"remove-token\",\"fingerprint\":\"%s\"}", fp);
     free(fp);
     char *resp = NULL; size_t rlen = 0;
@@ -1854,8 +1881,8 @@ static void auth_add_ip(CliConn *c) {
     fs[0].label = "ip"; fs[0].kind = FF_TEXT;
     if (tui_form("add-ip (v4 or v6)", fs, 1) != 0) return;
     if (!fs[0].value[0]) return;
-    char req[1024];
-    snprintf(req, sizeof(req), "{\"mode\":\"add-ip\",\"ip\":\"%s\"}", fs[0].value);
+    char req[8192];
+    REQ_PRINTF(req, "{\"mode\":\"add-ip\",\"ip\":\"%s\"}", esc(fs[0].value));
     char *resp = NULL; size_t rlen = 0;
     if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "add-ip failed");
     else { show_response("add-ip", resp); free(resp); }
@@ -1870,18 +1897,18 @@ static void auth_remove_ip(CliConn *c) {
     collect_string_array(resp, NULL, &ips, &n);
     free(resp);
     if (n == 0) { tui_alert("remove-ip", "(no allowed IPs)"); return; }
-    const char **vi = malloc(n * sizeof(*vi));
+    const char **vi = xmalloc(n * sizeof(*vi));
     for (int i = 0; i < n; i++) vi[i] = ips[i];
     const char *picked = tui_pick("remove which IP", vi, n);
     free(vi);
-    char picked_copy[64] = "";
+    char picked_copy[CLI_NAME_MAX] = "";
     if (picked) snprintf(picked_copy, sizeof(picked_copy), "%s", picked);
     for (int i = 0; i < n; i++) free(ips[i]);
     free(ips);
     if (!picked_copy[0]) return;
     if (!tui_confirm("remove this IP?")) return;
-    char req[1024];
-    snprintf(req, sizeof(req), "{\"mode\":\"remove-ip\",\"ip\":\"%s\"}", picked_copy);
+    char req[8192];
+    REQ_PRINTF(req, "{\"mode\":\"remove-ip\",\"ip\":\"%s\"}", picked_copy);
     char *resp2 = NULL; size_t rlen2 = 0;
     if (cli_query(c, req, &resp2, &rlen2) != 0) tui_alert("error", "remove-ip failed");
     else { show_response("remove-ip", resp2); free(resp2); }
@@ -2045,7 +2072,7 @@ static int import_object_cb(const char *elem, size_t len, void *ctx) {
     /* Wedge "if_not_exists":true into the create-object request between
        its closing brace and the elem's bytes. Easiest: copy elem verbatim,
        prepend mode + suffix-inject the flag. */
-    char dir[64] = "", object[64] = "";
+    char dir[CLI_NAME_MAX] = "", object[CLI_NAME_MAX] = "";
     /* We need dir+object to log progress; everything else passed through. */
     /* Tiny manual scan for our two keys. */
     const char *p = elem, *end = elem + len;
@@ -2247,10 +2274,10 @@ static void bulk_insert_json(CliConn *c) {
         if (tui_form("bulk-insert from JSON file", fs, 2) != 0) return;
         if (!fs[0].value[0]) { tui_alert("bulk-insert", "path required"); continue; }
         int ifne = strcmp(fs[1].value, "yes") == 0;
-        char req[2048];
-        snprintf(req, sizeof(req),
+        char req[8192];
+        REQ_PRINTF(req,
             "{\"mode\":\"bulk-insert\",\"dir\":\"%s\",\"object\":\"%s\",\"file\":\"%s\"%s}",
-            oi.dir, oi.object, fs[0].value,
+            oi.dir, oi.object, esc(fs[0].value),
             ifne ? ",\"if_not_exists\":true" : "");
         int act = tui_preview_json("bulk-insert — query JSON", req);
         if (act != 1) continue;
@@ -2279,11 +2306,11 @@ static void bulk_insert_csv(CliConn *c) {
         if (!fs[0].value[0]) { tui_alert("bulk-insert", "path required"); continue; }
         if (!fs[1].value[0]) { tui_alert("bulk-insert", "delimiter required"); continue; }
         int ifne = strcmp(fs[2].value, "yes") == 0;
-        char req[2048];
-        snprintf(req, sizeof(req),
+        char req[8192];
+        REQ_PRINTF(req,
             "{\"mode\":\"bulk-insert-delimited\",\"dir\":\"%s\",\"object\":\"%s\","
-            "\"file\":\"%s\",\"delimiter\":\"%c\"%s}",
-            oi.dir, oi.object, fs[0].value, fs[1].value[0],
+            "\"file\":\"%s\",\"delimiter\":\"%s\"%s}",
+            oi.dir, oi.object, esc(fs[0].value), esc_delim(fs[1].value),
             ifne ? ",\"if_not_exists\":true" : "");
         int act = tui_preview_json("bulk-insert-delimited — query JSON", req);
         if (act != 1) continue;
@@ -2348,18 +2375,16 @@ static void bulk_update_criteria(CliConn *c) {
                     continue;
             }
 
-            /* Build "value" object from non-empty fields. */
-            char value_json[4096] = "{";
-            size_t off = 1;
-            int emitted = 0;
-            for (int i = 0; i < nf; i++) {
-                if (!value_fs[i].value[0]) continue;
-                SB_APPEND(value_json, off, sizeof(value_json),
-                    "%s\"%s\":\"%s\"",
-                    emitted ? "," : "", oi.fields[i].name, value_fs[i].value);
-                emitted++;
+            /* Build "value" object from non-empty fields (escaped). */
+            const char **vnames = calloc((size_t)nf + 1, sizeof(*vnames));
+            const char **vvals  = calloc((size_t)nf + 1, sizeof(*vvals));
+            char *value_json = NULL;
+            if (vnames && vvals) {
+                for (int i = 0; i < nf; i++) { vnames[i] = oi.fields[i].name; vvals[i] = value_fs[i].value; }
+                value_json = cli_build_value_object(nf, vnames, vvals);
             }
-            SB_APPEND(value_json, off, sizeof(value_json), "}");
+            free(vnames); free(vvals);
+            if (!value_json) { tui_alert("error", "out of memory"); free(if_json); continue; }
 
             int dry = strcmp(extra_fs[1].value, "yes") == 0;
             int limv = atoi(extra_fs[0].value);
@@ -2369,9 +2394,10 @@ static void bulk_update_criteria(CliConn *c) {
                anyway, but keeping the wire small is clearer. */
             int has_if = (if_json && if_n > 0);
 
-            size_t req_cap = strlen(crit) + strlen(value_json) + 1024
+            size_t req_cap = strlen(crit) + strlen(value_json) + 2048
                              + (has_if ? strlen(if_json) : 0);
             char *req = malloc(req_cap);
+            if (!req) { tui_alert("error", "out of memory"); free(value_json); free(if_json); continue; }
             if (has_if) {
                 snprintf(req, req_cap,
                     "{\"mode\":\"bulk-update\",\"dir\":\"%s\",\"object\":\"%s\","
@@ -2387,9 +2413,14 @@ static void bulk_update_criteria(CliConn *c) {
                     limv, dry ? "true" : "false");
             }
             free(if_json);
+            free(value_json);
 
             int act = tui_preview_json("bulk-update — query JSON", req);
             if (act != 1) { free(req); continue; }
+            if (!dry && !tui_confirm("dry_run=no — really update all matching records?")) {
+                free(req);
+                continue;
+            }
             char *resp = NULL; size_t rlen = 0;
             int rc = cli_query(c, req, &resp, &rlen);
             free(req);
@@ -2411,10 +2442,10 @@ static void bulk_update_json(CliConn *c) {
     for (;;) {
         if (tui_form("bulk-update from JSON file (per-key partial)", fs, 1) != 0) return;
         if (!fs[0].value[0]) { tui_alert("bulk-update", "path required"); continue; }
-        char req[2048];
-        snprintf(req, sizeof(req),
+        char req[8192];
+        REQ_PRINTF(req,
             "{\"mode\":\"bulk-update\",\"dir\":\"%s\",\"object\":\"%s\",\"file\":\"%s\"}",
-            oi.dir, oi.object, fs[0].value);
+            oi.dir, oi.object, esc(fs[0].value));
         int act = tui_preview_json("bulk-update (JSON) — query JSON", req);
         if (act != 1) continue;
         char *resp = NULL; size_t rlen = 0;
@@ -2436,11 +2467,11 @@ static void bulk_update_csv(CliConn *c) {
     for (;;) {
         if (tui_form("bulk-update from CSV (key + field overrides)", fs, 2) != 0) return;
         if (!fs[0].value[0]) { tui_alert("bulk-update", "path required"); continue; }
-        char req[2048];
-        snprintf(req, sizeof(req),
+        char req[8192];
+        REQ_PRINTF(req,
             "{\"mode\":\"bulk-update-delimited\",\"dir\":\"%s\",\"object\":\"%s\","
-            "\"file\":\"%s\",\"delimiter\":\"%c\"}",
-            oi.dir, oi.object, fs[0].value, fs[1].value[0]);
+            "\"file\":\"%s\",\"delimiter\":\"%s\"}",
+            oi.dir, oi.object, esc(fs[0].value), esc_delim(fs[1].value));
         int act = tui_preview_json("bulk-update-delimited — query JSON", req);
         if (act != 1) continue;
         char *resp = NULL; size_t rlen = 0;
@@ -2498,8 +2529,9 @@ static void bulk_delete_criteria(CliConn *c) {
 
             int has_if = (if_json && if_n > 0);
 
-            size_t req_cap = strlen(crit) + 512 + (has_if ? strlen(if_json) : 0);
+            size_t req_cap = strlen(crit) + 2048 + (has_if ? strlen(if_json) : 0);
             char *req = malloc(req_cap);
+            if (!req) { tui_alert("error", "out of memory"); free(if_json); continue; }
             if (has_if) {
                 snprintf(req, req_cap,
                     "{\"mode\":\"bulk-delete\",\"dir\":\"%s\",\"object\":\"%s\","
@@ -2571,8 +2603,8 @@ static void tenants_add(CliConn *c) {
     fs[0].label = "tenant name"; fs[0].kind = FF_TEXT;
     if (tui_form("add-dir (no /, \\, .., control chars; max 64 bytes)", fs, 1) != 0) return;
     if (!fs[0].value[0]) { tui_alert("add-dir", "name required"); return; }
-    char req[256];
-    snprintf(req, sizeof(req), "{\"mode\":\"add-dir\",\"dir\":\"%s\"}", fs[0].value);
+    char req[8192];
+    REQ_PRINTF(req, "{\"mode\":\"add-dir\",\"dir\":\"%s\"}", esc(fs[0].value));
     char *resp = NULL; size_t rlen = 0;
     if (cli_query(c, req, &resp, &rlen) != 0) tui_alert("error", "add-dir failed");
     else { show_response("add-dir", resp); free(resp); }
@@ -2595,10 +2627,10 @@ static void tenants_remove(CliConn *c) {
              dir, force ? " (force, even if non-empty)" : "");
     if (!tui_confirm(prompt)) { free(dir); return; }
 
-    char req[256];
-    if (force) snprintf(req, sizeof(req),
+    char req[8192];
+    if (force) REQ_PRINTF(req,
         "{\"mode\":\"remove-dir\",\"dir\":\"%s\",\"check_empty\":\"false\"}", dir);
-    else       snprintf(req, sizeof(req),
+    else       REQ_PRINTF(req,
         "{\"mode\":\"remove-dir\",\"dir\":\"%s\"}", dir);
     free(dir);
     char *resp = NULL; size_t rlen = 0;
@@ -2631,6 +2663,7 @@ static void menu_tenants(void) {
 
 static void files_put(CliConn *c) {
     (void)c;
+    if (!local_only("put-file")) return;
     ObjectInfo oi;
     if (pick_object(get_conn(), &oi) != 0) return;
     FormField fs[1] = {0};
@@ -2647,6 +2680,7 @@ static void files_put(CliConn *c) {
 
 static void files_get(CliConn *c) {
     (void)c;
+    if (!local_only("get-file")) return;
     ObjectInfo oi;
     if (pick_object(get_conn(), &oi) != 0) return;
     FormField fs[2] = {0};
@@ -2681,7 +2715,7 @@ static void files_delete(CliConn *c) {
         char *edir = cli_json_escape_alloc(oi.dir);
         char *eobj = cli_json_escape_alloc(oi.object);
         char *efn  = cli_json_escape_alloc(fs[0].value);
-        char req[1024];
+        char req[8192];
         int rn = -1;
         if (edir && eobj && efn) {
             rn = snprintf(req, sizeof(req),
@@ -2714,7 +2748,7 @@ static void files_list(CliConn *c) {
         char *edir = cli_json_escape_alloc(oi.dir);
         char *eobj = cli_json_escape_alloc(oi.object);
         char *epat = cli_json_escape_alloc(fs[0].value);
-        char req[1024];
+        char req[8192];
         int rn = -1;
         if (edir && eobj && epat) {
             if (fs[0].value[0]) {
@@ -2767,8 +2801,8 @@ static void menu_files(void) {
 static void diag_shard_stats(CliConn *c) {
     ObjectInfo oi;
     if (pick_object(c, &oi) != 0) return;
-    char req[256];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"shard-stats\",\"dir\":\"%s\",\"object\":\"%s\"}",
         oi.dir, oi.object);
     char *resp = NULL; size_t rlen = 0;
@@ -2803,8 +2837,8 @@ static void diag_vacuum_check(CliConn *c) {
 static void diag_size(CliConn *c) {
     ObjectInfo oi;
     if (pick_object(c, &oi) != 0) return;
-    char req[256];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"size\",\"dir\":\"%s\",\"object\":\"%s\"}",
         oi.dir, oi.object);
     char *resp = NULL; size_t rlen = 0;
@@ -2820,8 +2854,8 @@ static void diag_size(CliConn *c) {
 static void diag_orphaned(CliConn *c) {
     ObjectInfo oi;
     if (pick_object(c, &oi) != 0) return;
-    char req[256];
-    snprintf(req, sizeof(req),
+    char req[8192];
+    REQ_PRINTF(req,
         "{\"mode\":\"orphaned\",\"dir\":\"%s\",\"object\":\"%s\"}",
         oi.dir, oi.object);
     char *resp = NULL; size_t rlen = 0;
@@ -2867,25 +2901,47 @@ static void menu_stats(void) {
 /* ---- Top-level ---- */
 
 int main(int argc, char **argv) {
-    (void)argc; (void)argv;
+    g_argv0 = argc > 0 ? argv[0] : NULL;
+    int cli_token_set = 0, cli_host_set = 0, cli_port_set = 0;
+    char cli_token_arg[sizeof(g_cli_token)] = "", cli_host_arg[sizeof(g_cli_host)] = "";
+    int cli_port_arg = 0;
 
-    /* Allow --token X to override env-supplied token. */
+    /* --token/--host/--port override the environment (applied after cli_load_env,
+       which would otherwise overwrite them). A token on the command line is blanked
+       in argv once copied so it does not stay visible in `ps`; prefer TOKEN in the
+       environment or db.env. */
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "--token") == 0 || strcmp(argv[i], "-t") == 0) && i + 1 < argc) {
-            snprintf(g_cli_token, sizeof(g_cli_token), "%s", argv[++i]);
+            snprintf(cli_token_arg, sizeof(cli_token_arg), "%s", argv[i + 1]);
+            memset(argv[i + 1], 0, strlen(argv[i + 1]));
+            cli_token_set = 1;
+            i++;
         } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
-            snprintf(g_cli_host, sizeof(g_cli_host), "%s", argv[++i]);
+            snprintf(cli_host_arg, sizeof(cli_host_arg), "%s", argv[++i]);
+            cli_host_set = 1;
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            g_cli_port = atoi(argv[++i]);
+            char *end = NULL;
+            long pn = strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end || pn < 1 || pn > 65535) {
+                fprintf(stderr, "shard-cli: invalid --port '%s'\n", argv[i]);
+                return 2;
+            }
+            cli_port_arg = (int)pn;
+            cli_port_set = 1;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             fprintf(stderr,
                     "shard-cli — ncurses TUI for shard-db\n"
                     "Reads HOST/PORT/TLS_ENABLE/TLS_CA/TOKEN from env (source db.env).\n"
-                    "Usage: shard-cli [--host H] [--port P] [--token T]\n");
+                    "Usage: shard-cli [--host H] [--port P] [--token T]\n"
+                    "(prefer TOKEN in the environment or db.env over --token)\n");
             return 0;
         }
     }
     cli_load_env();
+    if (cli_token_set) snprintf(g_cli_token, sizeof(g_cli_token), "%s", cli_token_arg);
+    if (cli_host_set)  snprintf(g_cli_host, sizeof(g_cli_host), "%s", cli_host_arg);
+    if (cli_port_set)  g_cli_port = cli_port_arg;
+    memset(cli_token_arg, 0, sizeof(cli_token_arg));
 
     tui_init();
     atexit(tui_shutdown);

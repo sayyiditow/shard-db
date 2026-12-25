@@ -13,14 +13,11 @@
    shard-cli — ncurses TUI client for shard-db.
 
    Talks to a running shard-db daemon over the same TCP/JSON wire
-   the existing CLI uses, with optional native TLS. Reads PORT,
-   TLS_*, and TOKEN params from environment (db.env should be
-   sourced before launch).
+   the existing CLI uses, with optional native TLS. Reads HOST, PORT,
+   TLS_* and TOKEN from the environment or ./db.env.
 
-   Phase 1 menus: Server (start/stop/status), Browse (db-dirs →
-   list-objects → describe-object), Query (insert/get/find/count/
-   exists with field-by-field criteria builder), Stats (5s live
-   refresh).
+   Menus: Server, Browse, Query, Bulk, Schema, Maintenance, Tenants, Auth,
+   Files, Schema Transfer, Diagnostics, Stats (live refresh).
    ============================================================ */
 
 /* ---- Connection ---- */
@@ -34,9 +31,11 @@ CliConn *cli_connect(const char *host, int port);
 void cli_close(CliConn *c);
 
 /* Send one JSON request, accumulate the response up to the \0 sentinel.
-   Caller frees *out_resp. Returns 0 on success, -1 on connection error.
-   Connection is reused across calls. token (if set) is injected as an
-   "auth" key automatically — caller's request_json should NOT include auth. */
+   Caller frees *out_resp. Returns 0 on success, -1 on connection error or an
+   incomplete reply (EOF/timeout before the terminator). The connection is reused
+   across calls and transparently reopened when the daemon closed it while idle.
+   The token (if set) is injected as an "auth" key — the caller's request_json
+   must NOT include auth. */
 int cli_query(CliConn *c, const char *request_json,
               char **out_resp, size_t *out_len);
 
@@ -44,12 +43,19 @@ int cli_query(CliConn *c, const char *request_json,
 
 extern char g_cli_host[128];
 extern int  g_cli_port;
+extern int  g_cli_dbenv_port;
 extern int  g_cli_tls_enable;
 extern char g_cli_token[256];
 
 void cli_load_env(void);
 
 /* ---- TUI primitives ---- */
+
+/* Longest dir / object / field name the daemon accepts is 255 bytes. */
+#define CLI_NAME_MAX 256
+
+/* Largest prefix of s[0..len) that does not end inside a UTF-8 sequence. */
+size_t cli_utf8_trim(const char *s, size_t len);
 
 void tui_init(void);
 void tui_shutdown(void);
@@ -100,7 +106,7 @@ typedef enum {
 typedef struct {
     const char    *label;
     FormFieldKind  kind;
-    char           value[1024];      /* in/out — preset shown, user edits */
+    char           value[4096];      /* in/out — preset shown, user edits */
     const char *const *choices;      /* for FF_CHOICE; NULL otherwise */
 } FormField;
 
@@ -143,26 +149,26 @@ void tui_stats_live(CliConn *c, int interval_sec);
 
    Used by the criteria builder to populate field/op dropdowns. */
 
-#define MAX_FIELDS_CACHED 32
+#define MAX_FIELDS_CACHED 256   /* the daemon's MAX_FIELDS */
 
 typedef struct {
-    char  name[64];
-    char  type[16];   /* "varchar","int","long","short","double","bool","byte",
-                         "numeric","date","datetime" */
+    char  name[CLI_NAME_MAX];
+    char  type[64];   /* "varchar","int","long","short","double","bool","byte",
+                         "numeric","date","datetime", "enum(...)" (long lists cut) */
     int   size;
     int   scale;
 } CachedField;
 
 typedef struct {
-    char        dir[64];
-    char        object[64];
+    char        dir[CLI_NAME_MAX];
+    char        object[CLI_NAME_MAX];
     int         splits;
     int         max_key;
     int         max_value;
     int         record_count;
     CachedField fields[MAX_FIELDS_CACHED];
     int         nfields;
-    char        indexes[MAX_FIELDS_CACHED][64];
+    char        indexes[MAX_FIELDS_CACHED][CLI_NAME_MAX];
     int         nindexes;
 } ObjectInfo;
 
@@ -174,9 +180,9 @@ int describe_object(CliConn *c, const char *dir, const char *object, ObjectInfo 
    One leaf of the criteria. Caller-owned so the builder state survives
    across re-runs (count → result → ← back keeps the rows the user typed). */
 typedef struct {
-    char field[64];
+    char field[CLI_NAME_MAX];
     char op[16];
-    char value[256];
+    char value[4096];     /* same size as FormField.value: never cut a typed value */
 } CritRow;
 
 #define MAX_CRIT_ROWS 16
@@ -190,10 +196,5 @@ int tui_criteria_builder(const ObjectInfo *oi,
                          char **criteria_out);
 
 
-
-/* Shared read-only JSON span helpers: returned pointers borrow the input. */
-const char *cli_json_skip_ws(const char *text);
-const char *cli_json_skip_value(const char **text);
-const char *cli_json_find_key(const char *json,const char *key,size_t *length);
 
 #endif
