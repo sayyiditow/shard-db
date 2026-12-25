@@ -23,7 +23,7 @@ All data-plane commands (anything besides `start`/`stop`/`status`/`server`) talk
 | `get` | `<dir> <obj> <key>` | Retrieve a single record. |
 | `delete` | `<dir> <obj> <key>` | Delete a record by key. |
 | `exists` | `<dir> <obj> <key>` | Returns bare `true` / `false`. (Multi-key form keeps the `{key:bool}` dict shape.) |
-| `size` | `<dir> <obj>` | Bare integer — live record count, O(1) metadata read. Use `orphaned` for the tombstoned count. |
+| `size` | `<dir> <obj>` | Bare integer: disk bytes used by the object's data and index files (`du -sb` accounting, `backup/` excluded). Use `count` for the live record count and `orphaned` for the tombstoned count. |
 
 ## Query
 
@@ -93,7 +93,39 @@ Size bounded by `MAX_REQUEST_SIZE` (default 32 MB ⇒ ~24 MB effective file). Fo
 | `vacuum-check` | — | List objects where tombstoned ≥ 10 % AND live ≥ 1000. Suggests candidates for `vacuum`. |
 | `reindex` | `[dir] [obj]` | Rebuild indexes — wipes per-field idx directories and rebuilds at the current `index_splits_for(splits)` shard count. No args = all tenants. |
 | `orphaned` | `<dir> <obj>` | Bare integer count of tombstoned-but-not-vacuumed slots. O(1) metadata read. New in 2026.05.1. |
+| `version` | — | Print the compiled version and the minimum supported source release. Does not need a running server. |
 | `(./migrate)` | — | Removed. Startup runs no migration since 2026.12.1: install 2026.11.1, start it once to completion (it converts legacy objects), then upgrade. Pre-2026.05.5 v1 objects still require the historical 2026.05.4 migration. |
+
+## Schema and object administration
+
+| Command | Args | Description |
+|---|---|---|
+| `add-dir` | `<dir>` | Register a tenant directory (`dirs.conf`). |
+| `remove-dir` | `<dir> [--force]` | Remove a tenant directory. Refuses a non-empty directory unless `--force`. |
+| `list-objects` | `<dir>` | List the objects in a directory. |
+| `describe` (alias `describe-object`) | `<dir> <obj>` | Show the object's schema, indexes and record count. |
+| `drop` (alias `drop-object`) | `<dir> <obj> [--if-exists]` | Drop an object and all its data. |
+| `remove-field` | `<dir> <obj> <field>` | Soft-remove (tombstone) a field. Batch form via JSON mode. |
+| `rename-field` | `<dir> <obj> <old> <new>` | Rename a field. |
+| `export-schema` | `[out_path]` | Write a JSON manifest of every schema (stdout when no path). |
+| `import-schema` | `<in_path> [--if-not-exists]` | Replay a manifest as `create-object` calls. |
+| `restore` | `<dir> <obj> <timestamp> [--force]` | Restore from `<obj>/backup/<timestamp>/`. |
+| `estimate-index` | `<dir> <obj> <field>:trigram` | Estimate the on-disk size of a trigram index before building it. |
+| `explain` | `find\|count\|aggregate <dir> <obj> '<filter>' [--order-by field[:dir]] [--limit N]` | Show the planner's chosen path without running the query. |
+
+`create-object` and `add-field` have no shortcut; use [JSON mode](#json-query-mode).
+
+## Auth administration
+
+Server-admin scope (trusted IP or a global `rwx` token). Full rules: [multi-tenancy](../concepts/multi-tenancy.md).
+
+| Command | Args | Description |
+|---|---|---|
+| `add-token` | `<token> [--dir <d>] [--object <o>] [--perm r\|rw\|rwx]` | Add a token at global (default), tenant or object scope. |
+| `remove-token` | `<token>` | Remove a token. |
+| `list-tokens` | `[--dir <d>] [--object <o>]` | List tokens at the given scope. |
+| `add-ip` / `remove-ip` | `<ip>` | Add or remove a trusted IP. |
+| `list-ips` | — | List trusted IPs. |
 
 ## JSON query mode
 

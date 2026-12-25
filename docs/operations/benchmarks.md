@@ -89,7 +89,7 @@ The non-indexed-currency full scan (1.54 s) is the one deliberately slow query i
 
 ## Splits — bench-derived numbers
 
-Splits-sizing guidance lives in [tuning.md → Sizing `splits`](tuning.md#sizing-splits). The numbers below are the bench raw data that guidance is built from (all `bench-kv-parallel`, 5 conns, unindexed K/V, this host):
+Splits-sizing guidance lives in [tuning.md → Sizing `splits`](tuning.md#sizing-splits-v2-slotcask). The numbers below are the bench raw data that guidance is built from (all `bench-kv-parallel`, 5 conns, unindexed K/V, this host):
 
 | rows | splits=8 | splits=16 | splits=64 |
 |---|---|---|---|

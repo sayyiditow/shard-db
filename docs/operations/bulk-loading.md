@@ -119,7 +119,7 @@ For a finer-grained A/B at smaller `R` (1 M / invoice schema), `bench-parallel` 
 
 ## Further reading
 
-- [docs/operations/benchmarks.md §5](benchmarks.md#5-invoice-multi-threaded--1m-records-64-fields-14-indexes) — full 1 M invoice numbers across pattern + connection-count permutations.
+- [docs/operations/benchmarks.md §5](benchmarks.md#3-invoice-1m-records-64-fields-14-indexes) — full 1 M invoice numbers across pattern + connection-count permutations.
 - [docs/query-protocol/bulk.md](../query-protocol/bulk.md) — wire-protocol reference for `bulk-insert`, chunk sizing, file vs inline payloads.
 - [docs/concepts/indexes.md](../concepts/indexes.md) — why the per-(field, shard) merge cost scales `O(R²)`.
 - [docs/reference/changelog.md](../reference/changelog.md) — historical perf notes; the original load-then-index measurements ship under the 2026.05.1 and 2026.05.4 entries.

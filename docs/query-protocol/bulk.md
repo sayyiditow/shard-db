@@ -42,6 +42,8 @@ Or from a file:
 {"mode":"bulk-insert","dir":"<dir>","object":"<obj>","file":"/path/to/data.json"}
 ```
 
+A `file` source (JSON or CSV) is read whole and the parsed batch is held alongside it, all inside `QUERY_BUFFER_MB` (default 256). Budget several times the file size (the `bench-kv-parallel` single-request phases use 10×); a request that does not fit fails with `cannot read packed insert source within query memory limit` or `out of memory (index memory budget exceeded ...)`. Split the load into chunks (see [bulk loading](../operations/bulk-loading.md)) or raise `QUERY_BUFFER_MB`.
+
 File content is the same JSON (either shape — one big object or one big array, not NDJSON).
 
 ### Record shape (array form)
@@ -122,7 +124,7 @@ A bulk-insert shard stage whose keyfile table cannot be grown fails closed: noth
 
 - **Single-request bulk loads** — ~117 k records/sec single-thread on the invoice schema (1 M records, 14 indexes, splits=64). Add-indexes-from-scratch ≈ 350 k records/sec equivalent. See the README performance tables for the full set.
 - **Parallel index build** — one worker per indexed field, each streaming the per-shard merges sequentially within the worker (per-shard btree layout, 2026.05.1+). 14 fields × `index_splits_for(splits)` shards run as 14 dispatched tasks.
-- **Indexed bulk-insert chunk-size guidance** — single-connection is the new default. Pre-grow (post-2026.05.1) eliminated the in-loop shard-grow stall that previously made multi-connection inserts useful, so multiple connections now cost more than they save. **For non-indexed loads**, use one bulk-insert call. **For indexed loads**, prefer **load-then-index** — a single bulk-insert + a single `add-index` is faster than inserting with pre-existing indexes. Pre-existing-indexes parallel inserts (5 conns × 200 K per call) are still a small win for *streaming* workloads where add-index isn't an option, but each call still triggers a sequential `bulk_merge` per (field, shard) — cumulative work scales `O(R²)` in request count `R`, so keep R small. See [docs/operations/benchmarks.md §5](../operations/benchmarks.md#5-invoice-multi-threaded--1m-records-64-fields-14-indexes) for the full numbers.
+- **Indexed bulk-insert chunk-size guidance** — single-connection is the new default. Pre-grow (post-2026.05.1) eliminated the in-loop shard-grow stall that previously made multi-connection inserts useful, so multiple connections now cost more than they save. **For non-indexed loads**, use one bulk-insert call. **For indexed loads**, prefer **load-then-index** — a single bulk-insert + a single `add-index` is faster than inserting with pre-existing indexes. Pre-existing-indexes parallel inserts (5 conns × 200 K per call) are still a small win for *streaming* workloads where add-index isn't an option, but each call still triggers a sequential `bulk_merge` per (field, shard) — cumulative work scales `O(R²)` in request count `R`, so keep R small. See [docs/operations/benchmarks.md §5](../operations/benchmarks.md#3-invoice-1m-records-64-fields-14-indexes) for the full numbers.
 
 ### Pattern: load + index in one go
 

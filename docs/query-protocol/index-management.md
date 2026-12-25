@@ -83,7 +83,7 @@ Samples up to 1024 live records, extracts distinct trigrams per record, returns 
 
 `records` is the live record count (64-bit); `estimated_entries` is `floor(records × avg_distinct_trigrams)`. Records whose field is NULL (or unreadable) are skipped and do not count toward `sample_size`. Since 2026.12.1 the field is read from the packed record layout (earlier releases decoded it with the removed legacy layout and reported garbage averages).
 
-Only `:trigram` specs are supported today (btree and bitmap sizes are derivable from `live × per_entry` directly). See [Concepts → Indexes](../concepts/indexes.md#trigram-cost-notes) for the cost model.
+Only `:trigram` specs are supported today (btree and bitmap sizes are derivable from `live × per_entry` directly). See [Concepts → Indexes](../concepts/indexes.md#explicit-type) for the cost model.
 
 ## remove-index
 
