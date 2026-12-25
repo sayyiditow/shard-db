@@ -241,7 +241,7 @@ Response:
 
 ## size
 
-Disk bytes used by one object's data and index files (same block accounting as `du -sb`).
+Disk bytes used by one object's data and index files (allocated blocks). Each active segment file may include up to 32 MiB of zero-written space ahead of its append head.
 
 ```json
 {"mode":"size","dir":"<dir>","object":"<obj>"}

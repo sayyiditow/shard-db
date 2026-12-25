@@ -99,6 +99,22 @@ extern _Atomic long g_shard_test_gate_held_max;
 /* B3b: count of bulk commit-chain coordinator invocations. A solo
    request is 1; a merged pair is 1. */
 extern _Atomic long g_shard_test_bulk_chains;
+extern _Atomic long g_shard_test_staged_in_wave;
+/* Bulk windows store keyfile slots/segment flags through the mapping at >= this many records (0 = 64). */
+extern _Atomic size_t g_shard_test_mapstore_min;
+extern _Atomic long   g_shard_test_mapstore_windows;
+/* Segment pre-extension seams (slotcask.c, TEST_BUILD; one-shot, process-global).
+   n-th claim since the counter was last reset: pause (when 1 = before the
+   zero-write, 2 = after it) until g_seg_ext_release, fail with
+   g_seg_ext_fail_errno, or _exit after the zero-write. */
+extern _Atomic long g_seg_ext_claims;
+extern _Atomic long g_seg_ext_pause_nth;
+extern _Atomic int  g_seg_ext_pause_when;
+extern _Atomic long g_seg_ext_parked;
+extern _Atomic int  g_seg_ext_release;
+extern _Atomic long g_seg_ext_fail_nth;
+extern _Atomic int  g_seg_ext_fail_errno;
+extern _Atomic long g_seg_ext_crash_after;
 /* F9 drift detector (slotcask.c, TEST_BUILD): how often the reservation count
    was cross-checked against a full scan, how many of those saw a non-empty
    map, and how many disagreed (count != scan, or the gate's `clear` != scan
@@ -210,6 +226,15 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_count_gap, 0);
     atomic_store(&g_shard_test_count_gap_hit, 0);
     atomic_store(&g_shard_test_kf_initial_slots, 0);
+    atomic_store(&g_shard_test_mapstore_min, 0);
+    atomic_store(&g_seg_ext_claims, 0);
+    atomic_store(&g_seg_ext_pause_nth, 0);
+    atomic_store(&g_seg_ext_pause_when, 1);
+    atomic_store(&g_seg_ext_parked, 0);
+    atomic_store(&g_seg_ext_release, 0);
+    atomic_store(&g_seg_ext_fail_nth, 0);
+    atomic_store(&g_seg_ext_fail_errno, 0);
+    atomic_store(&g_seg_ext_crash_after, 0);
     atomic_store(&g_shard_test_kf_max_slots, 0);
     atomic_store(&g_shard_test_bmfix_fault_mode, 0);
     atomic_store(&g_shard_test_bmfix_fault_count, 0);

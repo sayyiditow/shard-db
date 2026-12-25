@@ -127,6 +127,9 @@ typedef struct {
     SlotcaskKfEntry  *map;   /* points at byte 24 of the mmap (slot array) */
     size_t  map_size;        /* total mmap bytes (header + slots) */
     size_t  capacity;        /* slots in this shard = (map_size - 24) / 24 */
+    int     map_stores;      /* window K stores go through the mapping (bulk windows
+                                with >= BULK_MAPSTORE_MIN records, Linux); set and
+                                cleared by bulk_apply_and_sync_kf_locked */
 } SlotcaskKfHandle;
 
 void kfcache_init(int cap);
@@ -226,6 +229,7 @@ int  segcache_test_identity_mismatches_remaining(void);
 #ifdef TEST_BUILD
 size_t slotcask_seg_max_bytes(void);
 void slotcask_test_set_seg_max_bytes(size_t bytes);
+void slotcask_test_set_ext_chunk(size_t bytes);   /* 0 = production chunk */
 #else
 #define slotcask_seg_max_bytes() SLOTCASK_SEG_MAX_BYTES
 #endif
@@ -286,6 +290,17 @@ typedef struct {
     pthread_mutex_t rotation_lock;
     uint32_t        active_file_id;
     uint64_t        reserve_off;
+    /* Pre-extension state (docs/plans/2026-12-26-segment-preextend.md), all
+       protected by rotation_lock. ready_end: bytes of active_file_id that
+       are zero-written or hold data; claim_end >= ready_end (a claim is in
+       flight while they differ); ext_* are claim sequence numbers. */
+    uint64_t        ready_end;
+    uint64_t        claim_end;
+    uint64_t        ext_seq;
+    uint64_t        ext_done_seq;
+    uint64_t        ext_fail_seq;
+    int             ext_errno;
+    pthread_cond_t  ext_cv;
 
     /* Free pool — try_lock pattern; only one consumer at a time.
        Bucketed by slot capacity for variable-length format:
@@ -837,6 +852,9 @@ typedef struct {
        path reads the shard-level SlotcaskBulkShardInput.cap_reached
        instead (its stage refuses before per-record planning). */
     int         cap_reached;
+    /* errno of a failed segment reservation (status=-1 from the append
+       path, e.g. ENOSPC from a failed pre-extension); 0 otherwise. */
+    int         stage_errno;
     uint32_t    slot_capacity;         /* on-disk capacity for this slot (varlen) */
     /* Physical location of the kf entry (insert: slot kf_put_new chose;
        update: slot kf_lookup found). Written BEFORE pre_commit fires so
@@ -1504,6 +1522,14 @@ size_t kf_slot_for(const uint8_t hash[16], size_t cap);
 /* Build the canonical kf shard path under a data_dir.
  * Public so query workers can pre-open KF handles. */
 void kf_path_for(char out[PATH_MAX], const char *data_dir, int shard_id);
+
+#ifdef TEST_BUILD
+int  slotcask_test_reserve(SlotcaskDb *db, int stream, size_t rec_size,
+                           uint32_t *fid, uint32_t *off);
+void slotcask_test_stream_state(SlotcaskDb *db, int stream, uint32_t *fid,
+                                uint64_t *reserve_off, uint64_t *ready_end,
+                                uint64_t *claim_end);
+#endif
 
 #endif
 
