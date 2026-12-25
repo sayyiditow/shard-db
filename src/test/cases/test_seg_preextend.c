@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+/* Segment pre-extension is Linux-only (other platforms keep the plain reservation), so these tests are too. */
+#ifdef __linux__
 #include "test_runner.h"
 #include "test_assert.h"
 #include "slotcask.h"
@@ -199,3 +201,5 @@ static int test_seg_preextend_rotation_discard_run(void) {
     return t_ctx->failed > 0 ? 1 : 0;
 }
 TEST_REGISTER("test-seg-preextend-rotation-discard", test_seg_preextend_rotation_discard_run)
+
+#endif /* __linux__ */

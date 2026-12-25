@@ -106,6 +106,7 @@ static int test_prebuild_ineligible(void){
     ASSERT_EQ_INT(atomic_load(&g_shard_test_staged_in_wave),0,"auto_create stays in-window");
     p_close(&f);return t_ctx->failed?1:0;
 }
+#ifdef __linux__
 /* A failed segment pre-extension (ENOSPC) fails only the record that needed the claim, as a per-row
  * "storage full" error (in-window path); the batched P wave re-stages the record in the window path,
  * so that request converges. A retry stores everything and the stale errno poisons nothing. */
@@ -167,5 +168,6 @@ static int test_bulk_mapping_equivalence(void){
 }
 TEST_REGISTER("test-bulk-mapping-equivalence",test_bulk_mapping_equivalence)
 TEST_REGISTER("test-seg-preextend-enospc",test_seg_preextend_enospc)
+#endif /* __linux__: pre-extension is Linux-only */
 TEST_REGISTER("test-typed-bulk-prebuild-equivalence",test_prebuild_equivalence)
 TEST_REGISTER("test-typed-bulk-prebuild-ineligible",test_prebuild_ineligible)
