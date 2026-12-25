@@ -43,6 +43,10 @@ shard-cli --help
 | `--token T` / `-t T` | `TOKEN` | (empty — relies on trusted-IP localhost) |
 | `--help` / `-h` | — | Prints usage and exits |
 
+Flags win over the environment and `db.env`. A token given with `--token` is blanked in the process arguments once read, but a shell may still record it in its history: prefer `TOKEN` in the environment or `db.env`. `--port` must be 1–65535. The `./shard-db` commands the TUI runs for you (Server menu, put-file, get-file) are looked up next to `shard-cli`, then in the current directory, then on `PATH`. They always act on the daemon on this machine named by that install's `db.env`, never on `--host`/`--port`: when the session is connected to another host the TUI says so and does not run them.
+
+The connection is kept open between actions. The daemon closes a connection that has been idle for `IDLE_TIMEOUT_SEC` (default 300); shard-cli notices and reconnects before the next request. A reply that is cut off or does not arrive within 10 minutes is reported as a failure instead of being shown as a result; the daemon may still be running that operation (a long reindex, vacuum or bulk load), so check before repeating a write. Ctrl-C, `SIGTERM` and `SIGHUP` restore the terminal before exiting.
+
 ### Honoured environment variables
 
 | Variable | Default | Used for |
@@ -85,7 +89,7 @@ The query menu's `find` / `count` / `aggregate` paths open a 6-row × 3-column f
 |---|---|
 | Field | drop-down sourced from `describe-object` — already-typed schema |
 | Operator | drop-down filtered by field type (e.g. `lt`/`gt`/`between` only show on numeric, regex on varchar, `eq`/`neq` everywhere) |
-| Value | free-form text; multi-value splitter for `in`, `between`, `len_between` (comma-separated) |
+| Value | free-form text (up to 1023 bytes, any UTF-8; quotes and backslashes are escaped for you); multi-value splitter for `in`, `between`, `len_between` (comma-separated) |
 
 Up to 6 rows, AND-combined. For OR criteria or deeper trees (depth up to 16), use `./shard-db query '<json>'` directly — the TUI's grid form caps at 6 rows of AND.
 
@@ -98,6 +102,15 @@ Every JSON response renders as a 2-column or N-column table depending on shape:
 - **Array of objects** (`[{...},{...}]`) → auto-detects columns from each object's keys. Special-cases `"value"` to flatten the nested record into the row.
 - **Array of strings** (`["k1","k2"]`) → single-column `value` table.
 - **Tabular response** (`{"columns":[...],"rows":[[...]]}` from `find format=rows`) → uses the explicit columns.
+
+## Entering values
+
+- **Forms** take any UTF-8 text, up to 4095 bytes per field. Long values scroll so the end stays visible. A form or list longer than the screen scrolls with the selection (`▲ more` / `▼ more`); Page Up/Down and `g`/`G` jump.
+- **Insert / update:** an empty field means "use the default" (insert) or "leave unchanged" (update). Type `<null>` to store NULL and `<empty>` to store an empty string (also in the bulk-update value form). The literal text `<null>` or `<empty>` therefore cannot be stored from the TUI.
+- **Field lists** (create-object, add-field) are comma-separated; when a definition itself contains commas (`numeric:10,2`, `enum(a,b)`), separate the definitions with `;` instead.
+- **Choice fields** (order, dry_run, ...) take no typed text: cycle them with `←→`.
+- **CSV delimiters** (bulk-insert / bulk-update from file) are one character; type `\t` for a TAB (the TAB key moves between rows).
+- **bulk-update / bulk-delete by criteria** ask for confirmation before a real (not `dry_run`) run.
 
 ## Keys
 
@@ -137,7 +150,9 @@ The fastest way to get oriented. Assumes the daemon is running (`./shard-db star
 - The daemon must already be running. `shard-cli` doesn't start it automatically — use **Server → start** or run `./shard-db start` directly.
 - Heavy queries (full-scan aggregates, deep cursor pages) execute server-side and may take seconds; the UI blocks during that time.
 - The TUI doesn't expose every JSON mode. Specifically: `join`, CAS predicates (`if:[...]`), `having`, custom `format`, `cursor` pagination, regex operators. For those, drop to `./shard-db query '<json>'` from a regular shell. The full surface area is in [Query protocol](../query-protocol/overview.md).
-- Very wide tables truncate visually but you can scroll horizontally with `←→`. CSV export (`e`) preserves all columns regardless of terminal width.
+- Very wide tables truncate visually but you can scroll horizontally with `←→`. A table shows at most 4096 rows and 16 columns; when a result is larger the header says so in red. CSV export (`e`) re-runs the request and preserves all rows and columns.
+- CSV export writes `shard-cli-export.csv` in the current directory by default, asks before overwriting an existing file, sets its mode to 0600, and refuses a symlink as the final path component. If the daemon answers with an error, nothing is written and the error is shown.
+- Text is shown as UTF-8; table columns are padded by bytes, so columns containing non-ASCII text can look misaligned.
 
 ## Related
 

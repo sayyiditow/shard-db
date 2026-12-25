@@ -364,6 +364,8 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_backup_restore_auto_key.c \
     src/test/cases/test_token_overwrite.c \
     src/test/cases/test_cli_insert_request.c \
+    src/test/cases/test_cli_req_helpers.c \
+    src/test/cases/test_cli_conn.c \
     src/test/cases/test_kfcache_sync_range.c \
     src/test/cases/test_kf_pwrite_window.c \
     src/test/cases/test_kf_counter_recount.c \
@@ -700,6 +702,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/db/embedded.c \
     src/db/nql.c \
     src/cli/req.c \
+    src/cli/conn.c \
     -Isrc/db -Isrc/test -Isrc/bench -Isrc/cli \
     $OSSL_CFLAGS $OSSL_LDFLAGS $MODE_LDFLAGS -lpthread -lssl -lcrypto
 [ "$DO_STRIP" = 1 ] && strip shard-db-test
