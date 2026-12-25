@@ -4,6 +4,12 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (docs audit, bench fixes)
+
+- **CLI docs.** `docs/cli/index.md` now lists every command (schema and object administration, auth admin, `restore`, `explain`, `estimate-index`, `version`) and describes `size` correctly (disk bytes, not the record count). The `shard-db` usage text takes `<dir> <object>` throughout and lists `drop`, `reindex`, `estimate-index`, `explain`, `stats`, `stats-prom`, `db-dirs`, `vacuum-check` and `shard-stats`.
+- **Docs.** 15 broken intra-doc anchors fixed; `shard-cli` and bulk-loading pages added to the nav; the bulk-insert `file` source limit (`QUERY_BUFFER_MB`) documented in bulk.md and limits.md; AGENTS.md source layout lists the newer modules.
+- **Benchmarks.** `bench-write-path` (single insert/update/delete, mature insert, 20k bulk request latency; see `docs/plans/2026-12-25-durability-waits-audit.md`). `bench-kv-parallel` now fails loudly on a bulk-insert error, verifies the final `count` for every phase, and sizes the daemon's `QUERY_BUFFER_MB` to 10× the generated source (a single bulk request needs several times its source size) (`SHARD_TEST_QUERY_BUFFER_MB` overrides); before, a 10 M-row run silently loaded nothing and printed meaningless rates.
+
 ## Unreleased (read-path performance)
 
 **Cursor finds no longer build a prefilter set that is certain to be thrown away.** The cursor path used to build a candidate set from a broad single btree seed and then free it for exceeding the keyset cap (`g_ordered_find_keyset_max`, 100 000). It now skips that build when the planner's capped estimate walk saturated the seed (more than N/`RANDOM_SEQ_COST_RATIO` index entries, default 8), the order-index walk was chosen, and that budget already reaches the cap, so the old code would always have discarded the set. The response is identical; only the wasted build goes away. Unestimable seeds (btree `contains`, `like`, `regex`, `exists`, `len_*`), trigram seeds, bitmap seeds, seeds below the cap, composite, intersect and union plans, and any request with `total` keep the previous path. With the default ratio the effect shows from about 800 000 records up.

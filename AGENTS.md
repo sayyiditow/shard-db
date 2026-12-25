@@ -59,6 +59,18 @@ Bench cases live in `src/bench/bench_*.c`, run via `./build/bin/shard-db-bench`.
 - `objlock.c` — per-object rwlock (normal ops share; vacuum/rebuild exclusive)
 - `keyset.c` — lock-free open-addressed hash table of 16-byte xxh128 keys (OR-union + AND-intersect candidates)
 - `main.c` — CLI entry point
+- `slotcask.c / slotcask.h` — keyfile + segment storage engine (kfcache, KFM2 commit markers, free-slot pools, bulk commit windows)
+- `durability.c`, `durability_epoch.c` — fsync/rename publish helpers and path-keyed durability epochs (coalesced syncs)
+- `bitmap.c / bitmap.h`, `btheal.c / btheal.h` — bitmap indexes and the btree/bitmap self-heal (heal markers, planner gating)
+- `trigram.c / trigram.h` — trigram index helpers for `like`/`contains`
+- `typed_row.c`, `packed_record.c`, `type_desc.c`, `typed_index.c`, `scalar_grammar.c`, `schema_wire.c` — packed record layout, type descriptors, typed index keys, scalar/NULL grammar, schema wire form
+- `typed_bulk_insert.c`, `packed_csv_command.c`, `typed_read_command.c` — typed bulk-insert (JSON/CSV sources, bounded by `QUERY_BUFFER_MB`), CSV commands and typed reads
+- `decnum.c`, `decimal_order.c`, `agg_exact.c` — exact `numeric` arithmetic, order-preserving decimal keys, exact aggregates
+- `nql.c` — NQL filter-string parser used by the CLI shortcuts
+- `parallel.c`, `io_direct.c`, `simd.c` — compute thread pool, O_DIRECT aligned scan reads, AVX2 string primitives
+- `connio.h` — shared TCP+TLS send/recv loops (daemon and shard-cli)
+- `embedded.c`, `shard_db.h` — in-process embedded API (`shard_db_open` / `shard_db_query`), used by benches, tests and the npm package; `tls_stub.c` is its no-OpenSSL stub
+- `test_control.c`, `btree_test.c` — test-build-only control channel and btree unit harness
 
 ### shard-cli (`src/cli/`)
 

@@ -93,6 +93,7 @@ nav:
       - Multi-tenancy: concepts/multi-tenancy.md
   - CLI reference:
       - All commands: cli/index.md
+      - shard-cli (TUI): cli/shard-cli.md
   - Query protocol:
       - Overview: query-protocol/overview.md
       - NQL: query-protocol/nql.md
@@ -111,6 +112,7 @@ nav:
   - Operations:
       - Deployment: operations/deployment.md
       - Tuning: operations/tuning.md
+      - Bulk loading: operations/bulk-loading.md
       - Backup: operations/backup.md
       - Monitoring: operations/monitoring.md
       - Benchmarks: operations/benchmarks.md

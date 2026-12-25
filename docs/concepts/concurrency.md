@@ -266,7 +266,7 @@ Layered on top of the per-shard locks. Every JSON request gets classified:
 - **Normal ops** (all CRUD, queries, bulk ops) → `objlock_rdlock()`. Many concurrent.
 - **Schema mutations** (`add-field`, `remove-field`, `rename-field`, `vacuum --compact`, `vacuum --splits`, `truncate`, `add-index`, `remove-index`) and `backup` → `objlock_wrlock()`. Blocks everyone; held only for the duration of the rebuild. `backup` holds it for the whole copy.
 
-`add-index`/`remove-index` take `objlock_wrlock()` (not `objlock_rdlock()`, despite mutating rather than restructuring schema) because both `unlink()` and rebuild index files in place — the same pattern `vacuum`/`truncate` use. Without the exclusive lock, a concurrent insert's on-the-fly index maintenance can land on the same file mid-rebuild and either get silently discarded or corrupt the B-tree pages being written (fixed in 2026.07.1 — see [changelog](../reference/changelog.md#202671)).
+`add-index`/`remove-index` take `objlock_wrlock()` (not `objlock_rdlock()`, despite mutating rather than restructuring schema) because both `unlink()` and rebuild index files in place — the same pattern `vacuum`/`truncate` use. Without the exclusive lock, a concurrent insert's on-the-fly index maintenance can land on the same file mid-rebuild and either get silently discarded or corrupt the B-tree pages being written (fixed in 2026.07.1 — see [changelog](../reference/changelog.md#2026071)).
 
 This serializes schema rebuilds against everything else without holding a long-lived lock during normal traffic.
 
@@ -283,7 +283,7 @@ At teardown, entries are freed under the same no-in-flight-operations quiescence
 ## Guarded writes: all-shard writer reservation (2026.10)
 
 Object-scope write guards (`if_match` / `if_no_match`, see
-[cas.md](../query-protocol/cas.md#object-scope-guards-if_match--if_no_match))
+[cas.md](../query-protocol/cas.md#object-scope-guards-if_match-if_no_match))
 must prove an existence/absence verdict over *all* of an object's live
 records and commit the guarded mutation against that same state. They
 keep the ordinary **shared** objlock — schema/maintenance changes stay
@@ -336,7 +336,7 @@ Cost: guarded work runs serially on its request thread while every
 competing writer on the object waits; full-scan fallbacks can be
 expensive; and reserving all gates (up to `MAX_SPLITS`) plus retained
 marker replay adds overhead. See the guard cost model in
-[cas.md](../query-protocol/cas.md#object-scope-guards-if_match--if_no_match).
+[cas.md](../query-protocol/cas.md#object-scope-guards-if_match-if_no_match).
 
 ## Write drain on shutdown
 

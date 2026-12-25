@@ -130,8 +130,8 @@ clean-open evidence.
 |---|---|---|
 | `condition_not_met` | `if_not_exists` or `if:[...]` check failed. Response includes `"current"` with the actual record. Guards (below) add `"guard"` and `"matched"` members. | Inspect `current`, reconcile, retry. |
 | `key already exists` | `insert` without `if_not_exists` when the key was just written by a concurrent request (rare race). | Use `if_not_exists:true` for idempotent inserts. |
-| `invalid if condition` | `if` criteria failed parsing, field validation (unknown field), depth cap, or regex compilation. | Fix the criteria (see [cas.md](../query-protocol/cas.md#if-grammar-202610--full-filter-trees)). |
-| `invalid guard criteria` | `if_match`/`if_no_match` guard is empty, unknown-field, malformed, or both guards were supplied non-null. | Fix or drop the guard (see [cas.md](../query-protocol/cas.md#object-scope-guards-if_match--if_no_match)). |
+| `invalid if condition` | `if` criteria failed parsing, field validation (unknown field), depth cap, or regex compilation. | Fix the criteria (see [cas.md](../query-protocol/cas.md#if-grammar-202610-full-filter-trees)). |
+| `invalid guard criteria` | `if_match`/`if_no_match` guard is empty, unknown-field, malformed, or both guards were supplied non-null. | Fix or drop the guard (see [cas.md](../query-protocol/cas.md#object-scope-guards-if_match-if_no_match)). |
 | `guard check failed` | The guard search could not prove a verdict (index unreadable, corrupt record, scan failure). Always fail-closed — nothing was written. | Retry; investigate the object if persistent. |
 | `guards are not supported on bulk operations` | A `bulk-*` mode carried `if_match`/`if_no_match`. | Move the guard to the single-write path. |
 | `computed updates are only valid on update` | A `{"$incr":…}`/`{"$copy":…}` span appeared on `insert`. (`bulk-update`, criteria form included, supports them.) | Compute after an initial insert, or use `update`/`bulk-update`. |
@@ -355,7 +355,7 @@ Raised before a mode runs.
 | `objlock_rdlock failed for <mode>` | The shared object lock could not be taken (shutdown in progress or resource exhaustion). | Retry. |
 | `objlock_rdlock failed for describe-object` | `describe-object` could not take the shared object lock. | Retry. |
 | `objlock_wrlock failed for drop-object` | `drop-object` could not take the exclusive object lock. | Retry. |
-| `offset must not be negative` | `offset` below zero on a read mode. | Send `0` or a positive offset. |
+| `offset must be a non-negative integer` | `offset` below zero on a read mode. | Send `0` or a positive offset. |
 | `json build failed` | The CLI could not assemble a JSON request or response (allocation failure). | Retry; check memory. |
 | `cannot connect to port <N>` | The CLI could not reach the daemon. | Check `./shard-db status` and `PORT`. |
 | `cannot open output <path>` | The CLI `get-file` could not create its output file. | Check the path and permissions. |
@@ -423,7 +423,6 @@ Complements the table above for bulk modes.
 | `invalid packed bulk input` | The packed bulk-insert parser rejected the payload. | Fix the records; see [bulk.md](../query-protocol/bulk.md). |
 | `invalid packed update source` | The packed update source is malformed. | Fix the source. |
 | `cannot read packed insert source within query memory limit` | The bulk source exceeds the memory budget. | Split the file. |
-| `cannot load indexes` | The index list for the object could not be loaded for the bulk write. | Check `index.conf`; `reindex`. |
 | `typed condition evaluation failed`, with `matched`/`deleted`/`skipped`/`errors` | A criteria evaluation failed part-way through a bulk delete. | Inspect the counters, then retry the remainder. |
 | `oom: bulk_delete_criteria` | Allocation failed while planning a criteria delete. | Narrow the criteria; retry. |
 | `oom: bulk_delete_criteria buckets` | Same, in the bucket table. | Same. |
@@ -461,7 +460,7 @@ Complements the table above for bulk modes.
 | `multi-field order_by requires all but the last field to be fixed-width (non-varchar)` | Variable-width leading fields cannot be cursor-ordered. | Reorder or drop the cursor. |
 | `format=dict is not supported with join` | `format:dict` with `join`. | Use the default or `rows` format. |
 | `total with format=csv is not supported` | `total` requested with CSV output. | Drop one. |
-| `invalid 'join' array` | `join` is not an array of join objects. | Fix the request. |
+| `invalid join array` | `join` is not an array of join objects. | Fix the request. |
 | `invalid index criterion` | An indexed criterion could not be evaluated against its index. | `reindex` the field. |
 | `index candidate construction failed` | Building the candidate set from an index failed (allocation or shard error). | Retry; narrow the criteria. |
 | `bitmap index unavailable` | A bitmap-planned query lost its bitmap (repair disabled). | `reindex` the object. |
