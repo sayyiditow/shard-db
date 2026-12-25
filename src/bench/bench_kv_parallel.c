@@ -224,8 +224,29 @@ static int do_bulk_insert(TestClient *tc, const char *mode, int memfd)
 
     char *resp = NULL;
     int rc = tc_request(tc, req, &resp);
+    /* A refused request used to pass silently (0 rows, a "throughput" of hundreds of
+       M rows/s). Report it. */
+    int bad = rc != 0 || !resp || strstr(resp, "\"error\"") != NULL;
+    if (bad)
+        fprintf(stderr, "bench-kv-parallel: bulk-insert (%s) failed: %.300s\n", mode,
+                resp ? resp : "(no response)");
     free(resp);
-    return rc;
+    return bad ? -1 : 0;
+}
+
+/* The object must hold exactly `want` records after a phase. Returns 0 if so. */
+static int check_count(TestClient *tc, const char *label, long want)
+{
+    char *resp = NULL;
+    tc_request(tc,
+        "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"kvbench\"}", &resp);
+    long got = resp ? atol(resp) : -1;
+    free(resp);
+    if (got != want) {
+        fprintf(stderr, "bench-kv-parallel: %s: %ld records, expected %ld\n", label, got, want);
+        return 1;
+    }
+    return 0;
 }
 
 /* Truncate + re-create the object for a clean test. */
@@ -267,11 +288,12 @@ static void *parallel_worker(void *vp)
     return NULL;
 }
 
-static void run_parallel(int port, const char *mode, int *chunk_memfds, int nchunks)
+/* Returns the number of workers whose bulk-insert failed. */
+static int run_parallel(int port, const char *mode, int *chunk_memfds, int nchunks)
 {
     pthread_t   *tids = malloc((size_t)nchunks * sizeof(pthread_t));
     ParallelArg *args = malloc((size_t)nchunks * sizeof(ParallelArg));
-    if (!tids || !args) { free(tids); free(args); return; }
+    if (!tids || !args) { free(tids); free(args); return nchunks; }
 
     for (int i = 0; i < nchunks; i++) {
         args[i].port  = port;
@@ -280,15 +302,20 @@ static void run_parallel(int port, const char *mode, int *chunk_memfds, int nchu
         args[i].rc    = 0;
         pthread_create(&tids[i], NULL, parallel_worker, &args[i]);
     }
-    for (int i = 0; i < nchunks; i++)
+    int bad = 0;
+    for (int i = 0; i < nchunks; i++) {
         pthread_join(tids[i], NULL);
+        if (args[i].rc != 0) bad++;
+    }
     free(tids); free(args);
+    return bad;
 }
 
 /* ---------------------------------------------------------------- main bench */
 
 static int bench_kv_parallel_run(void)
 {
+    int bench_fails = 0;
     /* Resolve TOTAL / CHUNK from env vars (defaults match the bash bench).
        Connection count = NCHUNKS (one conn per chunk; CHUNK=500000 with
        TOTAL=1000000 gives a 2-conn run). SHARD_BENCH_SPLITS overrides the
@@ -310,8 +337,18 @@ static int bench_kv_parallel_run(void)
     int NCHUNKS = (TOTAL + CHUNK - 1) / CHUNK;
 
     /* Spawn daemon. */
+    /* A bulk-insert request must fit QUERY_BUFFER_MB (default 256) several times over
+       (source buffer plus the parsed batch; 10x the source passes at 3M rows): the daemon
+       refuses a larger one with "cannot read packed insert source within query
+       memory limit". The single-file phases load all TOTAL rows in one request, so
+       size the daemon's budget to the biggest blob (about 140 bytes per row) unless
+       the caller set SHARD_TEST_QUERY_BUFFER_MB. */
+    char qbuf_mb[32] = "";
+    long need_mb = (long)((double)TOTAL * 140.0 * 10.0 / 1048576.0) + 64;
+    if (!getenv("SHARD_TEST_QUERY_BUFFER_MB") && need_mb > 256)
+        snprintf(qbuf_mb, sizeof(qbuf_mb), "%ld", need_mb);
     TestEnv env = {0};
-    if (test_env_start(&env) != 0) {
+    if (test_env_start_ex(&env, qbuf_mb[0] ? qbuf_mb : getenv("SHARD_TEST_QUERY_BUFFER_MB")) != 0) {
         fprintf(stderr, "bench-kv-parallel: daemon spawn failed\n");
         return 1;
     }
@@ -394,14 +431,16 @@ static int bench_kv_parallel_run(void)
         free(buf);
 
         long us_1a = 0, us_1b = 0, us_2 = 0, us_3 = 0;
+        int fails = 0;
         CommitStats cs_before = {0}, cs_after = {0};
 
         /* TEST 1a: single JSON */
         reset_object(tc);
         fetch_commit_stats(tc, &cs_before);
         { uint64_t t0 = bench_now_ns();
-          do_bulk_insert(tc, "json", single_json);
+          fails += do_bulk_insert(tc, "json", single_json) != 0;
           us_1a = (long)((bench_now_ns() - t0) / 1000); }
+        fails += check_count(tc, "single JSON", TOTAL);
         close(single_json);
         fetch_commit_stats(tc, &cs_after);
         print_commit_stats_delta("single JSON", &cs_before, &cs_after);
@@ -410,8 +449,9 @@ static int bench_kv_parallel_run(void)
         reset_object(tc);
         fetch_commit_stats(tc, &cs_before);
         { uint64_t t0 = bench_now_ns();
-          do_bulk_insert(tc, "csv", single_csv);
+          fails += do_bulk_insert(tc, "csv", single_csv) != 0;
           us_1b = (long)((bench_now_ns() - t0) / 1000); }
+        fails += check_count(tc, "single CSV", TOTAL);
         close(single_csv);
         fetch_commit_stats(tc, &cs_after);
         print_commit_stats_delta("single CSV ", &cs_before, &cs_after);
@@ -420,8 +460,9 @@ static int bench_kv_parallel_run(void)
         reset_object(tc);
         fetch_commit_stats(tc, &cs_before);
         { uint64_t t0 = bench_now_ns();
-          run_parallel(env.port, "json", chunk_json, NCHUNKS);
+          fails += run_parallel(env.port, "json", chunk_json, NCHUNKS);
           us_2 = (long)((bench_now_ns() - t0) / 1000); }
+        fails += check_count(tc, "parallel JSON", (long)NCHUNKS * CHUNK);
         fetch_commit_stats(tc, &cs_after);
         print_commit_stats_delta("par JSON    ", &cs_before, &cs_after);
 
@@ -429,8 +470,9 @@ static int bench_kv_parallel_run(void)
         reset_object(tc);
         fetch_commit_stats(tc, &cs_before);
         { uint64_t t0 = bench_now_ns();
-          run_parallel(env.port, "csv", chunk_csv, NCHUNKS);
+          fails += run_parallel(env.port, "csv", chunk_csv, NCHUNKS);
           us_3 = (long)((bench_now_ns() - t0) / 1000); }
+        fails += check_count(tc, "parallel CSV", (long)NCHUNKS * CHUNK);
         fetch_commit_stats(tc, &cs_after);
         print_commit_stats_delta("par CSV     ", &cs_before, &cs_after);
 
@@ -452,6 +494,9 @@ static int bench_kv_parallel_run(void)
         bench_table_record(lbl2, us_2, 1, e2);
         bench_table_record(lbl3, us_3, 1, e3);
         bench_table_section_end();
+        bench_fails = fails;
+        if (fails)
+            printf("\n*** %d phase(s) did not load every record: the rates above are NOT valid ***\n", fails);
     }
 
     /* Cleanup chunk memfds. */
@@ -489,7 +534,7 @@ static int bench_kv_parallel_run(void)
 
     tc_close(tc);
     test_env_stop(&env);
-    return 0;
+    return bench_fails ? 1 : 0;
 }
 
 TEST_REGISTER("bench-kv-parallel", bench_kv_parallel_run)

@@ -95,7 +95,7 @@ Rows form is ~30% smaller on the wire and drops directly into spreadsheets / cha
 
 Dict form gives O(1) lookup by primary key on the client side and round-trips with `bulk-insert`'s dict shape. Combine with `cursor` and the envelope becomes `{"results":{...},"cursor":...}`. Rejected with `join` (joins force tabular). With `order_by`, dict iteration order is parser-dependent — use the default array or `format:"rows"` if you need strict client-side iteration order.
 
-**With `"format":"csv"`:** raw CSV text (no JSON envelope). See [overview](overview.md#csv-output).
+**With `"format":"csv"`:** raw CSV text (no JSON envelope). Described below.
 
 **With `"format":"csv"` (raw CSV, not JSON):**
 

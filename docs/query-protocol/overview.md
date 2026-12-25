@@ -110,7 +110,7 @@ partial buffer (see [embedded mode](../getting-started/embedded-mode.md)).
 - [`find` / `count` / `aggregate` via NQL](nql.md) — human-readable filter syntax; server auto-detects on the same port as JSON
 
 ### Data operations
-- [`get`](#get), `insert`, `update`, `delete`, `exists`, `not-exists`, `size` — per-record CRUD and existence checks. `insert`/`update`/`delete` accept `dry_run:true` ([CAS → Dry-run](cas.md#dry-run)); an empty `key` is rejected (`key must not be empty`), a `key` is JSON-decoded (bad escape, NUL or a byte below 0x20 -> `invalid key`), and `insert`/`update` reject a `value` member that names no live field (`unknown field '<name>'`, which includes a removed field)
+- [`get`](#get-the-simplest-round-trip), `insert`, `update`, `delete`, `exists`, `not-exists`, `size` — per-record CRUD and existence checks. `insert`/`update`/`delete` accept `dry_run:true` ([CAS → Dry-run](cas.md#dry-run)); an empty `key` is rejected (`key must not be empty`), a `key` is JSON-decoded (bad escape, NUL or a byte below 0x20 -> `invalid key`), and `insert`/`update` reject a `value` member that names no live field (`unknown field '<name>'`, which includes a removed field)
 - [`find`](find.md), [`count`](count.md), `keys`, `fetch` — queries
 - [`explain`](explain.md) — return the query plan for `find`, `count`, or `aggregate` without executing
 
