@@ -738,6 +738,7 @@ gcc $MODE_CFLAGS -o shard-db-bench \
     src/bench/bench_btree.c \
     src/bench/bench_single_write.c \
     src/bench/bench_read_path.c \
+    src/bench/bench_write_path.c \
     src/bench/bench_bulk_insert.c \
     src/bench/bench_bulk_update.c \
     src/bench/bench_bitmap_vs_btree.c \
