@@ -445,6 +445,6 @@ For `bulk-update` and `bulk-delete` on criteria, **always** run `dry_run:true` f
 ## What bulk ops don't support
 
 - **Per-record error recovery in JSON** — if record #50 fails type validation, records 1–49 are committed and the record is skipped. Invalid per-record CAS conditions are returned in the optional `errors` array; other validation failures do not currently include detailed record errors in the response.
-- **Per-record CAS in dictionary or delimited form** — the `if` condition is only available in the array form.
+- **Per-record CAS in delimited form** — the `if` condition is available in the array form, and in the dictionary form via `if_by_key`.
 - **Batch-wide transactionality** — each key update is atomic, but there is no all-or-nothing across keys.
 - **Heterogeneous objects in one call** — a bulk operation is scoped to one `(dir, object)` pair.
