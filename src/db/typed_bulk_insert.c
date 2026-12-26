@@ -1,6 +1,7 @@
 #include "typed_index.h"
 #include <stdatomic.h>
 #include "typed_bulk_insert.h"
+#include "shard_test_ctl.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -15,6 +16,12 @@ static int bulk_take(BulkMemory *m,size_t n){
     do{
         if(used>m->limit||n>m->limit-used){errno=ENOMEM;return -1;}
     }while(!atomic_compare_exchange_weak(&m->used,&used,used+n));
+#ifdef TEST_BUILD
+    {   /* budget hwm (see shard_test_ctl.h): records used+n after a successful CAS */
+        size_t nw=used+n,cur=atomic_load(&g_shard_test_bulk_mem_hwm);
+        while(nw>cur&&!atomic_compare_exchange_weak(&g_shard_test_bulk_mem_hwm,&cur,nw)){}
+    }
+#endif
     return 0;
 }
 static void bulk_release(BulkMemory *m,size_t n){atomic_fetch_sub(&m->used,n);}
@@ -209,6 +216,13 @@ static int bulk_add(BulkRows *b,char *key,size_t kn,char *json,
         int rc=why?bulk_reject(b,sc,why,ord,key,kn):bulk_reject_text(b,sc,ctext,ord,key,kn);   /* key is NULL when it could not be decoded */
         if(rc)return rc;
         if(cas)bulk_release(&b->memory,b->cas_charge);
+        /* Release the rejected row's charges (success path of the rejection:
+         * the row is dropped, its memory goes with it). The key's take was
+         * bulk_key's escaped_len+1 or bulk_copy_b's klen+1 — both >= klen+1,
+         * so releasing klen+1 under-releases (safe). The value copy's charge
+         * is exactly strlen+1. The CAS charge is already released above. */
+        if(key)bulk_release(&b->memory,kn+1);
+        if(json)bulk_release(&b->memory,strlen(json)+1);
         free(key);free(json);free_criteria_tree(cas);return 0;
     }
     /* Insert: only rows that passed the key checks take part in duplicate detection, so
@@ -219,8 +233,11 @@ static int bulk_add(BulkRows *b,char *key,size_t kn,char *json,
     if(b->count==b->cap){
         size_t cap=b->cap?b->cap*2:32;
         if(cap<b->cap||cap>SIZE_MAX/sizeof(*b->rows))return bulk_fail(EOVERFLOW);
-        if(bulk_take(&b->memory,cap*sizeof(*b->rows)))return -1;
-        BulkRow *r=realloc(b->rows,cap*sizeof(*r));if(!r)return -1;
+        /* Delta charge (matches bulk_drop_ord): only the growth is new memory. */
+        size_t delta=(cap-b->cap)*sizeof(*b->rows);
+        if(bulk_take(&b->memory,delta))return -1;
+        BulkRow *r=realloc(b->rows,cap*sizeof(*r));
+        if(!r){bulk_release(&b->memory,delta);return -1;}
         b->rows=r;b->cap=cap;
     }
     uint8_t hash[16]={0};if(key&&kn)compute_hash_raw(key,kn,hash);
@@ -235,8 +252,11 @@ static int bulk_track_key(BulkRows *b,const char *key,size_t len){
     if(b->nkeys==b->key_cap){
         size_t cap=b->key_cap?b->key_cap*2:32;
         if(cap<b->key_cap||cap>SIZE_MAX/sizeof(*b->keys))return bulk_fail(EOVERFLOW);
-        if(bulk_take(&b->memory,cap*sizeof(*b->keys)))return -1;
-        BulkKey *p=realloc(b->keys,cap*sizeof(*p));if(!p)return -1;
+        /* Delta charge: only the growth is new memory. */
+        size_t delta=(cap-b->key_cap)*sizeof(*b->keys);
+        if(bulk_take(&b->memory,delta))return -1;
+        BulkKey *p=realloc(b->keys,cap*sizeof(*p));
+        if(!p){bulk_release(&b->memory,delta);return -1;}
         b->keys=p;b->key_cap=cap;
     }
     char *copy=bulk_copy_b(b,key,len);if(!copy)return -1;
@@ -301,8 +321,11 @@ static int bulk_ifmap_parse(BulkRows *b,const char *text){
         if(b->nifm==cap){
             size_t nc=cap?cap*2:16;
             if(nc<cap||nc>SIZE_MAX/sizeof(*b->ifm)){free(k);return bulk_fail(EOVERFLOW);}
-            if(bulk_take(&b->memory,nc*sizeof(*b->ifm))){free(k);return -1;}
-            BulkIfEnt *e=realloc(b->ifm,nc*sizeof(*e));if(!e){free(k);errno=ENOMEM;return -1;}
+            /* Delta charge: only the growth is new memory. */
+            size_t delta=(nc-cap)*sizeof(*b->ifm);
+            if(bulk_take(&b->memory,delta)){free(k);return -1;}
+            BulkIfEnt *e=realloc(b->ifm,nc*sizeof(*e));
+            if(!e){bulk_release(&b->memory,delta);free(k);errno=ENOMEM;return -1;}
             b->ifm=e;cap=nc;
         }
         b->ifm[b->nifm++]=(BulkIfEnt){.key=k,.kn=kn,.ifs=x,.ife=xe};
@@ -355,10 +378,17 @@ static void bulk_decode_one(BulkDecodeTask *t,size_t i){
                 if(bulk_key(b,q,ke,&name,&nn,0,NULL)){d->err=errno?errno:ENOMEM;free(d->key);d->key=NULL;return;}
                 const char *x=bulk_space(bulk_space(ke)+1),*xe=json_skip_value(x);
                 if(nn==3&&!memcmp(name,"key",3)){
+                    /* Duplicate "key" member: the replaced key's charge goes
+                     * with it (under-release rule: charged >= kn+1). */
+                    if(d->key)bulk_release(&b->memory,d->kn+1);
                     free(d->key);d->key=NULL;d->kn=0;d->invalid=0;
                     if(bulk_key(b,x,xe,&d->key,&d->kn,1,&d->invalid)){d->err=errno?errno:ENOMEM;free(name);return;}
                 }else if(nn==5&&!memcmp(name,"value",5)){v=x;ve=xe;}
                 else if(b->update&&nn==2&&!memcmp(name,"if",2)){ifs=x;ife=xe;}
+                /* The member name's charge (bulk_key took ke-q-1 when it
+                 * decoded; it releases its own invalid-path takes) goes away
+                 * with the name. */
+                if(name)bulk_release(&b->memory,(size_t)(ke-q-1));
                 free(name);q=bulk_space(xe);if(*q==',')q=bulk_space(q+1);
             }
         }
@@ -635,6 +665,21 @@ static void *bulk_prebuild_worker(void *raw){
         BulkRow *r=&t->rows[i];BulkCell cell={r,t->delimiter,0,0};
         r->vlen=0;
         (void)bulk_build(NULL,&cell,&r->vlen);
+        /* The value-JSON copy is dead once the constructor returned (success
+         * or failure): on the prebuild path nothing reads r->json again
+         * and bulk_free tolerates NULL. Free it here and
+         * release its exact charge — bulk_copy_b charged span_len+1 and
+         * embedded NULs are rejected earlier, so strlen+1 equals it. CSV
+         * rows keep `line` and have json==NULL; each row belongs to one
+         * worker and the release is atomic, so no lock is needed. */
+        if(r->json){
+            size_t n=strlen(r->json)+1;
+#ifdef TEST_BUILD
+            atomic_fetch_add(&g_shard_test_bulk_mem_released_json,n);
+#endif
+            free(r->json);r->json=NULL;
+            bulk_release(r->memory,n);
+        }
     }
     return NULL;
 }
@@ -718,6 +763,11 @@ static int bulk_normalize(BulkRows *b,const Schema *sc,const char *root,const ch
             }
             if(width>(size_t)sc->max_key||bulk_take(&b->memory,width+1)){free(uuids);free(dseen);return -1;}
             char *key=bulk_copy((const char*)bytes,width);if(!key){free(uuids);free(dseen);return -1;}
+            /* A replaced (provided) key's charge goes with it: released by
+             * the under-release rule (bulk_key charged escaped_len+1 or
+             * bulk_copy_b/CSV klen+1 — both >= klen+1). The new key's
+             * width+1 charge above stays (it is the new key). */
+            if(r->key)bulk_release(&b->memory,r->klen+1);
             free(r->key);r->key=key;r->klen=width;
         }
         uint8_t hash[16];compute_hash_raw(r->key,r->klen,hash);
@@ -732,6 +782,12 @@ static int bulk_normalize(BulkRows *b,const Schema *sc,const char *root,const ch
             }
         }
     }
+    /* Success path: the generator batch and the duplicate table are dead —
+     * release exactly what was taken (uuids!=NULL / dseen!=NULL imply their
+     * takes succeeded). Error exits above discard the whole request, so they
+     * release nothing. */
+    if(uuids)bulk_release(&b->memory,16*missing);
+    if(dseen)bulk_release(&b->memory,(dmask+1)*sizeof(*dseen));
     free(uuids);free(dseen);
     return 0;
 }
@@ -1074,7 +1130,7 @@ static int typed_bulk_command(const char *root,const char *object,
     }
     SlotcaskDb *owned SDB_REG_REF=NULL;
     BulkRows b={.update=update};b.memory.limit=g_query_buffer_max_bytes;
-    atomic_init(&b.memory.used,0);char *json=NULL;
+    atomic_init(&b.memory.used,0);
     BulkShared shared={.ts=ts,.sc=sc,.root=root,.object=object,.indexes=(const char (*)[256])indexes,
         .index_types=index_types,.nidx=nidx,.patch=o->patch,.patch_len=o->patch?strlen(o->patch):0,
         .crit=o->crit,.crit_fs=o->crit_fs,.cas=o->cas,.cas_fs=o->cas_fs};
@@ -1093,39 +1149,44 @@ static int typed_bulk_command(const char *root,const char *object,
     }
     if(o->nm){
         if(bulk_from_matched(&b,o))goto fail;
-    }else{
+    }else if(format){
+        /* The source buffer is charged once, here and on the JSON path below. */
         if(len==SIZE_MAX||bulk_take(&b.memory,len+1))goto fail;
-        if(!format){
-            if(memchr(data,0,len)){errno=EINVAL;goto fail;}
-            json=bulk_copy_b(&b,data,len);if(!json)goto fail;
-            if(o->if_by_key){
-                /* bulk_json validates the records text before walking it; the map text
-                 * gets the same check, or json_skip_value would run past a truncated one. */
-                int pr=typed_json_validate(o->if_by_key)?5:
-                    *bulk_space(json)=='{'?bulk_ifmap_parse(&b,o->if_by_key):4;
-                if(pr<0)goto fail;
-                if(pr>0){
-                    OUT("{\"error\":\"%s\"}\n",pr==5?"if_by_key is not valid JSON":
-                        pr==1?"if_by_key must be an object":
-                        pr==2?"duplicate key in if_by_key":pr==3?"invalid key in if_by_key":
-                        "if_by_key requires the dict form of records");
-                    bulk_free(&b);free(json);return 1;
-                }
+        rc=bulk_delimited(&b,data,len,sc,delimiter,&dl);
+        if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
+    }else{
+        /* Parsed in place (no copy): every caller passes a NUL-terminated
+         * buffer that outlives the request. */
+        if(len==SIZE_MAX||bulk_take(&b.memory,len+1))goto fail;
+        if(memchr(data,0,len)){errno=EINVAL;goto fail;}
+        char *json=(char*)data;
+        if(o->if_by_key){
+            /* bulk_json validates the records text before walking it; the map text
+             * gets the same check, or json_skip_value would run past a truncated one. */
+            int pr=typed_json_validate(o->if_by_key)?5:
+                *bulk_space(json)=='{'?bulk_ifmap_parse(&b,o->if_by_key):4;
+            if(pr<0)goto fail;
+            if(pr>0){
+                OUT("{\"error\":\"%s\"}\n",pr==5?"if_by_key is not valid JSON":
+                    pr==1?"if_by_key must be an object":
+                    pr==2?"duplicate key in if_by_key":pr==3?"invalid key in if_by_key":
+                    "if_by_key requires the dict form of records");
+                bulk_free(&b);return 1;
             }
-            rc=bulk_json(&b,json,sc,ts,&dl);
-            for(size_t i=0;!rc&&i<b.nifm;i++){
-                if(b.ifm[i].used)continue;
-                char esc[600];int en=json_escape_into(esc,sizeof(esc)-1,b.ifm[i].key,b.ifm[i].kn);
-                if(en<0){   /* long key: show a prefix (escaping can double it) */
-                    en=json_escape_into(esc,sizeof(esc)-4,b.ifm[i].key,b.ifm[i].kn<150?b.ifm[i].kn:150);
-                    if(en<0)en=0;
-                    memcpy(esc+en,"...",3);en+=3;
-                }
-                esc[en]=0;
-                OUT("{\"error\":\"if_by_key key not in records: %s\"}\n",esc);
-                bulk_free(&b);free(json);return 1;
+        }
+        rc=bulk_json(&b,json,sc,ts,&dl);
+        for(size_t i=0;!rc&&i<b.nifm;i++){
+            if(b.ifm[i].used)continue;
+            char esc[600];int en=json_escape_into(esc,sizeof(esc)-1,b.ifm[i].key,b.ifm[i].kn);
+            if(en<0){   /* long key: show a prefix (escaping can double it) */
+                en=json_escape_into(esc,sizeof(esc)-4,b.ifm[i].key,b.ifm[i].kn<150?b.ifm[i].kn:150);
+                if(en<0)en=0;
+                memcpy(esc+en,"...",3);en+=3;
             }
-        }else rc=bulk_delimited(&b,data,len,sc,delimiter,&dl);
+            esc[en]=0;
+            OUT("{\"error\":\"if_by_key key not in records: %s\"}\n",esc);
+            bulk_free(&b);return 1;
+        }
         if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
     }
     if(bulk_check_duplicates(&b)||bulk_normalize(&b,sc,root,object,dry))goto fail;
@@ -1137,10 +1198,10 @@ static int typed_bulk_command(const char *root,const char *object,
             agg->skipped+=b.skipped;bulk_agg_collect(agg,&b,sc);
             int urc=o->agg?0:bulk_upd_agg_print(agg);
             if(!o->agg)bulk_upd_agg_free(agg);
-            bulk_free(&b);free(json);return urc;
+            bulk_free(&b);return urc;
         }
         int rrc=dry?bulk_dry_response(&b,0,0,0,b.errors):bulk_insert_response(&b,sc,0,0,0,b.errors);
-        bulk_free(&b);free(json);return rrc;
+        bulk_free(&b);return rrc;
     }
     if(dry){
         /* Dry run: same parse, normalize and constructors; OLD is read without
@@ -1193,11 +1254,11 @@ static int typed_bulk_command(const char *root,const char *object,
             bulk_agg_collect(agg,&b,sc);
             int urc=o->agg?0:bulk_upd_agg_print(agg);
             if(!o->agg)bulk_upd_agg_free(agg);
-            bulk_free(&b);free(json);return urc;
+            bulk_free(&b);return urc;
         }
         bulk_collect_groups(&b,sc,1);
         int drc=bulk_dry_response(&b,would_insert,would_update,dskipped,b.errors);
-        bulk_free(&b);free(json);return drc;
+        bulk_free(&b);return drc;
     }
     bulk_sort_rows(&b,sc->splits);
     size_t groups=1;
@@ -1324,14 +1385,19 @@ static int typed_bulk_command(const char *root,const char *object,
             urc=o->agg?(global_error?1:0):bulk_upd_agg_print(agg);
         }
         if(!o->agg)bulk_upd_agg_free(agg);
-        bulk_free(&b);free(json);return pending||urc||global_error?1:0;
+        bulk_free(&b);return pending||urc||global_error?1:0;
     }
-    if(pending){bulk_free(&b);free(json);OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");return 1;}
+    if(pending){bulk_free(&b);OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");return 1;}
+#ifdef TEST_BUILD
+    /* Budget resident (shard_test_ctl.h): used at the one insert success
+     * return that serves the response. */
+    atomic_store(&g_shard_test_bulk_mem_resident,atomic_load(&b.memory.used));
+#endif
     bulk_collect_groups(&b,sc,0);
     int response=bulk_insert_response(&b,sc,inserted,overwritten,skipped,errors);
-    bulk_free(&b);free(json);return response;
+    bulk_free(&b);return response;
 fail:{
-    int saved=errno?errno:EINVAL;bulk_free(&b);free(json);errno=saved;
+    int saved=errno?errno:EINVAL;bulk_free(&b);errno=saved;
     const char *text=saved==ENOMEM?"out of memory (index memory budget exceeded: reduce the request size or raise QUERY_BUFFER_MB)":saved==ETIMEDOUT?"query_timeout":
         saved==BULK_E_STORAGE?"storage read failed":
         saved==EEXIST?"duplicate key in records":"invalid packed bulk input";

@@ -196,6 +196,11 @@ _Atomic int g_shard_test_bulk_lookup_gap_hit;
 _Atomic int g_shard_test_bulk_lookup_gap_release;
 _Atomic int g_shard_test_count_gap;
 _Atomic int g_shard_test_count_gap_hit;
+/* Bulk write budget accounting (see shard_test_ctl.h for semantics). */
+_Atomic size_t g_shard_test_bulk_mem_hwm;
+_Atomic size_t g_shard_test_bulk_mem_resident;
+_Atomic size_t g_shard_test_bulk_mem_released_json;
+_Atomic size_t g_shard_test_bulk_res_map_allocs;
 
 /* Count-gap park hook: fire site for the shard_count_worker pass-1 seam
    (docs/plans/2026-08-27-shard-count-worker-nested-kf-read.md Task 1).
@@ -10465,42 +10470,45 @@ static int slotcask_bulk_stage_shard(SlotcaskBulkRequest *req,
         for (size_t i = 0; i < n; i++) recs[i].status = -1;
         return -1;
     }
-    rs->res_cap = req_res_pow2(n * 2);
+    rs->res_cap = 0;
     rs->res_count = 0;
+    /* Deletes never consult the reservation map (ENG-6: planning for a
+       delete stage continues before any insert planning and the K phase's
+       kf_commit_planned_slot runs on the upsert path only), so skip the
+       allocation instead of carrying a degraded-but-unused table. */
+    if (rs->kind == BULK_MUTATION_UPSERT) {
+        rs->res_cap = req_res_pow2(n * 2);
 #ifdef TEST_BUILD
-    /* ENG-6 fault knob (one-shot): emulate the allocation failure. */
-    int res_map_fail = atomic_exchange(&g_slotcask_test_res_map_fail_next, 0);
+        /* ENG-6 fault knob (one-shot): emulate the allocation failure. */
+        int res_map_fail = atomic_exchange(&g_slotcask_test_res_map_fail_next, 0);
 #else
-    enum { res_map_fail = 0 };
+        enum { res_map_fail = 0 };
 #endif
-    int res_errno = 0;
-    if (rs->res_cap == SIZE_MAX) {
-        res_errno = EOVERFLOW;
-    } else if (res_map_fail) {
-        res_errno = ENOMEM;
-    } else {
-        rs->res_map = calloc(rs->res_cap, sizeof(*rs->res_map));
-        if (!rs->res_map) res_errno = ENOMEM;
-    }
-    if (res_errno && rs->kind == BULK_MUTATION_UPSERT) {
-        /* ENG-6: a missing reservation map silently disables cross-window
-           and cross-member slot reservations — two keys can then plan the
-           same still-flag-0 slot and kf_commit_planned_slot overwrites
-           one of them (unreachable key, header double-booked). Fail the
-           stage closed exactly like the shard.st calloc failure above:
-           every record of this shard errors, the request reports it, and
-           the client retries (bulk-insert is an upsert). Deletes never
-           consult the map, so their stage keeps the degraded-but-unused
-           shape instead of failing. */
-        rs->stage_failed = 1;
-        for (size_t i = 0; i < n; i++) recs[i].status = -1;
-        errno = res_errno;
-        return -1;
-    }
-    if (res_errno) {
-        /* Delete kind: keep the old degraded shape (unused map). */
-        rs->res_map = NULL;
-        rs->res_cap = 0;
+        int res_errno = 0;
+        if (rs->res_cap == SIZE_MAX) {
+            res_errno = EOVERFLOW;
+        } else if (res_map_fail) {
+            res_errno = ENOMEM;
+        } else {
+            rs->res_map = calloc(rs->res_cap, sizeof(*rs->res_map));
+            if (!rs->res_map) res_errno = ENOMEM;
+#ifdef TEST_BUILD
+            else atomic_fetch_add(&g_shard_test_bulk_res_map_allocs, 1);
+#endif
+        }
+        if (res_errno) {
+            /* ENG-6: a missing reservation map silently disables cross-window
+               and cross-member slot reservations — two keys can then plan the
+               same still-flag-0 slot and kf_commit_planned_slot overwrites
+               one of them (unreachable key, header double-booked). Fail the
+               stage closed exactly like the shard.st calloc failure above:
+               every record of this shard errors, the request reports it, and
+               the client retries (bulk-insert is an upsert). */
+            rs->stage_failed = 1;
+            for (size_t i = 0; i < n; i++) recs[i].status = -1;
+            errno = res_errno;
+            return -1;
+        }
     }
     BulkStageWork work = { .txn = &rs->txn, .shard_idx = 0 };
     errno = 0;

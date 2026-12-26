@@ -203,6 +203,21 @@ extern _Atomic int g_shard_test_delete_render_fail;
 typedef void (*shard_db_test_gate_fn)(void *ctx);
 void shard_db_test_set_find_flush_gate_hook(shard_db_test_gate_fn fn, void *ctx);
 
+/* Bulk write budget accounting (typed_bulk_insert.c bulk_take /
+ * typed_bulk_command; slotcask.c slotcask_bulk_stage_shard).
+ * hwm: max b.memory.used observed after a successful bulk_take CAS.
+ * resident: b.memory.used at the insert success return (immediately
+ *   before bulk_collect_groups / bulk_insert_response; the !b.count,
+ *   dry-run and update returns are not measured).
+ * released_json: bytes released by the post-prebuild value-copy frees.
+ * res_map_allocs: res_map allocations in slotcask_bulk_stage_shard
+ *   (0 for delete-only requests, >0 for upserts).
+ * All are reset by shard_test_ctl_reset(). */
+extern _Atomic size_t g_shard_test_bulk_mem_hwm;
+extern _Atomic size_t g_shard_test_bulk_mem_resident;
+extern _Atomic size_t g_shard_test_bulk_mem_released_json;
+extern _Atomic size_t g_shard_test_bulk_res_map_allocs;
+
 /* Restore fault seams (query_maint.c); one-shot per bit. */
 enum {
     SHARD_TEST_RF_COMMIT_DIRSYNC   = 1,   /* commit: dir syncs after the renames */
@@ -261,6 +276,10 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_res_checks, 0);
     atomic_store(&g_shard_test_res_checks_nonempty, 0);
     atomic_store(&g_shard_test_res_mismatch, 0);
+    atomic_store(&g_shard_test_bulk_mem_hwm, 0);
+    atomic_store(&g_shard_test_bulk_mem_resident, 0);
+    atomic_store(&g_shard_test_bulk_mem_released_json, 0);
+    atomic_store(&g_shard_test_bulk_res_map_allocs, 0);
 }
 
 /* Barrier call: count the sync in `phase`; return 1 when this attempt is
