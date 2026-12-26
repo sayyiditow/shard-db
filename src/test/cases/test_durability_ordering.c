@@ -229,7 +229,7 @@ static int create_indexed_object_with_records(TestEnv *env, const char *object,
     return 0;
 }
 
-/* MIN_SPLITS=8 means create-object can't force a literal single physical kf
+/* MIN_SPLITS=4 means create-object can't force a literal single physical kf
    shard, so instead we pick keys whose xxh128 hash routes to kf shard 0 of
    8 (data_shard = hash16[0..1] % splits, same routing storage.c uses) —
    deterministic and exercises the real production hash, unlike hand-rolling

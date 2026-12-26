@@ -95,7 +95,7 @@ static int test_auto_reshard_failed_list_run(void) {
     /* Live count past the 16-split threshold (1M) via the kf-header seam;
        the free-space seam makes the reshard's rebuild refuse cheaply
        before anything is staged. */
-    ASSERT_EQ_INT(arf_set_total(eff, obj, 2000000), 0, "fake 2M live records");
+    ASSERT_EQ_INT(arf_set_total(eff, obj, 6000000), 0, "fake 6M live records (5M-10M band, target 16 > 8)");
     rebuild_test_set_free_bytes(1);
 
     FILE *saved_out = g_out;

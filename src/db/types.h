@@ -44,20 +44,19 @@
    2026.05.2 update: index_splits_for is no longer linear — it caps the
    idx fan-out at high split counts. See is_valid_splits and
    index_splits_for below for the curve. */
-#define MIN_SPLITS       8
-#define DEFAULT_SPLITS   8           /* used by create-object when splits is omitted/0.
-                                        Tuned for the ~70% of objects that never grow past
-                                        ~1M rows (test/demo/prototype/small-app). Larger
-                                        workloads should set splits explicitly via
-                                        create-object's splits param; shard-stats nags
-                                        once records-per-shard crosses 500K. */
+#define MIN_SPLITS       4
+#define DEFAULT_SPLITS   4           /* used by create-object when splits is omitted/0.
+                                        Tuned for the most common sub-1M-row case (test/
+                                        demo/prototype/small-app). At 4 shards the shard-stats
+                                        hint and the nightly sweep widen once live records
+                                        pass 1M; pass splits explicitly for larger workloads. */
 #define MAX_SPLITS       4096
 
 /* Error text for an invalid split count; keep in sync with is_valid_splits
    (MIN_SPLITS..MAX_SPLITS, powers of two). */
-#define SPLITS_RANGE_MSG "must be a power of 2 in {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}"
+#define SPLITS_RANGE_MSG "must be a power of 2 in {4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}"
 
-/* True iff n ∈ {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}. */
+/* True iff n ∈ {4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}. */
 static inline int is_valid_splits(int n) {
     if (n < MIN_SPLITS || n > MAX_SPLITS) return 0;
     return (n & (n - 1)) == 0;   /* power of two */
@@ -78,6 +77,7 @@ static inline int is_valid_splits(int n) {
  * get the cap. At splits=4096 the idx fan-out drops 8× (1024 → 128).
  *
  *   splits   idx   ratio    data shards / idx file
+ *      4      1     1/4              4
  *      8      2     1/4              4
  *     16      4     1/4              4
  *     32      4     1/8              8
@@ -93,6 +93,7 @@ static inline int is_valid_splits(int n) {
  * happen with is_valid_splits gates upstream, but defensive). */
 static inline int index_splits_for(int splits) {
     switch (splits) {
+        case    4: return   1;
         case    8: return   2;
         case   16: return   4;
         case   32: return   4;

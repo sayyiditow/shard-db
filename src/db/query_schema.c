@@ -1141,6 +1141,10 @@ static void typed_schema_release_p(TypedSchema *ts) { typed_schema_release(ts); 
 
 static int drop_intents_remove_for(const char *db_root, const char *dir,
                                    const char *object);
+/* Journaled removal shared with cmd_drop_object (defined next to it);
+   used to roll back a half-created object when slotcask_open fails. */
+static int drop_object_exec(const char *db_root, const char *dir,
+                            const char *object);
 
 int cmd_create_object(const char *db_root, const char *dir, const char *object,
                       const char *fields_json, const char *indexes_json,
@@ -1310,9 +1314,9 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
     }
 
     /* Defaults + strict validation. As of 2026.05.1, splits must be a
-       power of 2 in [8, 4096]. The per-shard index layout
-       (index_splits_for(splits) — see types.h for the curve) relies on
-       this regularity. */
+       power of 2 in [MIN_SPLITS, 4096] (floor 4 since the 2026-12-26
+       tiers change). The per-shard index layout (index_splits_for(splits)
+       — see types.h for the curve) relies on this regularity. */
     if (splits < 0) {
         OUT("{\"error\":\"splits must be >= 0 (0 or absent uses the default)\"}\n");
         return 1;
@@ -1597,7 +1601,28 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
         int slot_size = (int)packed_slot;
         SlotcaskDb sdb;
         if (slotcask_open(&sdb, obj_data_dir, splits, streams, slot_size) != 0) {
-            OUT("{\"error\":\"slotcask_open failed for %s/%s\"}\n", dir, object);
+            int oe = errno;
+            /* The schema.conf line, fields.conf and the tree exist; the
+               keyfiles could not be built (e.g. a failed kf allocation).
+               Roll the half-created object back through the same journaled
+               removal drop-object uses; dirs.conf is shared by the tenant
+               and stays. The client gets exactly one reply. */
+            if (drop_object_exec(db_root, dir, object) != 0) {
+                LOG_ERROR(LOG_SUB_CONFIG,
+                          "CREATE-OBJECT %s/%s: rollback after slotcask_open failure also failed",
+                          dir, object);
+                OUT("{\"error\":\"slotcask_open failed for %s/%s and the rollback failed; "
+                    "remove the object manually\"}\n", dir, object);
+                return 1;
+            }
+            LOG_AUDIT(LOG_SUB_CONFIG,
+                      "CREATE-OBJECT %s/%s: rolled back after slotcask_open failure (%s)",
+                      dir, object, strerror(oe));
+            OUT("{\"error\":\"slotcask_open failed for %s/%s (%s); "
+                "the half-created object was removed (a leftover that could not be "
+                "removed now is finished at the next start; retry after that if the "
+                "name is still reported busy)\"}\n",
+                dir, object, strerror(oe));
             return 1;
         }
         slotcask_close(&sdb);
@@ -1884,38 +1909,23 @@ static int drop_intents_remove_for(const char *db_root, const char *dir,
     return rc;
 }
 
-int cmd_drop_object(const char *db_root, const char *dir, const char *object,
-                    int if_exists) {
-    if (!dir || !dir[0]) {
-        OUT("{\"error\":\"dir is required\"}\n");
-        return 1;
-    }
-    if (!object || !object[0]) {
-        OUT("{\"error\":\"object is required\"}\n");
-        return 1;
-    }
-
-    if (!dir_name_ok(dir)) {
-        OUT("{\"error\":\"invalid dir name (no /,\\\\, :, leading dot, control chars; max 64 bytes)\"}\n");
-        return 1;
-    }
-
+/* Journaled object removal — the step sequence documented in the
+   drop-object block comment below, factored out of cmd_drop_object so the
+   create-object rollback can reuse it. Emits NOTHING to the client (the
+   caller owns the one reply). Returns:
+     0  the schema.conf line is gone and the tree is removed (or the drop
+        is committed and a kept intent finishes the tree removal at
+        startup);
+    -1  the intent could not be recorded (nothing changed);
+    -2  the schema.conf strip failed (intent removed, object untouched). */
+static int drop_object_exec(const char *db_root, const char *dir,
+                            const char *object) {
     char obj_dir[PATH_MAX];
     snprintf(obj_dir, sizeof(obj_dir), "%s/%s/%s", db_root, dir, object);
     struct stat st;
-    if (stat(obj_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        if (if_exists) {
-            OUT("{\"status\":\"not_found\",\"dir\":\"%s\",\"object\":\"%s\"}\n",
-                dir, object);
-            return 0;
-        }
-        OUT("{\"error\":\"object not found\",\"dir\":\"%s\",\"object\":\"%s\"}\n",
-            dir, object);
-        return 1;
-    }
+    if (stat(obj_dir, &st) != 0 || !S_ISDIR(st.st_mode))
+        return 0;   /* nothing on disk to remove */
 
-    char eff_obj[PATH_MAX];
-    snprintf(eff_obj, sizeof(eff_obj), "%s/%s", dir, object);
     char eff_root[PATH_MAX];
     snprintf(eff_root, sizeof(eff_root), "%s/%s", db_root, dir);
 
@@ -1945,8 +1955,7 @@ int cmd_drop_object(const char *db_root, const char *dir, const char *object,
         drop_intent_write(db_root, &in, nonce, intent_path, sizeof(intent_path)) != 0) {
         LOG_ERROR(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s: cannot record intent: %s",
                   dir, object, strerror(errno));
-        OUT("{\"error\":\"drop failed: cannot record intent\"}\n");
-        return 1;
+        return -1;
     }
     snprintf(trash_entry, sizeof(trash_entry), "%s/%s/%s", db_root, DROP_TRASH_DIR, in.trashname);
     drop_step_done(1);
@@ -1978,15 +1987,15 @@ int cmd_drop_object(const char *db_root, const char *dir, const char *object,
                 LOG_ERROR(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s: cannot sync %s: %s",
                           dir, object, trash_dir, strerror(errno));
         }
-        OUT("{\"error\":\"drop failed: cannot update schema.conf\"}\n");
-        return 1;
+        errno = e;
+        return -2;
     }
     drop_step_done(3);
     /* Committed (schema line gone): the object has no heal state any more. */
     btheal_clear(dir, object);
 
     /* From here the line is gone, so the drop completes (or startup replay
-       finishes it); the reply is "dropped" regardless. */
+       finishes it). */
     /* Step 4: move the tree out of the namespace; in-place rmrf if that fails. */
     int moved = !drop_step_fails(4) && rename(obj_dir, trash_entry) == 0;
     if (moved) {
@@ -2026,7 +2035,48 @@ int cmd_drop_object(const char *db_root, const char *dir, const char *object,
                       dir, object, intent_path);
     }
     drop_step_done(6);
+    return 0;
+}
 
+int cmd_drop_object(const char *db_root, const char *dir, const char *object,
+                    int if_exists) {
+    if (!dir || !dir[0]) {
+        OUT("{\"error\":\"dir is required\"}\n");
+        return 1;
+    }
+    if (!object || !object[0]) {
+        OUT("{\"error\":\"object is required\"}\n");
+        return 1;
+    }
+
+    if (!dir_name_ok(dir)) {
+        OUT("{\"error\":\"invalid dir name (no /,\\\\, :, leading dot, control chars; max 64 bytes)\"}\n");
+        return 1;
+    }
+
+    char obj_dir[PATH_MAX];
+    snprintf(obj_dir, sizeof(obj_dir), "%s/%s/%s", db_root, dir, object);
+    struct stat st;
+    if (stat(obj_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (if_exists) {
+            OUT("{\"status\":\"not_found\",\"dir\":\"%s\",\"object\":\"%s\"}\n",
+                dir, object);
+            return 0;
+        }
+        OUT("{\"error\":\"object not found\",\"dir\":\"%s\",\"object\":\"%s\"}\n",
+            dir, object);
+        return 1;
+    }
+
+    int rc = drop_object_exec(db_root, dir, object);
+    if (rc == -1) {
+        OUT("{\"error\":\"drop failed: cannot record intent\"}\n");
+        return 1;
+    }
+    if (rc == -2) {
+        OUT("{\"error\":\"drop failed: cannot update schema.conf\"}\n");
+        return 1;
+    }
     LOG_AUDIT(LOG_SUB_CONFIG, "DROP-OBJECT %s/%s", dir, object);
     OUT("{\"status\":\"dropped\",\"dir\":\"%s\",\"object\":\"%s\"}\n", dir, object);
     return 0;

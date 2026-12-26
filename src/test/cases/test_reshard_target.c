@@ -4,11 +4,15 @@
 
 static int test_reshard_target_run(void) {
     /* Below every band's lower bound: smallest recommended splits. */
-    ASSERT_EQ_INT(reshard_target_for_count(0), 8, "0 records -> 8");
-    ASSERT_EQ_INT(reshard_target_for_count(999999), 8, "999,999 -> 8 (just under 1M)");
+    ASSERT_EQ_INT(reshard_target_for_count(0), 4, "0 records -> 4");
+    ASSERT_EQ_INT(reshard_target_for_count(999999), 4, "999,999 -> 4 (just under 1M)");
 
-    /* 1M-10M band -> 16. */
-    ASSERT_EQ_INT(reshard_target_for_count(1000000), 16, "1,000,000 -> 16 (band lower bound)");
+    /* 1M-5M band -> 8. */
+    ASSERT_EQ_INT(reshard_target_for_count(1000000), 8, "1,000,000 -> 8 (band lower bound)");
+    ASSERT_EQ_INT(reshard_target_for_count(4999999), 8, "4,999,999 -> 8 (just under 5M)");
+
+    /* 5M-10M band -> 16. */
+    ASSERT_EQ_INT(reshard_target_for_count(5000000), 16, "5,000,000 -> 16 (band lower bound)");
     ASSERT_EQ_INT(reshard_target_for_count(9999999), 16, "9,999,999 -> 16 (just under 10M)");
 
     /* 10M-50M band -> 64. */

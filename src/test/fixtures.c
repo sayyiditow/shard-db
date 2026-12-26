@@ -1340,6 +1340,12 @@ static int ctl_set_globals(TestEnv *env, int phase, uint64_t a, uint64_t b) {
     return rep.kind == TEST_HOOK_ACK ? 0 : -1;
 }
 
+int test_env_ctl_set_kf_alloc(TestEnv *env, int inject_errno, int fallocate) {
+    /* phase 21 = TEST_HOOK_SET_GLOBALS_KF_ALLOC (test_control.c). */
+    return ctl_set_globals(env, 21, (uint64_t)(uint32_t)inject_errno,
+                           (uint64_t)fallocate);
+}
+
 int test_env_ctl_set_bmfix_fault(TestEnv *env, int mode, int count) {
     /* phase 2 = TEST_HOOK_SET_GLOBALS_BMFIX_FAULT (test_control.c). */
     return ctl_set_globals(env, 2, (uint64_t)mode, (uint64_t)count);

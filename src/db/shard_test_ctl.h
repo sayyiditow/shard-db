@@ -163,6 +163,16 @@ extern _Atomic int g_shard_test_find_flush_gate_hit;
  * TEST_BUILD). _Atomic: control-thread writes, request-thread reads. */
 extern _Atomic size_t g_shard_test_kf_initial_slots;
 extern _Atomic size_t g_shard_test_kf_max_slots;
+/* kf allocation seams (kf_alloc_file; defined in slotcask.c under
+ * TEST_BUILD). g_shard_test_kf_alloc_fail: errno to inject into the next
+ * kf_alloc_file call, ONE-SHOT (0 = disarmed); an injected
+ * EOPNOTSUPP/ENOSYS/EINVAL exercises the sparse-ftruncate fallback instead
+ * of a failure. g_shard_test_kf_fallocate: 0 (default) = test builds
+ * behave like an unsupported filesystem and keep keyfiles sparse
+ * (ftruncate); 1 = the real fallocate runs (only tests that assert
+ * allocation enable it, at splits 4/8 — fallocate on tmpfs commits RAM). */
+extern _Atomic int g_shard_test_kf_alloc_fail;
+extern _Atomic int g_shard_test_kf_fallocate;
 /* Bitmap-remap fault points (g_shard_test_bmfix_fault_mode values; 0 = disarmed). */
 enum {
     SHARD_TEST_BMFIX_PREPARE = 1,      /* fail bitmap prepare/stage */
@@ -226,6 +236,8 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_count_gap, 0);
     atomic_store(&g_shard_test_count_gap_hit, 0);
     atomic_store(&g_shard_test_kf_initial_slots, 0);
+    atomic_store(&g_shard_test_kf_alloc_fail, 0);
+    atomic_store(&g_shard_test_kf_fallocate, 0);
     atomic_store(&g_shard_test_mapstore_min, 0);
     atomic_store(&g_seg_ext_claims, 0);
     atomic_store(&g_seg_ext_pause_nth, 0);

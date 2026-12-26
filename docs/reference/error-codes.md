@@ -69,7 +69,7 @@ clean-open evidence.
 | `insufficient free space for rebuild: need about <N> bytes, <M> available` | Rebuild preflight (2026.12.1): `vacuum compact`/`splits`, add-field and edit-field need about the size of `data/` + `indexes/` plus 5% plus 64 MiB free on the object's filesystem. Refused before anything is staged; the object is unchanged. | Free space (old backups under `<obj>/backup/`, a leftover `.rebuild_txn.done`), then retry. |
 | `splits must be a positive integer` | `vacuum` `splits` is not a bare integer or a quoted string of digits ≥ 1 (e.g. `"abc"`, `0`, `-16`, `16.5`, `true`). Nothing is run (2026.12.1; malformed values used to fall back to a light vacuum). | Pass an integer, or omit `splits`. |
 | `compact must be true or false` | `vacuum` `compact` is not `true`/`false`/`"true"`/`"false"`/`null`. | Pass a boolean. |
-| `splits=<n> invalid; must be a power of 2 in {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` | `create-object` or `vacuum` `splits` is not an allowed value. | Use one of the listed values. |
+| `splits=<n> invalid; must be a power of 2 in {4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` | `create-object` or `vacuum` `splits` is not an allowed value. | Use one of the listed values. |
 | `Invalid field name: <name>` | Same, from `remove-field`. | Fix the name. |
 | `key must not be empty` | `insert`, `update` or `delete` with `"key":""`. | Supply a non-empty key. |
 | `key exceeds max_key (N)` | `insert` key longer than the object's `max_key`. (`update`/`delete` of an oversize key report the key as not found.) | Use a shorter key. |
@@ -649,6 +649,8 @@ still gets `cursor with join is not supported`.
 | `unknown field "<f>"` | An index operation names a missing field. | Fix it. |
 | `OOM building bitmap prealloc task list` | Allocation failed while preparing bitmaps. | Retry. |
 | `Failed to open slotcask for pre-flight` | A pre-flight check on `edit-field` could not open the store. | Check the object. |
+| `slotcask_open failed for <dir>/<obj> (<errno text>); the half-created object was removed …` | `create-object` could not build the keyfiles (for example `No space left on device` from the block reservation). The half-created object was removed through the drop-object journal; a leftover that could not be removed immediately is finished at the next start. | Free space and retry; if the name is still reported busy, restart first. |
+| `slotcask_open failed for <dir>/<obj> and the rollback failed; remove the object manually` | The same failure, and the rollback itself failed. | Remove the object directory and its `schema.conf` line manually. |
 | `slotcask_open failed for <obj>` | The store could not be opened. | Check the object directory. |
 | `slotcask open failed` | Same, in a maintenance mode. | Same. |
 | `Failed to begin rebuild transaction` | A field rebuild could not start its transaction directory. | Check space and permissions. |

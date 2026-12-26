@@ -17,6 +17,7 @@ static int test_index_splits_curve_run(void) {
     /* The full proposed curve. Don't change this table without
        coordinating with reindex behaviour and the migration path. */
     struct { int splits; int expected_idx; } cases[] = {
+        { 4,      1 },
         { 8,      2 },
         { 16,     4 },
         { 32,     4 },

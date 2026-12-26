@@ -16,7 +16,7 @@ For the full on-disk tree, see [Configuration → Storage layout](../getting-sta
 ## Objects, shards, streams
 
 - An **object** is shard-db's table. Every object has a typed schema (`fields.conf`), a per-object keyfile (sharded), per-object segment files (streamed), and optional indexes.
-- A **keyfile shard** is one `.kf` file under `<object>/data/kf/`. `splits` is configured per-object and locked to a power of 2 in `{8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` (`MIN_SPLITS`–`MAX_SPLITS`); default is 8 when `create-object` doesn't pass `splits`. The 3-hex-digit filename (`NNN.kf`) caps the count at 4096.
+- A **keyfile shard** is one `.kf` file under `<object>/data/kf/`. `splits` is configured per-object and locked to a power of 2 in `{4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` (`MIN_SPLITS`–`MAX_SPLITS`); default is 4 when `create-object` doesn't pass `splits`. The 3-hex-digit filename (`NNN.kf`) caps the count at 4096. A shard's slot count always derives from its file size (`capacity = (size − 24) / 24`) — the tier table only sizes an empty or freshly created file, and a non-empty keyfile is mapped at its own size by readers and writers alike; a non-empty file whose size is not `24 + n*24` with `n ≥ 1` fails with `EINVAL`. On Linux a fresh (or rebuilt) keyfile is block-reserved with `fallocate(2)` — its full size is real disk use, a full disk fails with a clean `ENOSPC` instead of `SIGBUS`, and a failed allocation at `create-object` rolls the half-created object back through the journaled drop removal (filesystems without `fallocate`, and macOS, fall back to sparse `ftruncate`; backups copy data extents only, so restored keyfiles are sparse again).
 - A **stream** is one append-write lane for value records. Streams have their own subdirectory under `<object>/data/streams/NNN/` containing the active segment file and any rotated-but-not-yet-compacted predecessors. The number of streams is fixed at `create-object` time from the host's CPU count (`SLOTCASK_MAX_STREAMS = 16`).
 - A **segment** is one `.dat` file under a stream's directory, named `NNNNNN.dat` (6-digit zero-padded file id). Segments are append-only and rotate at `SLOTCASK_SEG_MAX_BYTES = 128 MB`. Linux zero-writes and syncs up to one 32 MiB chunk of the active segment ahead of the append head (ramped from 256 KiB for a young stream), so `size` counts allocated blocks that can exceed the data by up to a chunk per active file; zeros beyond the head are indistinguishable from the sparse hole they replace, so recovery and scans treat them as empty space.
 - A **slot** is one 24-byte entry inside a keyfile shard. Slots point at value records in segment files via `(stream_id, file_id, offset)`.
@@ -138,7 +138,7 @@ The active seg of each stream is never touched, so concurrent appends after vacu
 
 When a kf shard's `header.total × 4 ≥ capacity × 3` (≥ 75 % fill), it doubles in place:
 
-1. Build `<NNN>.kf.new` at twice the slot capacity (header + 2× slot array, ftruncate to size).
+1. Build `<NNN>.kf.new` at twice the slot capacity (header + 2× slot array, sized and block-reserved — `fallocate` on Linux, sparse `ftruncate` elsewhere).
 2. Stream every flag=1 slot from the old file into the new one, computing each slot's new index from `hash[2..5] % new_capacity`. Tombstoned slots are dropped — `new.total = live_copied`, `new.deleted = 0`. Linear probing handles collisions in the larger space.
 3. Atomically rename `.new` over the original.
 4. Update the kfcache entry to point at the new mmap.

@@ -109,12 +109,14 @@ static int test_kf_uncapped_growth_run(void) {
                   "pregrow honored the max seam (capacity stays 64)");
 
     /* --- Part 4 (D2b): the reshard hint --- spike every shard's
-     * header total past the 1M tier boundary, then nudge a pregrow
+     * header total into the 5M-10M band, then nudge a pregrow
      * (its hint check sums the live headers): the hint bitmask must
-     * record the recommendation (16 for ~1.6M records at splits=8).
+     * record the recommendation (16 for ~5.6M records at splits=8;
+     * under the 2026-12-26 bands 1.6M would advise 8, which never
+     * widens an 8-split object).
      * This is the state behind the RESHARD-HINT log line. */
     for (int s = 0; s < 8; s++)
-        ASSERT_EQ_INT(slotcask_test_set_kf_total(&db, s, 200000, 0), 0,
+        ASSERT_EQ_INT(slotcask_test_set_kf_total(&db, s, 700000, 0), 0,
                       "synthetic header totals written");
     ASSERT_EQ_INT(slotcask_pregrow_kf(&db, 1), 0, "pregrow nudge runs");
     /* splits=16 recommendation → bit 4 → mask 0x10. */
