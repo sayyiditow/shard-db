@@ -539,6 +539,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_typed_bulk_insert.c \
     src/test/cases/test_typed_bulk_prebuild.c \
     src/test/cases/test_bulk_budget_accounting.c \
+    src/test/cases/test_bulk_reserve.c \
     src/test/cases/test_seg_preextend.c \
     src/test/cases/test_typed_bulk_update.c \
     src/test/cases/test_whole_record_readers.c \

@@ -490,6 +490,127 @@ static void *bw_realloc(BulkInsWindowState *ws,void *ptr,size_t n){
     if(ptr){size_t old=((BwAllocationHeader*)ptr-1)->size;memcpy(p,ptr,old<n?old:n);bw_dealloc(ws,ptr);}
     return p;
 }
+static size_t bulk_est_add(size_t a,size_t b){return a>SIZE_MAX-b?SIZE_MAX:a+b;}
+static size_t bulk_est_mul(size_t a,size_t b){
+    if(a&&b>SIZE_MAX/a)return SIZE_MAX;
+    return a*b;
+}
+static size_t bulk_est_pow2(size_t need,size_t start){
+    size_t cap=start;while(cap<need){if(cap>SIZE_MAX/2)return SIZE_MAX;cap*=2;}return cap;}
+static int bulk_est_field_index(const TypedSchema *ts,const char *spec,size_t len){
+    for(int i=0;i<ts->nfields;i++){
+        const TypedField *f=&ts->fields[i];
+        if(f->removed)continue;
+        if((size_t)f->name_len==len&&!memcmp(f->name,spec,len))return i;
+    }
+    return -1;
+}
+static size_t bulk_est_field_bytes(const TypedSchema *ts,
+    const char *field,size_t n,size_t total_value,int raw){
+    /* raw: bitmap/trigram payloads are not capped at the btree key limit. */
+    size_t total=0;const char *p=field;
+    while(*p){
+        const char *plus=strchr(p,'+');
+        size_t len=plus?(size_t)(plus-p):strlen(p);
+        int is_final=!plus;
+        int idx=bulk_est_field_index(ts,p,len);
+        if(idx<0){
+            /* Unknown/removed: conservative varchar-like bound. */
+            size_t bytes=bulk_est_add(n,total_value);
+            if(bytes>bulk_est_mul(n,544))bytes=bulk_est_mul(n,544);
+            total=bulk_est_add(total,bytes);
+        }else{
+            const PkrField *pf=&ts->packed.fields[idx];
+            if(pf->kind==PKR_FIXED){
+                total=bulk_est_add(total,bulk_est_mul(n,1+(size_t)pf->width));
+            }else if(pf->kind==PKR_VARCHAR){
+                size_t width=pf->payload_max?pf->payload_max:544;
+                size_t per=1+width;if(!raw&&per>544)per=544;
+                size_t bytes=bulk_est_mul(n,per);
+                size_t byval=bulk_est_add(n,total_value);
+                if(byval<bytes)bytes=byval;
+                total=bulk_est_add(total,bytes);
+                if(!is_final)
+                    total=bulk_est_add(total,bulk_est_add(bulk_est_mul(n,2),total_value));
+            }else{ /* PKR_NUMERIC */
+                size_t digits=pf->precision>0?(size_t)pf->precision:0;
+                if(digits) total=bulk_est_add(total,bulk_est_mul(n,7+2*digits));
+                else total=bulk_est_add(total,bulk_est_add(bulk_est_mul(n,7),
+                                                          bulk_est_mul(2,total_value)));
+            }
+        }
+        if(!plus)break;
+        p=plus+1;
+    }
+    return total;
+}
+size_t typed_bulk_index_commit_bytes(const Schema *sc,const TypedSchema *ts,
+    const char fields[][256],const enum IndexType *types,int nidx,
+    size_t n,size_t total_new,size_t total_old,size_t window_cap){
+    if(n==0||nidx<=0||!sc||!ts)return 0;
+    if(window_cap==0)window_cap=4096;
+    size_t nwin=(n+window_cap-1)/window_cap;
+    size_t span=n<window_cap?n:window_cap;
+    size_t cap_pairs=bulk_est_pow2(span,64);
+    size_t total=0;
+    int nbm=0;
+    for(int fi=0;fi<nidx;fi++){
+        enum IndexType it=types?types[fi]:IT_BTREE;
+        if(it==IT_BITMAP)nbm++;
+    }
+    /* Per-window state and per-field staging arrays. */
+    total=bulk_est_add(total,bulk_est_mul(nwin,sizeof(BulkInsWindowState)));
+    total=bulk_est_add(total,bulk_est_mul(nwin,3*bulk_est_mul((size_t)nidx,sizeof(size_t))));
+    for(int fi=0;fi<nidx;fi++){
+        enum IndexType it=types?types[fi]:IT_BTREE;
+        /* idx_pairs array: initial 64 entries per window; on growth the old
+         * and new arrays are briefly live together (one bw_realloc). */
+        size_t pair_live=cap_pairs<=64?64:bulk_est_add(cap_pairs,cap_pairs/2);
+        size_t pair_caps=bulk_est_mul(nwin,pair_live);
+        total=bulk_est_add(total,bulk_est_mul(pair_caps,sizeof(BtEntry)));
+        total=bulk_est_add(total,bulk_est_mul(nwin,2*sizeof(BwAllocationHeader)));
+        /* Staged key bytes: the new keys, plus the old ones when records can exist. */
+        int raw=it==IT_BITMAP||it==IT_TRIGRAM;
+        size_t keybytes=bulk_est_field_bytes(ts,fields[fi],n,total_new,raw);
+        if(total_old)keybytes=bulk_est_add(keybytes,
+            bulk_est_field_bytes(ts,fields[fi],n,total_old,raw));
+        total=bulk_est_add(total,keybytes);
+        total=bulk_est_add(total,bulk_est_mul(n,2*(sizeof(BwAllocationHeader)+8)));
+        /* staging lists */
+        total=bulk_est_add(total,bulk_est_mul(nwin,cap_pairs*sizeof(void*)));
+        total=bulk_est_add(total,bulk_est_mul(nwin,2*sizeof(BwAllocationHeader)));
+        if(it==IT_BTREE){
+            total=bulk_est_add(total,bulk_est_mul(nwin,cap_pairs*sizeof(BtDeleteOp)));
+            total=bulk_est_add(total,bulk_est_mul(nwin,sizeof(BwAllocationHeader)));
+        }
+        if(it==IT_TRIGRAM){
+            total=bulk_est_add(total,bulk_est_mul(nwin,cap_pairs*sizeof(UpdateIdxArg)));
+            total=bulk_est_add(total,bulk_est_mul(nwin,sizeof(BwAllocationHeader)));
+        }
+    }
+    if(nbm){
+        size_t bfields=(size_t)nbm;
+        total=bulk_est_add(total,bulk_est_mul(nwin,bulk_est_mul(bfields,sizeof(BitmapWindowEntry))));
+        total=bulk_est_add(total,bulk_est_mul(nwin,bulk_est_mul(span,bulk_est_mul(bfields,sizeof(BitmapWindowOp)))));
+        size_t pcap=bulk_est_pow2(span,8);
+        total=bulk_est_add(total,bulk_est_mul(nwin,bulk_est_mul(bfields,
+                                 bulk_est_add(bulk_est_mul(pcap,sizeof(BitmapPendingValue)),
+                                              bulk_est_mul(2*sizeof(BwAllocationHeader),8)))));
+    }else{
+        /* bitmap_prepare_window_init always allocates at least one field/op slot */
+        total=bulk_est_add(total,bulk_est_mul(nwin,sizeof(BitmapWindowEntry)));
+        total=bulk_est_add(total,bulk_est_mul(nwin,span*sizeof(BitmapWindowOp)));
+    }
+    /* largest field's merge scratch (idx_build_field_worker) */
+    int idx_n=index_splits_for(sc->splits);
+    size_t scratch=bulk_est_add(bulk_est_mul((size_t)(idx_n>0?idx_n:1),3*sizeof(size_t)),
+                                bulk_est_mul(n,sizeof(BtEntry)));
+    total=bulk_est_add(total,scratch);
+    /* per-window touch sets (initial 16 entries; entry <= 288 bytes) */
+    total=bulk_est_add(total,bulk_est_mul(nwin,16*288));
+    return total;
+}
+
 static int bw_record_key(BulkInsWindowState *ws,const TypedSchema *ts,
     const uint8_t *value,size_t n,uint8_t flags,const char *field,int payload,
     int old,uint8_t **out,size_t *len){
@@ -656,14 +777,18 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
         }
     }
 
-    size_t bitmap_bytes=(size_t)sw->nidx*sizeof(BitmapWindowEntry)+
-        nactive*(size_t)sw->nidx*sizeof(BitmapWindowOp);
+    size_t nbitmap=0;
+    for (int fi=0;fi<sw->nidx;fi++)
+        if (!sw->idx_types||sw->idx_types[fi]==IT_BITMAP) nbitmap++;
+    size_t bfields=nbitmap?nbitmap:1;
+    size_t bitmap_bytes=bfields*sizeof(BitmapWindowEntry)+
+        nactive*bfields*sizeof(BitmapWindowOp);
     if(typed_bulk_index_memory_take(ws->memory,bitmap_bytes)){
         v2_bulk_ins_window_release_state(sw,ws);return -1;
     }
     ws->bitmap_charge=bitmap_bytes;
-    if (bitmap_prepare_window_init(&ws->bw_window, (size_t)sw->nidx,
-                                    nactive * (size_t)sw->nidx) != 0) {
+    if (bitmap_prepare_window_init(&ws->bw_window, bfields,
+                                    nactive * bfields) != 0) {
         v2_bulk_ins_window_release_state(sw, ws);
         return -1;
     }
@@ -2641,40 +2766,76 @@ int cmd_bulk_update(const char *db_root, const char *object,
     }
     char **keys = n ? malloc(n * sizeof(char *)) : NULL;
     size_t *klens = n ? malloc(n * sizeof(size_t)) : NULL;
-    if (n && (!keys || !klens)) {
-        free(keys); free(klens); free(m);
+    size_t *mvlens = n ? malloc(n * sizeof(size_t)) : NULL;
+    int *mshards = n ? malloc(n * sizeof(int)) : NULL;
+    if (n && (!keys || !klens || !mvlens || !mshards)) {
+        free(keys); free(klens); free(mvlens); free(mshards); free(m);
         OUT("{\"error\":\"out of memory\"}\n");
         bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
         return 1;
     }
+    for (size_t i = 0; i < n; i++) { mvlens[i] = m[i].vlen; mshards[i] = m[i].shard; }
     char idx_fields[MAX_FIELDS][256];
-    int nidx = load_index_specs(db_root, object, idx_fields, NULL, MAX_FIELDS);
+    enum IndexType idx_types[MAX_FIELDS];
+    int nidx = load_index_specs(db_root, object, idx_fields, idx_types, MAX_FIELDS);
     if (nidx < 0) {
         /* D16: fail before any mutation rather than skip index upkeep. */
         int e = errno ? errno : EIO;
         OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
-        free(keys); free(klens); free(m);
+        free(keys); free(klens); free(mvlens); free(mshards); free(m);
         bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
         return 1;
     }
     size_t patch_len = strlen(value_json);
-    size_t per_row = 512 + patch_len + 256 + (nidx ? typed_bulk_index_bridge_bytes(1) : 0);
-    size_t cap = g_query_buffer_max_bytes / 2;
+    size_t qlimit = g_query_buffer_max_bytes;
+    /* Validate every chunk boundary before the first write (dry run skips the
+       refusal check). Bound selection is recomputed as chunks execute below;
+       no boundary array is kept. */
+    if (!dry_run && n) {
+        size_t vpos = 0;
+        while (vpos < n) {
+            size_t vend = 0, vneed = 0;
+            char verr[256] = {0};
+            if (typed_bulk_update_matched_chunk_boundary(&sch, ts, idx_fields, idx_types,
+                    nidx, NULL, NULL, mvlens + vpos, mshards + vpos, n - vpos,
+                    value_json, patch_len, qlimit, ctx.buffer_bytes,
+                    &vend, &vneed, verr, sizeof(verr))) {
+                OUT("{\"error\":\"%s\"}\n", verr[0] ? verr : "out of memory");
+                free(keys); free(klens); free(mvlens); free(mshards); free(m);
+                bulk_upd_agg_free(&agg);
+                bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
+                return 1;
+            }
+            if (!vend) break;
+            vpos += vend;
+        }
+    }
     size_t pos = 0, start_of_last = 0;
     while (pos < n) {
-        size_t end = pos, acc = 0;
-        while (end < n) {
-            size_t cost = per_row + m[end].vlen + m[end].klen;
-            if (end > pos && acc + cost > cap) break;
-            acc += cost; end++;
+        size_t end = 0, need = 0;
+        char berr[256] = {0};
+        int br = typed_bulk_update_matched_chunk_boundary(&sch, ts, idx_fields, idx_types,
+                nidx, NULL, NULL, mvlens + pos, mshards + pos, n - pos,
+                value_json, patch_len, qlimit, ctx.buffer_bytes,
+                &end, &need, berr, sizeof(berr));
+        if (br) {
+            if (dry_run) end = 1;
+            else {
+                OUT("{\"error\":\"%s\"}\n", berr[0] ? berr : "out of memory");
+                free(keys); free(klens); free(mvlens); free(mshards); free(m);
+                bulk_upd_agg_free(&agg);
+                bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
+                return 1;
+            }
         }
+        if (!end) end = 1;
         size_t start = pos;
         start_of_last = start;
-        for (size_t i = pos; i < end; i++) { keys[i] = m[i].key; klens[i] = m[i].klen; }
+        for (size_t i = pos; i < pos + end; i++) { keys[i] = m[i].key; klens[i] = m[i].klen; }
         rc = typed_bulk_update_matched(db_root, object, &sch, ts, NULL, keys + pos, klens + pos,
-                                       end - pos, value_json, tree, &fs, cas, &cas_fs,
-                                       dry_run, &agg);
-        pos = end;
+                                       end, value_json, tree, &fs, cas, &cas_fs,
+                                       mvlens + pos, dry_run, &agg);
+        pos += end;
         if (agg.pending || agg.global_error || rc) {
             agg.global_error |= !agg.pending;
             /* A chunk that failed before reaching the engine ran no row: its keys
@@ -2694,7 +2855,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
     LOG_INFO(LOG_SUB_QUERY, "BULK-UPDATE %s matched=%zu updated=%zu skipped=%zu errors=%zu",
              object, agg.matched, agg.updated, agg.skipped, agg.errors);
     bulk_upd_agg_free(&agg);
-    free(keys); free(klens); free(m);
+    free(keys); free(klens); free(mvlens); free(mshards); free(m);
     bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
     return exit_rc;
 }

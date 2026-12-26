@@ -201,6 +201,38 @@ _Atomic size_t g_shard_test_bulk_mem_hwm;
 _Atomic size_t g_shard_test_bulk_mem_resident;
 _Atomic size_t g_shard_test_bulk_mem_released_json;
 _Atomic size_t g_shard_test_bulk_res_map_allocs;
+_Atomic size_t g_shard_test_bulk_samples;
+_Atomic size_t g_shard_test_bulk_need;
+_Atomic size_t g_shard_test_bulk_est_index;
+_Atomic size_t g_shard_test_bulk_est_engine;
+_Atomic size_t g_shard_test_bulk_hwm_index;
+_Atomic size_t g_shard_test_bulk_hwm_engine;
+static _Atomic size_t g_shard_test_bulk_live_engine;
+static _Atomic size_t g_shard_test_bulk_live_index;
+static void bulk_test_hwm_raise(_Atomic size_t *hwm, size_t v) {
+    size_t cur = atomic_load(hwm);
+    while (v > cur && !atomic_compare_exchange_weak(hwm, &cur, v)) {}
+}
+void shard_test_bulk_engine_add(size_t n) {
+    size_t live = atomic_fetch_add(&g_shard_test_bulk_live_engine, n) + n;
+    bulk_test_hwm_raise(&g_shard_test_bulk_hwm_engine, live);
+}
+void shard_test_bulk_engine_sub(size_t n) {
+    atomic_fetch_sub(&g_shard_test_bulk_live_engine, n);
+}
+void shard_test_bulk_index_add(size_t n) {
+    size_t live = atomic_fetch_add(&g_shard_test_bulk_live_index, n) + n;
+    bulk_test_hwm_raise(&g_shard_test_bulk_hwm_index, live);
+}
+void shard_test_bulk_index_sub(size_t n) {
+    atomic_fetch_sub(&g_shard_test_bulk_live_index, n);
+}
+void shard_test_bulk_live_reset(void) {
+    atomic_store(&g_shard_test_bulk_live_engine, 0);
+    atomic_store(&g_shard_test_bulk_live_index, 0);
+}
+#define BULK_ENG_ADD(n) shard_test_bulk_engine_add(n)
+#define BULK_ENG_SUB(n) shard_test_bulk_engine_sub(n)
 
 /* Count-gap park hook: fire site for the shard_count_worker pass-1 seam
    (docs/plans/2026-08-27-shard-count-worker-nested-kf-read.md Task 1).
@@ -240,6 +272,8 @@ void slotcask_test_count_gap_park(int site) {
 #define SHARD_TEST_NOTE_SYNC(p) (0)
 #define SHARD_TEST_PHASE_PAUSE(p) ((void)0)
 #define SHARD_TEST_FAIL_POSTLINK 0
+#define BULK_ENG_ADD(n) ((void)(n))
+#define BULK_ENG_SUB(n) ((void)(n))
 #endif
 
 /* Single source of truth for primary-key hashing — defined in util.c. We
@@ -7434,8 +7468,14 @@ static int segloc_vec_append(SegLoc **dst, size_t *n, size_t *cap,
             nc *= 2;
         }
         if (nc > SIZE_MAX / sizeof(**dst)) { errno = EOVERFLOW; return -1; }
+        if (*cap) BULK_ENG_SUB(*cap * sizeof(**dst));
+        BULK_ENG_ADD(nc * sizeof(**dst));
         SegLoc *v = realloc(*dst, nc * sizeof(*v));
-        if (!v) return -1;
+        if (!v) {
+            if (*cap) BULK_ENG_ADD(*cap * sizeof(**dst));
+            BULK_ENG_SUB(nc * sizeof(**dst));
+            return -1;
+        }
         *dst = v;
         *cap = nc;
     }
@@ -7462,8 +7502,14 @@ static int size_vec_append(size_t **dst, size_t *n, size_t *cap,
             nc *= 2;
         }
         if (nc > SIZE_MAX / sizeof(**dst)) { errno = EOVERFLOW; return -1; }
+        if (*cap) BULK_ENG_SUB(*cap * sizeof(**dst));
+        BULK_ENG_ADD(nc * sizeof(**dst));
         size_t *v = realloc(*dst, nc * sizeof(*v));
-        if (!v) return -1;
+        if (!v) {
+            if (*cap) BULK_ENG_ADD(*cap * sizeof(**dst));
+            BULK_ENG_SUB(nc * sizeof(**dst));
+            return -1;
+        }
         *dst = v;
         *cap = nc;
     }
@@ -7701,10 +7747,14 @@ typedef struct {
        re-running I). */
     int                i_entered;
     int                i_rc;
+    size_t             alloc_span;  /* TEST_BUILD accounting: entry/active/abandoned span */
 } BulkWindowPlan;
 
 static void bulk_window_plan_destroy(BulkWindowPlan *plan) {
     if (!plan) return;
+    if (plan->alloc_span) {
+        BULK_ENG_SUB(plan->alloc_span * (sizeof(BulkPlanEntry) + sizeof(size_t) + sizeof(KfInsertPlan)));
+    }
     free(plan->entries); free(plan->active); free(plan->kf_slots);
     free(plan->touch.v); free(plan->abandoned);
     memset(plan, 0, sizeof(*plan));
@@ -8198,6 +8248,7 @@ static int bulk_read_old_values(SlotcaskDb *db, SlotcaskBulkRec *recs,
             if (klen != r->klen || memcmp(rec + 24, r->key, r->klen) != 0) { r->status = -1; continue; }
             uint8_t *buf = malloc(vlen ? vlen : 1);
             if (!buf) { r->status = -1; continue; }
+            BULK_ENG_ADD(vlen ? vlen : 1);
             if (vlen) memcpy(buf, rec + 24 + r->klen, vlen);
             s->old_buf = buf;
             s->old_vlen = vlen;
@@ -8245,8 +8296,13 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
     plan->entries = calloc(span, sizeof(*plan->entries));
     plan->active = calloc(span, sizeof(*plan->active));
     plan->abandoned = calloc(span, sizeof(*plan->abandoned));
+    plan->alloc_span = span;
+    if (plan->entries && plan->active && plan->abandoned)
+        BULK_ENG_ADD(span * (sizeof(BulkPlanEntry) + sizeof(size_t) + sizeof(KfInsertPlan)));
     old_idx = malloc(span * sizeof(int));
     reserved_plans = calloc(span, sizeof(*reserved_plans));
+    if (old_idx) BULK_ENG_ADD(span * sizeof(int));
+    if (reserved_plans) BULK_ENG_ADD(span * sizeof(*reserved_plans));
     if (!plan->entries || !plan->active || !plan->abandoned || !old_idx ||
         !reserved_plans) goto oom;
     int nold = 0;
@@ -8439,6 +8495,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
            bulk_stage_fallback_batch). */
         int *fb_idx = malloc((size_t)(end - begin) * sizeof(*fb_idx));
         int fb_n = 0;
+        if (fb_idx) BULK_ENG_ADD((size_t)(end - begin) * sizeof(*fb_idx));
         if (!fb_idx) {
             for (size_t i = begin; i < end; i++) recs[i].status = -1;
             errno = ENOMEM;
@@ -8507,6 +8564,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
         if (fb_n > 0)
             bulk_stage_fallback_batch(txn->db, recs, st, fb_idx, fb_n,
                                       txn->req == NULL);
+        BULK_ENG_SUB((size_t)(end - begin) * sizeof(*fb_idx));
         free(fb_idx);
     }
 
@@ -8635,6 +8693,8 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
         memcpy(e->hash, s->hash, 16);
         plan->active[plan->nactive++] = i;
     }
+    BULK_ENG_SUB(span * sizeof(int));
+    BULK_ENG_SUB(span * sizeof(*reserved_plans));
     free(old_idx);
     free(reserved_plans);
     return 0;
@@ -8645,6 +8705,8 @@ hard_fail:
     free(cand_base);
     free(cand_cnt);
     free(cand_done);
+    BULK_ENG_SUB(span * sizeof(int));
+    BULK_ENG_SUB(span * sizeof(*reserved_plans));
     free(old_idx);
     free(reserved_plans);
     return -1;
@@ -9718,6 +9780,8 @@ out:
        every consumer (value_compute, pre_commit, marker composition) has
        already run by this point, success or failure. */
     for (size_t i = begin; i < end; i++) {
+        if (shard->st[i].old_buf)
+            BULK_ENG_SUB(shard->st[i].old_vlen ? shard->st[i].old_vlen : 1);
         free(shard->st[i].old_buf);
         shard->st[i].old_buf = NULL;
     }
@@ -9806,8 +9870,14 @@ static ReqWindow *req_window_append(ReqShard *rs) {
             errno = EOVERFLOW;
             return NULL;
         }
+        if (rs->cap_windows) BULK_ENG_SUB(rs->cap_windows * sizeof(*rs->windows));
+        BULK_ENG_ADD(cap * sizeof(*rs->windows));
         ReqWindow *v = realloc(rs->windows, cap * sizeof(*v));
-        if (!v) return NULL;
+        if (!v) {
+            if (rs->cap_windows) BULK_ENG_ADD(rs->cap_windows * sizeof(*rs->windows));
+            BULK_ENG_SUB(cap * sizeof(*rs->windows));
+            return NULL;
+        }
         rs->windows = v;
         rs->cap_windows = cap;
     }
@@ -10120,6 +10190,7 @@ static int bulk_stage_payload_wave(BulkMutationTxn *txn) {
         if (shard->kind != BULK_MUTATION_DELETE) any_upsert = 1;
         shard->st = calloc(shard->nrecs, sizeof(*shard->st));
         if (!shard->st) return -1;
+        BULK_ENG_ADD(shard->nrecs * sizeof(*shard->st));
     }
     if (!any_upsert) return 0;           /* deletes have no P phase */
     works = calloc(txn->nshards, sizeof(*works));
@@ -10190,6 +10261,8 @@ static int bulk_finish_status(BulkMutationTxn *txn) {
    the coordinator owns that array, so every exit path must free it here. */
 static void bulk_mutation_txn_free_state(BulkMutationTxn *txn) {
     for (size_t s = 0; s < txn->nshards; s++) {
+        if (txn->shards[s].st)
+            BULK_ENG_SUB(txn->shards[s].nrecs * sizeof(*txn->shards[s].st));
         free(txn->shards[s].st);
         txn->shards[s].st = NULL;
     }
@@ -10202,18 +10275,27 @@ static SlotcaskBulkRequest *slotcask_bulk_request_begin(
     if (!db || !touched_shards || ntouched == 0) return NULL;
     SlotcaskBulkRequest *req = calloc(1, sizeof(*req));
     if (!req) return NULL;
+    BULK_ENG_ADD(sizeof(*req));
     req->db = db;
     req->num_shards = db->num_shards;
     req->nonce = now_us() ^
                  (__atomic_add_fetch(&g_marker_nonce_seq, 1,
                                      __ATOMIC_RELAXED) << 32);
     req->shards = calloc((size_t)db->num_shards, sizeof(*req->shards));
-    if (!req->shards) { free(req); return NULL; }
+    if (!req->shards) { BULK_ENG_SUB(sizeof(*req)); free(req); return NULL; }
+    BULK_ENG_ADD((size_t)db->num_shards * sizeof(*req->shards));
     if (ntouched > SIZE_MAX / sizeof(*req->touched)) {
+        BULK_ENG_SUB((size_t)db->num_shards * sizeof(*req->shards));
+        BULK_ENG_SUB(sizeof(*req));
         free(req->shards); free(req); errno = EOVERFLOW; return NULL;
     }
     req->touched = malloc(ntouched * sizeof(*req->touched));
-    if (!req->touched) { free(req->shards); free(req); return NULL; }
+    if (!req->touched) {
+        BULK_ENG_SUB((size_t)db->num_shards * sizeof(*req->shards));
+        BULK_ENG_SUB(sizeof(*req));
+        free(req->shards); free(req); return NULL;
+    }
+    BULK_ENG_ADD(ntouched * sizeof(*req->touched));
     /* Ascending touched-shard copy (dedup: the caller's map is already
        per-shard, but be defensive). Gates are taken one per pipeline
        task and held start-to-finish — a task never waits on another
@@ -10241,6 +10323,9 @@ static SlotcaskBulkRequest *slotcask_bulk_request_begin(
     int kn = snprintf(req->kf_dir, sizeof(req->kf_dir),
                       "%s/data/kf", db->data_dir);
     if (kn < 0 || (size_t)kn >= sizeof(req->kf_dir)) {
+        BULK_ENG_SUB(ntouched * sizeof(*req->touched));
+        BULK_ENG_SUB((size_t)db->num_shards * sizeof(*req->shards));
+        BULK_ENG_SUB(sizeof(*req));
         free(req->touched); free(req->shards); free(req);
         errno = ENAMETOOLONG;
         return NULL;
@@ -10263,6 +10348,8 @@ static void slotcask_bulk_shard_release(SlotcaskBulkRequest *req,
     ReqShard *rs = &req->shards[kf_shard_id];
     if (rs->has_txn && rs->shard.st) {
         for (size_t i = 0; i < rs->shard.nrecs; i++) {
+            if (rs->shard.st[i].old_buf)
+                BULK_ENG_SUB(rs->shard.st[i].old_vlen ? rs->shard.st[i].old_vlen : 1);
             free(rs->shard.st[i].old_buf);
             rs->shard.st[i].old_buf = NULL;
         }
@@ -10281,16 +10368,22 @@ static void slotcask_bulk_shard_release(SlotcaskBulkRequest *req,
             rw->hook_state = NULL;
         }
         bulk_window_plan_destroy(&rw->plan);
+        if (rw->cap_a) BULK_ENG_SUB(rw->cap_a * sizeof(*rw->a_locs));
+        if (rw->cap_t) BULK_ENG_SUB(rw->cap_t * sizeof(*rw->t_locs));
+        if (rw->cap_kf) BULK_ENG_SUB(rw->cap_kf * sizeof(*rw->kf_slots));
         free(rw->a_locs); free(rw->t_locs); free(rw->kf_slots);
     }
+    if (rs->cap_windows) BULK_ENG_SUB(rs->cap_windows * sizeof(*rs->windows));
     free(rs->windows);
     rs->windows = NULL; rs->nwindows = 0; rs->cap_windows = 0;
+    if (rs->cap_p) BULK_ENG_SUB(rs->cap_p * sizeof(*rs->p_locs));
     free(rs->p_locs);
     rs->p_locs = NULL; rs->np = 0; rs->cap_p = 0;
 #ifdef TEST_BUILD
     if (rs->res_map)
         req_res_verify(rs->res_map, rs->res_cap, rs->res_count, rs->res_count == 0);
 #endif
+    if (rs->res_map && rs->res_cap) BULK_ENG_SUB(rs->res_cap * sizeof(*rs->res_map));
     free(rs->res_map);
     rs->res_map = NULL;
     rs->res_count = 0;
@@ -10301,6 +10394,9 @@ static void slotcask_bulk_shard_release(SlotcaskBulkRequest *req,
    nothing per-shard is left here. */
 static void slotcask_bulk_request_end(SlotcaskBulkRequest *req) {
     if (!req) return;
+    BULK_ENG_SUB((size_t)req->num_shards * sizeof(*req->shards));
+    BULK_ENG_SUB(req->ntouched * sizeof(*req->touched));
+    BULK_ENG_SUB(sizeof(*req));
     free(req->shards);
     free(req->touched);
     free(req);
@@ -10470,6 +10566,7 @@ static int slotcask_bulk_stage_shard(SlotcaskBulkRequest *req,
         for (size_t i = 0; i < n; i++) recs[i].status = -1;
         return -1;
     }
+    BULK_ENG_ADD(n * sizeof(*rs->shard.st));
     rs->res_cap = 0;
     rs->res_count = 0;
     /* Deletes never consult the reservation map (ENG-6: planning for a
@@ -10492,8 +10589,9 @@ static int slotcask_bulk_stage_shard(SlotcaskBulkRequest *req,
         } else {
             rs->res_map = calloc(rs->res_cap, sizeof(*rs->res_map));
             if (!rs->res_map) res_errno = ENOMEM;
+            else BULK_ENG_ADD(rs->res_cap * sizeof(*rs->res_map));
 #ifdef TEST_BUILD
-            else atomic_fetch_add(&g_shard_test_bulk_res_map_allocs, 1);
+            if (rs->res_map) atomic_fetch_add(&g_shard_test_bulk_res_map_allocs, 1);
 #endif
         }
         if (res_errno) {
@@ -11712,6 +11810,61 @@ typedef struct {
     SlotcaskBulkShardInput *in;
 } BulkPipelineTask;
 
+static size_t bulk_need_pow2(size_t need, size_t start) {
+    size_t cap = start;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) return SIZE_MAX;
+        cap *= 2;
+    }
+    return cap;
+}
+static size_t bulk_need_add(size_t a, size_t b) {
+    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+static size_t bulk_need_mul(size_t a, size_t b) {
+    if (a && b > SIZE_MAX / a) return SIZE_MAX;
+    return a * b;
+}
+size_t slotcask_bulk_request_bytes(int num_shards, size_t ninputs) {
+    size_t total = sizeof(SlotcaskBulkRequest);
+    total = bulk_need_add(total, bulk_need_mul((size_t)(num_shards > 0 ? num_shards : 0),
+                                               sizeof(ReqShard)));
+    total = bulk_need_add(total, bulk_need_mul(ninputs, sizeof(int)));      /* req->touched */
+    total = bulk_need_add(total, bulk_need_mul(ninputs, sizeof(void *)));   /* touched/order */
+    total = bulk_need_add(total, bulk_need_mul(ninputs, sizeof(BulkPipelineTask)));
+    return total;
+}
+size_t slotcask_bulk_commit_bytes(const SlotcaskDb *db, size_t nrecs) {
+    if (!db || nrecs == 0) return 0;
+    size_t win = db->bulk_commit_window > 0 ? (size_t)db->bulk_commit_window : 4096;
+    size_t nwin = (nrecs + win - 1) / win;
+    size_t capw = bulk_need_pow2(nwin, 4);
+    size_t span = nrecs < win ? nrecs : win;
+    size_t capvec = bulk_need_pow2(span, 16);
+    size_t pcap = bulk_need_pow2(nrecs, 16);
+    size_t total = 0;
+    /* per-record state and reservation map */
+    total = bulk_need_add(total, bulk_need_mul(nrecs, sizeof(SlotcaskBulkState)));
+    size_t res_cap = bulk_need_pow2(nrecs * 2, 1);
+    if (res_cap < nrecs && nrecs > SIZE_MAX / 2) res_cap = SIZE_MAX;
+    total = bulk_need_add(total, bulk_need_mul(res_cap, sizeof(ReqSlotRes)));
+    /* per-shard payload location vector */
+    total = bulk_need_add(total, bulk_need_mul(pcap, sizeof(SegLoc)));
+    /* persistent window records and per-window plan arrays */
+    total = bulk_need_add(total, bulk_need_mul(capw, sizeof(ReqWindow)));
+    total = bulk_need_add(total, bulk_need_mul(nrecs, sizeof(BulkPlanEntry)));
+    total = bulk_need_add(total, bulk_need_mul(nrecs, sizeof(size_t)));
+    total = bulk_need_add(total, bulk_need_mul(nrecs, sizeof(KfInsertPlan)));
+    /* one window's temporary planning arrays */
+    total = bulk_need_add(total, bulk_need_mul(span, sizeof(KfInsertPlan) * 2));
+    total = bulk_need_add(total, bulk_need_mul(span, sizeof(int) * 2 + sizeof(size_t)));
+    /* per-window loc/slot vectors (append growth) */
+    total = bulk_need_add(total, bulk_need_mul(nwin, bulk_need_mul(capvec,
+                               sizeof(SegLoc) * 2 + sizeof(size_t))));
+    total = bulk_need_add(total, 4096);
+    return total;
+}
+
 static void *bulk_pipeline_task(void *raw) {
     BulkPipelineTask *t = raw;
     slotcask_bulk_shard_pipeline(t->req, t->in);
@@ -11727,12 +11880,14 @@ int slotcask_bulk_request_execute(SlotcaskDb *db,
     }
     int *touched = malloc(ninputs * sizeof(*touched));
     if (!touched) return -1;
+    BULK_ENG_ADD(ninputs * sizeof(*touched));
     for (size_t i = 0; i < ninputs; i++) {
         if (inputs[i].kf_shard_id < 0 ||
             inputs[i].kf_shard_id >= db->num_shards ||
             !inputs[i].recs || inputs[i].nrecs == 0 ||
             (inputs[i].kind != SLOTCASK_BULK_INPUT_UPSERT &&
              inputs[i].kind != SLOTCASK_BULK_INPUT_DELETE)) {
+            BULK_ENG_SUB(ninputs * sizeof(*touched));
             free(touched);
             errno = EINVAL;
             return -1;
@@ -11740,6 +11895,7 @@ int slotcask_bulk_request_execute(SlotcaskDb *db,
         if (inputs[i].kind == SLOTCASK_BULK_INPUT_UPSERT) {
             for (size_t j = 0; j < inputs[i].nrecs; j++) {
                 if (!srec_flags_valid(inputs[i].recs[j].hdr2)) {
+                    BULK_ENG_SUB(ninputs * sizeof(*touched));
                     free(touched);
                     errno = EINVAL;
                     return -1;
@@ -11756,6 +11912,7 @@ int slotcask_bulk_request_execute(SlotcaskDb *db,
         touched[i] = inputs[i].kf_shard_id;
         for (size_t j = 0; j < i; j++) {
             if (inputs[j].kf_shard_id == inputs[i].kf_shard_id) {
+                BULK_ENG_SUB(ninputs * sizeof(*touched));
                 free(touched);
                 errno = EINVAL;
                 return -1;
@@ -11764,6 +11921,7 @@ int slotcask_bulk_request_execute(SlotcaskDb *db,
     }
     SlotcaskBulkRequest *req =
         slotcask_bulk_request_begin(db, touched, ninputs);
+    BULK_ENG_SUB(ninputs * sizeof(*touched));
     free(touched);
     if (!req) return -1;
 
@@ -11784,6 +11942,7 @@ int slotcask_bulk_request_execute(SlotcaskDb *db,
         errno = ENOMEM;
         return -1;
     }
+    BULK_ENG_ADD(ninputs * sizeof(*order));
     for (size_t i = 0; i < ninputs; i++) order[i] = &inputs[i];
     qsort(order, ninputs, sizeof(*order), bulk_input_shard_cmp);
 
@@ -11791,17 +11950,21 @@ int slotcask_bulk_request_execute(SlotcaskDb *db,
        req->touched[k] exactly. */
     BulkPipelineTask *tasks = malloc(ninputs * sizeof(*tasks));
     if (!tasks) {
+        BULK_ENG_SUB(ninputs * sizeof(*order));
         free(order);
         slotcask_bulk_request_end(req);
         errno = ENOMEM;
         return -1;
     }
+    BULK_ENG_ADD(ninputs * sizeof(*tasks));
     for (size_t i = 0; i < ninputs; i++) {
         tasks[i].req = req;
         tasks[i].in = order[i];
     }
     parallel_for_io(bulk_pipeline_task, tasks, (int)ninputs,
                     sizeof(*tasks));
+    BULK_ENG_SUB(ninputs * sizeof(*tasks));
+    BULK_ENG_SUB(ninputs * sizeof(*order));
     free(tasks);
     free(order);
 

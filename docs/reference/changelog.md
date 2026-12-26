@@ -4,6 +4,25 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (bulk reserve-upfront)
+
+**Bulk writes (insert, update, upsert, criteria update) check their `QUERY_BUFFER_MB` memory need once, before writing.** The typed bulk path previously took the budget piece by piece while committing, so a request near the limit could drop rows mid-commit (`commit failed` / `INDEX_OOM`), report partial success, or return `durability outcome pending`. It now adds up the per-shard engine, old-value, index and in-window constructor need up front (the largest K shards where K is the IO pool size), samples up to 512 old record sizes from up to 4 shards only when the schema-maximum estimate does not fit, and refuses an over-limit request with one error before any record is written:
+
+`out of memory (query memory budget exceeded: needs about N MB, raise QUERY_BUFFER_MB or reduce the request size)`
+
+After the check passes, commit performs no memory accounting and therefore no budget refusals. Engine allocations (~350–500 B per row), index staging and old-value buffers are now included in the check. Behavior changes:
+
+- Some requests that used to fit (or partially succeed) near the limit are now refused whole.
+- Sampling estimates old sizes from ~512 rows when the schema maximum does not fit, so a request with unusually large old records among unsampled rows can still exceed `QUERY_BUFFER_MB`; a high sample can also refuse a request that would just fit.
+- A refused insert can still consume `auto_key` sequence values.
+- Per-row constructor checks still have their own `QUERY_BUFFER_MB` limit: a numeric `$incr` can need more at budgets of a few MiB, and a single unusually large row can fail its constructor after a sample or concurrent growth (or on a one-row request, which writes nothing).
+- A JSON row too large for its constructor (an eighth of the budget) that fails during preparation now refuses the whole request instead of being dropped from it.
+- At budgets of a few MiB a write can be refused that fit before: each touched kf shard needs about 40 KiB, and each split about 400 bytes.
+- `dry_run` does not predict these memory refusals. `bulk-delete` and btree merge memory are not covered.
+- Multi-row criteria update chunks now use the remaining budget (never less than half), and validate every chunk boundary before the first chunk write.
+
+No wire or on-disk format change.
+
 ## Unreleased (bulk write budget accounting)
 
 **The per-request `QUERY_BUFFER_MB` budget for bulk writes no longer over-charges.** The budget (`bulk_take`/`bulk_release` in `typed_bulk_insert.c`) previously over-charged: growing row/key/`if_by_key` arrays were charged their full new capacity on every doubling instead of only the growth delta, the JSON body was charged twice and kept as a second copy (it is now charged once and parsed in place), and several freed allocations (the duplicate-detection table, the generated-uuid batch, replaced auto-keys, rejected rows, decoded member names) never released their charges. Each prebuilt row's value-JSON copy is also freed and released as soon as its constructor has run, and slotcask no longer allocates a (never consulted) reservation map for delete inputs.

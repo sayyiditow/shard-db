@@ -242,7 +242,7 @@ static void u_matched(void){
     char *keys[3]={"a","b","c"};size_t klens[3]={1,1,1};
     BulkUpdAgg agg;memset(&agg,0,sizeof(agg));
     /* criteria only: a and c match, b (f3=20) no longer matches the locked OLD */
-    int rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,3,"{\"f3\":99}",crit,&fs,NULL,&fs,0,&agg);
+    int rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,3,"{\"f3\":99}",crit,&fs,NULL,&fs,NULL,0,&agg);
     ASSERT_EQ_INT(rc,0,"matched update runs");
     ASSERT_EQ_INT((int)agg.updated,2,"matching keys updated");
     ASSERT_EQ_INT((int)agg.skipped,1,"non-matching key skipped");
@@ -253,7 +253,7 @@ static void u_matched(void){
     bulk_upd_agg_free(&agg);
     /* `if` that does not hold: every row skipped, nothing written */
     memset(&agg,0,sizeof(agg));
-    rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,3,"{\"f3\":1}",NULL,&fs,cas,&fs,0,&agg);
+    rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,3,"{\"f3\":1}",NULL,&fs,cas,&fs,NULL,0,&agg);
     ASSERT_EQ_INT(rc,0,"if update runs");
     ASSERT_EQ_INT((int)agg.updated,0,"failing if updates nothing");
     ASSERT_EQ_INT((int)agg.skipped,3,"failing if skips every row");
@@ -272,7 +272,7 @@ static void u_pending(void){
        a plain failure that a client would retry. */
     g_shard_test_fail_phase=SHARD_TEST_PHASE_K;g_shard_test_fail_occurrence=1;
     g_shard_test_fail_sticky=1;
-    int rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,2,"{\"f3\":99}",NULL,&fs,NULL,&fs,0,&agg);
+    int rc=typed_bulk_update_matched(f.root,"obj",&f.sc,f.ts,&f.db,keys,klens,2,"{\"f3\":99}",NULL,&fs,NULL,&fs,NULL,0,&agg);
     g_shard_test_fail_phase=-1;g_shard_test_fail_sticky=0;
     ASSERT_TRUE(rc!=0,"pending chunk is not success");
     ASSERT_TRUE(agg.pending,"unconfirmed commit is flagged pending");

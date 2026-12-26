@@ -21,7 +21,9 @@
 #define EC_ROWS 50000
 
 static void ec_load(TestClient *tc, const char *obj) {
-    const int chunk = 500;
+    /* Smaller chunks keep each bulk request inside the 1 MiB test budget
+     * now that the up-front reserve check counts engine/index memory too. */
+    const int chunk = 250;
     char *body = malloc((size_t)chunk * 80 + 64);
     if (!body) return;
     for (int base = 0; base < EC_ROWS; base += chunk) {
