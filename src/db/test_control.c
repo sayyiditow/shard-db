@@ -110,6 +110,11 @@ enum {
 #define TEST_HOOK_SET_GLOBALS_AGG_BITMAP_TIMEOUT 19
 /* a = new g_ordered_find_keyset_max (the cap on a find prefilter KeySet). */
 #define TEST_HOOK_SET_GLOBALS_KEYSET_MAX 20
+/* kf allocation seams (shard_test_ctl.h): a = g_shard_test_kf_alloc_fail
+   (errno to inject into the next kf_alloc_file, one-shot; 0 disarms),
+   b = g_shard_test_kf_fallocate (1 = real fallocate; test builds default
+   to the sparse ftruncate path). */
+#define TEST_HOOK_SET_GLOBALS_KF_ALLOC 21
 /* GET_GLOBALS selectors: 12 replies .a = retained path count; 13 takes
    .a = entry index (0 = oldest retained) and replies .a = XXH64 of the
    exact path bytes (0 when the index is out of range; an unknown
@@ -478,6 +483,9 @@ static void *test_control_thread_main(void *arg) {
             } else if (msg.phase == TEST_HOOK_SET_GLOBALS_KF_SEAMS) {
                 atomic_store(&g_shard_test_kf_initial_slots, (size_t)msg.a);
                 atomic_store(&g_shard_test_kf_max_slots, (size_t)msg.b);
+            } else if (msg.phase == TEST_HOOK_SET_GLOBALS_KF_ALLOC) {
+                atomic_store(&g_shard_test_kf_alloc_fail, (int)msg.a);
+                atomic_store(&g_shard_test_kf_fallocate, (int)msg.b);
             } else if (msg.phase == TEST_HOOK_SET_GLOBALS_RESTORE_FAULT) {
                 atomic_store(&g_restore_test_swap_rename_at, (int)msg.b);
                 atomic_store(&g_restore_test_fault_mask, (int)msg.a);

@@ -8,7 +8,7 @@
  * issue ONE insert and assert:
  *
  *   - The targeted shard's on-disk kf file doubled
- *     (24 + 1M*24 = ~24 MB  →  24 + 2M*24 = ~48 MB).
+ *     (24 + 512K*24 = ~12 MB  →  24 + 1M*24 = ~24 MB).
  *   - The kfcache entry's capacity reflects the new size on next acquire.
  *   - The header is preserved across the resplit (fresh counters are
  *     valid: live_copied entries → total = live_copied, deleted = 0).
@@ -49,7 +49,7 @@ static int test_slotcask_resplit_run(void) {
     slotcask_init(64, 64);
 
     SlotcaskDb db;
-    /* splits=8 → slots_per_shard = 1M (slotcask_default_slots_for_splits). */
+    /* splits=8 → slots_per_shard = 512K (slotcask_default_slots_for_splits). */
     int rc = slotcask_open(&db, dir, 8, 1, 256);
     ASSERT_EQ_INT(rc, 0, "slotcask_open succeeds");
     if (rc != 0) { rm_rf(dir); return 1; }
@@ -69,14 +69,14 @@ static int test_slotcask_resplit_run(void) {
     snprintf(kf_path, sizeof(kf_path), "%s/data/kf/000.kf", dir);
     struct stat st_pre;
     ASSERT_EQ_INT(stat(kf_path, &st_pre), 0, "kf 000 exists pre-resplit");
-    /* Default tier-1 sizing: 24-byte header + 1M slots × 24B = 24B + 24 MB. */
-    long long expected_pre = 24 + (long long)(1ull * 1024 * 1024 * 24);
+    /* Default tier sizing: 24-byte header + 512K slots × 24B = 24B + 12 MB. */
+    long long expected_pre = 24 + (long long)(512ull * 1024 * 24);
     ASSERT_EQ_INT((long long)st_pre.st_size, expected_pre,
-                  "kf 000 is header + 24 MB pre-resplit");
+                  "kf 000 is header + 12 MB pre-resplit");
 
     /* Spike shard 0's per-shard total past 75 % via the test helper —
        writes synthetic counters straight into the kf header. */
-    uint64_t fake_total = (uint64_t)((double)(1ull * 1024 * 1024) * 0.80);
+    uint64_t fake_total = (uint64_t)((double)(512ull * 1024) * 0.80);
     ASSERT_EQ_INT(slotcask_test_set_kf_total(&db, 0, fake_total, 0), 0,
                   "synthetic header.total written");
 
@@ -103,9 +103,9 @@ static int test_slotcask_resplit_run(void) {
     /* Confirm the new size is exactly 2x slot bytes (header stays 24 B). */
     struct stat st_post;
     ASSERT_EQ_INT(stat(kf_path, &st_post), 0, "kf 000 still exists post-resplit");
-    long long expected_post = 24 + (long long)(2ull * 1024 * 1024 * 24);
+    long long expected_post = 24 + (long long)(1ull * 1024 * 1024 * 24);
     ASSERT_EQ_INT((long long)st_post.st_size, expected_post,
-                  "kf 000 doubled (header + 48 MB)");
+                  "kf 000 doubled (header + 24 MB)");
 
     /* No leftover .new staging file. */
     char kf_new[512];
@@ -139,8 +139,8 @@ static int test_slotcask_resplit_run(void) {
     }
     ASSERT_TRUE(trigger_hits > 0, "at least one trigger key readable");
 
-    /* Close + reopen — the larger kf file should be picked up automatically
-       by kf_open_file's "existing file is bigger than expected" branch. */
+    /* Close + reopen — the larger kf file is mapped at its own size by
+       kf_open_file's own-size rule (a non-empty file is never re-sized). */
     slotcask_close(&db);
     rc = slotcask_open(&db, dir, 8, 1, 256);
     ASSERT_EQ_INT(rc, 0, "slotcask_open after resplit succeeds");

@@ -118,10 +118,10 @@ static int test_vacuum_param_validation_run(void) {
     /* Valid integer that is not an allowed split count: text lists 8. */
     expect_error(tc,
         "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"vp\",\"splits\":12}",
-        "{8, 16,", "splits=12 error lists 8");
+        "{4, 8,", "splits=12 error lists 4..");
     expect_error(tc,
         "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"vp\",\"splits\":7}",
-        "{8, 16,", "splits=7 error lists 8");
+        "{4, 8,", "splits=7 error lists 4..");
     ASSERT_EQ_INT(schema_splits(env.db_root, "vp"), 8,
                   "schema.conf splits unchanged after invalid splits");
 
@@ -129,7 +129,7 @@ static int test_vacuum_param_validation_run(void) {
     expect_error(tc,
         "{\"mode\":\"create-object\",\"dir\":\"default\",\"object\":\"vp2\","
         "\"splits\":12,\"max_key\":16,\"fields\":[\"v:int\"]}",
-        "{8, 16,", "create-object splits=12 error lists 8");
+        "{4, 8,", "create-object splits=12 error lists 4..");
 
     /* Valid forms keep working. */
     resp = req(tc, "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"vp\"}");

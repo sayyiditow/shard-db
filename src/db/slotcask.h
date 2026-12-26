@@ -79,21 +79,24 @@ typedef struct __attribute__((packed)) {
 } SlotcaskKfHeader;
 
 /* Per-shard slot count is chosen by tier, parameterised on `splits`:
-     splits ≤ 16     → 1M  slots/shard   (24-48 MB total kf — small DBs)
-     splits ≤ 128    → 256K slots/shard  (96 MB - 384 MB total — medium)
-     splits ≤ 1024   → 128K slots/shard  (768 MB - 3 GB total — large)
-     splits ≤ 4096   → 64K  slots/shard  (3 GB - 6 GB total — very large)
-   Each tier targets ~50 % load at the documented 78K-200K rec/shard
-   sweet spot. Per-shard auto-resplit at 80 % load doubles slots in place
-   (no global rehash) up to the 2^31-slot per-shard growth ceiling
-   (ENG-13 D1 — the 2026-10-07 "no ceiling" decision is reversed; see
-   the per-shard ceiling comment above and kf_max_slots in slotcask.c);
-   the nightly auto-reshard sweep rebalances big objects into more
-   splits. Resplit
+     splits ≤ 16     → 512K slots/shard   (12 MB/shard — small DBs)
+     splits ≤ 256    → 256K slots/shard   (6 MB/shard — medium)
+     splits ≤ 1024   → 128K slots/shard   (3 MB/shard — large)
+     splits ≤ 4096   → 64K  slots/shard   (1.5 MB/shard — very large)
+   The tier only sizes an empty or freshly created file. A non-empty
+   keyfile is always mapped at its own size (`kf_open_file`, readers and
+   writers alike), so a shard's slot count always derives from its file
+   size — never from this table. Total capacity at the 75 % growth
+   trigger is non-decreasing as splits double; it is equal exactly where
+   a tier step halves the slots (16/32, 256/512, 1024/2048). Per-shard
+   auto-resplit at 75-80 % load doubles slots in place (no global rehash)
+   up to the 2^31-slot per-shard growth ceiling (ENG-13 D1 — the
+   2026-10-07 "no ceiling" decision is reversed; see the per-shard
+   ceiling comment above and kf_max_slots in slotcask.c); the nightly
+   auto-reshard sweep rebalances big objects into more splits. Resplit
    cost scales with the shard's entry count (~4-5 s at ~25M entries).
-   The floor for all tiers is 64K so even max-splits objects have headroom.
    Tuning history: started at 2M flat, dropped to 512K, then 128K flat,
-   now per-tier so the kf stays bounded at all splits.
+   then per-tier (1M floor), now per-tier with a 512K floor.
    Public via slotcask_default_slots_for_splits(). */
 size_t slotcask_default_slots_for_splits(int splits);
 
@@ -1518,6 +1521,15 @@ int slotcask_bulk_resolve_and_fetch(SlotcaskDb *db,
 /* Compute the starting slot index for hash in a KF of capacity `cap`.
  * Public so hot loops can inline the probe without per-hash acquire. */
 size_t kf_slot_for(const uint8_t hash[16], size_t cap);
+
+/* Size `fd` to `size` bytes (ftruncate) and, on Linux, reserve the blocks
+ * with fallocate(2) — a kf mapping store into a sparse hole faults with
+ * SIGBUS on a full disk, the reservation fails here with ENOSPC instead.
+ * Unsupported filesystems (and macOS, which has no fallocate) fall back to
+ * the sparse extend with one log line per process; test builds default to
+ * the sparse path (see shard_test_ctl.h). Public so tests can drive it
+ * directly. */
+int kf_alloc_file(int fd, size_t size);
 
 /* Build the canonical kf shard path under a data_dir.
  * Public so query workers can pre-open KF handles. */

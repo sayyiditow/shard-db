@@ -327,6 +327,17 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_rebuild_space_preflight.c \
     src/test/cases/test_rebuild_failure_text.c \
     src/test/cases/test_slotcask_resplit.c \
+    src/test/cases/test_kf_tier_table.c \
+    src/test/cases/test_kf_open_own_size.c \
+    src/test/cases/test_kf_fallocate_create.c \
+    src/test/cases/test_kf_fallocate_enospc.c \
+    src/test/cases/test_kf_fallocate_fallback.c \
+    src/test/cases/test_kf_resplit_fallocate_fail.c \
+    src/test/cases/test_kf_compact_fallocate_fail.c \
+    src/test/cases/test_kf_alloc_cleanup.c \
+    src/test/cases/test_reshard_target_floor.c \
+    src/test/cases/test_create_object_default_splits.c \
+    src/test/cases/test_splits_4_lifecycle.c \
     src/test/cases/test_per_tenant_auth.c \
     src/test/cases/test_stress_no_hang.c \
     src/test/cases/test_tls.c \

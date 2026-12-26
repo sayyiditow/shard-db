@@ -53,16 +53,17 @@ static int test_shard_stats_hint_run(void) {
     tc_request(tc, "{\"mode\":\"add-dir\",\"dir\":\"default\"}", &resp); free(resp); resp = NULL;
 
     /* Object 1: under-split. splits=8, fabricate shard 0's live count to
-       2,000,000 (falls in the 1M-10M band -> target=16 > 8). Hint must
-       recommend splits=16. */
+       6,000,000 (falls in the 5M-10M band -> target=16 > 8; under the
+       2026-12-26 bands 2,000,000 would advise 8, which never widens an
+       8-split object). Hint must recommend splits=16. */
     tc_request(tc,
         "{\"mode\":\"create-object\",\"dir\":\"default\",\"object\":\"grown\","
         "\"splits\":8,\"max_key\":16,\"fields\":[\"v:int\"],\"indexes\":[]}",
         &resp); free(resp); resp = NULL;
     char kf_path[PATH_MAX];
     snprintf(kf_path, sizeof(kf_path), "%s/default/grown/data/kf/000.kf", env.db_root);
-    ASSERT_EQ_INT(fabricate_kf_total(kf_path, 2000000ULL), 0,
-                  "fabricate shard 0 total=2,000,000 on 'grown'");
+    ASSERT_EQ_INT(fabricate_kf_total(kf_path, 6000000ULL), 0,
+                  "fabricate shard 0 total=6,000,000 on 'grown'");
 
     tc_request(tc, "{\"mode\":\"shard-stats\",\"dir\":\"default\",\"object\":\"grown\"}", &resp);
     ASSERT_CONTAINS(resp, "\"hint\"", "grown: hint present (target=16 > splits=8)");
@@ -70,7 +71,7 @@ static int test_shard_stats_hint_run(void) {
     free(resp); resp = NULL;
 
     /* Object 2: already correctly sized. splits=64, live stays tiny (a
-       few real inserts) -> target=8 <= 64, no hint at all. */
+       few real inserts) -> target=4 <= 64, no hint at all. */
     tc_request(tc,
         "{\"mode\":\"create-object\",\"dir\":\"default\",\"object\":\"sized\","
         "\"splits\":64,\"max_key\":16,\"fields\":[\"v:int\"],\"indexes\":[]}",
@@ -83,13 +84,13 @@ static int test_shard_stats_hint_run(void) {
         tc_request(tc, req, &resp); free(resp); resp = NULL;
     }
     tc_request(tc, "{\"mode\":\"shard-stats\",\"dir\":\"default\",\"object\":\"sized\"}", &resp);
-    ASSERT_TRUE(!SAFE_STRSTR(resp, "\"hint\""), "sized: no hint (target=8 <= splits=64, no skew)");
+    ASSERT_TRUE(!SAFE_STRSTR(resp, "\"hint\""), "sized: no hint (target=4 <= splits=64, no skew)");
     free(resp); resp = NULL;
 
     /* Object 3: skew hint must still fire on its own, independent of the
        reshard-target check. splits=8, all 8 shards fabricated nonzero so
        min_records > 0; shard 7 is 10x every other shard (> 4x skew
-       threshold). Total stays well under 1M so target=8 <= splits=8 -
+       threshold). Total stays well under 1M so target=4 <= splits=8 -
        the reshard-target branch must NOT also fire here. */
     tc_request(tc,
         "{\"mode\":\"create-object\",\"dir\":\"default\",\"object\":\"skewed\","
@@ -103,7 +104,7 @@ static int test_shard_stats_hint_run(void) {
     }
     tc_request(tc, "{\"mode\":\"shard-stats\",\"dir\":\"default\",\"object\":\"skewed\"}", &resp);
     ASSERT_CONTAINS(resp, "skewed", "skewed: skew hint fires");
-    ASSERT_TRUE(!SAFE_STRSTR(resp, "splits="), "skewed: no reshard-target hint (target=8 <= splits=8)");
+    ASSERT_TRUE(!SAFE_STRSTR(resp, "splits="), "skewed: no reshard-target hint (target=4 <= splits=8)");
     free(resp); resp = NULL;
 
     /* Object 4: 'maxed' — already at MAX_SPLITS (4096), with average

@@ -330,8 +330,9 @@ int reshard_target_for_count(long long live) {
     if (live >= 200000000LL)   return 1024;  /* 200M-1B */
     if (live >= 50000000LL)    return 256;   /* 50M-200M */
     if (live >= 10000000LL)    return 64;    /* 10M-50M */
-    if (live >= 1000000LL)     return 16;    /* 1M-10M */
-    return 8;                                 /* up to 1M */
+    if (live >= 5000000LL)     return 16;    /* 5M-10M */
+    if (live >= 1000000LL)     return 8;     /* 1M-5M */
+    return 4;                                 /* up to 1M */
 }
 /* ========== SEQUENCES ========== */
 
@@ -1969,7 +1970,11 @@ int cmd_shard_stats(const char *db_root, const char *object, int as_table) {
     }
 
     /* `grows` = log2(max_slots / initial), initial from
-       slotcask_default_slots_for_splits(). */
+       slotcask_default_slots_for_splits(). Relative to the CURRENT
+       tier: a shard created by an older binary's larger tier (or a
+       resplit product) reads one or more "grows" without having grown
+       under this binary — `slots` per shard in the rows above is the
+       authoritative per-shard capacity. */
     uint32_t initial = (uint32_t)slotcask_default_slots_for_splits(sch.splits);
     int grows = 0;
     for (uint32_t s = max_slots; initial > 0 && s > initial; s >>= 1) grows++;

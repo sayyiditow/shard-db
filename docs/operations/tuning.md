@@ -198,7 +198,7 @@ What `splits` does **not** control:
 
 - Total data size. Seg files (`<obj>/seg/<stream>/NNNN.seg`) roll over at `SLOTCASK_SEG_MAX_BYTES` and accumulate without bound. A 100 GB object on `splits=8` is fine on disk; the only question is whether the kf shards stay snappy.
 
-The right value is driven by **per-shard kf load** (live + tombstoned slots), not records-per-shard in the v1 sense. Each kf shard auto-resplits in-place when its slot fill crosses 75 %, doubling capacity — up to the per-shard growth ceiling of 2^31 slots (ENG-13, 2026-12-02: about 1.6 billion records per shard at the 75% trigger; the ceiling scales as splits × 1.6 billion, so an object at `splits = 8` tops out around 12.9 billion records). Below the cap inserts never refuse for capacity; at the cap, writes needing a new slot on that shard are refused until the operator reshards (`vacuum --splits=N`). Resplit cost scales with the shard's entry count (~4–5 s at ~25M entries), which is why the sizing guidance below keeps shards small even though growth itself is automatic.
+The right value is driven by **per-shard kf load** (live + tombstoned slots), not records-per-shard in the v1 sense. Each kf shard auto-resplits in-place when its slot fill crosses 75 %, doubling capacity — up to the per-shard growth ceiling of 2^31 slots (ENG-13, 2026-12-02: about 1.6 billion records per shard at the 75% trigger; the ceiling scales as splits × 1.6 billion, so an object at the `splits = 4` floor tops out around 6.4 billion records). Below the cap inserts never refuse for capacity; at the cap, writes needing a new slot on that shard are refused until the operator reshards (`vacuum --splits=N`). Resplit cost scales with the shard's entry count (~4–5 s at ~25M entries), which is why the sizing guidance below keeps shards small even though growth itself is automatic.
 
 ### Keyfile sizing — initial slots per shard
 
@@ -206,19 +206,20 @@ Slot count per shard is tiered on `splits` (see `slotcask_default_slots_for_spli
 
 | `splits` range | Initial slots/shard | Initial bytes/shard |
 |----------------|--------------------:|--------------------:|
-| ≤ 16           | 1 048 576 (1M)      | 24 MB               |
-| ≤ 128          | 262 144 (256K)      | 6 MB                |
+| ≤ 16           | 524 288 (512K)      | 12 MB               |
+| ≤ 256          | 262 144 (256K)      | 6 MB                |
 | ≤ 1024         | 131 072 (128K)      | 3 MB                |
 | ≤ 4096         | 65 536 (64K)        | 1.5 MB              |
 
-(The tier table is the *initial* sizing only — every tier doubles without limit as the object grows. Resplits stay in-place — each doubling rebuilds one shard, not the whole keyspace.)
+(The tier table is the *initial* sizing only — every tier doubles without limit as the object grows. Resplits stay in-place — each doubling rebuilds one shard, not the whole keyspace. On Linux the initial sizing is physically allocated: a fresh object's keyfiles are block-reserved with `fallocate` at create time, so the "initial bytes" above are real disk use, not sparse address space. Filesystems without `fallocate` fall back to sparse files.)
 
 ### Recommended `splits` by record count
 
 | Expected live records | Recommended `splits` | Live records / kf shard |
 |-----------------------|----------------------|------------------------:|
-| up to 1M              | 8                    | ~125K                   |
-| 1–10M                 | 16                   | 63K – 625K              |
+| up to 1M              | 4 (default)          | ~250K                   |
+| 1–5M                  | 8                    | 125K – 625K             |
+| 5–10M                 | 16                   | 312K – 625K             |
 | 10–50M                | 16                   | 625K – 3.1M             |
 | 50–200M               | 64                   | 780K – 3.1M             |
 | 200M–1B               | 1024                 | 195K – 977K             |
@@ -228,7 +229,7 @@ Slot count per shard is tiered on `splits` (see `slotcask_default_slots_for_spli
 
 Numbers are aimed at keeping each kf shard near the sweet spot so resplit doublings stay rare and cheap. The exact records/shard band is forgiving — kf lookup stays O(1) at any load below the resplit threshold, and growth itself never refuses below the 2^31-slot per-shard ceiling.
 
-The 10–50M and 50–200M rows were revised (2026-09-14) after ingest measurement showed the previous 64-at-10M advice was slower than 16 on every axis — see the measured table below. The trade is deliberate: fewer shards leave ~4× resplit headroom at the top of each band instead of ~16×, and the widening ladder (shard-stats hint, `AUTO_RESHARD`, online `vacuum --splits=N`) moves you up as the live count grows.
+The lowest three bands were re-cut (2026-12-26): `up to 1M → 4`, `1–5M → 8`, `5–10M → 16` — every band keeps at most about 625K records per shard at its top, the tolerance of the old 16-split band. The 10–50M and 50–200M rows were revised (2026-09-14) after ingest measurement showed the previous 64-at-10M advice was slower than 16 on every axis — see the measured table below. The trade is deliberate: fewer shards leave ~4× resplit headroom at the top of each band instead of ~16×, and the widening ladder (shard-stats hint, `AUTO_RESHARD`, online `vacuum --splits=N`) moves you up as the live count grows.
 
 ### Ingest cost scales with `splits` — size for the present, widen later
 
@@ -244,7 +245,7 @@ Parallel ingest peaked at **splits ≈ core count** (16 on the bench host) and f
 
 So the operational rule is: **start at 8; for ingest-heavy objects treat core count as the practical ceiling on `splits`; raise `splits` only when the record count approaches where the table above tells you to.** Capacity growth is automatic and unbounded (per-shard in-place resplit at 75% load, `AUTO_RESHARD_ENABLE` nightly widening — default on — and online `vacuum --splits=N` if you want it sooner): objects grow for as long as the disk holds out, with no capacity refusals. The band table is then an *efficiency* plan, not a capacity one — shards near the sweet spot keep resplits cheap; if you know an object will hold tens of millions of records before it exists, create it with the band's `splits` up front — that choice is free at `create-object` time, while widening a 100M-record object later is an online rehash worth planning.
 
-Defaults: `create-object` with no `splits` gives **8** (fine for sub-10M objects — the ~80 % case). For objects already at 50M+ rows set `splits` explicitly per the table above; otherwise let the daemon nag you and `vacuum --splits=N` later, or let the nightly auto-reshard do it for you automatically (on by default; `AUTO_RESHARD_ENABLE=0` to disable — see [configuration.md](../getting-started/configuration.md)).
+Defaults: `create-object` with no `splits` gives **4** (fine for sub-1M objects — the most common case; the sizing ladder widens from there). For objects already at 50M+ rows set `splits` explicitly per the table above; otherwise let the daemon nag you and `vacuum --splits=N` later, or let the nightly auto-reshard do it for you automatically (on by default; `AUTO_RESHARD_ENABLE=0` to disable — see [configuration.md](../getting-started/configuration.md)).
 
 > **The daemon will tell you when to re-split.** Two signals, same sizing table. First, the `RESHARD-HINT` log line: at each growth event (a shard doubling, a pregrow) the daemon checks the object's *total* live record count against the same lookup the nightly sweep uses, and — the first time a given recommendation level is reached — logs `RESHARD-HINT: <obj> holds ~N live records at splits=S — the sizing table recommends splits=R. Run vacuum --splits=R now, or let the nightly auto-reshard handle it.` Second, `./shard-db shard-stats <dir> <object>` reports the same recommendation on demand, regardless of how evenly load is spread across shards. Separately, if max/min shard skew exceeds 4× the output flags `shard load is skewed — check key distribution` — a distribution/key-hashing health check, not a sizing recommendation. At `MAX_SPLITS=4096` and still nagging (10B+ live records), partition the object instead.
 

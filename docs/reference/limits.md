@@ -6,17 +6,17 @@ Hard caps and practical bounds. Everything here is enforced at compile time unle
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `MIN_SPLITS` | 8 | Minimum kf-shards per object at `create-object`. At the floor, `index_splits_for(8) = 2` per-field idx shards — preserves k-way-merge parallelism on indexed reads while giving small-server (2–4 core) deployments a tighter sizing option for sub-1M-row objects. |
-| `DEFAULT_SPLITS` | 8 | Used by `create-object` when `splits` is omitted or 0. Tuned for the common sub-1M-row case; specify `splits` explicitly for larger workloads. |
+| `MIN_SPLITS` | 4 | Minimum kf-shards per object at `create-object`. At the floor, `index_splits_for(4) = 1` per-field idx shard — a small object keeps a single idx file per indexed field while giving tiny deployments the smallest useful shard count. |
+| `DEFAULT_SPLITS` | 4 | Used by `create-object` when `splits` is omitted or 0. Tuned for the common sub-1M-row case (4 shards × 512K-slot shards ≈ 1.5 M records at the 75 % trigger); specify `splits` explicitly for larger workloads. |
 | `MAX_SPLITS` | 4096 | Maximum shards per object. Filename is `NNN.kf` (3 hex digits), so this is structural — not a policy knob. |
-| Allowed `splits` set | `{8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` | `splits` must be a power of 2 in this set. Other values are rejected at `create-object` and `vacuum --splits`. |
+| Allowed `splits` set | `{4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` | `splits` must be a power of 2 in this set. Other values are rejected at `create-object` and `vacuum --splits`. |
 | `MAX_KEY_CEILING` | 1024 bytes | Hard upper limit on per-object `max_key`. Keys are stored raw inside each segment record (length-prefixed by `klen` in the 24B seg header). |
 | `MAX_FIELDS` | 256 | Max fields per typed schema (bumped from 64 in 2026.04.2). |
 | `MAX_LINE` | 65 536 bytes | Internal buffer size for queries and intermediate strings. |
 | `MAX_AGG_SPECS` | 32 | Max aggregate specs in one `aggregate` query; more answers `too many aggregates (max 32)` (JSON and NQL). |
 | `MAX_CRITERIA_DEPTH` | 16 | Maximum nesting depth of AND/OR criteria trees. |
 | `MAX_INTERSECT_LEAVES` | 8 | Maximum number of indexed AND-leaves the planner will intersect via `PRIMARY_INTERSECT`. Trees with more eligible leaves fall back to `PRIMARY_LEAF`. |
-| Per-kf-shard slot growth | 2^31 slots | Auto-resplit doubles a shard's slots at ~75–80 % load up to the ENG-13 growth ceiling of 2^31 slots (≈1.6 billion records per shard at the 75% trigger; at the minimum `splits = 8` an object holds at most ≈12.9 billion records, and the ceiling scales as splits × 1.6 billion). At the cap, request-path writes needing a new slot on the shard are refused until `vacuum --splits=N`: bulk stages fail closed with a rate-limited `KF_SHARD_CAP` log line and a per-record "kf shard full" error; single new-key inserts are refused at ≥75% load; single-write updates of existing keys and marker replay continue (bulk stages refuse every write to the shard, updates included). Below the cap the only transient refusal is a bulk-insert shard stage that fails closed while that shard's growth is temporarily impossible (`BULK_STAGE_UNGROWN`; retry). When the sizing table says the object outgrew its splits, a `RESHARD-HINT` log line fires and the nightly auto-reshard sweep (default on) widens it — at normal sizing the ceiling is never reached. |
+| Per-kf-shard slot growth | 2^31 slots | Auto-resplit doubles a shard's slots at ~75–80 % load up to the ENG-13 growth ceiling of 2^31 slots (≈1.6 billion records per shard at the 75% trigger; at the minimum `splits = 4` an object holds at most ≈6.4 billion records, and the ceiling scales as splits × 1.6 billion). At the cap, request-path writes needing a new slot on the shard are refused until `vacuum --splits=N`: bulk stages fail closed with a rate-limited `KF_SHARD_CAP` log line and a per-record "kf shard full" error; single new-key inserts are refused at ≥75% load; single-write updates of existing keys and marker replay continue (bulk stages refuse every write to the shard, updates included). Below the cap the only transient refusal is a bulk-insert shard stage that fails closed while that shard's growth is temporarily impossible (`BULK_STAGE_UNGROWN`; retry). When the sizing table says the object outgrew its splits, a `RESHARD-HINT` log line fires and the nightly auto-reshard sweep (default on) widens it — at normal sizing the ceiling is never reached. |
 | `SLOTCASK_MAX_STREAMS` | 16 | Maximum streams per object (segment-write lanes). Actual count picked from nproc at `create-object` time. |
 | `SLOTCASK_SEG_MAX_BYTES` | 128 MB | Segment file rotation point. |
 | kf resplit trigger | 75 % (inline) / 50 % (pre-grow) | Shard doubles in place when `header.total × 4 ≥ capacity × 3` (75 %, inline path). Bulk-insert pre-grow triggers at 50 % (`count × 2 ≥ slots`). |
@@ -34,7 +34,7 @@ Changing these requires recompiling. Most don't need to change.
 | numeric precision / scale | P ≤ 1000, S −1000..1000 | `numeric:P,S` on packed objects. Legacy: S ≤ 18, value must fit a scaled int64. |
 | bare numeric digits | 131 072 integer + 16 383 fractional | Bare `numeric` on packed objects; one more digit in either part is rejected. |
 | Total record payload | derived | Sum of typed-field sizes (`value_size` in `describe-object`). Not user-configurable. Stored in segment files; the 24-byte seg header + `klen` bytes of key precede it. |
-| Per-kf-shard live records (default tier) | 12.8M | Resplit ceiling × 80 % load. The 2^31-slot growth ceiling is the hard limit above this; a `splits=4096` object can hold tens of billions of live records before any single shard approaches it. |
+| Per-kf-shard live records (default tier) | 6.3M | Resplit ceiling × 80 % load. The 2^31-slot growth ceiling is the hard limit above this; a `splits=4096` object can hold tens of billions of live records before any single shard approaches it. |
 | Fields per object | 256 | `MAX_FIELDS`. Includes tombstoned fields until compact. |
 | New field name | 127 bytes, ASCII `[A-Za-z0-9_.-]` | First character a letter, digit or `_`; not `index.conf` / `index.conf.*` (ignoring case); unique ignoring case. Existing names are not re-validated. |
 | Loaded objects per process | 65 536 | The typed-schema cache holds one entry per object that has been loaded, grown on demand (it used to be 256 fixed slots, so the 257th object in a process could not load at all). Entries are allocated when first used. A load past the cap fails with a logged `typed schema cache cannot store the schema (No space left on device)`; dropping objects frees entries for reuse. |
@@ -88,7 +88,7 @@ Changing these requires recompiling. Most don't need to change.
 | Thing | Limit | Notes |
 |---|---|---|
 | kf shards per object | 4096 (`MAX_SPLITS`) | Filename format (`NNN.kf`). Typical sweet spot is 78K–200K records/kf-shard at create time — see [Tuning → Sizing splits (v2 / slotcask)](../operations/tuning.md#sizing-splits-v2-slotcask). |
-| Per-field idx-shards | `index_splits_for(splits)` | Non-linear curve in `src/db/types.h`: `8→2, 16→4, 32→4, 64→8, 128→16, 256→16, 512→32, 1024→64, 2048→64, 4096→128`. Reads fan out across all idx-shards in parallel; writes route by record hash to one. |
+| Per-field idx-shards | `index_splits_for(splits)` | Non-linear curve in `src/db/types.h`: `4→1, 8→2, 16→4, 32→4, 64→8, 128→16, 256→16, 512→32, 1024→64, 2048→64, 4096→128`. Reads fan out across all idx-shards in parallel; writes route by record hash to one. |
 | Streams per object | `min(nproc, 16)` | Append-write lanes. Fixed at `create-object` time, immutable for the object's life unless `vacuum` self-heals a streams-mismatch. |
 | Segment files per stream | filesystem-limited | Rotate at 128 MB. Direction-C vacuum pair-merges sparse non-active segs to reclaim space. |
 | Objects per tenant (`<dir>`) | filesystem-limited | No internal cap. |

@@ -29,7 +29,7 @@ Create a new typed object. See [Quick start](../getting-started/quickstart.md) f
 |---|---|---|---|
 | `dir` | yes | — | Tenant dir. Auto-registered if new. Must be a plain tenant name (no `/`, `\`, `:`, control characters or `..`, no leading dot, at most 64 bytes); a leading dot is reserved for `$DB_ROOT/.trash`. |
 | `object` | yes | — | Object name. |
-| `splits` | no | `8` (`DEFAULT_SPLITS`) | Initial shard count. Must be a power of 2 in `[8, 4096]` (`MIN_SPLITS`–`MAX_SPLITS`). The default is tuned for sub-1M-row objects; pass `splits` explicitly for larger workloads. |
+| `splits` | no | `4` (`DEFAULT_SPLITS`) | Initial shard count. Must be a power of 2 in `[4, 4096]` (`MIN_SPLITS`–`MAX_SPLITS`). The default is tuned for sub-1M-row objects; pass `splits` explicitly for larger workloads. |
 | `max_key` | no | `64` | Max key length in bytes. Hard ceiling 1024 (`MAX_KEY_CEILING`). |
 | `fields` | yes | — | Array of typed field specs. See [Concepts → Typed records](../concepts/typed-records.md). |
 | `indexes` | no | `[]` | Fields to index at creation. Single or composite (`"a+b"`). |
@@ -420,7 +420,7 @@ Plain `vacuum --compact` (no `splits`) leaves indexes alone — the per-field sh
 
 ### Parameters
 
-- `splits`: absent or `null` = no reshard. Otherwise a bare JSON integer or a quoted string of digits, ≥ 1; anything else (`"abc"`, `0`, `-16`, `16.5`, `true`) is refused with `splits must be a positive integer` and nothing runs (2026.12.1; it used to fall back to a light vacuum). A positive value that is not a power of 2 in [8, 4096] is refused with `splits=<n> invalid; must be a power of 2 in {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}`.
+- `splits`: absent or `null` = no reshard. Otherwise a bare JSON integer or a quoted string of digits, ≥ 1; anything else (`"abc"`, `0`, `-16`, `16.5`, `true`) is refused with `splits must be a positive integer` and nothing runs (2026.12.1; it used to fall back to a light vacuum). A positive value that is not a power of 2 in [4, 4096] is refused with `splits=<n> invalid; must be a power of 2 in {4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}`.
 - `compact`: absent/`null` = false; `true`, `false`, `"true"`, `"false"` accepted; anything else (`1`, `"yes"`) is refused with `compact must be true or false`.
 
 ### Free-space preflight and failures

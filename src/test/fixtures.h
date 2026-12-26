@@ -101,6 +101,11 @@ int test_env_test_hook_clear(TestEnv *env);
    (initial slots at open, test-only growth cap in pre-grow/stage).
    0/0 disarms. Requires a test-server daemon (test_control_fd >= 0). */
 int test_env_ctl_set_kf_seams(TestEnv *env, size_t initial, size_t max);
+/* Arm the kf allocation seams in the TEST_BUILD daemon: `inject_errno` =
+   one-shot errno for the next kf_alloc_file (0 disarms), `fallocate` = 1
+   makes the daemon actually reserve kf blocks (test builds default to the
+   sparse ftruncate path). Requires a test-server daemon. */
+int test_env_ctl_set_kf_alloc(TestEnv *env, int inject_errno, int fallocate);
 /* Bitmap-remap fault injection: mode 1 = fail prepare/stage, 2 = unconfirmed commit msync,
    3 = fail the keyfile rename; the next `count` hits fire. mode 0 disarms. */
 int test_env_ctl_set_bmfix_fault(TestEnv *env, int mode, int count);

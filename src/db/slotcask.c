@@ -172,6 +172,10 @@ _Atomic long g_shard_test_res_mismatch;
  * the channel ACK is not C synchronization. */
 _Atomic size_t g_shard_test_kf_initial_slots;
 _Atomic size_t g_shard_test_kf_max_slots;
+/* kf allocation seams (see shard_test_ctl.h). alloc_fail is ONE-SHOT: the
+ * first kf_alloc_file call after arming consumes it. */
+_Atomic int g_shard_test_kf_alloc_fail;
+_Atomic int g_shard_test_kf_fallocate;
 /* Bitmap-remap fault injection (tests): mode 1 = fail the prepare/stage step,
    2 = report the commit msync as unconfirmed, 3 = fail the keyfile rename;
    the next `count` hits of that mode fire. */
@@ -537,6 +541,50 @@ static void kfcache_invalidate_prefix(const char *prefix) {
 #define KF_OPEN_MAGIC_WAIT_ATTEMPTS    100
 #define KF_OPEN_MAGIC_WAIT_INTERVAL_MS 2
 
+/* Size `fd` to `size` bytes and reserve the blocks. The kf body is written
+   through a shared mapping (bulk commit windows store whole records via
+   map stores); a sparse hole there faults with SIGBUS on a full disk,
+   whereas a reservation fails here with ENOSPC before any data is
+   committed. The plain ftruncate always runs first (it defines the file's
+   size); fallocate then reserves the blocks. Filesystems that cannot
+   (EOPNOTSUPP/ENOSYS/EINVAL — macOS has no fallocate at all) fall back to
+   the plain sparse extend with one log line per process; any other failure
+   (ENOSPC) fails the call and the caller aborts what it was doing. Test
+   builds default to the sparse path (g_shard_test_kf_fallocate — fallocate
+   on tmpfs commits RAM) and can inject a one-shot errno
+   (g_shard_test_kf_alloc_fail); an injected EOPNOTSUPP/ENOSYS/EINVAL
+   exercises the fallback, anything else fails the call. */
+int kf_alloc_file(int fd, size_t size) {
+    if (ftruncate(fd, (off_t)size) != 0) return -1;
+    int fr = 0, e = 0;
+#ifdef TEST_BUILD
+    int inject = atomic_exchange(&g_shard_test_kf_alloc_fail, 0);
+    if (inject != 0) { fr = -1; e = inject; }          /* shares the handling below */
+    else if (!atomic_load(&g_shard_test_kf_fallocate)) return 0;
+#endif
+    if (fr == 0) {
+#ifdef __linux__
+        do {
+            fr = fallocate(fd, 0, 0, (off_t)size);
+        } while (fr != 0 && errno == EINTR);
+        if (fr != 0) e = errno;
+#else
+        return 0;   /* F_PREALLOCATE is out of scope; other platforms stay sparse */
+#endif
+    }
+    if (fr == 0) return 0;
+    if (e == EOPNOTSUPP || e == ENOSYS || e == EINVAL) {
+        static _Atomic int fallback_logged;
+        if (atomic_exchange(&fallback_logged, 1) == 0)
+            LOG_WARN(LOG_SUB_SLOTCASK,
+                     "kf fallocate unsupported on this filesystem (%s); "
+                     "keyfile stays sparse", strerror(e));
+        return 0;
+    }
+    errno = e;
+    return -1;
+}
+
 /* Open + size + mmap a keyfile shard. Caller may NOT hold g_kfcache_lock when
    the file system call could block, so we do the heavy lifting outside the
    table mutex (matching bt_open_file's contract in btree.c). */
@@ -573,18 +621,51 @@ static int kf_open_file(const char *path, size_t slots_capacity, int writer,
     if (fstat(fd, &st) < 0) { close(fd); return -1; }
 
     if (created_fresh || (size_t)st.st_size == 0) {
-        /* Brand-new file. Size + initialise header. */
+        /* Brand-new file. Size + reserve blocks + initialise header. */
         if (!writer) { close(fd); return -1; }
-        if (ftruncate(fd, (off_t)want) < 0) { close(fd); return -1; }
-    } else if ((size_t)st.st_size < want) {
-        /* Pre-existing file but smaller than requested. Pre-release we treat
-           any headerless/old-format kf as garbage and refuse — operator is
-           expected to wipe DB_ROOT before upgrading. */
-        if (!writer) { close(fd); return -1; }
-        if (ftruncate(fd, (off_t)want) < 0) { close(fd); return -1; }
-    } else if ((size_t)st.st_size > want) {
-        /* Existing file is bigger than the default (auto-resplit grew it).
-           Use the actual size for the mmap; slot count derives from it. */
+        if (kf_alloc_file(fd, want) < 0) {
+            int e = errno;
+            /* Unlink only the file THIS call created. A pre-existing
+               zero-size file (a crash before the header was stamped, an
+               operator touch) is someone else's state and stays, but the
+               size the failed allocation gave it is truncated back to 0
+               (only while it still has the size we set, so a racing opener
+               that already sized it is not cut under its mapping). */
+            if (created_fresh) {
+                unlink(path);
+            } else {
+                struct stat st2;
+                if (fstat(fd, &st2) == 0 && (size_t)st2.st_size == want)
+                    (void)ftruncate(fd, 0);
+            }
+            close(fd);
+            errno = e;
+            return -1;
+        }
+    } else {
+        /* Non-empty file: mapped at its OWN size, by readers and writers
+           alike. The tier only sizes an empty or freshly created file —
+           capacity always derives from the file size, so a populated file
+           smaller than the tier (an older binary's larger tier, a resplit
+           product) is never re-sized here: extending it would change the
+           slot count and the hash % slots probe, silently hiding every
+           record; failing the reader would make "skip this shard" callers
+           silently lose the shard's records. A non-empty file whose size
+           is not 24 + n*24 with n >= 1 is damage and fails EINVAL. */
+        if ((size_t)st.st_size < SLOTCASK_KF_HDR_SIZE + sizeof(SlotcaskKfEntry) ||
+            ((size_t)st.st_size - SLOTCASK_KF_HDR_SIZE) %
+                sizeof(SlotcaskKfEntry) != 0) {
+            /* A damaged shard is never cached, so every acquire retries it:
+               rate-limit to the first report and every 1000th after. */
+            static _Atomic unsigned long bad_size_reports;
+            if (atomic_fetch_add(&bad_size_reports, 1) % 1000 == 0)
+                LOG_ERROR(LOG_SUB_SLOTCASK,
+                          "KF_BAD_SIZE path=%s size=%lld: not 24 + n*24; the shard is damaged "
+                          "(restore from backup or reindex)", path, (long long)st.st_size);
+            close(fd);
+            errno = EINVAL;
+            return -1;
+        }
         want = (size_t)st.st_size;
     }
 
@@ -2878,11 +2959,11 @@ int slotcask_streams_for_nproc(void) {
     return 16;
 }
 
-/* Pick kf slots/shard from a tier table keyed on `splits`. Per-tier
-   targets ~50 % load at 78K-200K rec/shard (CLAUDE.md sweet spot).
-   Total kf footprint stays bounded (24 MB at splits=8 → 6 GB at
-   splits=4096); auto-resplit handles any tier overshoot. See the
-   comment block in slotcask.h for the full table + rationale. */
+/* Pick kf slots/shard from a tier table keyed on `splits`. Total capacity
+   at the 75 % growth trigger is non-decreasing with `splits`; it is equal
+   exactly where a tier step halves the slots as the splits double
+   (16/32, 256/512, 1024/2048). Auto-resplit handles any tier overshoot.
+   See the comment block in slotcask.h for the full table + rationale. */
 size_t slotcask_default_slots_for_splits(int splits) {
 #ifdef TEST_BUILD
     /* Keep every consumer of the default tier (bitmap sizing included)
@@ -2890,9 +2971,9 @@ size_t slotcask_default_slots_for_splits(int splits) {
     size_t test_initial = atomic_load(&g_shard_test_kf_initial_slots);
     if (test_initial) return test_initial;
 #endif
-    if (splits <= 16)   return 1024u * 1024;   /* 1M  */
-    if (splits <= 128)  return 256u  * 1024;   /* 256K */
-    if (splits <= 1024) return 128u  * 1024;   /* 128K */
+    if (splits <= 16)   return 512u * 1024;    /* 512K */
+    if (splits <= 256)  return 256u * 1024;    /* 256K */
+    if (splits <= 1024) return 128u * 1024;    /* 128K */
     return 64u * 1024;                         /* 64K  */
 }
 
@@ -3367,12 +3448,12 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
         return -1;
     }
 
-    /* === Phase A: open + ftruncate + mmap new file === */
+    /* === Phase A: open + reserve + mmap new file === */
     char new_path[PATH_MAX];
     snprintf(new_path, sizeof(new_path), "%s.new", e->path);
     int new_fd = open(new_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (new_fd < 0) return -1;
-    if (ftruncate(new_fd, (off_t)new_size) < 0) {
+    if (kf_alloc_file(new_fd, new_size) < 0) {
         close(new_fd); unlink(new_path); return -1;
     }
     /* MAP_POPULATE prefaults every page of the new mapping in one syscall,
