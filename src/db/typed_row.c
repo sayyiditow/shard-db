@@ -138,7 +138,14 @@ void typed_prepared_free(TypedPrepared *p){
     size_t n=p->schema?(size_t)p->schema->nfields:(size_t)MAX_FIELDS;
     if(n>MAX_FIELDS)n=MAX_FIELDS;
     for(size_t i=0;i<n;i++)free(p->owned[i]);
-    memset(p,0,sizeof(*p));
+    /* Only indexes below the schema's field count are ever written, so clearing that prefix (and the
+     * scalars) restores the all-zero state without touching the ~8 KB of untouched array tail. A
+     * prepared row with no schema bound has had nothing written through the schema: clear it whole. */
+    if(!p->schema){memset(p,0,sizeof(*p));return;}
+    memset(p->cells,0,n*sizeof(p->cells[0]));
+    memset(p->owned,0,n*sizeof(p->owned[0]));
+    memset(p->seen,0,n*sizeof(p->seen[0]));
+    p->schema=NULL;p->bytes=0;p->heap=0;p->checked=0;
 }
 static int prepared_check(const TypedPrepared *p,char *err,size_t cap){
     if(!p||(!(p->checked&&p->schema)&&!packed_schema_ok(p->schema)))
@@ -241,7 +248,8 @@ done:if(!rc)p->seen[i]=1;
 }
 int typed_prepared_zero(const TypedSchema *ts,TypedPrepared *p,char *err,size_t cap){
     if(!p||!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
-    typed_prepared_free(p);p->schema=ts;p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
+    if(p->schema)typed_prepared_free(p);   /* a freshly initialised row is already zero */
+    p->schema=ts;p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
     for(int i=0;i<ts->nfields;i++)p->cells[i]=(PkrCell){NULL,0,1};
     /* Zero cells that need no allocation point at shared read-only zero bytes
      * (cells are const views; only owned[] is ever freed). */
@@ -261,7 +269,7 @@ int typed_prepared_zero(const TypedSchema *ts,TypedPrepared *p,char *err,size_t 
             if(typed_prepared_set(p,(size_t)i,&in,err,cap))goto fail;
         }
     }
-    memset(p->seen,0,sizeof(p->seen));return 0;
+    memset(p->seen,0,(size_t)ts->nfields*sizeof(p->seen[0]));return 0;
 fail:typed_prepared_free(p);return -1;
 }
 int typed_prepared_old(const TypedSchema *ts,const SlotcaskOldRecord *old,

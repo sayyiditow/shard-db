@@ -1215,6 +1215,7 @@ size_t typed_bulk_index_bridge_bytes(size_t count){
 }
 static int typed_bulk_index_compute(const SlotcaskOldRecord *old,SlotcaskBulkRec *rec){
     V2BulkInsCtx *c=rec->user_ctx;
+    if(!c->original_compute)return 0;   /* prebuilt plain inserts carry no value_compute */
     rec->user_ctx=c->original_user;
     int rc=c->original_compute(old,rec);
     rec->user_ctx=c;

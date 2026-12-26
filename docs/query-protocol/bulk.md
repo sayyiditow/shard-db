@@ -57,6 +57,8 @@ File content is the same JSON (either shape — one big object or one big array,
 
 `bulk-insert` is a **true upsert**: if a key already exists, its record is overwritten and any stale index entries pointing at the old value are dropped before the new entry is written. Pass `"if_not_exists": true` to make it idempotent (existing keys are skipped, response includes `"skipped":N`).
 
+A plain upsert never reads the old record to build the new one, so a corrupt stored record is simply overwritten rather than failing the row. Requests with `if_not_exists`, `auto_create`/`seq` defaults, or partial updates still read the old record.
+
 An ordered index key must fit the B+ tree's 544-byte encoded-key limit,
 including NULL tiers and every composite component. A standalone varchar
 therefore permits at most 543 content bytes in an ordered index. Insert and

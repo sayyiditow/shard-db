@@ -152,6 +152,15 @@ void bulk_barrier_seq_log_reset(void) {
 }
 _Atomic long g_shard_test_gate_held_max;
 _Atomic long g_shard_test_bulk_chains;
+_Atomic long g_seg_ext_claims;
+_Atomic long g_seg_ext_pause_nth;
+_Atomic int  g_seg_ext_pause_when = 1;
+_Atomic long g_seg_ext_parked;
+_Atomic int  g_seg_ext_release;
+_Atomic long g_seg_ext_fail_nth;
+_Atomic int  g_seg_ext_fail_errno;
+_Atomic long g_seg_ext_crash_after;
+_Atomic long g_shard_test_staged_in_wave;   /* records staged by the batched P wave */
 _Atomic long g_shard_test_res_checks;
 _Atomic long g_shard_test_res_checks_nonempty;
 _Atomic long g_shard_test_res_mismatch;
@@ -635,6 +644,7 @@ static inline void kf_handle_from_entry(SlotcaskKfHandle *h, KfCacheEntry *e) {
     h->map = (SlotcaskKfEntry *)(e->base + SLOTCASK_KF_HDR_SIZE);
     h->map_size = e->map_size;
     h->capacity = e->capacity;
+    h->map_stores = 0;
 }
 
 /* Populate handle's hdr/map/capacity from a freshly-opened uncached mmap. */
@@ -648,6 +658,7 @@ static inline void kf_handle_from_uncached(SlotcaskKfHandle *h,
     h->map = (SlotcaskKfEntry *)(base + SLOTCASK_KF_HDR_SIZE);
     h->map_size = sz;
     h->capacity = (sz - SLOTCASK_KF_HDR_SIZE) / sizeof(SlotcaskKfEntry);
+    h->map_stores = 0;
 }
 
 static void kf_open_inflight_release(int *slot_ptr) {
@@ -727,6 +738,7 @@ static int kfcache_acquire_ex(SlotcaskKfHandle *h, const char *path,
     h->map = NULL;
     h->map_size = 0;
     h->capacity = 0;
+    h->map_stores = 0;
 
     /* A thread that never bound its own g_db (e.g. a raw pthread spawned
        directly by a caller using the low-level SlotcaskDb API, bypassing
@@ -1084,6 +1096,7 @@ void kfcache_release(SlotcaskKfHandle *h) {
     h->map = NULL;
     h->map_size = 0;
     h->capacity = 0;
+    h->map_stores = 0;
 }
 
 int kfcache_acquire(SlotcaskKfHandle *h, const char *path,
@@ -1124,6 +1137,14 @@ RecoveryIndexDiffFn g_recovery_index_diff_fn = NULL;
    BULK_MERGE_MAX_JOINERS is defined exactly once, here: this block
    precedes both the queue-operations block and the chain-flush region,
    which both rely on it. */
+#define BULK_MAPSTORE_DEFAULT_MIN 64   /* windows with at least this many records store through the mapping (Linux) */
+#ifdef TEST_BUILD
+_Atomic size_t g_shard_test_mapstore_min;       /* 0 = default */
+_Atomic long   g_shard_test_mapstore_windows;   /* windows that used mapping stores */
+#define BULK_MAPSTORE_MIN (atomic_load(&g_shard_test_mapstore_min) ? atomic_load(&g_shard_test_mapstore_min) : (size_t)BULK_MAPSTORE_DEFAULT_MIN)
+#else
+#define BULK_MAPSTORE_MIN ((size_t)BULK_MAPSTORE_DEFAULT_MIN)
+#endif
 #define BULK_MERGE_MAX_JOINERS 4
 
 struct BulkGateWaiter;
@@ -2435,37 +2456,47 @@ static int segcache_drop_slot(int slot, CacheDropReason reason, int wait) {
 }
 
 /* Open + ftruncate to slotcask_seg_max_bytes() (sparse) + mmap MAP_SHARED. */
+/* Shared segment-file creation (create=1 semantics, no mmap): mkdir,
+   O_CREAT, the I3 directory fsync whenever the file is empty, then
+   ftruncate up to seg_max. Used by seg_open_file and by the pre-extension
+   zero-writer, so no path can create a file without the directory fsync
+   (a bare open after a failed directory fsync would skip it). Returns the
+   descriptor or -1 with errno. */
+static int seg_create_open(const char *path) {
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = 0; mkdirp_local(dir); }
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) return -1;
+    /* I3: a freshly created segment file's directory entry must be
+       durable before any marker can reference the file. Creation is
+       rare (first touch / rotation), so an immediate dir fsync is
+       cheap and covers every writer path — single-record, legacy
+       bulk, and deferred requests alike. A pre-existing empty file
+       is indistinguishable from a new one; the extra fsync is
+       harmless. */
+    struct stat dst;
+    if (fstat(fd, &dst) != 0) {
+        int e = errno; close(fd); errno = e;
+        return -1;
+    }
+    if (dst.st_size == 0 && fsync_dir(dir) != 0) {
+        int e = errno; close(fd); errno = e;
+        return -1;
+    }
+    size_t seg_max = slotcask_seg_max_bytes();
+    if ((size_t)dst.st_size < seg_max && ftruncate(fd, (off_t)seg_max) < 0) {
+        int e = errno; close(fd); errno = e;
+        return -1;
+    }
+    return fd;
+}
+
 static int seg_open_file(const char *path, int create,
                          int *out_fd, uint8_t **out_map, size_t *out_size,
                          dev_t *out_dev, ino_t *out_ino) {
-    int fd;
-    if (create) {
-        char dir[PATH_MAX];
-        snprintf(dir, sizeof(dir), "%s", path);
-        char *slash = strrchr(dir, '/');
-        if (slash) { *slash = 0; mkdirp_local(dir); }
-        fd = open(path, O_RDWR | O_CREAT, 0644);
-        if (fd >= 0) {
-            /* I3: a freshly created segment file's directory entry must be
-               durable before any marker can reference the file. Creation is
-               rare (first touch / rotation), so an immediate dir fsync is
-               cheap and covers every writer path — single-record, legacy
-               bulk, and deferred requests alike. A pre-existing empty file
-               is indistinguishable from a new one; the extra fsync is
-               harmless. */
-            struct stat dst;
-            if (fstat(fd, &dst) != 0) {
-                close(fd);
-                return -1;
-            }
-            if (dst.st_size == 0 && fsync_dir(dir) != 0) {
-                close(fd);
-                return -1;
-            }
-        }
-    } else {
-        fd = open(path, O_RDWR);
-    }
+    int fd = create ? seg_create_open(path) : open(path, O_RDWR);
     if (fd < 0) return -1;
 
     size_t seg_max = slotcask_seg_max_bytes();
@@ -4186,7 +4217,7 @@ static void kf_warn_unbooked_reuse(SlotcaskKfHandle *kh) {
  * the void store sites: it is parked in a thread-local and surfaces as a
  * failed K sync (the marker stays and forward replay redoes the write). */
 static inline int kf_pw_ok(const SlotcaskKfHandle *kh) {
-    return kh && kh->writer && kh->fd >= 0;
+    return kh && kh->writer && kh->fd >= 0 && !kh->map_stores;
 }
 
 /* Returns 0, or -1 with the failure parked in tls_kf_pwrite_err. Callers
@@ -4304,9 +4335,12 @@ static void kf_recount_if_pwrite_failed(SlotcaskKfHandle *kh, unsigned seq0) {
 /* Mutating write at a slot found by a prior kf_plan_insert_slot /
    kf_plan_window_insert_slot call. Identical bookkeeping to the old
    kf_put_new's write branches (tombstone reclaim vs fresh-slot occupy). */
-static void kf_commit_planned_slot(SlotcaskKfHandle *kh, const KfInsertPlan *plan,
+/* dtot/ddel (both NULL or both set): when set, the header counter changes are accumulated there for the
+   caller to write once per window (kf_hdr_flush_deltas) instead of one pwrite per record. */
+static void kf_commit_planned_slot_ex(SlotcaskKfHandle *kh, const KfInsertPlan *plan,
                                     uint8_t stream_id, uint16_t file_id, uint32_t offset,
-                                    size_t *used_delta, size_t *out_slot) {
+                                    size_t *used_delta, size_t *out_slot,
+                                    int64_t *dtot, int64_t *ddel) {
     SlotcaskKfEntry *kf = kh->map;
     SlotcaskKfHeader *hdr = kh->hdr;
     SlotcaskKfEntry *t = &kf[plan->target_slot];
@@ -4342,7 +4376,18 @@ static void kf_commit_planned_slot(SlotcaskKfHandle *kh, const KfInsertPlan *pla
         t->offset = offset;
         __atomic_store_n(&t->flag, 1, __ATOMIC_RELEASE);
     }
-    if (hdr) {
+    if (hdr && dtot) {
+        if (plan->reused_tomb) {
+            if ((int64_t)hdr->deleted + *ddel > 0) {
+                (*ddel)--;
+            } else {
+                (*dtot)++;
+                kf_warn_unbooked_reuse(kh);
+            }
+        } else {
+            (*dtot)++;
+        }
+    } else if (hdr) {
         if (plan->reused_tomb) {
             if (hdr->deleted) {
                 kf_hdr_set_deleted(kh, hdr->deleted - 1);
@@ -4364,6 +4409,20 @@ static void kf_commit_planned_slot(SlotcaskKfHandle *kh, const KfInsertPlan *pla
     }
     (*used_delta)++;
     if (out_slot) *out_slot = plan->target_slot;
+}
+
+static void kf_commit_planned_slot(SlotcaskKfHandle *kh, const KfInsertPlan *plan,
+                                    uint8_t stream_id, uint16_t file_id, uint32_t offset,
+                                    size_t *used_delta, size_t *out_slot) {
+    kf_commit_planned_slot_ex(kh, plan, stream_id, file_id, offset, used_delta, out_slot,
+                              NULL, NULL);
+}
+
+/* Apply the accumulated counter deltas of one window: one pwrite per changed counter. */
+static void kf_hdr_flush_deltas(SlotcaskKfHandle *kh, int64_t dtot, int64_t ddel) {
+    if (!kh->hdr) return;
+    if (dtot) kf_hdr_set_total(kh, (uint64_t)((int64_t)kh->hdr->total + dtot));
+    if (ddel) kf_hdr_set_deleted(kh, (uint64_t)((int64_t)kh->hdr->deleted + ddel));
 }
 
 /* Writes a tombstone at a kf slot that kf_plan_window_insert_slot reserved
@@ -5915,17 +5974,219 @@ static int pool_split_leftover(SlotcaskDb *db, uint8_t stream_id,
 
 /* ============================================================ Append path */
 
+/* Segment pre-extension (docs/plans/2026-12-26-segment-preextend.md).
+   Invariant I1: a returned range never ends above the stream's ready_end
+   for the file it names, so every handed-out byte was zero-written (or held
+   data) first. All state is under rotation_lock; the zero-write happens
+   outside it, on a private descriptor (never the segment cache). */
+#define SLOTCASK_EXT_CHUNK ((size_t)32 << 20)
+#define SLOTCASK_EXT_MIN   ((size_t)256 << 10)
+
+#ifdef TEST_BUILD
+static _Atomic size_t g_seg_ext_chunk_test = 0;
+void slotcask_test_set_ext_chunk(size_t bytes) {
+    atomic_store(&g_seg_ext_chunk_test, bytes);
+}
+#endif
+
+static size_t seg_ext_chunk(void) {
+#ifdef TEST_BUILD
+    size_t t = atomic_load(&g_seg_ext_chunk_test);
+    if (t) return t;
+#endif
+    return SLOTCASK_EXT_CHUNK;
+}
+
+/* Ramped chunk: min(chunk, max(256 KiB, reserve_off)) rounded up to a power
+   of two, so a stream with little data allocates little. */
+static size_t seg_ext_ramped(uint64_t reserve_off) {
+    size_t chunk = seg_ext_chunk();
+    size_t floor_ = SLOTCASK_EXT_MIN < chunk ? SLOTCASK_EXT_MIN : chunk;
+    size_t r = floor_;
+    while (r < reserve_off && r < chunk) r <<= 1;
+    return r < chunk ? r : chunk;
+}
+
+#ifdef __linux__
+/* Zero-write [from, to) of one segment file on a private descriptor, then
+   (sync != 0) one fdatasync. Returns 0, or an errno value. */
+static int seg_ext_zero_write(SlotcaskDb *db, int stream_id, uint32_t fid,
+                              size_t from, size_t to, int sync) {
+    static const uint8_t zeros[1 << 20];
+    char path[PATH_MAX];
+    seg_path_for(path, db->data_dir, stream_id, fid);
+    /* Only the first claim of a file (from == 0) may create it; a later claim
+       never recreates a file that compaction removed after a rotation. */
+    int fd = from == 0 ? seg_create_open(path) : open(path, O_RDWR);
+    if (fd < 0) return errno ? errno : EIO;
+    int err = 0;
+    size_t o = from;
+    while (o < to && !err) {
+        size_t n = to - o < sizeof zeros ? to - o : sizeof zeros;
+        ssize_t w = pwrite(fd, zeros, n, (off_t)o);
+        if (w < 0) { if (errno == EINTR) continue; err = errno ? errno : EIO; }
+        else if (w == 0) err = EIO;
+        else o += (size_t)w;
+    }
+    while (!err && sync && fdatasync(fd) != 0) {
+        if (errno == EINTR) continue;
+        err = errno ? errno : EIO;
+    }
+    close(fd);
+    return err;
+}
+
+#ifdef TEST_BUILD
+static void seg_ext_seam_wait(int when, long n) {
+    if (atomic_load(&g_seg_ext_pause_nth) == n &&
+        atomic_load(&g_seg_ext_pause_when) == when &&
+        atomic_exchange(&g_seg_ext_pause_nth, 0) == n) {
+        atomic_fetch_add(&g_seg_ext_parked, 1);
+        while (!atomic_load(&g_seg_ext_release)) usleep(1000);
+    }
+}
+#endif
+
 /* Reserve a single variable-length slot. rec_size includes the header
    + key + value + alignment padding. Rotates if not enough space in the
-   active segment. Returns 0 on success, -1 on error. */
+   active segment, and keeps the zero-written region ahead of the head.
+   Returns 0 on success, -1 on error (errno set; ENOSPC etc. from a failed
+   extension). */
+static int append_reserve_single_varlen(SlotcaskDb *db, SlotcaskStream *p,
+                                         size_t rec_size,
+                                         uint32_t *file_id_out,
+                                         uint32_t *offset_out) {
+    size_t seg_max = slotcask_seg_max_bytes();
+    if (!file_id_out || !offset_out || rec_size > seg_max) {
+        errno = EINVAL;
+        return -1;
+    }
+    pthread_mutex_lock(&p->rotation_lock);
+    int no_prefetch = 0;
+    for (;;) {
+        /* 1. rotate when the record no longer fits */
+        if (p->reserve_off > seg_max - rec_size) {
+            if (p->active_file_id >= UINT16_MAX) {
+                pthread_mutex_unlock(&p->rotation_lock);
+                errno = EFBIG;
+                return -1;
+            }
+            p->active_file_id++;
+            p->reserve_off = 0;
+            p->ready_end = p->claim_end = 0;
+            p->ext_done_seq = p->ext_seq;     /* discards any in-flight claim */
+            pthread_cond_broadcast(&p->ext_cv);
+        }
+        uint32_t fid = p->active_file_id;
+        size_t chunk = seg_ext_ramped(p->reserve_off);
+        int have = 0, claim = 0, step3 = 0;
+        uint32_t got_fid = 0, got_off = 0;
+        uint64_t seq = 0, c_from = 0, c_to = 0;
+        if (p->reserve_off + rec_size <= p->ready_end) {
+            /* 2. servable: hand out; maybe prefetch the next chunk */
+            got_fid = fid; got_off = (uint32_t)p->reserve_off; have = 1;
+            p->reserve_off += rec_size;
+#ifdef TEST_BUILD
+            if (p->reserve_off > p->ready_end) abort();      /* I1 */
+#endif
+            if (!no_prefetch && p->claim_end == p->ready_end &&
+                p->ready_end < seg_max &&
+                p->reserve_off + chunk / 2 >= p->ready_end) {
+                c_from = p->ready_end;
+                c_to = c_from + chunk < seg_max ? c_from + chunk : seg_max;
+                claim = 1;
+            }
+            if (!claim) {
+                pthread_mutex_unlock(&p->rotation_lock);
+                *file_id_out = got_fid; *offset_out = got_off;
+                return 0;
+            }
+        } else if (p->claim_end > p->ready_end) {
+            /* 3a. a claim is in flight: wait for it, then re-evaluate */
+            uint64_t dep = p->ext_seq;
+            while (p->ext_done_seq < dep && p->active_file_id == fid &&
+                   p->reserve_off + rec_size > p->ready_end)
+                pthread_cond_wait(&p->ext_cv, &p->rotation_lock);
+            if (p->active_file_id == fid && p->ext_fail_seq == dep &&
+                p->reserve_off + rec_size > p->ready_end) {
+                int e = p->ext_errno ? p->ext_errno : EIO;
+                pthread_mutex_unlock(&p->rotation_lock);
+                errno = e;
+                return -1;
+            }
+            continue;
+        } else {
+            /* 3b. nothing in flight: claim from ready_end ourselves */
+            c_from = p->ready_end;
+            c_to = c_from + rec_size;
+            c_to = ((c_to + chunk - 1) / chunk) * chunk;
+            if (c_to > seg_max) c_to = seg_max;
+            claim = 1; step3 = 1;
+        }
+        /* claim [c_from, c_to) */
+        seq = ++p->ext_seq;
+        p->claim_end = c_to;
+        pthread_mutex_unlock(&p->rotation_lock);
+
+        int err = 0;
+#ifdef TEST_BUILD
+        long n = atomic_fetch_add(&g_seg_ext_claims, 1) + 1;
+        seg_ext_seam_wait(1, n);
+        if (atomic_load(&g_seg_ext_fail_nth) == n &&
+            atomic_exchange(&g_seg_ext_fail_nth, 0) == n)
+            err = atomic_load(&g_seg_ext_fail_errno) ? atomic_load(&g_seg_ext_fail_errno) : EIO;
+        else
+#endif
+            err = seg_ext_zero_write(db, p->stream_id, fid, c_from, c_to, 1);
+#ifdef TEST_BUILD
+        if (!err && atomic_load(&g_seg_ext_crash_after) == n) _exit(77);
+        seg_ext_seam_wait(2, n);
+#endif
+
+        pthread_mutex_lock(&p->rotation_lock);
+        if (p->active_file_id != fid) {
+            /* discarded by a rotation: touch no ext_* field */
+            if (have) {
+                pthread_mutex_unlock(&p->rotation_lock);
+                *file_id_out = got_fid; *offset_out = got_off;
+                return 0;
+            }
+            continue;                    /* step-3 claimant restarts */
+        }
+        if (!err) {
+            p->ready_end = c_to;
+        } else {
+            p->claim_end = p->ready_end;
+            p->ext_fail_seq = seq;
+            p->ext_errno = err;
+        }
+        if (seq > p->ext_done_seq) p->ext_done_seq = seq;
+        pthread_cond_broadcast(&p->ext_cv);
+        if (have) {
+            pthread_mutex_unlock(&p->rotation_lock);
+            *file_id_out = got_fid; *offset_out = got_off;
+            return 0;
+        }
+        if (err) {
+            pthread_mutex_unlock(&p->rotation_lock);
+            errno = err;
+            return -1;
+        }
+        (void)step3;
+        no_prefetch = 1;   /* served inside this critical section, no prefetch */
+    }
+}
+#else  /* !__linux__: today's reservation, no pre-extension */
 static int append_reserve_single_varlen(SlotcaskDb *db, SlotcaskStream *p,
                                          size_t rec_size,
                                          uint32_t *file_id_out,
                                          uint32_t *offset_out) {
     (void)db;
     size_t seg_max = slotcask_seg_max_bytes();
-    if (!file_id_out || !offset_out || rec_size > seg_max)
+    if (!file_id_out || !offset_out || rec_size > seg_max) {
+        errno = EINVAL;
         return -1;
+    }
     pthread_mutex_lock(&p->rotation_lock);
     if (p->reserve_off > seg_max - rec_size) {
         if (p->active_file_id >= UINT16_MAX) {
@@ -5942,6 +6203,26 @@ static int append_reserve_single_varlen(SlotcaskDb *db, SlotcaskStream *p,
     pthread_mutex_unlock(&p->rotation_lock);
     return 0;
 }
+#endif
+
+#ifdef TEST_BUILD
+int slotcask_test_reserve(SlotcaskDb *db, int stream, size_t rec_size,
+                          uint32_t *fid, uint32_t *off) {
+    return append_reserve_single_varlen(db, &db->streams[stream], rec_size,
+                                        fid, off);
+}
+void slotcask_test_stream_state(SlotcaskDb *db, int stream, uint32_t *fid,
+                                uint64_t *reserve_off, uint64_t *ready_end,
+                                uint64_t *claim_end) {
+    SlotcaskStream *p = &db->streams[stream];
+    pthread_mutex_lock(&p->rotation_lock);
+    if (fid) *fid = p->active_file_id;
+    if (reserve_off) *reserve_off = p->reserve_off;
+    if (ready_end) *ready_end = p->ready_end;
+    if (claim_end) *claim_end = p->claim_end;
+    pthread_mutex_unlock(&p->rotation_lock);
+}
+#endif
 
 /* Compute the on-disk record size (including 8-byte alignment padding)
    for a variable-length record. */
@@ -6031,6 +6312,35 @@ static int seg_flag_pwrite(int fd, size_t off, uint8_t flag) {
         return -1;
     }
 }
+
+/* Absolute-offset pwrite of `len` bytes; retries EINTR and short writes. */
+static int seg_pwrite_full(int fd, const uint8_t *buf, size_t len, size_t off) {
+    while (len) {
+        ssize_t w = pwrite(fd, buf, len, (off_t)off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) { errno = EIO; return -1; }
+        buf += (size_t)w; off += (size_t)w; len -= (size_t)w;
+    }
+    return 0;
+}
+
+/* Size of the segment record at `off` in the mapping (24 B header + key + value, rounded up to 8),
+   or 0 when it does not fit the mapping. A record rewritten into a larger reused slot is followed by
+   zero padding, so its successor is NOT at off + this size and is never merged into a run. */
+static size_t seg_rec_span(const uint8_t *map, size_t map_size, size_t off) {
+    if (off + 24 > map_size) return 0;
+    uint16_t klen; uint32_t vlen;
+    memcpy(&klen, map + off + 16, sizeof klen);
+    memcpy(&vlen, map + off + 20, sizeof vlen);
+    size_t sz = (24 + (size_t)klen + (size_t)vlen + 7) & ~(size_t)7;
+    return off + sz <= map_size ? sz : 0;
+}
+
+/* Cap on one merged flag write: bounds the scratch buffer. */
+#define SEG_FLAG_RUN_MAX ((size_t)1 << 20)
 
 /* Mark an old seg slot dead (flag=2) WITHOUT returning it to its stream
    pool. Pool reclaim is deferred to bulk_reclaim_old_payloads_locked,
@@ -6487,6 +6797,7 @@ static int recover_one_stream(SlotcaskDb *db, int sid) {
     pthread_mutex_lock(&db->streams[sid].rotation_lock);
     db->streams[sid].active_file_id = (uint32_t)last_id;
     db->streams[sid].reserve_off = (uint64_t)last_offset;
+    db->streams[sid].ready_end = db->streams[sid].claim_end = (uint64_t)last_offset;
     pthread_mutex_unlock(&db->streams[sid].rotation_lock);
     if (graves > 0)
         LOG_WARN(LOG_SUB_SLOTCASK,
@@ -6577,6 +6888,7 @@ int slotcask_open(SlotcaskDb *db, const char *data_dir,
         stream_dir_for(s->stream_dir, data_dir, i);
         if (mkdirp_local(s->stream_dir) != 0) goto fail;
         pthread_mutex_init(&s->rotation_lock, NULL);
+        pthread_cond_init(&s->ext_cv, NULL);
         pthread_mutex_init(&s->pool_lock, NULL);
         s->active_file_id = 0;
         s->reserve_off = 0;
@@ -6730,6 +7042,7 @@ fail:
     db->seg_slot_caps = NULL;
     if (db->streams) {
         for (int i = 0; i < num_streams; i++) {
+            pthread_cond_destroy(&db->streams[i].ext_cv);
             pthread_mutex_destroy(&db->streams[i].rotation_lock);
             pthread_mutex_destroy(&db->streams[i].pool_lock);
             for (int _b = 0; _b < SLOTCASK_POOL_BUCKETS; _b++)
@@ -6750,6 +7063,7 @@ void slotcask_close(SlotcaskDb *db) {
     pthread_mutex_destroy(&db->trim_init_lock);
     if (db->streams) {
         for (int i = 0; i < db->num_streams; i++) {
+            pthread_cond_destroy(&db->streams[i].ext_cv);
             pthread_mutex_destroy(&db->streams[i].rotation_lock);
             pthread_mutex_destroy(&db->streams[i].pool_lock);
             for (int _b = 0; _b < SLOTCASK_POOL_BUCKETS; _b++)
@@ -7080,6 +7394,11 @@ static int size_vec_append(size_t **dst, size_t *n, size_t *cap,
    volatile. */
 static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
                                 size_t n, uint8_t flag) {
+#ifdef __linux__
+    const int map_stores = n >= BULK_MAPSTORE_MIN;
+#else
+    const int map_stores = 0;
+#endif
     size_t i = 0;
     while (i < n) {
         size_t j = i + 1;
@@ -7103,22 +7422,67 @@ static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
             errno = EINVAL;
             return -1;
         }
-        for (size_t k = i; k < j; k++) {
+        uint8_t *runbuf = NULL; size_t runcap = 0;
+        for (size_t k = i; k < j; ) {
             /* pwrite, not a store through the mapping: a mapping store
                into a warm clean page stalls the following sync on the
-               filesystem journal. The 1-byte write is coherent with the
-               MAP_SHARED mapping (readers see it at once) and cannot tear. */
-            if (h.fd < 0 || seg_flag_pwrite(h.fd, locs[k].off + 18, flag) != 0) {
+               filesystem journal. Locations whose records sit back to back
+               (the common bulk case: one window's payloads are reserved as
+               one block) are flipped with ONE pwrite of the run, copied from
+               the coherent mapping with each flag byte set; a lone record
+               keeps the 1-byte write. A run only ever spans records named by
+               this call, so no other writer's bytes are rewritten. */
+            size_t m = k + 1, span = 0;
+            if (h.fd >= 0 && m < j) {
+                size_t first = seg_rec_span(h.map, h.map_size, locs[k].off);
+                size_t end = first ? locs[k].off + first : 0;
+                while (first && m < j && locs[m].off == end &&
+                       end - locs[k].off < SEG_FLAG_RUN_MAX) {
+                    size_t sz = seg_rec_span(h.map, h.map_size, locs[m].off);
+                    if (!sz || end + sz - locs[k].off > SEG_FLAG_RUN_MAX) break;
+                    end += sz; m++;
+                }
+                if (m > k + 1) span = end - locs[k].off;
+            }
+            int prc;
+            if (map_stores) {
+                /* Mapping stores: the segment is pre-extended and written,
+                   so the page is already allocated; marked dirty below. */
+                for (size_t q = k; q < j; q++)
+                    __atomic_store_n(&h.map[locs[q].off + 18], flag,
+                                     __ATOMIC_RELEASE);
+                m = j; prc = 0;
+            } else
+            if (span) {
+                if (span > runcap) {
+                    uint8_t *nb = realloc(runbuf, span);
+                    if (!nb) { prc = -1; errno = ENOMEM; goto run_done; }
+                    runbuf = nb; runcap = span;
+                }
+                memcpy(runbuf, h.map + locs[k].off, span);
+                for (size_t q = k; q < m; q++)
+                    runbuf[locs[q].off - locs[k].off + 18] = flag;
+                prc = seg_pwrite_full(h.fd, runbuf, span, locs[k].off);
+            } else {
+                m = k + 1;
+                prc = h.fd < 0 ? (errno = EBADF, -1)
+                               : seg_flag_pwrite(h.fd, locs[k].off + 18, flag);
+            }
+        run_done:
+            if (prc != 0) {
                 int err = h.fd < 0 ? EBADF : (errno ? errno : EIO);
                 if (h.slot >= 0) {
                     SegCacheEntry *e = &g_segcache[h.slot];
                     durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
                 }
+                free(runbuf);
                 segcache_release(&h);
                 errno = err;
                 return -1;
             }
+            k = m;
         }
+        free(runbuf);
         if (h.slot >= 0) {
             SegCacheEntry *e = &g_segcache[h.slot];
             durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
@@ -7480,8 +7844,10 @@ static void bulk_phase3_stage_pending(SlotcaskDb *db,
                                         fs.capacity - (uint32_t)rec_size);
             } else {
                 uint32_t fid, off;
+                r->stage_errno = 0;
                 if (append_reserve_single_varlen(db, pool, rec_size,
                                                  &fid, &off) != 0) {
+                    r->stage_errno = errno ? errno : EIO;
                     r->status = -1;
                     continue;
                 }
@@ -7605,8 +7971,10 @@ static void bulk_stage_fallback_batch(SlotcaskDb *db, SlotcaskBulkRec *recs,
                 ncache--;
             } else {
                 uint32_t f32, o32;
+                r->stage_errno = 0;
                 if (append_reserve_single_varlen(db, pool, rec_size,
                                                  &f32, &o32) != 0) {
+                    r->stage_errno = errno ? errno : EIO;
                     r->status = -1;
                     continue;
                 }
@@ -7817,6 +8185,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
         int found;
 
         r->status = 0;
+        r->stage_errno = 0;
         r->was_update = 0;
         if (r->klen > UINT16_MAX || r->vlen > UINT32_MAX ||
             (size_t)24 + r->klen + r->vlen > (size_t)txn->db->slot_size) {
@@ -8859,6 +9228,7 @@ static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
                                               BulkWindowPlan *plan) {
     BulkMutationShard *shard = plan->shard;
     size_t used_delta = 0;
+    int64_t dtot = 0, ddel = 0;   /* header counter deltas, written once after the loop */
 
     SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_K);
     durability_test_pause(txn->db->data_dir, "win-K");
@@ -8897,14 +9267,15 @@ static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
             /* Request and chain reservation maps make this physical slot
                immutable before marker publication. Index/bitmap hooks,
                KFM2 replay, and the keyfile all use this exact address. */
-            kf_commit_planned_slot(kh, &s->kf_plan, s->target_stream,
-                                   s->target_fid, s->target_off,
-                                   &used_delta, &out_slot);
+            kf_commit_planned_slot_ex(kh, &s->kf_plan, s->target_stream,
+                                      s->target_fid, s->target_off,
+                                      &used_delta, &out_slot, &dtot, &ddel);
             plan->kf_header_changed = 1;
         }
         plan->kf_slots[plan->nkf_slots++] = out_slot;
     }
 
+    kf_hdr_flush_deltas(kh, dtot, ddel);
     if (plan->nkf_slots > 0)   /* zero-record windows leave kf_slots NULL */
         qsort(plan->kf_slots, plan->nkf_slots, sizeof(size_t), size_cmp);
     size_t w = 0;
@@ -8955,7 +9326,19 @@ static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
 static int bulk_apply_and_sync_kf_locked(BulkMutationTxn *txn,
                                          SlotcaskKfHandle *kh,
                                          BulkWindowPlan *plan) {
+    /* A window with enough records stores its keyfile slots and counters
+       through the mapping (no per-record syscall); the pages are made
+       durable by the same fdatasync. Pre-extended segments make the
+       segment side safe (no first-touch allocation); the keyfile stays
+       sparse (docs/plans/2026-12-26-segment-preextend.md, decision 4). */
+#ifdef __linux__
+    kh->map_stores = plan->nactive >= BULK_MAPSTORE_MIN;
+#ifdef TEST_BUILD
+    if (kh->map_stores) atomic_fetch_add(&g_shard_test_mapstore_windows, 1);
+#endif
+#endif
     int rc = bulk_apply_and_sync_kf_locked_impl(txn, kh, plan);
+    kh->map_stores = 0;
     if (rc != 0) {
         int saved = errno;
         (void)kf_pwrite_take_err();
@@ -9564,6 +9947,7 @@ static void *bulk_stage_one_shard(void *raw) {
         SlotcaskBulkRec *r = &recs[i];
         SlotcaskBulkState *s = &st[i];
         r->status = 0;
+        r->stage_errno = 0;
         s->needs_write = 0;
         if (r->klen > UINT16_MAX || r->vlen > UINT32_MAX ||
             (size_t)24 + r->klen + r->vlen > (size_t)txn->db->slot_size) {
@@ -9609,8 +9993,12 @@ static void *bulk_stage_one_shard(void *raw) {
                 goto fail;
             }
             for (size_t i = 0; i < shard->nrecs; i++)
-                if (recs[i].status == 0 && st[i].needs_write)
+                if (recs[i].status == 0 && st[i].needs_write) {
                     st[i].staged_in_wave = 1;
+#ifdef TEST_BUILD
+                    atomic_fetch_add(&g_shard_test_staged_in_wave, 1);
+#endif
+                }
         } else {
             if (n > 0 && bulk_seg_apply_and_sync(txn->db, locs, n, 0, 0, 0) != 0) {
                 free(locs);
