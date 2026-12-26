@@ -600,9 +600,10 @@ static int test_topn_stream_bitmap_postfilter_bounded(void) {
     free(resp); resp = NULL;
 
     /* 40000 active=true + 5000 active=false, all in group g0. Inserted in
-     * 1000-row chunks: packed bulk charges the whole request body against
-     * QUERY_BUFFER_MB (pinned to 1 here), so one 1.8MB body cannot fit. */
-    const int N_TRUE = 40000, N_FALSE = 5000, CHUNK = 1000;
+     * 250-row chunks: packed bulk charges the whole request and its
+     * commit-time engine/index memory against QUERY_BUFFER_MB (pinned to 1
+     * here), so one large request cannot fit. */
+    const int N_TRUE = 40000, N_FALSE = 5000, CHUNK = 250;
     size_t body_cap = 1 << 20; /* 1 MB: one chunk is ~44KB */
     char *body = malloc(body_cap);
     size_t req_cap = body_cap + 1024;

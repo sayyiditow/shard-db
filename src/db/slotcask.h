@@ -1148,6 +1148,9 @@ typedef struct {
 int slotcask_bulk_request_execute(SlotcaskDb *db,
                                   SlotcaskBulkShardInput *inputs,
                                   size_t ninputs);
+/* Up-front memory-need helpers for bulk reserve-upfront (Task 4). */
+size_t slotcask_bulk_request_bytes(int num_shards, size_t ninputs);
+size_t slotcask_bulk_commit_bytes(const SlotcaskDb *db, size_t nrecs);
 
 /* ============================================================ Bulk lookup
  *

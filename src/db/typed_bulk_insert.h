@@ -4,7 +4,7 @@
 #include <stdatomic.h>
 /* Compile-time availability for internal bridge-specific regression fixtures. */
 #define TYPED_BULK_INDEX_BRIDGE_API 1
-typedef struct {size_t limit;_Atomic size_t used;} TypedBulkMemory;
+typedef struct {size_t limit;_Atomic size_t used;int committing;} TypedBulkMemory;
 /* Internal, synchronous command adapter. Never binds or publishes schemas.
  * borrows schema/input/optional database through return. Production passes NULL
  * for borrowed; tests pass a private physical object with the same geometry.
@@ -56,13 +56,21 @@ int bulk_upd_agg_print(const BulkUpdAgg *g);   /* prints the reply, returns the 
 int typed_bulk_update_matched(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,SlotcaskDb *borrowed,char **keys,const size_t *klens,size_t n,
     const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
-    int dry,BulkUpdAgg *agg);
+    const size_t *mvlens,int dry,BulkUpdAgg *agg);
 int typed_bulk_insert_command_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter,int if_not_exists,int dry);
 int typed_bulk_insert_source_ex(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,const char *input,int format,char delimiter,int if_not_exists,int dry);
 size_t typed_bulk_index_bridge_bytes(size_t count);
+size_t typed_bulk_index_commit_bytes(const Schema *sc,const TypedSchema *ts,
+    const char fields[][256],const enum IndexType *types,int nidx,
+    size_t n,size_t total_new,size_t total_old,size_t window_cap);
+size_t typed_bulk_update_matched_chunk_boundary(const Schema *sc,const TypedSchema *ts,
+    const char fields[][256],const enum IndexType *types,int nidx,
+    char *const *keys,const size_t *klens,const size_t *mvlens,const int *shards,
+    size_t nremaining,const char *patch,size_t patch_len,size_t limit,size_t buffer_bytes,
+    size_t *end_out,size_t *need_out,char *err,size_t errcap);
 void *typed_bulk_index_bridge_create(const char*,const char*,const Schema*,
     const TypedSchema*,const char fields[][256],const enum IndexType*,int,
     SlotcaskBulkShardInput*,void *memory);

@@ -68,18 +68,22 @@ static int build_fixture(TestEnv *env) {
     }
     free(resp);
 
-    /* Use two bulk-insert chunks to keep fixture setup fast. Bulk request
-     * bodies are ~10 KB — they need their own large request buffer
+    /* Use small bulk-insert chunks to keep fixture setup fast while each
+     * request stays inside the 1 MiB test budget (the up-front reserve check
+     * counts engine/index memory per touched shard). Bulk request bodies are
+     * ~10 KB at the old size — they need their own large request buffer
      * (TestClient frames whatever we hand it; the old 768-byte req[]
      * silently truncated mid-array). */
     static char bulk_body[1 << 15];
     static char bulk_req[1 << 16];
-    int lens[2] = { ROWS / 2, ROWS - ROWS / 2 };
-    for (int c = 0, start = 1; c < 2; c++) {
+    enum { BULK_CHUNK = 10 };
+    for (int start = 1; start <= ROWS; start += BULK_CHUNK) {
+        int lens = ROWS - (start - 1);
+        if (lens > BULK_CHUNK) lens = BULK_CHUNK;
         size_t off = 0;
         off += (size_t)snprintf(bulk_body + off, sizeof(bulk_body) - off,
                                 "[");
-        for (int i = 0; i < lens[c]; i++) {
+        for (int i = 0; i < lens; i++) {
             int idx = start + i;
             off += (size_t)snprintf(bulk_body + off, sizeof(bulk_body) - off,
                 "%s{\"key\":\"k%04d\",\"value\":{\"k\":%d,\"v\":%s}}",
@@ -98,7 +102,6 @@ static int build_fixture(TestEnv *env) {
             free(resp); tc_close(tc); return -1;
         }
         free(resp);
-        start += lens[c];
     }
     tc_close(tc);
     return 0;

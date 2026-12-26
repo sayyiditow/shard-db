@@ -217,6 +217,24 @@ extern _Atomic size_t g_shard_test_bulk_mem_hwm;
 extern _Atomic size_t g_shard_test_bulk_mem_resident;
 extern _Atomic size_t g_shard_test_bulk_mem_released_json;
 extern _Atomic size_t g_shard_test_bulk_res_map_allocs;
+/* Bulk reserve-upfront instrumentation (typed_bulk_insert.c / query_bulk.c /
+ * slotcask.c; all reset by shard_test_ctl_reset()).  samples counts sampling
+ * passes; need/est_* are the final estimate and its engine/index parts;
+ * hwm_* are the live commit-time high-water marks (engine includes old_buf
+ * plus slotcask allocations, index covers typed_bulk_index_memory_take). */
+extern _Atomic size_t g_shard_test_bulk_samples;
+extern _Atomic size_t g_shard_test_bulk_need;
+extern _Atomic size_t g_shard_test_bulk_est_index;
+extern _Atomic size_t g_shard_test_bulk_est_engine;
+extern _Atomic size_t g_shard_test_bulk_hwm_index;
+extern _Atomic size_t g_shard_test_bulk_hwm_engine;
+void shard_test_bulk_engine_add(size_t n);
+void shard_test_bulk_engine_sub(size_t n);
+void shard_test_bulk_index_add(size_t n);
+void shard_test_bulk_index_sub(size_t n);
+void shard_test_bulk_live_reset(void);
+void shard_db_test_set_bulk_check_gate_hook(shard_db_test_gate_fn fn, void *ctx);
+void shard_db_test_bulk_check_gate(void);
 
 /* Restore fault seams (query_maint.c); one-shot per bit. */
 enum {
@@ -280,6 +298,13 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bulk_mem_resident, 0);
     atomic_store(&g_shard_test_bulk_mem_released_json, 0);
     atomic_store(&g_shard_test_bulk_res_map_allocs, 0);
+    atomic_store(&g_shard_test_bulk_samples, 0);
+    atomic_store(&g_shard_test_bulk_need, 0);
+    atomic_store(&g_shard_test_bulk_est_index, 0);
+    atomic_store(&g_shard_test_bulk_est_engine, 0);
+    atomic_store(&g_shard_test_bulk_hwm_index, 0);
+    atomic_store(&g_shard_test_bulk_hwm_engine, 0);
+    shard_test_bulk_live_reset();
 }
 
 /* Barrier call: count the sync in `phase`; return 1 when this attempt is

@@ -42,7 +42,7 @@ Or from a file:
 {"mode":"bulk-insert","dir":"<dir>","object":"<obj>","file":"/path/to/data.json"}
 ```
 
-A `file` source (JSON or CSV) is read whole and the parsed batch is held alongside it, all inside `QUERY_BUFFER_MB` (default 256). The budget counts the source once (JSON is parsed in place, without a second copy), per-row keys and values and the row arrays; the storage engine's per-record commit state is not counted. Budget several × the file size, more with indexes (the `bench-kv-parallel` single-request phases use 10×); a request that does not fit fails with `cannot read packed insert source within query memory limit` or `out of memory (index memory budget exceeded ...)`. Split the load into chunks (see [bulk loading](../operations/bulk-loading.md)) or raise `QUERY_BUFFER_MB`.
+A `file` source (JSON or CSV) is read whole and the parsed batch is held alongside it, all inside `QUERY_BUFFER_MB` (default 256). The budget counts the source once (JSON is parsed in place, without a second copy), per-row keys and values, the row arrays, the storage engine's per-record commit state, old-value buffers and index staging. The need is checked **once, before any record is written**: the estimate uses the schema's largest old record, and only when that does not fit does it sample up to 512 old rows from up to 4 shards (reading at most 64 MiB) before recomputing. If it still does not fit, the whole request is refused with one error (nothing written): `out of memory (query memory budget exceeded: needs about N MB, raise QUERY_BUFFER_MB or reduce the request size)`. There are no memory-budget refusals after the first write. Budget several × the file size, more with indexes (the `bench-kv-parallel` single-request phases use 10×); split the load into chunks (see [bulk loading](../operations/bulk-loading.md)) or raise `QUERY_BUFFER_MB`. Exceptions: sampling can let RAM exceed the setting when unsampled old records are unusually large (or refuse a request that would just fit); numeric `$incr` and per-row constructor checks have their own budget limits; a refused insert may still consume `auto_key` sequence numbers; `dry_run` does not predict these refusals (it skips the commit-path check); `bulk-delete` and btree merge memory are not covered. Very small budgets have a floor: one record needs about 50 KiB on an 8-split object, and every write also costs about 400 bytes per split plus about 40 KiB per kf shard it touches, so keep batches small below a few MiB.
 
 File content is the same JSON (either shape — one big object or one big array, not NDJSON).
 
@@ -284,10 +284,13 @@ Response (actual):
 - Every matched record is **re-checked under the kf-shard lock** against the criteria and `if`: a record
   that changed since matching is `skipped`. `auto_update` fields bump, indexes stay in sync.
 - `limit` caps the update (same rules as bulk-delete; arbitrary selection).
-- Very large updates run in several internal chunks sized to `QUERY_BUFFER_MB` (chunks are estimated at half the
-  buffer, but each may use up to the full budget); the reply is one aggregate. The query timeout applies
-  to matching and to each chunk separately, and one request can transiently hold up to about twice
-  `QUERY_BUFFER_MB` (matched keys plus the chunk being written).
+- Very large updates run in several internal chunks bounded by
+  `max(QUERY_BUFFER_MB - already-held match set, QUERY_BUFFER_MB / 2)`; every chunk boundary is validated
+  before the first chunk is written, so an over-budget request is refused with one `{"error":...}` and
+  nothing written (a one-row chunk is refused only if its own need exceeds the limit). Dry run skips the
+  refusal check. Chunks use the same estimate as bulk insert, described above; the reply is one aggregate.
+  The query timeout applies to matching and to each chunk separately, and one request can transiently hold
+  up to about twice `QUERY_BUFFER_MB` (matched keys plus the chunk being written).
 - `dry_run:true` runs matching, the constructors and the re-checks without writing:
   `{"dry_run":true,"matched":2450,"would_update":2450,"skipped":0}`.
 

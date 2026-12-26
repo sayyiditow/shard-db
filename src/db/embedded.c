@@ -1344,7 +1344,7 @@ void shard_db_destroy_after_storage(ShardDb *db) {
 
     db_mutexes_destroy();
     db_root_lock_release(&db->db_root_lock_fd);
-    g_shard_db_instance = NULL;
+    __atomic_store_n(&g_shard_db_instance, NULL, __ATOMIC_RELEASE);
     free(db);
     g_db = NULL;
     atomic_store(&g_instance_open, 0);

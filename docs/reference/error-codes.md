@@ -423,6 +423,7 @@ Complements the table above for bulk modes.
 | `invalid packed bulk input` | The packed bulk-insert parser rejected the payload. | Fix the records; see [bulk.md](../query-protocol/bulk.md). |
 | `invalid packed update source` | The packed update source is malformed. | Fix the source. |
 | `cannot read packed insert source within query memory limit` | The bulk source exceeds the memory budget. | Split the file. |
+| `out of memory (query memory budget exceeded: needs about N MB, raise QUERY_BUFFER_MB or reduce the request size)` | A bulk insert/update (or criteria-update chunk) was refused by the up-front reserve check before any record was written. `N` is the rounded-up need. | Split the request, reduce record sizes, or raise `QUERY_BUFFER_MB`. |
 | `typed condition evaluation failed`, with `matched`/`deleted`/`skipped`/`errors` | A criteria evaluation failed part-way through a bulk delete. | Inspect the counters, then retry the remainder. |
 | `oom: bulk_delete_criteria` | Allocation failed while planning a criteria delete. | Narrow the criteria; retry. |
 | `oom: bulk_delete_criteria buckets` | Same, in the bucket table. | Same. |
