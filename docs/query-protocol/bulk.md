@@ -42,7 +42,7 @@ Or from a file:
 {"mode":"bulk-insert","dir":"<dir>","object":"<obj>","file":"/path/to/data.json"}
 ```
 
-A `file` source (JSON or CSV) is read whole and the parsed batch is held alongside it, all inside `QUERY_BUFFER_MB` (default 256). Budget several times the file size (the `bench-kv-parallel` single-request phases use 10×); a request that does not fit fails with `cannot read packed insert source within query memory limit` or `out of memory (index memory budget exceeded ...)`. Split the load into chunks (see [bulk loading](../operations/bulk-loading.md)) or raise `QUERY_BUFFER_MB`.
+A `file` source (JSON or CSV) is read whole and the parsed batch is held alongside it, all inside `QUERY_BUFFER_MB` (default 256). The budget counts the source once (JSON is parsed in place, without a second copy), per-row keys and values and the row arrays; the storage engine's per-record commit state is not counted. Budget several × the file size, more with indexes (the `bench-kv-parallel` single-request phases use 10×); a request that does not fit fails with `cannot read packed insert source within query memory limit` or `out of memory (index memory budget exceeded ...)`. Split the load into chunks (see [bulk loading](../operations/bulk-loading.md)) or raise `QUERY_BUFFER_MB`.
 
 File content is the same JSON (either shape — one big object or one big array, not NDJSON).
 
