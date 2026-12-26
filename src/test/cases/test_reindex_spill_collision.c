@@ -1248,7 +1248,10 @@ static int test_reindex_mixed_extension_cleanup_run(void) {
         "\"key\":\"k\",\"value\":{\"title\":\"cleanable title\",\"flag\":true}}", &resp);
     free(resp); resp = NULL;
     char path[PATH_MAX];
-    for (int s = 4; s < 16; s++) {
+    /* Obsolete shards are numbered >= index_splits_for(16) (2 under the
+       2026-12-26 curve; 000..001 stay live) — the reindex cleanup must
+       remove each by exact extension. */
+    for (int s = index_splits_for(16); s < 16; s++) {
         snprintf(path, sizeof(path), "%s/d/mixed/indexes/title/%03x.idx", root, s);
         int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) { (void)write(fd, "old", 3); close(fd); }
@@ -1269,7 +1272,7 @@ static int test_reindex_mixed_extension_cleanup_run(void) {
         snprintf(path, sizeof(path), "%s/d/mixed/indexes/flag/%03x.bm", root, s);
         ASSERT_TRUE(access(path, F_OK) == 0, "all bitmap data-shard files survive cleanup");
     }
-    for (int s = 4; s < 16; s++) {
+    for (int s = index_splits_for(16); s < 16; s++) {
         snprintf(path, sizeof(path), "%s/d/mixed/indexes/title/%03x.idx", root, s);
         ASSERT_TRUE(access(path, F_OK) != 0, "obsolete btree shard removed by exact extension");
         snprintf(path, sizeof(path), "%s/d/mixed/indexes/title/%03x.tg", root, s);

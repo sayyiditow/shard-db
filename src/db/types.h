@@ -42,8 +42,10 @@
    Keeping splits a power of 2 keeps the shard math regular.
 
    2026.05.2 update: index_splits_for is no longer linear — it caps the
-   idx fan-out at high split counts. See is_valid_splits and
-   index_splits_for below for the curve. */
+   idx fan-out at high split counts. 2026-12-26 update: the curve is an
+   even ladder (each idx file covers 4, then 8, 16, 32, 64 data shards
+   as splits grows); objects built at a changed splits need a full
+   reindex. See is_valid_splits and index_splits_for below. */
 #define MIN_SPLITS       4
 #define DEFAULT_SPLITS   4           /* used by create-object when splits is omitted/0.
                                         Tuned for the most common sub-1M-row case (test/
@@ -72,22 +74,27 @@ static inline int is_valid_splits(int n) {
  * cursor pagination, …) fan out across all idx shards in parallel,
  * the cost shows up on the read path of nearly every indexed query.
  *
- * The new "double-double-plateau" curve halves the ratio every three
- * tiers — small objects keep the 1/4 ratio they always had; large ones
- * get the cap. At splits=4096 the idx fan-out drops 8× (1024 → 128).
+ * The 2026.05.2 "double-double-plateau" curve was re-cut (2026-12-26) to
+ * an even ladder: each idx file covers a uniform 4/8/16/… data shards
+ * and the fan-out drops faster at high splits (splits=16 covers 8 data
+ * shards per file, splits=1024 and up covers 64). Fewer idx files also
+ * means fewer BT_CACHE_MAX slots per non-eq read fan-out. Objects built
+ * at a changed splits keep the old file layout until a full reindex
+ * rewrites them at the new count (reindex_cleanup_obsolete removes the
+ * now-unreferenced higher-numbered shard files).
  *
  *   splits   idx   ratio    data shards / idx file
  *      4      1     1/4              4
  *      8      2     1/4              4
- *     16      4     1/4              4
+ *     16      2     1/8              8
  *     32      4     1/8              8
- *     64      8     1/8              8
- *    128     16     1/8              8
- *    256     16     1/16            16
- *    512     32     1/16            16
- *   1024     64     1/16            16
- *   2048     64     1/32            32
- *   4096    128     1/32            32
+ *     64      4     1/16            16
+ *    128      8     1/16            16
+ *    256      8     1/32            32
+ *    512     16     1/32            32
+ *   1024     16     1/64            64
+ *   2048     32     1/64            64
+ *   4096     64     1/64            64
  *
  * The default branch is a sanity floor for invalid splits (shouldn't
  * happen with is_valid_splits gates upstream, but defensive). */
@@ -95,15 +102,15 @@ static inline int index_splits_for(int splits) {
     switch (splits) {
         case    4: return   1;
         case    8: return   2;
-        case   16: return   4;
+        case   16: return   2;
         case   32: return   4;
-        case   64: return   8;
-        case  128: return  16;
-        case  256: return  16;
-        case  512: return  32;
-        case 1024: return  64;
-        case 2048: return  64;
-        case 4096: return 128;
+        case   64: return   4;
+        case  128: return   8;
+        case  256: return   8;
+        case  512: return  16;
+        case 1024: return  16;
+        case 2048: return  32;
+        case 4096: return  64;
         default:   return splits / 4;
     }
 }

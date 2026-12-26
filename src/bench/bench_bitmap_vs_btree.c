@@ -197,7 +197,8 @@ static int bench_bitmap_vs_btree_run(void) {
 
     /* find limit=1000 — at low limit both stop early and the per-match
        cost is dominated by payload fetch. Bitmap pays a higher
-       setup cost (one .bm per data shard vs ~splits/4 .idx for btree),
+       setup cost (one .bm per data shard vs ~index_splits_for(splits)
+       .idx files for btree),
        so btree narrowly wins here. */
     bench_table_section_begin("find flag eq <bool> (limit=1000)");
     bench_table_run(tc, "bitmap flag=false",
@@ -268,7 +269,8 @@ static int bench_bitmap_vs_btree_run(void) {
     printf("  · count() on bitmap is a popcount over each shard's bitmap;\n");
     printf("    count() on btree walks every matching leaf entry.\n");
     printf("  · find() crossover: bitmap opens one .bm per data shard\n");
-    printf("    vs btree's ~splits/4 .idx files, so setup cost is higher.\n");
+    printf("    vs btree's ~index_splits_for(splits) .idx files, so setup\n");
+    printf("    cost is higher.\n");
     printf("    At low limit (1k) btree edges ahead — fetch dominates and\n");
     printf("    the setup tax matters. At mid/high limits (100k, 1M) the\n");
     printf("    per-match scan cost flips it: bitmap's ffs-over-uint64\n");

@@ -168,7 +168,7 @@ The planner selects automatically:
 
 Hybrid (non-indexed AND + fully-indexed OR sub-tree) uses the KeySet as primary-candidate source and applies the AND siblings as a post-filter.
 
-Per-shard btree layout: each indexed field is sharded into `index_splits_for(splits)` btree files at `<obj>/indexes/<field>/<NNN>.idx` (non-linear curve: `8→2, 16→4, 32→4, 64→8, 128→16, 256→16, 512→32, 1024→64, 2048→64, 4096→128`). Reads fan out across all idx-shards via the parallel-for pool; writes route by record hash to one shard.
+Per-shard btree layout: each indexed field is sharded into `index_splits_for(splits)` btree files at `<obj>/indexes/<field>/<NNN>.idx` (non-linear curve: `8→2, 16→2, 32→4, 64→4, 128→8, 256→8, 512→16, 1024→16, 2048→32, 4096→64`). Reads fan out across all idx-shards via the parallel-for pool; writes route by record hash to one shard.
 
 ## Operators
 
