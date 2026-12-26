@@ -350,7 +350,8 @@ static void t_concurrent_growth(void) {
     shard_db_test_set_bulk_check_gate_hook(gate_fn, &gate);
     ReqThread rt = { .req = upd };
     pthread_t th;
-    pthread_create(&th, NULL, req_thread, &rt);
+    /* 8 MB stack like the daemon's threads: macOS defaults to 512 KB. */
+    ASSERT_EQ_INT(db_thread_create(&th, req_thread, &rt), 0, "request thread starts");
     pthread_mutex_lock(&gate.mu);
     {
         struct timespec ts;
