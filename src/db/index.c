@@ -99,7 +99,7 @@ void index_test_bmfix_repair_fail_next(int en) {
 
 /* ========== Per-shard btree index wrappers ==========
    See types.h for the contract. Layout: <db_root>/<obj>/indexes/<field>/<NNN>.idx
-   with index_splits_for(splits) shards (non-linear curve, capped at 128
+   with index_splits_for(splits) shards (non-linear curve, capped at 64
    for splits=4096). Writes route by hash16 to a single shard
    (idx_shard_for_hash); reads fan out across all shards. */
 

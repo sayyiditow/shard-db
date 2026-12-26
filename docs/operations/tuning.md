@@ -62,7 +62,7 @@ Capacity (in entries, not bytes) of the v2 kf and segment caches. Since 2026.05.
 When to care:
 - Many objects × many splits, with query latency higher than expected.
 - Sum `objects × avg(splits)` for kfcache sizing; `objects × avg(indexes) × avg(index_splits_for(splits))` for bt_cache sizing.
-- Bumping `FCACHE_MAX` from 4096 → 8192 doubles both caches. With 100 objects × 64 splits × 14 indexes, the per-shard layout creates 100 × 64 + 100 × 14 × 8 = 17 600 mmap entries — bump to 16384 for full residency.
+- Bumping `FCACHE_MAX` from 4096 → 8192 doubles both caches. With 100 objects × 64 splits × 14 indexes, the per-shard layout creates 100 × 64 + 100 × 14 × 4 = 12 000 mmap entries — bump to 16384 for full residency.
 
 `BT_CACHE_MAX` set in db.env is **ignored** with a stderr warning.
 

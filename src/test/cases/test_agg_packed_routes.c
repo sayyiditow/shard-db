@@ -370,7 +370,7 @@ static int apr_extended(void) {
         apr_teardown_schema(ts);
     }
 
-    /* (e) partition merge: >=100k rows at splits 64 (8 idx shards) forces the
+    /* (e) partition merge: >=100k rows at splits 64 (4 idx shards) forces the
        parallel IGB scatter + per-partition merge. Groups must be identical to
        the serial layouts and sum exactly. */
     {

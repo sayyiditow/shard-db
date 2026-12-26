@@ -404,6 +404,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_startup_validator.c \
     src/test/cases/test_legacy_root_refused.c \
     src/test/cases/test_index_splits_curve.c \
+    src/test/cases/test_index_fanout_reindex.c \
     src/test/cases/test_range_coalesce.c \
     src/test/cases/test_count_varchar_field.c \
     src/test/cases/test_get_fields.c \

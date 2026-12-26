@@ -24,8 +24,8 @@
  * template, where base and fix agree.
  *
  * Shapes (live-count threshold for the parallel Pass-1 route is
- * >= 100000 rows across >= 4 group-index shards; splits 64 -> 8 idx
- * shards):
+ * >= 100000 rows across >= 4 group-index shards; splits 64 -> 4 idx
+ * shards (index_splits_for(64) == 4, shards 000..003):
  *   serial route (500 rows):
  *     base  pf_ix: baseline group_by == pf_plain (sanity) -> fault ->
  *           RED: a normal group list, undercounted (no error object)
@@ -202,7 +202,7 @@ static int test_igb_pass1_open_fail_run(void) {
     ASSERT_CONTAINS(resp, "\"created\"", "pf_plain created");
     free(resp); resp = NULL;
 
-    /* splits 64: index_splits_for(64) = 8 -> 000..007.idx exist once the
+    /* splits 64: index_splits_for(64) = 4 -> 000..003.idx exist once the
      * inserts run (the faulted 003.idx must EXIST: a missing file is a
      * legitimate ENOENT empty shard under the stat-first template). */
     tc_request(tc,
@@ -276,7 +276,7 @@ static int test_igb_pass1_open_fail_run(void) {
      * below targets the parallel worker, so the route must be pinned
      * first. */
     /* Route proof: the multi-field group_by (n_sec = 1 -> sec maps ->
-       the Pass-1 orchestrator) at 100k live rows / 8 idx shards must
+       the Pass-1 orchestrator) at 100k live rows / 4 idx shards must
        take the PARALLEL Pass-1 branch (the fault below targets the
        parallel worker's walk). The counter lives in the daemon — read
        it through the control channel. */

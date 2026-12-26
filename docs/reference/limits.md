@@ -88,7 +88,7 @@ Changing these requires recompiling. Most don't need to change.
 | Thing | Limit | Notes |
 |---|---|---|
 | kf shards per object | 4096 (`MAX_SPLITS`) | Filename format (`NNN.kf`). Typical sweet spot is 78K–200K records/kf-shard at create time — see [Tuning → Sizing splits (v2 / slotcask)](../operations/tuning.md#sizing-splits-v2-slotcask). |
-| Per-field idx-shards | `index_splits_for(splits)` | Non-linear curve in `src/db/types.h`: `4→1, 8→2, 16→4, 32→4, 64→8, 128→16, 256→16, 512→32, 1024→64, 2048→64, 4096→128`. Reads fan out across all idx-shards in parallel; writes route by record hash to one. |
+| Per-field idx-shards | `index_splits_for(splits)` | Non-linear curve in `src/db/types.h`: `4→1, 8→2, 16→2, 32→4, 64→4, 128→8, 256→8, 512→16, 1024→16, 2048→32, 4096→64`. Reads fan out across all idx-shards in parallel; writes route by record hash to one. |
 | Streams per object | `min(nproc, 16)` | Append-write lanes. Fixed at `create-object` time, immutable for the object's life unless `vacuum` self-heals a streams-mismatch. |
 | Segment files per stream | filesystem-limited | Rotate at 128 MB. Direction-C vacuum pair-merges sparse non-active segs to reclaim space. |
 | Objects per tenant (`<dir>`) | filesystem-limited | No internal cap. |

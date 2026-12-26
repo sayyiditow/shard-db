@@ -204,7 +204,7 @@ The slotcask engine separates **keys** from **values**:
 - `data/kf/NNN.kf` — keyfile shards. Each is a 24-byte file header (`SKF1` magic + version + live count + tombstone count) followed by a packed array of 24-byte slot headers. Slot count per shard is tiered on `splits` — 1M at `splits ≤ 16`, 256K at `splits ≤ 128`, 128K at `splits ≤ 1024`, 64K at `splits ≤ 4096` (initial sizing only). Shards auto-resplit in-place (doubling capacity) at 75 % fill up to the per-shard growth ceiling of 2^31 slots (ENG-13, about 1.6 billion records per shard at the trigger; writes needing a new slot are refused at the cap until `vacuum --splits=N`).
 - `data/streams/NNN/NNNNNN.dat` — append-only segment files. Each stream has its own subdirectory; segments rotate at 128 MB. Writers in different streams don't contend. The number of streams is fixed at `create-object` time from `nproc` (≤ 8 → nproc; ≤ 16 → 8; else 16).
 
-Each indexed field is split into `index_splits_for(splits)` btree files — non-linear curve in `src/db/types.h`: `8→2, 16→4, 32→4, 64→8, 128→16, 256→16, 512→32, 1024→64, 2048→64, 4096→128`. Writes route by record hash to a single idx-shard; reads fan out across all shards in parallel.
+Each indexed field is split into `index_splits_for(splits)` btree files — non-linear curve in `src/db/types.h`: `8→2, 16→2, 32→4, 64→4, 128→8, 256→8, 512→16, 1024→16, 2048→32, 4096→64`. Writes route by record hash to a single idx-shard; reads fan out across all shards in parallel.
 
 Pre-2026.05.5 installs with legacy v1 (probe-into-slot, `data/NNN.bin` shard files with Zone A + Zone B layout) must first upgrade to 2026.05.4 and run that release's `./migrate` to convert objects to the slotcask layout — 2026.05.5+ refuses v1 objects at load.
 

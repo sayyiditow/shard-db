@@ -24,7 +24,7 @@
  * field's 003.idx before Pass-2 opens the aggregated field's).
  *
  * Fixture: afr_plain (splits 8, no indexes — the scan oracle) and
- * afr_ix (splits 64 → 8 idx shards 000..007; indexes v, t, u), 500
+ * afr_ix (splits 64 → 4 idx shards 000..003; indexes v, t, u), 500
  * rows: v = cat_(i%5), t = i, u = i%7.
  *
  *   4  k-way FLUSH-REOPEN (vs_flush_pending's want_reopen reopens):
