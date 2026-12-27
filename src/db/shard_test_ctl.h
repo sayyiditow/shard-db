@@ -217,6 +217,13 @@ extern _Atomic size_t g_shard_test_bulk_mem_hwm;
 extern _Atomic size_t g_shard_test_bulk_mem_resident;
 extern _Atomic size_t g_shard_test_bulk_mem_released_json;
 extern _Atomic size_t g_shard_test_bulk_res_map_allocs;
+extern _Atomic size_t g_shard_test_bulk_records_copy_bytes;
+#ifdef TEST_BUILD
+size_t shard_test_bulk_row_size(void);
+size_t shard_test_bulk_cell_size(void);
+size_t shard_test_slotcask_bulk_state_size(void);
+size_t shard_test_req_slot_res_size(void);
+#endif
 /* Bulk reserve-upfront instrumentation (typed_bulk_insert.c / query_bulk.c /
  * slotcask.c; all reset by shard_test_ctl_reset()).  samples counts sampling
  * passes; need/est_* are the final estimate and its engine/index parts;
@@ -302,6 +309,7 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bulk_mem_resident, 0);
     atomic_store(&g_shard_test_bulk_mem_released_json, 0);
     atomic_store(&g_shard_test_bulk_res_map_allocs, 0);
+    atomic_store(&g_shard_test_bulk_records_copy_bytes, 0);
     atomic_store(&g_shard_test_bulk_samples, 0);
     atomic_store(&g_shard_test_bulk_need, 0);
     atomic_store(&g_shard_test_bulk_est_index, 0);

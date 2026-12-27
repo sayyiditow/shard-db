@@ -1602,7 +1602,6 @@ typedef struct ReqWindow ReqWindow;
 
 typedef struct {
     KfMarkerSlot slot;                 /* the only bytes serialized in V2 */
-    uint8_t      hash[16];             /* transient index/K planning data */
 } BulkPlanEntry;
 
 /* ── Marker slot: one preallocated intent file per kf shard ─────────
@@ -3993,6 +3992,19 @@ typedef struct {
    and replay never return this. */
 #define KF_PLAN_CAP_REACHED 2
 
+/* Compact planning/window references (kept small to keep per-record
+   bookkeeping off the bulk-write peak). */
+typedef struct {
+    size_t target_slot;
+    uint8_t reused_tomb;
+} KfPlanResult;                    /* 16 bytes */
+
+typedef struct {
+    size_t target_slot;
+    uint32_t rec_idx;              /* absolute index into shard->recs/st */
+    uint8_t reused_tomb;
+} KfPlanRef;                       /* 16 bytes */
+
 /* Cross-window planned-slot reservation (deferred requests). Window N+1
    plans its inserts while window N's K hasn't committed yet; this map
    makes window N's planned slots visible to window N+1's probe exactly
@@ -4000,10 +4012,7 @@ typedef struct {
    target slot, open-addressed, sized 2x the shard's record count. */
 typedef struct {
     size_t        slot;
-    const void   *key;
-    size_t        klen;
-    uint8_t       hash[16];
-    int           used;
+    const SlotcaskBulkRec *rec;
 } ReqSlotRes;
 
 static size_t req_res_pow2(size_t n) {
@@ -4015,38 +4024,36 @@ static size_t req_res_pow2(size_t n) {
     return c;
 }
 
-/* Returns the bucket for `kf_slot` (used=1) or the first empty bucket. */
+/* Returns the bucket for `kf_slot` (rec!=NULL) or the first empty bucket. */
 static size_t req_res_probe(const ReqSlotRes *map, size_t cap, size_t kf_slot) {
     size_t i = kf_slot & (cap - 1);
-    while (map[i].used && map[i].slot != kf_slot)
+    while (map[i].rec && map[i].slot != kf_slot)
         i = (i + 1) & (cap - 1);
     return i;
 }
 
-static int req_res_insert(ReqSlotRes *map, size_t cap, const KfInsertPlan *p) {
+static int req_res_insert(ReqSlotRes *map, size_t cap, size_t slot,
+                          const SlotcaskBulkRec *rec) {
     if (!map || cap == 0) return 0;
-    size_t i = req_res_probe(map, cap, p->target_slot);
-    if (map[i].used) return 0;   /* double-insert: caller's bug; ignore */
-    map[i].slot = p->target_slot;
-    map[i].key = p->key;
-    map[i].klen = p->klen;
-    memcpy(map[i].hash, p->hash, 16);
-    map[i].used = 1;
+    size_t i = req_res_probe(map, cap, slot);
+    if (map[i].rec) return 0;   /* double-insert: caller's bug; ignore */
+    map[i].slot = slot;
+    map[i].rec = rec;
     return 1;
 }
 
 static size_t req_res_count(const ReqSlotRes *map, size_t cap) {
     size_t n = 0;
-    for (size_t i = 0; map && i < cap; i++) n += map[i].used != 0;
+    for (size_t i = 0; map && i < cap; i++) n += map[i].rec != NULL;
     return n;
 }
 
 static int req_res_copy(ReqSlotRes *dst, size_t dst_cap,
                         const ReqSlotRes *src, size_t src_cap) {
     for (size_t i = 0; src && i < src_cap; i++) {
-        if (!src[i].used) continue;
+        if (!src[i].rec) continue;
         size_t j = req_res_probe(dst, dst_cap, src[i].slot);
-        if (dst[j].used) return -1;
+        if (dst[j].rec) return -1;
         dst[j] = src[i];
     }
     return 0;
@@ -4146,10 +4153,11 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
                                        const uint8_t hash[16],
                                        const void *key, size_t klen,
                                        const char *data_dir,
-                                       const KfInsertPlan *reserved, size_t nreserved,
+                                       const KfPlanRef *reserved, size_t nreserved,
+                                       const SlotcaskBulkRec *recs,
                                        const ReqSlotRes *res_map, size_t res_cap,
                                        size_t res_count,
-                                       KfInsertPlan *out_plan) {
+                                       KfPlanResult *out_plan) {
     (void)db;
     const int res_clear = (res_count == 0);   /* running |res_map| (F9) */
 #ifdef TEST_BUILD
@@ -4194,11 +4202,11 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
                table state the legacy per-window path had already
                committed by the time the next window planned. */
             size_t ri = req_res_probe(res_map, res_cap, slot);
-            if (res_map[ri].used && res_map[ri].slot == slot) {
+            if (res_map[ri].rec && res_map[ri].slot == slot) {
                 reserved_here = 1;
-                if (memcmp(res_map[ri].hash, hash, 16) == 0 &&
-                    res_map[ri].klen == klen &&
-                    memcmp(res_map[ri].key, key, klen) == 0) {
+                const SlotcaskBulkRec *priv = res_map[ri].rec;
+                if (priv->klen == klen &&
+                    memcmp(priv->key, key, klen) == 0) {
                     return 1; /* duplicate key within this request */
                 }
             }
@@ -4214,9 +4222,9 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
             for (size_t r = 0; r < nreserved; r++) {
                 if (reserved[r].target_slot != slot) continue;
                 reserved_here = 1;
-                if (memcmp(reserved[r].hash, hash, 16) == 0 &&
-                    reserved[r].klen == klen &&
-                    memcmp(reserved[r].key, key, klen) == 0) {
+                const SlotcaskBulkRec *prev = &recs[reserved[r].rec_idx];
+                if (prev->klen == klen &&
+                    memcmp(prev->key, key, klen) == 0) {
                     return 1; /* duplicate key within this window */
                 }
                 break;
@@ -4242,9 +4250,6 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
                 return KF_PLAN_CAP_REACHED;
             out_plan->target_slot = (first_tomb != (size_t)-1) ? first_tomb : slot;
             out_plan->reused_tomb = (first_tomb != (size_t)-1);
-            memcpy(out_plan->hash, hash, 16);
-            out_plan->key = key;
-            out_plan->klen = klen;
             return 0;
         }
         if (e->flag == 1 && memcmp(e->hash, hash, 16) == 0) {
@@ -4256,9 +4261,6 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
         if (e->flag == 2 && memcmp(e->hash, hash, 16) == 0) {
             out_plan->target_slot = slot;
             out_plan->reused_tomb = 1;
-            memcpy(out_plan->hash, hash, 16);
-            out_plan->key = key;
-            out_plan->klen = klen;
             return 0;
         }
         if (e->flag == 2 && first_tomb == (size_t)-1) {
@@ -4274,9 +4276,6 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
             return KF_PLAN_CAP_REACHED;
         out_plan->target_slot = first_tomb;
         out_plan->reused_tomb = 1;
-        memcpy(out_plan->hash, hash, 16);
-        out_plan->key = key;
-        out_plan->klen = klen;
         return 0;
     }
     return -1;
@@ -4461,47 +4460,48 @@ static void kf_recount_if_pwrite_failed(SlotcaskKfHandle *kh, unsigned seq0) {
    kf_put_new's write branches (tombstone reclaim vs fresh-slot occupy). */
 /* dtot/ddel (both NULL or both set): when set, the header counter changes are accumulated there for the
    caller to write once per window (kf_hdr_flush_deltas) instead of one pwrite per record. */
-static void kf_commit_planned_slot_ex(SlotcaskKfHandle *kh, const KfInsertPlan *plan,
+static void kf_commit_planned_slot_ex(SlotcaskKfHandle *kh, size_t target_slot,
+                                    int reused_tomb, const uint8_t hash[16],
                                     uint8_t stream_id, uint16_t file_id, uint32_t offset,
                                     size_t *used_delta, size_t *out_slot,
                                     int64_t *dtot, int64_t *ddel) {
     SlotcaskKfEntry *kf = kh->map;
     SlotcaskKfHeader *hdr = kh->hdr;
-    SlotcaskKfEntry *t = &kf[plan->target_slot];
+    SlotcaskKfEntry *t = &kf[target_slot];
     /* The K phase is re-runnable (the coordinator replays it on the same
        plan after a later-step failure). A slot this exact commit already
        published (live, same hash, same location) must not book the header
        counters or the window size a second time: a repeat would inflate
        total (fresh placement) or deflate deleted (tombstone reuse). */
     if (__atomic_load_n(&t->flag, __ATOMIC_ACQUIRE) == 1 &&
-        memcmp(t->hash, plan->hash, 16) == 0 &&
+        memcmp(t->hash, hash, 16) == 0 &&
         t->stream_id == stream_id && t->file_id == file_id &&
         t->offset == offset) {
-        if (out_slot) *out_slot = plan->target_slot;
+        if (out_slot) *out_slot = target_slot;
         return;
     }
     if (kf_pw_ok(kh)) {
         SlotcaskKfEntry ne;
-        memcpy(ne.hash, plan->hash, 16);
+        memcpy(ne.hash, hash, 16);
         ne.flag = 1;
         ne.stream_id = stream_id;
         ne.file_id = file_id;
         ne.offset = offset;
-        if (kf_pwrite_at(kh, kf_slot_off(plan->target_slot), &ne, sizeof ne) != 0) {
+        if (kf_pwrite_at(kh, kf_slot_off(target_slot), &ne, sizeof ne) != 0) {
             /* Parked error fails the K sync; the window retries. Book nothing:
                a retry that finds the slot still empty would book twice. */
-            if (out_slot) *out_slot = plan->target_slot;
+            if (out_slot) *out_slot = target_slot;
             return;
         }
     } else {
-        memcpy(t->hash, plan->hash, 16);
+        memcpy(t->hash, hash, 16);
         t->stream_id = stream_id;
         t->file_id = file_id;
         t->offset = offset;
         __atomic_store_n(&t->flag, 1, __ATOMIC_RELEASE);
     }
     if (hdr && dtot) {
-        if (plan->reused_tomb) {
+        if (reused_tomb) {
             if ((int64_t)hdr->deleted + *ddel > 0) {
                 (*ddel)--;
             } else {
@@ -4512,7 +4512,7 @@ static void kf_commit_planned_slot_ex(SlotcaskKfHandle *kh, const KfInsertPlan *
             (*dtot)++;
         }
     } else if (hdr) {
-        if (plan->reused_tomb) {
+        if (reused_tomb) {
             if (hdr->deleted) {
                 kf_hdr_set_deleted(kh, hdr->deleted - 1);
             } else {
@@ -4532,14 +4532,15 @@ static void kf_commit_planned_slot_ex(SlotcaskKfHandle *kh, const KfInsertPlan *
         }
     }
     (*used_delta)++;
-    if (out_slot) *out_slot = plan->target_slot;
+    if (out_slot) *out_slot = target_slot;
 }
 
 static void kf_commit_planned_slot(SlotcaskKfHandle *kh, const KfInsertPlan *plan,
                                     uint8_t stream_id, uint16_t file_id, uint32_t offset,
                                     size_t *used_delta, size_t *out_slot) {
-    kf_commit_planned_slot_ex(kh, plan, stream_id, file_id, offset, used_delta, out_slot,
-                              NULL, NULL);
+    kf_commit_planned_slot_ex(kh, plan->target_slot, plan->reused_tomb,
+                              plan->hash, stream_id, file_id, offset,
+                              used_delta, out_slot, NULL, NULL);
 }
 
 /* Apply the accumulated counter deltas of one window: one pwrite per changed counter. */
@@ -7370,33 +7371,22 @@ int slotcask_exists(SlotcaskDb *db, const void *key, size_t klen) {
    in Phase 4 (kf commit) and Phase 5 (old-slot tombstoning). */
 typedef struct {
     uint8_t  hash[16];
-    uint8_t  old_sid;
-    uint16_t old_fid;
-    uint32_t old_off;
-    size_t   old_kf_slot;   /* kf entry slot — captured in Phase 1a so
-                              Phase 4 can repoint without re-probing */
-    uint8_t *old_buf;       /* malloc'd if old_found, NULL otherwise */
+    size_t   old_kf_slot;
+    uint8_t *old_buf;
     size_t   old_vlen;
-    uint8_t  old_hdr2;      /* donor record header byte 19 (generation) */
-    uint8_t  old_found;
-    uint8_t  needs_write;   /* 0 = early-skipped (validation, if_not_exists, lookup err) */
-    uint8_t  target_stream;
-    uint16_t target_fid;
+    KfPlanResult plan;
+    uint32_t old_off;
     uint32_t target_off;
-    uint8_t  got_pool;      /* 1 = slot came from free pool (rollback path differs) */
-    size_t   plan_slot;         /* kf_plan_window_insert_slot() result for a
-                                    fresh-insert (not old_found) record —
-                                    populated before the window's marker is
-                                    written, consumed by kf_commit_planned_slot
-                                    after apply_window runs */
-    int      plan_reused_tomb;
+    uint16_t old_fid;
+    uint16_t target_fid;
+    uint8_t  old_sid;
+    uint8_t  old_hdr2;
+    uint8_t  old_found;
+    uint8_t  needs_write;
+    uint8_t  target_stream;
+    uint8_t  got_pool;
     uint8_t  has_plan;
-    /* Task 4 coordinator (bulk_plan_window_locked / bulk_apply_and_sync_kf_locked)
-       fields — additive, unused by the legacy bulk_upsert_fast/slow paths
-       above so those keep working unmodified until Task 5 deletes them. */
-    KfInsertPlan kf_plan;
-    uint8_t      staged_in_wave;  /* 1 once bulk_stage_payload_wave wrote this
-                                      record's NEW segment payload */
+    uint8_t  staged_in_wave;
 } SlotcaskBulkState;
 
 /* ============================================================ Task 4:
@@ -7723,7 +7713,7 @@ typedef struct {
     size_t             nkf_slots;
     int                kf_header_changed;
     IdxTouchSet        touch;
-    KfInsertPlan      *abandoned;   /* reserved-but-rejected NEW-insert slots */
+    KfPlanRef         *abandoned;   /* reserved-but-rejected NEW-insert slots */
     size_t             nabandoned;
     /* Deferred-request owner: set before finalize/retry so every A/I/K/T
        step can route its durability waits into the request window. */
@@ -7757,7 +7747,7 @@ typedef struct {
 static void bulk_window_plan_destroy(BulkWindowPlan *plan) {
     if (!plan) return;
     if (plan->alloc_span) {
-        BULK_ENG_SUB(plan->alloc_span * (sizeof(BulkPlanEntry) + sizeof(size_t) + sizeof(KfInsertPlan)));
+        BULK_ENG_SUB(plan->alloc_span * (sizeof(BulkPlanEntry) + sizeof(size_t) + sizeof(KfPlanRef)));
     }
     free(plan->entries); free(plan->active); free(plan->kf_slots);
     free(plan->touch.v); free(plan->abandoned);
@@ -8286,7 +8276,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
                                  ? txn->upsert_opts : NULL;
     size_t span = end - begin;
     int *old_idx = NULL;
-    KfInsertPlan *reserved_plans = NULL;
+    KfPlanRef *reserved_plans = NULL;
     BulkDelCand *cands = NULL;
     int *cand_base = NULL, *cand_cnt = NULL, *cand_done = NULL;
     size_t nreserved = 0;
@@ -8302,7 +8292,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
     plan->abandoned = calloc(span, sizeof(*plan->abandoned));
     plan->alloc_span = span;
     if (plan->entries && plan->active && plan->abandoned)
-        BULK_ENG_ADD(span * (sizeof(BulkPlanEntry) + sizeof(size_t) + sizeof(KfInsertPlan)));
+        BULK_ENG_ADD(span * (sizeof(BulkPlanEntry) + sizeof(size_t) + sizeof(KfPlanRef)));
     old_idx = malloc(span * sizeof(int));
     reserved_plans = calloc(span, sizeof(*reserved_plans));
     if (old_idx) BULK_ENG_ADD(span * sizeof(int));
@@ -8536,9 +8526,10 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
                                                      r->key, r->klen,
                                                      txn->db->data_dir,
                                                      reserved_plans, nreserved,
+                                                     recs,
                                                      res_map, res_cap,
                                                      res_count,
-                                                     &s->kf_plan);
+                                                     &s->plan);
                 if (prc != 0) {
                     /* ENG-13 D6: a growth-ceiling refusal rides the record
                        so single-write callers can map it to KF_ECAP and
@@ -8549,10 +8540,15 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
                     continue;
                 }
                 s->has_plan = 1;
-                reserved_plans[nreserved++] = s->kf_plan;
+                reserved_plans[nreserved++] = (KfPlanRef){
+                    .target_slot = s->plan.target_slot,
+                    .rec_idx = (uint32_t)i,
+                    .reused_tomb = s->plan.reused_tomb,
+                };
                 if (txn->req) {
                     ReqShard *rs = &txn->req->shards[shard->kf_shard_id];
-                    if (req_res_insert(rs->res_map, rs->res_cap, &s->kf_plan))
+                    if (req_res_insert(rs->res_map, rs->res_cap,
+                                       s->plan.target_slot, r))
                         rs->res_count++;
                 }
             }
@@ -8587,7 +8583,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
             if (r->status != 0 || !s->needs_write) continue;
             r->kf_shard = shard->kf_shard_id;
             r->kf_slot = s->old_found ? (uint32_t)s->old_kf_slot
-                                       : (uint32_t)s->kf_plan.target_slot;
+                                       : (uint32_t)s->plan.target_slot;
             if (uo && uo->pre_commit) {
                 const void *ov = r->old_value ? r->old_value : s->old_buf;
                 size_t ol = r->old_value ? r->old_vlen : s->old_vlen;
@@ -8659,7 +8655,11 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
                accepted slot lands further along it. Queue it for
                tombstoning in the K phase. */
             if (shard->kind == BULK_MUTATION_UPSERT && s->has_plan)
-                plan->abandoned[plan->nabandoned++] = s->kf_plan;
+                plan->abandoned[plan->nabandoned++] = (KfPlanRef){
+                    .target_slot = s->plan.target_slot,
+                    .rec_idx = (uint32_t)i,
+                    .reused_tomb = s->plan.reused_tomb,
+                };
             continue;
         }
         if (!s->needs_write) continue;
@@ -8674,7 +8674,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
            re-probe it, to avoid a recovery-time resplit relocating the
            record out from under an already-durable bitmap bit. */
         e->slot.kf_slot = s->old_found ? (uint32_t)s->old_kf_slot
-                                        : (uint32_t)s->kf_plan.target_slot;
+                                        : (uint32_t)s->plan.target_slot;
         e->slot.has_old = s->old_found;
         e->slot.old_stream_id = s->old_sid;
         e->slot.old_file_id = s->old_fid;
@@ -8694,7 +8694,6 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
             e->slot.new_file_id = s->target_fid;
             e->slot.new_offset = s->target_off;
         }
-        memcpy(e->hash, s->hash, 16);
         plan->active[plan->nactive++] = i;
     }
     BULK_ENG_SUB(span * sizeof(int));
@@ -9269,12 +9268,13 @@ static void bulk_tombstone_abandoned_locked(SlotcaskKfHandle *kh,
                                             size_t *slots_out,
                                             size_t *nout) {
     for (size_t i = 0; i < plan->nabandoned; i++) {
-        const KfInsertPlan *ap = &plan->abandoned[i];
+        const KfPlanRef *ap = &plan->abandoned[i];
+        const uint8_t *hash = plan->shard->st[ap->rec_idx].hash;
         SlotcaskKfEntry *t = &kh->map[ap->target_slot];
         uint8_t tflag = __atomic_load_n(&t->flag, __ATOMIC_ACQUIRE);
         if (tflag == 0 ||
-            (tflag == 2 && memcmp(t->hash, ap->hash, 16) == 0)) {
-            kf_write_tombstone_at_slot(kh, ap->target_slot, ap->hash, tflag);
+            (tflag == 2 && memcmp(t->hash, hash, 16) == 0)) {
+            kf_write_tombstone_at_slot(kh, ap->target_slot, hash, tflag);
             if (tflag != 2)
                 plan->kf_header_changed = 1;
             slots_out[(*nout)++] = ap->target_slot;
@@ -9287,13 +9287,13 @@ static void bulk_tombstone_abandoned_locked(SlotcaskKfHandle *kh,
    written (booked = 1 when the header counters moved), 0 when nothing was
    needed (a live or foreign entry consumed the reservation). */
 static int kf_tombstone_reservation_locked(SlotcaskKfHandle *kh,
-                                           const KfInsertPlan *rp,
+                                           size_t slot, const uint8_t hash[16],
                                            int *booked) {
-    SlotcaskKfEntry *t = &kh->map[rp->target_slot];
+    SlotcaskKfEntry *t = &kh->map[slot];
     uint8_t tflag = __atomic_load_n(&t->flag, __ATOMIC_ACQUIRE);
     if (tflag == 0 ||
-        (tflag == 2 && memcmp(t->hash, rp->hash, 16) == 0)) {
-        kf_write_tombstone_at_slot(kh, rp->target_slot, rp->hash, tflag);
+        (tflag == 2 && memcmp(t->hash, hash, 16) == 0)) {
+        kf_write_tombstone_at_slot(kh, slot, hash, tflag);
         if (tflag != 2) *booked = 1;
         return 1;
     }
@@ -9325,8 +9325,8 @@ static int bulk_resolve_unpublished_reservations_locked(
     for (size_t i = begin; i < end; i++) {
         SlotcaskBulkState *s = &shard->st[i];
         if (!s->has_plan) continue;
-        if (kf_tombstone_reservation_locked(kh, &s->kf_plan, &booked))
-            slots[n++] = s->kf_plan.target_slot;
+        if (kf_tombstone_reservation_locked(kh, s->plan.target_slot, s->hash, &booked))
+            slots[n++] = s->plan.target_slot;
         if (n == KF_RESOLVE_CHUNK) {
             qsort(slots, n, sizeof(*slots), size_cmp);
             if (kfcache_sync_slots_locked(kh, slots, n, 1) != 0)
@@ -9354,8 +9354,10 @@ static int bulk_tombstone_abandoned_durable_locked(SlotcaskKfHandle *kh,
     size_t n = 0;
     int booked = 0;
     for (size_t i = 0; i < plan->nabandoned; i++) {
-        if (kf_tombstone_reservation_locked(kh, &plan->abandoned[i], &booked))
-            slots[n++] = plan->abandoned[i].target_slot;
+        const KfPlanRef *ap = &plan->abandoned[i];
+        if (kf_tombstone_reservation_locked(kh, ap->target_slot,
+                                            plan->shard->st[ap->rec_idx].hash, &booked))
+            slots[n++] = ap->target_slot;
         if (n == KF_RESOLVE_CHUNK) {
             qsort(slots, n, sizeof(*slots), size_cmp);
             if (kfcache_sync_slots_locked(kh, slots, n, 1) != 0)
@@ -9406,7 +9408,7 @@ static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
         size_t out_slot;
 
         if (e->slot.op == KF_MARKER_OP_DELETE) {
-            if (kf_tombstone_entry_locked(kh, e->hash, r->key, r->klen,
+            if (kf_tombstone_entry_locked(kh, s->hash, r->key, r->klen,
                                           txn->db->data_dir) != 0) return -1;
             out_slot = s->old_kf_slot;
             plan->kf_header_changed = 1;
@@ -9419,8 +9421,9 @@ static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
             /* Request and chain reservation maps make this physical slot
                immutable before marker publication. Index/bitmap hooks,
                KFM2 replay, and the keyfile all use this exact address. */
-            kf_commit_planned_slot_ex(kh, &s->kf_plan, s->target_stream,
-                                      s->target_fid, s->target_off,
+            kf_commit_planned_slot_ex(kh, s->plan.target_slot,
+                                      s->plan.reused_tomb, s->hash,
+                                      s->target_stream, s->target_fid, s->target_off,
                                       &used_delta, &out_slot, &dtot, &ddel);
             plan->kf_header_changed = 1;
         }
@@ -11858,9 +11861,9 @@ size_t slotcask_bulk_commit_bytes(const SlotcaskDb *db, size_t nrecs) {
     total = bulk_need_add(total, bulk_need_mul(capw, sizeof(ReqWindow)));
     total = bulk_need_add(total, bulk_need_mul(nrecs, sizeof(BulkPlanEntry)));
     total = bulk_need_add(total, bulk_need_mul(nrecs, sizeof(size_t)));
-    total = bulk_need_add(total, bulk_need_mul(nrecs, sizeof(KfInsertPlan)));
+    total = bulk_need_add(total, bulk_need_mul(nrecs, sizeof(KfPlanRef)));
     /* one window's temporary planning arrays */
-    total = bulk_need_add(total, bulk_need_mul(span, sizeof(KfInsertPlan) * 2));
+    total = bulk_need_add(total, bulk_need_mul(span, sizeof(KfPlanRef)));
     total = bulk_need_add(total, bulk_need_mul(span, sizeof(int) * 2 + sizeof(size_t)));
     /* per-window loc/slot vectors (append growth) */
     total = bulk_need_add(total, bulk_need_mul(nwin, bulk_need_mul(capvec,
@@ -15656,3 +15659,8 @@ int slotcask_bulk_resolve_and_fetch_checked(SlotcaskDb *db,const uint8_t (*hashe
     int rc=slotcask_bulk_fetch_resolved_checked(db,resolved,count,ctx,cb);int error=errno;
     free(resolved);errno=error;return rc;
 }
+
+#ifdef TEST_BUILD
+size_t shard_test_slotcask_bulk_state_size(void){return sizeof(SlotcaskBulkState);}
+size_t shard_test_req_slot_res_size(void){return sizeof(ReqSlotRes);}
+#endif

@@ -3139,16 +3139,16 @@ btheal_regate:
         free(field); free(fields_arr);
     } else if (strcmp(mode, "bulk-insert") == 0) {
         char *file = json_obj_strdup(&req, "file");
-        char *records = json_obj_strdup_raw(&req, "records");
+        const char *records = NULL; size_t records_len = 0;
+        int has_records = json_obj_get(&req, "records", &records, &records_len);
         int ifne = json_obj_is_true(&req, "if_not_exists");
         int dry = json_obj_is_true(&req, "dry_run");
         /* cmd_bulk_insert is auto-key aware end-to-end as of 2026.05.5
            — normalises provided wire keys + generates omit keys in
            batch before running the standard parallel pipeline. The
            server.c dispatcher is now a thin router. */
-        if (records) {
-            cmd_bulk_insert_string_ex(db_root, object, records, ifne, dry);
-            free(records);
+        if (has_records) {
+            cmd_bulk_insert_span_ex(db_root, object, records, records_len, ifne, dry);
         } else if (file && !server_paths_allowed(client_ip, &req)) {
             OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
         } else if (file) {
@@ -3223,19 +3223,21 @@ btheal_regate:
                 OUT("{\"error\":\"Missing value\"}\n");
             free(crit_json); free(value); free(if_json);
         } else {
-            char *records = json_obj_strdup_raw(&req, "records");
+            const char *records = NULL; size_t records_len = 0;
+            int has_records = json_obj_get(&req, "records", &records, &records_len);
             char *file = json_obj_strdup(&req, "file");
             char *if_json = json_obj_strdup_raw(&req, "if");
             char *if_by_key = json_obj_strdup_raw(&req, "if_by_key");
-            if (records)
-                cmd_bulk_update_json_string_ex(db_root, object, records, if_json, if_by_key, dry);
+            if (has_records)
+                cmd_bulk_update_json_span_ex(db_root, object, records, records_len,
+                                             if_json, if_by_key, dry);
             else if (file && !server_paths_allowed(client_ip, &req))
                 OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
             else if (file)
                 cmd_bulk_update_json_ex(db_root, object, file, if_json, if_by_key, dry);
             else
                 OUT("{\"error\":\"bulk-update requires criteria+value, records, or file\"}\n");
-            free(records); free(file); free(if_json); free(if_by_key);
+            free(file); free(if_json); free(if_by_key);
         }
     } else if (strcmp(mode, "bulk-update-delimited") == 0) {
         int crit = 0, lim = 0, dry = 0;

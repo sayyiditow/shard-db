@@ -232,23 +232,13 @@ void bulk_arena_test_set_fail(int n) { atomic_store(&g_arena_fail_n, n); }
 
 
 
-/* Per-record buffered state collected in phase 1 (parse) and consumed in
-   phase 2 (write). `id` and `payload` are pointers into a BulkArena owned
-   by the caller of phase-1; records stay valid until arena_free() runs,
-   which happens after all phase-2 workers have joined. */
+typedef struct BulkInsShardWork BulkInsShardWork;
+/* Slim bridge record: only the hash, the bridge's shard context and the
+   original per-row user pointer (restored before bridge free). */
 typedef struct {
-    char     *id;           /* arena-owned null-terminated key */
-    uint8_t  *payload;      /* arena-owned typed payload (ts->total_size bytes) */
-    size_t    klen;
-    uint8_t   hash[16];
-    int       start_slot;
-    int       shard_id;
-    /* Per-record strict-insert override. Auto-key bulk-insert flags
-       omit-key records (server-generated UUID / seq.next) so a collision
-       with a pre-existing key surfaces as condition_not_met instead of
-       a silent update. Zero for provided-key records → today's
-       behaviour (upsert under the batch-level opts). */
-    int       if_not_exists;
+    uint8_t hash[16];
+    void *original_user;
+    BulkInsShardWork *sw;
 } BulkInsRecord;
 
 /* A B-tree old-entry deletion staged in prepare_window for real dispatch
@@ -269,7 +259,7 @@ typedef struct {
    acquire/release churn. Idx entries are collected into per-worker arrays
    and merged into the caller's global arrays after the worker returns
    (same shape bulk-delete's bulk_del_shard_worker uses). */
-typedef struct {
+struct BulkInsShardWork {
     const char     *db_root;
     const char     *object;
     const Schema   *sch;
@@ -348,9 +338,9 @@ typedef struct {
     int             *kf_counts;
     int             *kf_offsets;
     int             *kf_cursors;
-    uint8_t         *old_arena;
     void *index_memory; /* packed bridge only: existing BulkMemory owner */
-} BulkInsShardWork;
+    int (*original_compute)(const SlotcaskOldRecord *, SlotcaskBulkRec *);
+};
 
 /* Build the shard→worker mapping used by every parallel bulk path
    (bulk_insert, bulk_update, bulk_delete, both JSON and delimited
@@ -401,21 +391,6 @@ static int build_shard_worker_map(const int *shard_counts, int splits,
  * Per-record pre_commit hook fires under the kf-shard wrlock and accumulates
  * idx entries into sw->idx_pairs[fi]. The downstream per-field btree merge
  * phase (idx_build_field_worker) is reused unchanged. */
-typedef struct {
-    BulkInsShardWork *sw;
-    BulkInsRecord    *rec;
-    /* Per-worker arena for OLD index-key extraction during update upserts.
-       nidx slots × INDEX_KEY_MAX bytes, reused across every record in this
-       worker's kf-shard slice. pre_commits fire serially under the kf
-       wrlock so reuse is safe. NEW keys can't share the arena — they're
-       queued into sw->idx_pairs[fi] and consumed by btree_bulk_merge
-       after the pre_commit returns. */
-    uint8_t          *old_arena;
-    size_t            old_arena_slot;
-    void *original_user;
-    int (*original_compute)(const SlotcaskOldRecord *, SlotcaskBulkRec *);
-    int error;
-} V2BulkInsCtx;
 
 /* value_compute hook: corrects :auto_create fields before the segment
    write happens (Phase 1c of slotcask_bulk_upsert_in_kfshard — strictly
@@ -450,13 +425,6 @@ typedef struct {
     size_t               bw_nbufs, bw_bufs_cap;
     UpdateIdxArg        *tg_ops;
     size_t                tg_nops, tg_cap;
-    BtDeleteOp          *bt_del_ops;
-    size_t                bt_del_nops, bt_del_cap;
-    /* Per-window staged new-entry B-tree inserts, [nidx] arrays —
-       consumed (flushed) by apply_window, freed by the terminal hook. */
-    BtEntry             **idx_pairs;
-    size_t               *idx_pair_counts;
-    size_t               *idx_pair_caps;
     int                   nidx;
     void *memory;
     size_t bitmap_charge;
@@ -696,35 +664,44 @@ size_t typed_bulk_index_commit_bytes(const Schema *sc,const TypedSchema *ts,
         enum IndexType it=types?types[fi]:IT_BTREE;
         if(it==IT_BITMAP)nbm++;
     }
-    /* Per-window state and per-field staging arrays. */
+    /* Per-window state and per-field staging arrays. B-tree keys are no
+       longer staged for every window: apply derives them one field/window at
+       a time and charges a single window's temporary. */
     total=bulk_est_add(total,bulk_est_mul(nwin,sizeof(BulkInsWindowState)));
-    total=bulk_est_add(total,bulk_est_mul(nwin,3*bulk_est_mul((size_t)nidx,sizeof(size_t))));
+    size_t max_field_new=0;
+    int has_btree=0;
     for(int fi=0;fi<nidx;fi++){
         enum IndexType it=types?types[fi]:IT_BTREE;
-        /* idx_pairs array: initial 64 entries per window; on growth the old
-         * and new arrays are briefly live together (one bw_realloc). */
-        size_t pair_live=cap_pairs<=64?64:bulk_est_add(cap_pairs,cap_pairs/2);
-        size_t pair_caps=bulk_est_mul(nwin,pair_live);
-        total=bulk_est_add(total,bulk_est_mul(pair_caps,sizeof(BtEntry)));
-        total=bulk_est_add(total,bulk_est_mul(nwin,2*sizeof(BwAllocationHeader)));
-        /* Staged key bytes: the new keys, plus the old ones when records can exist. */
+        if(it==IT_BTREE) has_btree=1;
+        if(it==IT_BTREE) continue;
         int raw=it==IT_BITMAP||it==IT_TRIGRAM;
         size_t keybytes=bulk_est_field_bytes(ts,fields[fi],n,total_new,raw);
         if(total_old)keybytes=bulk_est_add(keybytes,
             bulk_est_field_bytes(ts,fields[fi],n,total_old,raw));
         total=bulk_est_add(total,keybytes);
         total=bulk_est_add(total,bulk_est_mul(n,2*(sizeof(BwAllocationHeader)+8)));
-        /* staging lists */
         total=bulk_est_add(total,bulk_est_mul(nwin,cap_pairs*sizeof(void*)));
         total=bulk_est_add(total,bulk_est_mul(nwin,2*sizeof(BwAllocationHeader)));
-        if(it==IT_BTREE){
-            total=bulk_est_add(total,bulk_est_mul(nwin,cap_pairs*sizeof(BtDeleteOp)));
-            total=bulk_est_add(total,bulk_est_mul(nwin,sizeof(BwAllocationHeader)));
-        }
         if(it==IT_TRIGRAM){
             total=bulk_est_add(total,bulk_est_mul(nwin,cap_pairs*sizeof(UpdateIdxArg)));
             total=bulk_est_add(total,bulk_est_mul(nwin,sizeof(BwAllocationHeader)));
         }
+    }
+    if(has_btree){
+        size_t per_row_max=(size_t)(sc->max_value>0?sc->max_value:0);
+        size_t val_bound=bulk_est_mul(span,per_row_max);
+        for(int fi=0;fi<nidx;fi++){
+            enum IndexType it=types?types[fi]:IT_BTREE;
+            if(it!=IT_BTREE) continue;
+            size_t kb=bulk_est_field_bytes(ts,fields[fi],span,val_bound,0);
+            kb=bulk_est_add(kb,bulk_est_mul(span,sizeof(BwAllocationHeader)));
+            if(kb>max_field_new)max_field_new=kb;
+        }
+        size_t apply=bulk_est_add(max_field_new,
+            total_old?(BT_MAX_VAL_LEN+1+sizeof(BwAllocationHeader)):0);
+        size_t temp_pairs=bulk_est_add(bulk_est_mul(span,sizeof(BtEntry)),
+                                       2*sizeof(BwAllocationHeader));
+        total=bulk_est_add(total,bulk_est_add(apply,temp_pairs));
     }
     if(nbm){
         size_t bfields=(size_t)nbm;
@@ -739,10 +716,10 @@ size_t typed_bulk_index_commit_bytes(const Schema *sc,const TypedSchema *ts,
         total=bulk_est_add(total,bulk_est_mul(nwin,sizeof(BitmapWindowEntry)));
         total=bulk_est_add(total,bulk_est_mul(nwin,span*sizeof(BitmapWindowOp)));
     }
-    /* largest field's merge scratch (idx_build_field_worker) */
+    /* largest field's merge scratch (idx_build_field_worker, at window span) */
     int idx_n=index_splits_for(sc->splits);
     size_t scratch=bulk_est_add(bulk_est_mul((size_t)(idx_n>0?idx_n:1),3*sizeof(size_t)),
-                                bulk_est_mul(n,sizeof(BtEntry)));
+                                bulk_est_mul(span,sizeof(BtEntry)));
     total=bulk_est_add(total,scratch);
     /* per-window touch sets (initial 16 entries; entry <= 288 bytes) */
     total=bulk_est_add(total,bulk_est_mul(nwin,16*288));
@@ -761,6 +738,7 @@ static int bw_record_key(BulkInsWindowState *ws,const TypedSchema *ts,
     if(rc!=1)return rc;
     size_t need=*len;uint8_t *p=bw_alloc(ws,need?need:1);if(!p){*len=0;return -1;}
     rc=payload?typed_index_record_payload_into(ts,value,n,flags,field,p,need,len):
+        old?typed_index_old_record_key_into(ts,value,n,flags,field,p,need,len):
         typed_index_record_key_into(ts,value,n,flags,field,p,need,len);
     if(rc!=1){bw_dealloc(ws,p);*len=0;return rc;}
     *out=p;return 1;
@@ -823,18 +801,6 @@ static int tg_track_op(BulkInsWindowState *ws, const UpdateIdxArg *a) {
     return 0;
 }
 
-static int bt_track_del_op(BulkInsWindowState *ws, const BtDeleteOp *op) {
-    if (ws->bt_del_nops >= ws->bt_del_cap) {
-        size_t ncap = ws->bt_del_cap ? ws->bt_del_cap * 2 : 32;
-        BtDeleteOp *t = bw_realloc(ws,ws->bt_del_ops, ncap * sizeof(BtDeleteOp));
-        if (!t) return -1;
-        ws->bt_del_ops = t;
-        ws->bt_del_cap = ncap;
-    }
-    ws->bt_del_ops[ws->bt_del_nops++] = *op;
-    return 0;
-}
-
 /* Releases every resource a window's prepare_window staged, and the
  * window-state object itself. Used by all three terminal routes
  * (commit_done / release_window / abort_window) and by prepare's own
@@ -847,17 +813,6 @@ static void v2_bulk_ins_window_release_state(void *ctx, void *window_state) {
     bitmap_prepare_window_free(&ws->bw_window);
     bw_free_bufs(ws);
     bw_dealloc(ws,ws->tg_ops); ws->tg_ops = NULL; ws->tg_nops = ws->tg_cap = 0;
-    bw_dealloc(ws,ws->bt_del_ops); ws->bt_del_ops = NULL; ws->bt_del_nops = ws->bt_del_cap = 0;
-    if (ws->idx_pairs) {
-        for (int fi = 0; fi < ws->nidx; fi++) {
-            for (size_t k = 0; ws->idx_pair_counts && k < ws->idx_pair_counts[fi]; k++)
-                bw_dealloc(ws,(void *)ws->idx_pairs[fi][k].value);
-            bw_dealloc(ws,ws->idx_pairs[fi]);
-        }
-        bw_dealloc(ws,ws->idx_pairs);
-    }
-    bw_dealloc(ws,ws->idx_pair_counts);
-    bw_dealloc(ws,ws->idx_pair_caps);
     typed_bulk_index_memory_release(ws->memory,ws->bitmap_charge+sizeof(*ws));
     free(ws);
 }
@@ -901,21 +856,6 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
     if (!ws){typed_bulk_index_memory_release(sw->index_memory,sizeof(*ws));return -1;}
     ws->memory=sw->index_memory;
     ws->nidx = sw->nidx;
-    ws->idx_pairs = bw_calloc(ws,(size_t)sw->nidx, sizeof(BtEntry *));
-    ws->idx_pair_counts = bw_calloc(ws,(size_t)sw->nidx, sizeof(size_t));
-    ws->idx_pair_caps = bw_calloc(ws,(size_t)sw->nidx, sizeof(size_t));
-    if (!ws->idx_pairs || !ws->idx_pair_counts || !ws->idx_pair_caps) {
-        v2_bulk_ins_window_release_state(sw, ws);
-        return -1;
-    }
-    for (int fi = 0; fi < sw->nidx; fi++) {
-        ws->idx_pair_caps[fi] = 64;
-        ws->idx_pairs[fi] = bw_alloc(ws,ws->idx_pair_caps[fi] * sizeof(BtEntry));
-        if (!ws->idx_pairs[fi]) {
-            v2_bulk_ins_window_release_state(sw, ws);
-            return -1;
-        }
-    }
 
     size_t nbitmap=0;
     for (int fi=0;fi<sw->nidx;fi++)
@@ -965,8 +905,7 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
     for (size_t a = 0; a < nactive; a++) {
         size_t j = active[a];
         SlotcaskBulkRec *rec = &recs[j];
-        V2BulkInsCtx *rctx = (V2BulkInsCtx *)rec->user_ctx;
-        BulkInsRecord *r = rctx->rec;
+        BulkInsRecord *r = (BulkInsRecord *)rec->user_ctx;
         int is_update = rec->was_update;
         SlotcaskOldRecord old_rec;
         const SlotcaskOldRecord *old = NULL;
@@ -990,54 +929,24 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
                    were never written. */
                 enum IndexType old_ity =
                     sw->idx_types ? sw->idx_types[fi] : IT_BTREE;
-                int rc;
-                if(ws->memory){
-                    old_idx_have[fi]=bw_record_key(ws,sw->ts,old->value,old->vlen,
-                        old->hdr2,sw->idx_fields[fi],old_ity!=IT_BTREE,1,
-                        &old_idx_bufs[fi],&old_idx_lens[fi]);
-                    old_idx_owned[fi]=old_idx_have[fi];continue;
-                }
-                if (old_ity == IT_BTREE) {
-                    if (rctx->old_arena) {
-                        uint8_t *slot = rctx->old_arena + (size_t)fi * rctx->old_arena_slot;
-                        rc = typed_index_old_record_key_into(
-                            sw->ts, old->value, old->vlen, old->hdr2, sw->idx_fields[fi],
-                            slot, rctx->old_arena_slot, &old_idx_lens[fi]);
-                        if (rc == 1) {
-                            old_idx_bufs[fi] = slot;
-                            old_idx_have[fi] = 1;
-                        } else if (rc == -1) {
-                            old_idx_have[fi] = typed_index_old_record_key(
-                                sw->ts, old->value, old->vlen, old->hdr2, sw->idx_fields[fi],
-                                &old_idx_bufs[fi], &old_idx_lens[fi]);
-                            old_idx_owned[fi] = old_idx_have[fi];
-                        }
-                    } else {
-                        old_idx_have[fi] = typed_index_old_record_key(
-                            sw->ts, old->value, old->vlen, old->hdr2, sw->idx_fields[fi],
-                            &old_idx_bufs[fi], &old_idx_lens[fi]);
-                        old_idx_owned[fi] = old_idx_have[fi];
+                if(old_ity==IT_BTREE){
+                    size_t need=0;
+                    if(typed_index_old_record_key_into(sw->ts,old->value,old->vlen,
+                        old->hdr2,sw->idx_fields[fi],NULL,0,&need)<0){
+                        v2_bulk_ins_window_release_state(sw,ws);return -1;
                     }
                     continue;
                 }
-                rc = 0;
-                uint8_t *slot = NULL;
-                if (rctx->old_arena) {
-                    slot = rctx->old_arena + (size_t)fi * rctx->old_arena_slot;
-                    rc = build_index_payload_from_record_into(
-                        sw->ts, old->value, old->vlen, old->hdr2,
-                        sw->idx_fields[fi], slot, rctx->old_arena_slot,
-                        &old_idx_lens[fi]);
-                    if (rc == 1) old_idx_bufs[fi] = slot;
+                if(ws->memory){
+                    old_idx_have[fi]=bw_record_key(ws,sw->ts,old->value,old->vlen,
+                        old->hdr2,sw->idx_fields[fi],1,1,
+                        &old_idx_bufs[fi],&old_idx_lens[fi]);
+                    old_idx_owned[fi]=old_idx_have[fi];continue;
                 }
-                if (rc != 1) {
-                    old_idx_have[fi] = build_index_payload_from_record(
-                        sw->ts, old->value, old->vlen, old->hdr2, sw->idx_fields[fi],
-                        &old_idx_bufs[fi], &old_idx_lens[fi]);
-                    old_idx_owned[fi] = old_idx_have[fi];
-                } else {
-                    old_idx_have[fi] = 1;
-                }
+                old_idx_have[fi] = build_index_payload_from_record(
+                    sw->ts, old->value, old->vlen, old->hdr2, sw->idx_fields[fi],
+                    &old_idx_bufs[fi], &old_idx_lens[fi]);
+                old_idx_owned[fi] = old_idx_have[fi];
             }
         }
 
@@ -1048,9 +957,6 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
         const uint8_t *new_value = (const uint8_t *)rec->value;
         int record_rejected = 0;
         size_t tg_start = ws->tg_nops;
-        size_t bt_del_start = ws->bt_del_nops;
-        size_t idx_pair_start[MAX_FIELDS];
-        for (int fi = 0; fi < sw->nidx; fi++) idx_pair_start[fi] = ws->idx_pair_counts[fi];
         BitmapWindowCheckpoint bm_cp;
         bitmap_prepare_window_checkpoint(&ws->bw_window, &bm_cp);
 
@@ -1064,11 +970,12 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
                the [tier][payload] layout, and NULL fields. Capacity is
                checked inside; ENOBUFS is an error, never a missing key. */
             if (itype == IT_BTREE) {
-                int rc=ws->memory?bw_record_key(ws,sw->ts,new_value,rec->vlen,
-                    rec->hdr2,sw->idx_fields[fi],0,0,&key_buf,&key_len):
-                    build_index_key_from_record(sw->ts,new_value,rec->vlen,
-                    rec->hdr2,sw->idx_fields[fi],&key_buf,&key_len);
-                if(rc<0){v2_bulk_ins_window_release_state(sw,ws);return -1;}
+                size_t need=0;
+                if(typed_index_record_key_into(sw->ts,new_value,rec->vlen,
+                    rec->hdr2,sw->idx_fields[fi],NULL,0,&need)<0){
+                    v2_bulk_ins_window_release_state(sw,ws);return -1;
+                }
+                continue;
             } else if(ws->memory){
                 int rc=bw_record_key(ws,sw->ts,new_value,rec->vlen,rec->hdr2,
                     sw->idx_fields[fi],1,0,&key_buf,&key_len);
@@ -1237,75 +1144,13 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
                 continue;
             }
 
-            /* IT_BTREE: old-entry delete and new-entry insert are both
-               deferred to apply_window (queued here, dispatched only once
-               the window's marker is durable). */
-            if (old_idx_have[fi] && !unchanged) {
-                int err = 0;
-                uint8_t *staged_old = bw_stage_old_key(ws, old_idx_bufs[fi], old_idx_lens[fi],
-                                                       old_idx_owned[fi], &err);
-                if(old_idx_owned[fi]==1)old_idx_owned[fi]=0;
-                if (err) {
-                    bw_dealloc(ws,key_buf);
-                    v2_bulk_ins_window_release_state(sw, ws);
-                    return -1;
-                }
-                BtDeleteOp bdop;
-                bdop.fi = fi;
-                bdop.key = staged_old;
-                bdop.klen = old_idx_lens[fi];
-                memcpy(bdop.hash, r->hash, 16);
-                if (bt_track_del_op(ws, &bdop) != 0) {
-                    bw_dealloc(ws,key_buf);
-                    v2_bulk_ins_window_release_state(sw, ws);
-                    return -1;
-                }
-            } else if (old_idx_have[fi] && old_idx_owned[fi]) {
-                bw_dealloc(ws,old_idx_bufs[fi]); old_idx_owned[fi]=0;
-            }
-
-            if (unchanged) { bw_dealloc(ws,key_buf); continue; }
-
-            if (have_new) {
-                if (ws->idx_pair_counts[fi] >= ws->idx_pair_caps[fi]) {
-                    size_t new_cap = ws->idx_pair_caps[fi] ? ws->idx_pair_caps[fi] * 2 : 64;
-                    /* Keep the existing entries live on OOM so the common
-                       window-release path can free every already allocated
-                       key.  xrealloc_or_bw_dealloc(ws,) releases only the outer
-                       array, leaking those per-entry values. */
-                    BtEntry *t = bw_realloc(ws,ws->idx_pairs[fi], new_cap * sizeof(BtEntry));
-                    if (!t) {
-                        /* Abort the whole pre-marker window rather than
-                           silently committing records with a missing B-tree
-                           entry for this field. */
-                        LOG_ERROR(LOG_SUB_INDEX, "INDEX_OOM shard=%d field=%s (aborting bulk window)",
-                                sw->shard_id, sw->idx_fields[fi]);
-                        bw_dealloc(ws,key_buf);
-                        v2_bulk_ins_window_release_state(sw, ws);
-                        return -1;
-                    }
-                    ws->idx_pairs[fi] = t;
-                    ws->idx_pair_caps[fi] = new_cap;
-                }
-                BtEntry *bp = &ws->idx_pairs[fi][ws->idx_pair_counts[fi]++];
-                bp->value = (const char *)key_buf;
-                bp->vlen  = key_len;
-                memcpy(bp->hash, r->hash, 16);
-            } else {
-                bw_dealloc(ws,key_buf);
-            }
+            continue;
         }
 
         if (record_rejected) {
             /* Undo every index diff this record staged so far, across all
                field types, so a rejected record leaves zero side effects. */
             ws->tg_nops = tg_start;
-            ws->bt_del_nops = bt_del_start;
-            for (int fi = 0; fi < sw->nidx; fi++) {
-                for (size_t k = idx_pair_start[fi]; k < ws->idx_pair_counts[fi]; k++)
-                    bw_dealloc(ws,(void *)ws->idx_pairs[fi][k].value);
-                ws->idx_pair_counts[fi] = idx_pair_start[fi];
-            }
             bitmap_prepare_window_rollback(&ws->bw_window, &bm_cp);
             recs[j].status = -1;
             continue;
@@ -1361,7 +1206,6 @@ static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
                                      void *window_state) {
     BulkInsShardWork *sw = (BulkInsShardWork *)ctx;
     BulkInsWindowState *ws = window_state;
-    (void)recs; (void)active;
     if (sw->nidx == 0 || nactive == 0 || !ws) return 0;
 
     /* ENG-2 fault knob (one-shot): the FIRST armed call runs its whole
@@ -1376,47 +1220,97 @@ static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
     int rc = 0;
 #endif
 
+    /* Trigram first (as before). */
     for (size_t i = 0; i < ws->tg_nops; i++) {
         update_idx_fn(&ws->tg_ops[i]);
         if (ws->tg_ops[i].out_error) rc = -1;
     }
 
-    for (size_t i = 0; i < ws->bt_del_nops; i++) {
-        BtDeleteOp *op = &ws->bt_del_ops[i];
-        if (delete_index_entry(sw->db_root, sw->object, sw->idx_fields[op->fi],
-                               sw->sch->splits, op->key, op->klen, op->hash) != 0)
-            rc = -1;
-        idx_touch_record(sw->idx_fields[op->fi],
-                         idx_shard_for_hash(op->hash, sw->sch->splits),
-                         IT_BTREE, op->hash);
+    /* B-tree: keys are derived here from the record's surviving NEW/OLD
+       bytes instead of being staged for every window in prepare_window. */
+    int has_btree = 0;
+    for (int fi = 0; fi < sw->nidx; fi++)
+        if ((sw->idx_types ? sw->idx_types[fi] : IT_BTREE) == IT_BTREE) {
+            has_btree = 1;
+            break;
+        }
+    BtEntry *tmp = NULL;
+    if (has_btree && nactive) {
+        if ((size_t)nactive > SIZE_MAX / sizeof(BtEntry)) rc = -1;
+        else tmp = bw_alloc(ws, (size_t)nactive * sizeof(BtEntry));
+        if (!tmp) rc = -1;
+    }
+    if (tmp) {
+        for (int fi = 0; fi < sw->nidx; fi++) {
+            enum IndexType itype = sw->idx_types ? sw->idx_types[fi] : IT_BTREE;
+            if (itype != IT_BTREE) continue;
+            size_t count = 0;
+            for (size_t a = 0; a < nactive; a++) {
+                size_t j = active[a];
+                SlotcaskBulkRec *rec = &recs[j];
+                if (rec->status != 0) continue;
+                BulkInsRecord *r = (BulkInsRecord *)rec->user_ctx;
+                if (!r) { rc = -1; continue; }
+                uint8_t *oldbuf = NULL; size_t oldlen = 0; int oldhave = 0;
+                if (rec->was_update && rec->old_value) {
+                    int krc = bw_record_key(ws, sw->ts,
+                        (const uint8_t *)rec->old_value, (size_t)rec->old_vlen,
+                        rec->old_hdr2, sw->idx_fields[fi], 0, 1, &oldbuf, &oldlen);
+                    if (krc < 0) { rc = -1; continue; }
+                    oldhave = krc;
+                }
+                uint8_t *newbuf = NULL; size_t newlen = 0; int newhave = 0;
+                if (rec->value) {
+                    int krc = bw_record_key(ws, sw->ts,
+                        (const uint8_t *)rec->value, (size_t)rec->vlen,
+                        rec->hdr2, sw->idx_fields[fi], 0, 0, &newbuf, &newlen);
+                    if (krc < 0) {
+                        if (oldbuf) bw_dealloc(ws, oldbuf);
+                        rc = -1;
+                        continue;
+                    }
+                    newhave = krc;
+                }
+                int unchanged = oldhave && newhave && oldlen == newlen &&
+                                memcmp(oldbuf, newbuf, newlen) == 0;
+                if (oldhave && !unchanged) {
+                    if (delete_index_entry(sw->db_root, sw->object,
+                                           sw->idx_fields[fi], sw->sch->splits,
+                                           oldbuf, oldlen, r->hash) != 0)
+                        rc = -1;
+                    idx_touch_record(sw->idx_fields[fi],
+                        idx_shard_for_hash(r->hash, sw->sch->splits),
+                        IT_BTREE, r->hash);
+                }
+                if (newhave && !unchanged) {
+                    tmp[count].value = (const char *)newbuf;
+                    tmp[count].vlen = newlen;
+                    memcpy(tmp[count].hash, r->hash, 16);
+                    count++;
+                    newbuf = NULL; /* ownership moved into tmp */
+                }
+                if (newbuf) bw_dealloc(ws, newbuf);
+                if (oldbuf) bw_dealloc(ws, oldbuf);
+            }
+            if (count > 0) {
+                IdxFieldArg fa = {0};
+                fa.db_root = sw->db_root; fa.object = sw->object;
+                fa.field = sw->idx_fields[fi]; fa.splits = sw->sch->splits;
+                fa.new_entries = tmp; fa.new_count = count;
+                fa.memory = sw->index_memory;
+                idx_build_field_worker(&fa);
+                if (fa.out_error) rc = -1;
+                for (size_t pi = 0; pi < count; pi++)
+                    idx_touch_record(sw->idx_fields[fi],
+                        idx_shard_for_hash(tmp[pi].hash, sw->sch->splits),
+                        IT_BTREE, tmp[pi].hash);
+            }
+            for (size_t k = 0; k < count; k++)
+                bw_dealloc(ws, (void *)tmp[k].value);
+        }
+        bw_dealloc(ws, tmp);
     }
 
-    for (int fi = 0; fi < sw->nidx; fi++) {
-        size_t count = ws->idx_pair_counts[fi];
-        if (count == 0) continue;
-        IdxFieldArg fa = {0};
-        fa.db_root = sw->db_root; fa.object = sw->object;
-        fa.field = sw->idx_fields[fi]; fa.splits = sw->sch->splits;
-        fa.new_entries = ws->idx_pairs[fi]; fa.new_count = count;
-        fa.memory=sw->index_memory;
-        idx_build_field_worker(&fa);
-        if (fa.out_error) rc = -1;
-        for (size_t pi = 0; pi < count; pi++)
-            idx_touch_record(sw->idx_fields[fi],
-                             idx_shard_for_hash(ws->idx_pairs[fi][pi].hash,
-                                                sw->sch->splits),
-                             IT_BTREE, ws->idx_pairs[fi][pi].hash);
-    }
-
-    /* btree_bulk_merge/delete_index_entry only dirty mmap'd pages — they do
-       not fsync. Durability for this window's btree/trigram/bitmap files is
-       now owned by the post-apply flush seam (unique (field, shard) files
-       synced exactly once, before the marker is cleared — invariant I1).
-       btree_bulk_merge's rename-published shards are already durable; their
-       recorded touch re-fdatasyncs an already-clean file, which is cheap
-       and keeps one uniform rule. Never-touched shards are never synced, so
-       bt_acquire(writer)'s atomic shard creation can no longer materialize empty .idx
-       files (index.c warns about exactly this). */
     /* Bitmap touches MUST be recorded here, not in prepare_window: the
        coordinator installs the TLS touch collector only around apply_window,
        so a prepare-time idx_touch_record is a silent no-op and the window
@@ -1468,22 +1362,21 @@ static void v2_bulk_ins_release_window(void *ctx, void *window_state) {
 
 typedef struct {
     BulkInsShardWork sw;
-    V2BulkInsCtx *contexts;
     BulkInsRecord *records;
     SlotcaskBulkRec *batch;
     size_t count;
 } TypedBulkIndexBridge;
 size_t typed_bulk_index_bridge_bytes(size_t count){
-    size_t unit=sizeof(V2BulkInsCtx)+sizeof(BulkInsRecord);
+    size_t unit=sizeof(BulkInsRecord);
     return count>(SIZE_MAX-sizeof(TypedBulkIndexBridge))/unit?SIZE_MAX:
         sizeof(TypedBulkIndexBridge)+count*unit;
 }
 static int typed_bulk_index_compute(const SlotcaskOldRecord *old,SlotcaskBulkRec *rec){
-    V2BulkInsCtx *c=rec->user_ctx;
-    if(!c->original_compute)return 0;   /* prebuilt plain inserts carry no value_compute */
-    rec->user_ctx=c->original_user;
-    int rc=c->original_compute(old,rec);
-    rec->user_ctx=c;
+    BulkInsRecord *r=(BulkInsRecord *)rec->user_ctx;
+    if(!r||!r->sw||!r->sw->original_compute)return 0;
+    rec->user_ctx=r->original_user;
+    int rc=r->sw->original_compute(old,rec);
+    rec->user_ctx=r;
     return rc;
 }
 void *typed_bulk_index_bridge_create(const char *root,const char *object,
@@ -1494,17 +1387,16 @@ void *typed_bulk_index_bridge_create(const char *root,const char *object,
     TypedBulkIndexBridge *b=calloc(1,sizeof(*b));
     if(!b){typed_bulk_index_memory_release(memory,charge);return NULL;}
     b->count=input->nrecs;b->batch=input->recs;
-    b->contexts=calloc(b->count,sizeof(*b->contexts));
     b->records=calloc(b->count,sizeof(*b->records));
-    if(!b->contexts||!b->records){free(b->contexts);free(b->records);free(b);typed_bulk_index_memory_release(memory,charge);return NULL;}
+    if(!b->records){free(b);typed_bulk_index_memory_release(memory,charge);return NULL;}
     b->sw=(BulkInsShardWork){.db_root=root,.object=object,.sch=sc,.ts=ts,
-        .shard_id=input->kf_shard_id,.nidx=nidx,.idx_fields=fields,.idx_types=types,.index_memory=memory};
+        .shard_id=input->kf_shard_id,.nidx=nidx,.idx_fields=fields,.idx_types=types,
+        .index_memory=memory,.original_compute=input->opts.upsert.value_compute};
     for(size_t i=0;i<b->count;i++){
         compute_hash_raw(input->recs[i].key,input->recs[i].klen,b->records[i].hash);
-        b->contexts[i]=(V2BulkInsCtx){.sw=&b->sw,.rec=&b->records[i],
-            .original_user=input->recs[i].user_ctx,
-            .original_compute=input->opts.upsert.value_compute};
-        input->recs[i].user_ctx=&b->contexts[i];
+        b->records[i].sw=&b->sw;
+        b->records[i].original_user=input->recs[i].user_ctx;
+        input->recs[i].user_ctx=&b->records[i];
     }
     SlotcaskBulkOpts *o=&input->opts.upsert;
     o->value_compute=typed_bulk_index_compute;
@@ -1516,9 +1408,9 @@ void *typed_bulk_index_bridge_create(const char *root,const char *object,
 }
 void typed_bulk_index_bridge_free(void *ptr){
     TypedBulkIndexBridge *b=ptr;if(!b)return;
-    for(size_t i=0;i<b->count;i++)b->batch[i].user_ctx=b->contexts[i].original_user;
+    for(size_t i=0;i<b->count;i++)b->batch[i].user_ctx=b->records[i].original_user;
     typed_bulk_index_memory_release(b->sw.index_memory,typed_bulk_index_bridge_bytes(b->count));
-    free(b->contexts);free(b->records);free(b);
+    free(b->records);free(b);
 }
 
 /* Command-thread compaction: gather every prepared worker's input into
@@ -1602,6 +1494,10 @@ int cmd_bulk_insert(const char *db_root, const char *object, const char *input,
 int cmd_bulk_insert_string_ex(const char *db_root, const char *object, char *json_str,
                               int if_not_exists, int dry) {
     return bulk_ins_run(db_root, object, json_str, strlen(json_str), if_not_exists, dry);
+}
+int cmd_bulk_insert_span_ex(const char *db_root, const char *object, const char *json,
+                            size_t len, int if_not_exists, int dry) {
+    return bulk_ins_run(db_root, object, json, len, if_not_exists, dry);
 }
 int cmd_bulk_insert_string(const char *db_root, const char *object, char *json_str,
                            int if_not_exists) {
@@ -2308,6 +2204,17 @@ int cmd_bulk_update_json_ex(const char *db_root, const char *object, const char 
 int cmd_bulk_update_json_string_ex(const char *db_root, const char *object, char *json_str,
                                     const char *if_json, const char *if_by_key, int dry) {
     return bulk_upd_json_run(db_root, object, json_str, 0, if_json, if_by_key, dry);
+}
+int cmd_bulk_update_json_span_ex(const char *db_root, const char *object, const char *json,
+                                 size_t len, const char *if_json, const char *if_by_key, int dry) {
+    TypedSchema *ts = load_typed_schema(db_root, object);
+    if (!ts) {
+        OUT("{\"error\":\"bulk-update-json requires typed fields (fields.conf)\"}\n");
+        return 1;
+    }
+    Schema sc = load_schema(db_root, object);
+    return typed_bulk_update_command_ex(db_root, object, &sc, ts, NULL, json, len,
+                                        0, 0, if_json, if_by_key, dry);
 }
 int cmd_bulk_update_json(const char *db_root, const char *object, const char *input) {
     return bulk_upd_json_run(db_root, object, input, 1, NULL, NULL, 0);

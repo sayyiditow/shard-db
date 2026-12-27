@@ -101,6 +101,7 @@ int typed_encode_alloc(const TypedSchema *ts, const char *json, int defaults,
    malloc storage on success. No schema activation. */
 /* Validates one complete JSON value, including unknown nested fields. */
 int typed_json_validate(const char *json);
+int typed_json_validate_span(const char *json, size_t len);
 /* Positional full replacement: no JSON defaults; preserve/stamp AUTO_CREATE
    under the same locked OLD contract as typed_insert_alloc. inputs has nfields
    entries. Unprovided cells are present zero/empty (removed cells stay NULL). */
@@ -128,6 +129,11 @@ int typed_update_computed_alloc(const TypedSchema *ts,const SlotcaskOldRecord *o
     const char *json,uint8_t **out,size_t *len,char *err,size_t cap);
 int typed_update_computed_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
     const char *json,unsigned flags,uint8_t **out,size_t *len,char *err,size_t cap);
+int typed_insert_alloc_span_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
+    const char *json,size_t len,const char *root,const char *object,unsigned flags,
+    uint8_t **out,size_t *out_len,char *err,size_t cap);
+int typed_update_computed_alloc_span_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
+    const char *json,size_t len,unsigned flags,uint8_t **out,size_t *out_len,char *err,size_t cap);
 int typed_update_alloc(const TypedSchema *ts, const SlotcaskOldRecord *old,
                          const TypedInput *inputs, int stamp,
                          uint8_t **out, size_t *len, char *err, size_t errsz);
