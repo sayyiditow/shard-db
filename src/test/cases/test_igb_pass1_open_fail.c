@@ -154,7 +154,7 @@ static void assert_idx_shard_exists(TestEnv *env, const char *msg) {
 static int bulk_insert_rows(TestClient *tc, const char *obj, int first,
                             int count) {
     const size_t reclen = 72;
-    const int CHUNK = 10000;
+    const int CHUNK = 100;
     for (int base = first; base < first + count; base += CHUNK) {
         int end = base + CHUNK < first + count ? base + CHUNK : first + count;
         char *body = malloc((size_t)(end - base) * reclen + 16);

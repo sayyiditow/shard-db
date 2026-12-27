@@ -1118,6 +1118,7 @@ typedef struct {
     size_t inwindow_owned,overlap_newlen;
     size_t *eng_top,*idx_top;           /* K entries each */
     size_t eng_n,idx_n;
+    size_t merge_peak;
 } BulkNeedAcc;
 static size_t need_add(size_t a,size_t b){return a>SIZE_MAX-b?SIZE_MAX:a+b;}
 static size_t need_mul(size_t a,size_t b){if(a&&b>SIZE_MAX/a)return SIZE_MAX;return a*b;}
@@ -1129,9 +1130,11 @@ static unsigned need_count_copy(const char *s,size_t n){
 }
 static int bulk_need_init(BulkNeedAcc *a,const SlotcaskDb *db,const Schema *sc,
     const TypedSchema *ts,const char (*fields)[256],const enum IndexType *types,int nidx,
-    size_t K,int num_shards,size_t ninputs,const char *patch,size_t patch_len){
+    size_t K,int num_shards,size_t ninputs,const char *patch,size_t patch_len,
+    size_t merge_peak){
     memset(a,0,sizeof(*a));
     a->sc=sc;a->ts=ts;a->db=db;a->fields=fields;a->types=types;a->nidx=nidx;
+    a->merge_peak=merge_peak;
     a->K=K?K:1;if(num_shards>0&&a->K>(size_t)num_shards)a->K=(size_t)num_shards;
     a->window_cap=db&&db->bulk_commit_window>0?(size_t)db->bulk_commit_window:4096;
     a->num_shards=num_shards;a->ninputs=ninputs;
@@ -1155,7 +1158,7 @@ static void bulk_need_finish_shard(BulkNeedAcc *a){
     eng=need_add(eng,a->cur_old);
     if(a->cur_max_base)eng=need_add(eng,need_add(need_mul(8,a->cur_max_base),4096));
     size_t idx=typed_bulk_index_commit_bytes(a->sc,a->ts,a->fields,a->types,a->nidx,
-        a->cur_n,a->cur_total,a->cur_old,a->window_cap);
+        a->cur_n,a->cur_total,a->cur_old,a->window_cap,a->merge_peak);
     need_top_push(a->eng_top,&a->eng_n,a->K,eng);
     need_top_push(a->idx_top,&a->idx_n,a->K,idx);
     a->cur_valid=0;a->cur_n=0;a->cur_total=0;a->cur_old=0;a->cur_max_base=0;
@@ -1211,6 +1214,8 @@ typedef struct {
     CriteriaNode *crit;FieldSchema *crit_fs;
     CriteriaNode *cas;FieldSchema *cas_fs;
     BulkUpdAgg *agg;                     /* accumulate instead of printing (matched mode) */
+    const TypedBulkIndexProbe *probe;    /* borrowed request-scoped index probe */
+    size_t request_records;              /* whole criteria update (0 -> this command) */
 } BulkOpts;
 
 static int bulk_from_matched(BulkRows *b,const BulkOpts *o){
@@ -1274,11 +1279,22 @@ typedef struct {
     const char (*fields)[256];const enum IndexType *types;int nidx;
     const size_t *mvlens;const int *shards;
     const char *patch;size_t patch_len,pool;
+    const TypedBulkIndexProbe *probe;
+    size_t request_total;               /* whole matched update (0 -> rows) */
+    int dry_run;                        /* dry run does no merge/index write */
 } BulkChunkPlan;
 static int bulk_chunk_need(const BulkChunkPlan *p,size_t rows,size_t *need_out){
     BulkNeedAcc acc;
+    size_t wc = p->db && p->db->bulk_commit_window > 0
+              ? (size_t)p->db->bulk_commit_window : 4096;
+    size_t req_total = p->request_total > rows ? p->request_total : rows;
+    size_t merge_peak = (p->nidx > 0 && !p->dry_run)
+        ? typed_bulk_index_merge_peak_bytes(p->probe, p->sc, p->ts, p->fields,
+              p->types, p->nidx, req_total, req_total > 0 ? 1 : 0, wc)
+        : 0;
     if(bulk_need_init(&acc,p->db,p->sc,p->ts,p->fields,p->types,p->nidx,
-                      p->pool<rows?p->pool:rows,(int)p->sc->splits,0,p->patch,p->patch_len))return -1;
+                      p->pool<rows?p->pool:rows,(int)p->sc->splits,0,p->patch,p->patch_len,
+                      merge_peak))return -1;
     size_t groups=0,bridge_sum=0,in_shard=0;int last=0;
     for(size_t i=0;i<rows;i++){
         int sh=p->shards?p->shards[i]:0;
@@ -1306,15 +1322,21 @@ size_t typed_bulk_update_matched_chunk_boundary(const Schema *sc,const TypedSche
     const char fields[][256],const enum IndexType *types,int nidx,
     char *const *keys,const size_t *klens,const size_t *mvlens,const int *shards,
     size_t nremaining,const char *patch,size_t patch_len,size_t limit,size_t buffer_bytes,
-    size_t *end_out,size_t *need_out,char *err,size_t errcap){
+    size_t *end_out,size_t *need_out,char *err,size_t errcap,
+    const TypedBulkIndexProbe *probe,size_t request_total,int dry_run){
     if(end_out)*end_out=0;
     if(need_out)*need_out=0;
     if(!nremaining)return 0;
     (void)keys;(void)klens;
+    if(nidx>0&&!probe&&!dry_run){
+        if(err&&errcap)snprintf(err,errcap,"internal: missing index probe");
+        return 1;
+    }
     size_t pool=(size_t)parallel_io_pool_size();if(pool<1)pool=1;
     SlotcaskDb dummy;memset(&dummy,0,sizeof(dummy));
     dummy.bulk_commit_window=g_db?g_db->bulk_commit_window:0;
-    BulkChunkPlan p={&dummy,sc,ts,fields,types,nidx,mvlens,shards,patch,patch_len,pool};
+    BulkChunkPlan p={&dummy,sc,ts,fields,types,nidx,mvlens,shards,patch,patch_len,pool,probe,
+                     request_total,dry_run};
     size_t cap=limit/2;
     if(limit>buffer_bytes&&limit-buffer_bytes>cap)cap=limit-buffer_bytes;
     /* The need only grows with the prefix, so gallop and then bisect for the
@@ -1483,6 +1505,7 @@ static int typed_bulk_command(const char *root,const char *object,
     const char *data,size_t len,int format,char delimiter,const BulkOpts *o){
     int if_not_exists=o->if_not_exists,update=o->update,dry=o->dry;
     const char *fail_override=NULL;
+    TypedBulkIndexProbe *owned_probe=NULL;
     if(!root||!object||!sc||!ts||(!data&&!o->nm)||format<0||format>1||!ts->packed.nfields||
         ts->nfields<1||ts->nfields>MAX_FIELDS||ts->packed.nfields!=(uint32_t)ts->nfields||
         sc->splits<1||sc->splits>MAX_SPLITS||sc->streams<1||sc->slot_size<32||sc->max_key<1||
@@ -1722,11 +1745,45 @@ static int typed_bulk_command(const char *root,const char *object,
                 BulkRow *r=bulk_active_row(inputs,g,i,recs,cells);
                 bulk_row_prepare_est(r,&shared,prebuild,update,if_not_exists,nidx,matched,o->mvlens);
             }
+        int request_old_possible=0;
+        for(size_t g=0;g<groups&&!request_old_possible;g++)
+            for(size_t i=0;i<inputs[g].nrecs;i++){
+                BulkRow *r=bulk_active_row(inputs,g,i,recs,cells);
+                if(r->est_old_can||r->est_old){request_old_possible=1;break;}
+            }
+        const TypedBulkIndexProbe *probe=NULL;
+        if(nidx>0){
+            if(o->probe)probe=o->probe;
+            else{
+                uint64_t touched=0;
+                for(size_t i=0;i<b.count;i++){
+                    if(!b.rows[i].key||!b.rows[i].klen){touched=UINT64_MAX;break;}
+                    uint8_t h[16];
+                    compute_hash_raw(b.rows[i].key,b.rows[i].klen,h);
+                    touched=typed_bulk_index_touched_mask_add(sc,touched,h);
+                    if(touched==UINT64_MAX)break;
+                }
+                if(!touched)touched=UINT64_MAX;
+                owned_probe=typed_bulk_index_probe_create(root,object,sc,
+                    (const char (*)[256])indexes,index_types,nidx,touched);
+                if(!owned_probe){
+                    if(nidx)for(size_t g=0;g<groups;g++)typed_bulk_index_bridge_free(bridges[g]);
+                    free(bridges);if(bridge_array_bytes)bulk_release(&b.memory,bridge_array_bytes);
+                    free(inputs);free(cells);free(recs);errno=ENOMEM;goto fail;
+                }
+                probe=owned_probe;
+            }
+        }
+        size_t window_cap=db->bulk_commit_window>0?(size_t)db->bulk_commit_window:4096;
+        size_t request_total=o->request_records>nrec?o->request_records:nrec;
+        size_t merge_peak=nidx>0?typed_bulk_index_merge_peak_bytes(probe,sc,ts,
+            (const char (*)[256])indexes,index_types,nidx,request_total,request_old_possible,
+            window_cap):0;
         size_t pool=(size_t)parallel_io_pool_size();if(pool<1)pool=1;
         size_t K=groups<pool?groups:pool;if(K<1)K=1;
         BulkNeedAcc acc;
         if(bulk_need_init(&acc,db,sc,ts,(const char (*)[256])indexes,index_types,nidx,
-                          K,db->num_shards,groups,shared.patch,shared.patch_len)){
+                          K,db->num_shards,groups,shared.patch,shared.patch_len,merge_peak)){
             if(nidx)for(size_t g=0;g<groups;g++)typed_bulk_index_bridge_free(bridges[g]);
             free(bridges);if(bridge_array_bytes)bulk_release(&b.memory,bridge_array_bytes);
             free(inputs);free(cells);free(recs);goto fail;
@@ -1738,6 +1795,7 @@ static int typed_bulk_command(const char *root,const char *object,
         bulk_need_free(&acc);
         size_t used_now=atomic_load(&b.memory.used);
 #ifdef TEST_BUILD
+        atomic_store(&g_shard_test_bulk_used_at_check,used_now);
         if(matched&&o->mvlens){
             size_t bridge_sum=0;
             if(nidx)for(size_t g=0;g<groups;g++)
@@ -1761,7 +1819,7 @@ static int typed_bulk_command(const char *root,const char *object,
                         }
                 }
                 if(bulk_need_init(&acc,db,sc,ts,(const char (*)[256])indexes,index_types,nidx,
-                                  K,db->num_shards,groups,shared.patch,shared.patch_len)){
+                                  K,db->num_shards,groups,shared.patch,shared.patch_len,merge_peak)){
                     if(nidx)for(size_t g=0;g<groups;g++)typed_bulk_index_bridge_free(bridges[g]);
                     free(bridges);if(bridge_array_bytes)bulk_release(&b.memory,bridge_array_bytes);
                     free(inputs);free(cells);free(recs);goto fail;
@@ -1788,6 +1846,7 @@ static int typed_bulk_command(const char *root,const char *object,
         b.memory.committing=0;
         if(nidx)for(size_t g=0;g<groups;g++)typed_bulk_index_bridge_free(bridges[g]);
         free(bridges);if(bridge_array_bytes)bulk_release(&b.memory,bridge_array_bytes);
+        typed_bulk_index_probe_free(owned_probe);owned_probe=NULL;
     }
 
     size_t inserted=0,skipped=b.skipped,errors=b.errors+failed,updated=0,overwritten=0;int pending=0;
@@ -1845,7 +1904,9 @@ static int typed_bulk_command(const char *root,const char *object,
     int response=bulk_insert_response(&b,sc,inserted,overwritten,skipped,errors);
     bulk_free(&b);return response;
 fail:{
-    int saved=errno?errno:EINVAL;bulk_free(&b);errno=saved;
+    int saved=errno?errno:EINVAL;
+    typed_bulk_index_probe_free(owned_probe);owned_probe=NULL;
+    bulk_free(&b);errno=saved;
     const char *text=fail_override?fail_override:
         saved==ENOMEM?"out of memory (index memory budget exceeded: reduce the request size or raise QUERY_BUFFER_MB)":saved==ETIMEDOUT?"query_timeout":
         saved==BULK_E_STORAGE?"storage read failed":
@@ -1883,9 +1944,11 @@ int typed_bulk_update_command(const char *root,const char *object,
 int typed_bulk_update_matched(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,SlotcaskDb *borrowed,char **keys,const size_t *klens,size_t n,
     const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
-    const size_t *mvlens,int dry,BulkUpdAgg *agg){
+    const size_t *mvlens,int dry,BulkUpdAgg *agg,
+    const TypedBulkIndexProbe *probe,size_t request_records){
     BulkOpts o={.update=1,.dry=dry,.mkeys=keys,.mklens=klens,.mvlens=mvlens,.nm=n,.patch=patch,
-        .crit=crit,.crit_fs=crit_fs,.cas=cas,.cas_fs=cas_fs,.agg=agg};
+        .crit=crit,.crit_fs=crit_fs,.cas=cas,.cas_fs=cas_fs,.agg=agg,.probe=probe,
+        .request_records=request_records};
     return typed_bulk_command(root,object,sc,ts,borrowed,NULL,0,0,0,&o);
 }
 /* File and inline JSON meet here before any legacy parser/default/index access.

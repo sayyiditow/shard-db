@@ -18,7 +18,7 @@ After the check passes, commit performs no memory accounting and therefore no bu
 - Per-row constructor checks still have their own `QUERY_BUFFER_MB` limit: a numeric `$incr` can need more at budgets of a few MiB, and a single unusually large row can fail its constructor after a sample or concurrent growth (or on a one-row request, which writes nothing).
 - A JSON row too large for its constructor (an eighth of the budget) that fails during preparation now refuses the whole request instead of being dropped from it.
 - At budgets of a few MiB a write can be refused that fit before: each touched kf shard needs about 40 KiB, and each split about 400 bytes.
-- `dry_run` does not predict these memory refusals. `bulk-delete` and btree merge memory are not covered.
+- `dry_run` does not predict these memory refusals. `bulk-delete` is not covered; btree bulk-merge memory is included in the up-front estimate (one header probe per touched btree index file reachable by the request’s record-key routing; trigram uses the in-place btree scratch bound).
 - Multi-row criteria update chunks now use the remaining budget (never less than half), and validate every chunk boundary before the first chunk write.
 
 No wire or on-disk format change.

@@ -228,6 +228,10 @@ extern _Atomic size_t g_shard_test_bulk_est_index;
 extern _Atomic size_t g_shard_test_bulk_est_engine;
 extern _Atomic size_t g_shard_test_bulk_hwm_index;
 extern _Atomic size_t g_shard_test_bulk_hwm_engine;
+extern _Atomic size_t g_shard_test_bt_merge_hwm;
+extern _Atomic size_t g_shard_test_bt_merge_probe_opens;
+extern _Atomic size_t g_shard_test_bt_merge_peak_calls;
+extern _Atomic size_t g_shard_test_bulk_used_at_check;
 void shard_test_bulk_engine_add(size_t n);
 void shard_test_bulk_engine_sub(size_t n);
 void shard_test_bulk_index_add(size_t n);
@@ -304,6 +308,10 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bulk_est_engine, 0);
     atomic_store(&g_shard_test_bulk_hwm_index, 0);
     atomic_store(&g_shard_test_bulk_hwm_engine, 0);
+    atomic_store(&g_shard_test_bt_merge_hwm, 0);
+    atomic_store(&g_shard_test_bt_merge_probe_opens, 0);
+    atomic_store(&g_shard_test_bt_merge_peak_calls, 0);
+    atomic_store(&g_shard_test_bulk_used_at_check, 0);
     shard_test_bulk_live_reset();
 }
 
