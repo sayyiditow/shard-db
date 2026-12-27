@@ -21,8 +21,8 @@
 #define EC_ROWS 50000
 
 static void ec_load(TestClient *tc, const char *obj) {
-    /* Smaller chunks keep each bulk request inside the 1 MiB test budget
-     * now that the up-front reserve check counts engine/index memory too. */
+    /* 250-row chunks keep each bulk request inside the 1 MiB test budget
+     * now that the up-front reserve check counts engine memory too. */
     const int chunk = 250;
     char *body = malloc((size_t)chunk * 80 + 64);
     if (!body) return;
@@ -341,20 +341,26 @@ static int test_query_error_contracts_before_timeout_run(void) {
     char *resp = NULL;
     tc_request(tc, "{\"mode\":\"add-dir\",\"dir\":\"a\"}", &resp); free(resp); resp = NULL;
     const char *objs[2] = { "ec_ix", "ec_no" };
-    const char *idxs[2] = {
-        ",\"indexes\":[\"n\",\"s:bitmap\",\"s\"]",
-        ""
-    };
+    const int add_idx[2] = { 1, 0 }; /* indexed after seeding */
     for (int o = 0; o < 2; o++) {
         char req[512];
         snprintf(req, sizeof(req),
             "{\"mode\":\"create-object\",\"dir\":\"a\",\"object\":\"%s\","
-            "\"splits\":8,\"max_key\":16,\"fields\":[\"n:int\",\"s:varchar:32\"]%s}",
-            objs[o], idxs[o]);
+            "\"splits\":8,\"max_key\":16,\"fields\":[\"n:int\",\"s:varchar:32\"]}",
+            objs[o]);
         tc_request(tc, req, &resp);
         ASSERT_CONTAINS(resp, "\"status\":\"created\"", "create ec object");
         free(resp); resp = NULL;
         ec_load(tc, objs[o]);
+        if (add_idx[o]) {
+            snprintf(req, sizeof(req),
+                "{\"mode\":\"add-index\",\"dir\":\"a\",\"object\":\"%s\","
+                "\"fields\":[\"n\",\"s:bitmap\",\"s\"]}", objs[o]);
+            tc_request(tc, req, &resp);
+            ASSERT_TRUE(resp && strstr(resp, "\"error\"") == NULL,
+                        "ec indexes added after seeding");
+            free(resp); resp = NULL;
+        }
         snprintf(req, sizeof(req),
             "{\"mode\":\"count\",\"dir\":\"a\",\"object\":\"%s\"}", objs[o]);
         tc_request(tc, req, &resp);

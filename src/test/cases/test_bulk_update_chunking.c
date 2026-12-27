@@ -29,7 +29,7 @@ static int test_bulk_update_chunking_run(void) {
     static char big[1700];
     memset(big, 'x', sizeof(big) - 1);
     big[sizeof(big) - 1] = 0;
-    enum { TOTAL = 800, BATCH = 10 };
+    enum { TOTAL = 800, BATCH = 1 };
     for (int base = 0; base < TOTAL; base += BATCH) {
         static char req[BATCH * 1800 + 256];
         size_t o = 0; tu_appendf(req, sizeof(req), &o, "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"c\",\"records\":{");
@@ -38,7 +38,7 @@ static int test_bulk_update_chunking_run(void) {
                           i ? "," : "", base + i, big, base + i);
         tu_appendf(req, sizeof(req), &o, "}}");
         DO(req);
-        ASSERT_CONTAINS(resp, "\"inserted\":10", "seed batch");
+        ASSERT_CONTAINS(resp, "\"inserted\":1", "seed batch");
     }
     DO("{\"mode\":\"bulk-update\",\"dir\":\"default\",\"object\":\"c\",\"criteria\":[{\"field\":\"tag\",\"op\":\"eq\",\"value\":\"a\"}],"
        "\"value\":{\"tag\":\"z\",\"n\":{\"$incr\":1000}}}");

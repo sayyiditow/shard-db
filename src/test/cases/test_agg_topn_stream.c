@@ -592,19 +592,21 @@ static int test_topn_stream_bitmap_postfilter_bounded(void) {
     tc_request(tc, "{\"mode\":\"add-dir\",\"dir\":\"default\"}", &resp);
     free(resp); resp = NULL;
 
+    /* Create unindexed, seed the fixture, then add the indexes: the daemon's
+     * 1 MiB query budget is for the query path under test, and indexing after
+     * seeding also keeps the fixture's full multi-shard key spread. */
     tc_request(tc,
         "{\"mode\":\"create-object\",\"dir\":\"default\",\"object\":\"topn_bmpf\","
         "\"splits\":8,\"max_key\":12,\"fields\":["
-        "\"name:varchar:16\",\"active:bool\"],"
-        "\"indexes\":[\"name\",\"active:bitmap\"]}", &resp);
+        "\"name:varchar:16\",\"active:bool\"]}", &resp);
     free(resp); resp = NULL;
 
     /* 40000 active=true + 5000 active=false, all in group g0. Inserted in
      * 250-row chunks: packed bulk charges the whole request and its
-     * commit-time engine/index memory against QUERY_BUFFER_MB (pinned to 1
-     * here), so one large request cannot fit. */
+     * commit-time engine memory against QUERY_BUFFER_MB (pinned to 1 here),
+     * so one large request cannot fit. */
     const int N_TRUE = 40000, N_FALSE = 5000, CHUNK = 250;
-    size_t body_cap = 1 << 20; /* 1 MB: one chunk is ~44KB */
+    size_t body_cap = 1 << 20; /* 1 MB: one chunk is ~12KB */
     char *body = malloc(body_cap);
     size_t req_cap = body_cap + 1024;
     char *req = malloc(req_cap);
@@ -628,6 +630,11 @@ static int test_topn_stream_bitmap_postfilter_bounded(void) {
     }
     ASSERT_TRUE(bulk_ok, "45k-row bitmap fixture bulk insert succeeds");
     free(req); free(body);
+    tc_request(tc,
+        "{\"mode\":\"add-index\",\"dir\":\"default\",\"object\":\"topn_bmpf\","
+        "\"fields\":[\"name\",\"active:bitmap\"]}", &resp);
+    ASSERT_TRUE(resp && !strstr(resp, "\"error\""), "bitmap fixture indexes added");
+    free(resp); resp = NULL;
 
     /* group_by name, count, criteria active=true, top 5. */
     tc_request(tc,

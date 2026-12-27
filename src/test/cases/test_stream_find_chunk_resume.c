@@ -59,8 +59,7 @@ static int build_fixture(TestEnv *env) {
     snprintf(req, sizeof(req),
         "{\"mode\":\"create-object\",\"dir\":\"default\","
         "\"object\":\"%s\",\"splits\":32,\"streams\":2,\"max_key\":16,"
-        "\"fields\":[\"k:int\",\"v:varchar:32\"],"
-        "\"indexes\":[\"k\"]}", g_obj);
+        "\"fields\":[\"k:int\",\"v:varchar:32\"]}", g_obj);
     resp = NULL;
     if (tc_request(tc, req, &resp) != 0 ||
         !SAFE_STRSTR(resp, "\"status\":\"created\"")) {
@@ -70,8 +69,8 @@ static int build_fixture(TestEnv *env) {
 
     /* Use small bulk-insert chunks to keep fixture setup fast while each
      * request stays inside the 1 MiB test budget (the up-front reserve check
-     * counts engine/index memory per touched shard). Bulk request bodies are
-     * ~10 KB at the old size — they need their own large request buffer
+     * counts engine memory per touched shard). Bulk request bodies are
+     * ~10 KB at this size — they need their own large request buffer
      * (TestClient frames whatever we hand it; the old 768-byte req[]
      * silently truncated mid-array). */
     static char bulk_body[1 << 15];
@@ -103,6 +102,17 @@ static int build_fixture(TestEnv *env) {
         }
         free(resp);
     }
+    /* Index after seeding so the 1 MiB query-test budget does not constrain
+     * the fixture load; the query path still uses the k index. */
+    resp = NULL;
+    snprintf(req, sizeof(req),
+        "{\"mode\":\"add-index\",\"dir\":\"default\","
+        "\"object\":\"%s\",\"field\":\"k\"}", g_obj);
+    if (tc_request(tc, req, &resp) != 0 ||
+        !resp || SAFE_STRSTR(resp, "\"error\"")) {
+        free(resp); tc_close(tc); return -1;
+    }
+    free(resp);
     tc_close(tc);
     return 0;
 }

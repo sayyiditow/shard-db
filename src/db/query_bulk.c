@@ -544,9 +544,147 @@ static size_t bulk_est_field_bytes(const TypedSchema *ts,
     }
     return total;
 }
+struct TypedBulkIndexProbe {
+    int nidx;
+    int idx_n;
+    uint64_t touched_mask; /* bit s: idx shard s can receive a new entry */
+    size_t *existing;   /* nidx * idx_n; only touched IT_BTREE slots populated */
+    uint64_t *fingerprint; /* nidx; field name + index type identity */
+};
+uint64_t typed_bulk_index_touched_mask_add(const Schema *sc, uint64_t mask,
+                                           const uint8_t hash[16]) {
+    if (!sc || !hash) return UINT64_MAX;
+    int idx_n = index_splits_for(sc->splits);
+    if (idx_n < 1 || idx_n > 64 || sc->splits < 1) return UINT64_MAX;
+    int is = idx_shard_for_hash(hash, sc->splits);
+    if (is < 0 || is >= idx_n) return UINT64_MAX;
+    return mask | (UINT64_C(1) << is);
+}
+static uint64_t probe_field_fingerprint(const char *field,
+                                        enum IndexType it) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (field) {
+        for (const unsigned char *p = (const unsigned char *)field; *p; p++) {
+            h ^= *p;
+            h *= UINT64_C(1099511628211);
+        }
+    }
+    h ^= (uint64_t)it + UINT64_C(0x9e3779b97f4a7c15);
+    h *= UINT64_C(1099511628211);
+    return h;
+}
+TypedBulkIndexProbe *typed_bulk_index_probe_create(const char *db_root,
+    const char *object, const Schema *sc, const char fields[][256],
+    const enum IndexType *types, int nidx, uint64_t touched_idx_mask) {
+    if (!sc || nidx < 0) { errno = EINVAL; return NULL; }
+    int saved_errno = errno;
+    int idx_n = index_splits_for(sc->splits);
+    if (idx_n < 1) idx_n = 1;
+    uint64_t mask;
+    if (idx_n > 64) {
+        mask = UINT64_MAX;
+    } else {
+        uint64_t all = idx_n == 64 ? UINT64_MAX
+                                   : (UINT64_C(1) << idx_n) - 1;
+        mask = touched_idx_mask ? (touched_idx_mask & all) : all;
+        if (!mask) mask = all;
+    }
+    TypedBulkIndexProbe *p = calloc(1, sizeof(*p));
+    if (!p) { errno = ENOMEM; return NULL; }
+    p->nidx = nidx;
+    p->idx_n = idx_n;
+    p->touched_mask = mask;
+    size_t count = nidx > 0 ? (size_t)nidx * (size_t)idx_n : 1;
+    p->existing = calloc(count, sizeof(*p->existing));
+    if (!p->existing) { free(p); errno = ENOMEM; return NULL; }
+    if (nidx > 0) {
+        p->fingerprint = calloc((size_t)nidx, sizeof(*p->fingerprint));
+        if (!p->fingerprint) {
+            free(p->existing); free(p); errno = ENOMEM; return NULL;
+        }
+    }
+    for (int fi = 0; fi < nidx; fi++) {
+        enum IndexType it = types ? types[fi] : IT_BTREE;
+        p->fingerprint[fi] = probe_field_fingerprint(
+            fields ? fields[fi] : "", it);
+        if (it != IT_BTREE || !fields) continue;
+        for (int s = 0; s < idx_n; s++) {
+            if (idx_n <= 64 && !(mask & (UINT64_C(1) << s))) continue;
+            char path[PATH_MAX];
+            build_idx_path(path, sizeof(path), db_root, object, fields[fi], s);
+            p->existing[(size_t)fi * (size_t)idx_n + (size_t)s] =
+                btree_bulk_merge_existing_entries(path);
+        }
+    }
+    /* Successful probe creation must not leak a failed open()'s errno into
+       later error mapping by the caller. */
+    errno = saved_errno;
+    return p;
+}
+void typed_bulk_index_probe_free(TypedBulkIndexProbe *p) {
+    if (!p) return;
+    free(p->existing);
+    free(p->fingerprint);
+    free(p);
+}
+size_t typed_bulk_index_merge_peak_bytes(const TypedBulkIndexProbe *probe,
+    const Schema *sc, const TypedSchema *ts, const char fields[][256],
+    const enum IndexType *types, int nidx, size_t request_records,
+    int request_old_possible, size_t window_cap) {
+    (void)ts;
+    if (!sc || request_records == 0 || nidx <= 0) return 0;
+    if (window_cap == 0) window_cap = 4096;
+    size_t span_req = request_records < window_cap ? request_records : window_cap;
+    int deletes_possible = request_old_possible ? 1 : 0;
+    int idx_n = index_splits_for(sc->splits);
+    if (idx_n < 1) idx_n = 1;
+    int has_btree = 0;
+    for (int fi = 0; fi < nidx; fi++) {
+        enum IndexType it = types ? types[fi] : IT_BTREE;
+        if (it == IT_BTREE) { has_btree = 1; break; }
+    }
+    if (has_btree) {
+        /* An index-list change between probe creation and this call
+           invalidates the snapshot; fail safe with the saturation value
+           instead of reading past the probed array or pairing counts with
+           the wrong field. Validated once, outside the per-field loop. */
+        if (!probe || !probe->existing || !probe->fingerprint ||
+            probe->nidx != nidx || probe->idx_n != idx_n)
+            return SIZE_MAX;
+        for (int k = 0; k < nidx; k++) {
+            enum IndexType kit = types ? types[k] : IT_BTREE;
+            uint64_t fp = probe_field_fingerprint(
+                fields ? fields[k] : "", kit);
+            if (probe->fingerprint[k] != fp) return SIZE_MAX;
+        }
+    }
+    size_t ratio = btree_bulk_merge_ratio();
+    size_t peak = 0;
+    for (int fi = 0; fi < nidx; fi++) {
+        enum IndexType it = types ? types[fi] : IT_BTREE;
+        if (it == IT_BITMAP) continue;
+        size_t b = 0;
+        if (it == IT_TRIGRAM) {
+            b = btree_inplace_scratch_bytes();
+        } else {
+            for (int s = 0; s < idx_n; s++) {
+                if (s < 64 && !(probe->touched_mask & (UINT64_C(1) << s)))
+                    continue;
+                size_t e = probe->existing[(size_t)fi * (size_t)idx_n + (size_t)s];
+                size_t v = btree_bulk_merge_peak_bytes_ratio(e, request_records,
+                    span_req, deletes_possible, ratio);
+                if (v > b) b = v;
+            }
+        }
+        if (b > peak) peak = b;
+    }
+    return peak;
+}
+
 size_t typed_bulk_index_commit_bytes(const Schema *sc,const TypedSchema *ts,
     const char fields[][256],const enum IndexType *types,int nidx,
-    size_t n,size_t total_new,size_t total_old,size_t window_cap){
+    size_t n,size_t total_new,size_t total_old,size_t window_cap,
+    size_t merge_peak){
     if(n==0||nidx<=0||!sc||!ts)return 0;
     if(window_cap==0)window_cap=4096;
     size_t nwin=(n+window_cap-1)/window_cap;
@@ -608,6 +746,8 @@ size_t typed_bulk_index_commit_bytes(const Schema *sc,const TypedSchema *ts,
     total=bulk_est_add(total,scratch);
     /* per-window touch sets (initial 16 entries; entry <= 288 bytes) */
     total=bulk_est_add(total,bulk_est_mul(nwin,16*288));
+    /* request-wide merge peak (precomputed once per estimate invocation) */
+    total=bulk_est_add(total,merge_peak);
     return total;
 }
 
@@ -2786,6 +2926,28 @@ int cmd_bulk_update(const char *db_root, const char *object,
         bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
         return 1;
     }
+    uint64_t touched_mask = 0;
+    if (nidx > 0 && n > 0) {
+        for (size_t i = 0; i < n; i++) {
+            uint8_t h[16];
+            compute_hash_raw(m[i].key, m[i].klen, h);
+            touched_mask = typed_bulk_index_touched_mask_add(
+                &sch, touched_mask, h);
+            if (touched_mask == UINT64_MAX) break;
+        }
+        if (!touched_mask) touched_mask = UINT64_MAX;
+    }
+    TypedBulkIndexProbe *probe = (nidx > 0 && n > 0 && !dry_run)
+        ? typed_bulk_index_probe_create(db_root, object, &sch, idx_fields,
+                                        idx_types, nidx, touched_mask)
+        : NULL;
+    if (nidx > 0 && n > 0 && !dry_run && !probe) {
+        OUT("{\"error\":\"out of memory\"}\n");
+        free(keys); free(klens); free(mvlens); free(mshards); free(m);
+        bulk_upd_agg_free(&agg);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
+        return 1;
+    }
     size_t patch_len = strlen(value_json);
     size_t qlimit = g_query_buffer_max_bytes;
     /* Validate every chunk boundary before the first write (dry run skips the
@@ -2799,8 +2961,9 @@ int cmd_bulk_update(const char *db_root, const char *object,
             if (typed_bulk_update_matched_chunk_boundary(&sch, ts, idx_fields, idx_types,
                     nidx, NULL, NULL, mvlens + vpos, mshards + vpos, n - vpos,
                     value_json, patch_len, qlimit, ctx.buffer_bytes,
-                    &vend, &vneed, verr, sizeof(verr))) {
+                    &vend, &vneed, verr, sizeof(verr), probe, n, 0)) {
                 OUT("{\"error\":\"%s\"}\n", verr[0] ? verr : "out of memory");
+                typed_bulk_index_probe_free(probe);
                 free(keys); free(klens); free(mvlens); free(mshards); free(m);
                 bulk_upd_agg_free(&agg);
                 bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
@@ -2817,11 +2980,12 @@ int cmd_bulk_update(const char *db_root, const char *object,
         int br = typed_bulk_update_matched_chunk_boundary(&sch, ts, idx_fields, idx_types,
                 nidx, NULL, NULL, mvlens + pos, mshards + pos, n - pos,
                 value_json, patch_len, qlimit, ctx.buffer_bytes,
-                &end, &need, berr, sizeof(berr));
+                &end, &need, berr, sizeof(berr), probe, n, dry_run);
         if (br) {
             if (dry_run) end = 1;
             else {
                 OUT("{\"error\":\"%s\"}\n", berr[0] ? berr : "out of memory");
+                typed_bulk_index_probe_free(probe);
                 free(keys); free(klens); free(mvlens); free(mshards); free(m);
                 bulk_upd_agg_free(&agg);
                 bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
@@ -2834,7 +2998,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
         for (size_t i = pos; i < pos + end; i++) { keys[i] = m[i].key; klens[i] = m[i].klen; }
         rc = typed_bulk_update_matched(db_root, object, &sch, ts, NULL, keys + pos, klens + pos,
                                        end, value_json, tree, &fs, cas, &cas_fs,
-                                       mvlens + pos, dry_run, &agg);
+                                       mvlens + pos, dry_run, &agg, probe, n);
         pos += end;
         if (agg.pending || agg.global_error || rc) {
             agg.global_error |= !agg.pending;
@@ -2854,6 +3018,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
     int exit_rc = bulk_upd_agg_print(&agg);
     LOG_INFO(LOG_SUB_QUERY, "BULK-UPDATE %s matched=%zu updated=%zu skipped=%zu errors=%zu",
              object, agg.matched, agg.updated, agg.skipped, agg.errors);
+    typed_bulk_index_probe_free(probe);
     bulk_upd_agg_free(&agg);
     free(keys); free(klens); free(mvlens); free(mshards); free(m);
     bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);

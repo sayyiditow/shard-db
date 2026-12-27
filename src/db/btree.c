@@ -30,6 +30,28 @@ int bt_page_size = 4096;
 #endif
 #ifdef TEST_BUILD
 #include <assert.h>
+#include <stdatomic.h>
+#include "shard_test_ctl.h"
+static _Thread_local int bt_merge_tls_active;
+static _Thread_local size_t bt_merge_tls_live;
+static _Thread_local size_t bt_merge_tls_scratch_bytes;
+static _Thread_local int bt_merge_tls_scratch_counted;
+static void bt_merge_mem_add(size_t n) {
+    if (!bt_merge_tls_active || n == 0) return;
+    bt_merge_tls_live += n;
+    size_t cur = atomic_load(&g_shard_test_bt_merge_hwm);
+    while (bt_merge_tls_live > cur &&
+           !atomic_compare_exchange_weak(&g_shard_test_bt_merge_hwm,
+                                         &cur, bt_merge_tls_live)) {}
+}
+static void bt_merge_mem_sub(size_t n) {
+    if (bt_merge_tls_active && n) bt_merge_tls_live -= n;
+}
+#define BT_MM_ADD(n) bt_merge_mem_add(n)
+#define BT_MM_SUB(n) bt_merge_mem_sub(n)
+#else
+#define BT_MM_ADD(n) ((void)(n))
+#define BT_MM_SUB(n) ((void)(n))
 #endif
 
 /* Defined in util.c — forward-declared here to avoid pulling all of types.h
@@ -1884,6 +1906,8 @@ static int page_leaf_compact(uint8_t *page) {
         errno = ENOMEM;
         return PAGE_ERR_NOMEM;
     }
+    size_t mm_bytes = cap * (sizeof(*recs) + BT_MAX_VAL_LEN + BT_HASH_SIZE);
+    BT_MM_ADD(mm_bytes);
 
     LeafIter it; leaf_iter_init(&it, page);
     char *p = buf; uint8_t *h = hashbuf;
@@ -1898,6 +1922,7 @@ static int page_leaf_compact(uint8_t *page) {
     }
     int rc = overflow ? -1 : leaf_rebuild(page, recs, dst);
     if (rc == 0) ph->dead_bytes = 0;
+    BT_MM_SUB(mm_bytes);
     free(recs); free(buf); free(hashbuf);
     return rc;
 }
@@ -1982,6 +2007,14 @@ static int leaf_insert_scratch(size_t patch_cap, size_t slot_cap,
         t_leaf_ins_scratch.slots = ns;
         t_leaf_ins_scratch.slot_cap = slot_cap;
     }
+#ifdef TEST_BUILD
+    if (bt_merge_tls_active && !bt_merge_tls_scratch_counted) {
+        size_t sb = patch_cap * sizeof(LeafPatch) + slot_cap * sizeof(uint16_t);
+        bt_merge_tls_scratch_bytes = sb;
+        bt_merge_tls_scratch_counted = 1;
+        BT_MM_ADD(sb);
+    }
+#endif
     *patches = t_leaf_ins_scratch.patches;
     *slots = t_leaf_ins_scratch.slots;
     return 0;
@@ -2307,6 +2340,8 @@ static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
         errno = ENOMEM;
         return 0;
     }
+    size_t mm_bytes = cap * (sizeof(*recs) + BT_MAX_VAL_LEN + BT_HASH_SIZE);
+    BT_MM_ADD(mm_bytes);
 
     LeafIter it;
     leaf_iter_init(&it, old_pg);
@@ -2322,6 +2357,7 @@ static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
         p += it.key_len; h += BT_HASH_SIZE; live++;
     }
     if (overflow) {
+        BT_MM_SUB(mm_bytes);
         free(recs); free(buf); free(hashbuf);
         errno = EIO;
         return 0;
@@ -2330,6 +2366,7 @@ static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
         /* Defensive: page_insert_at_leaf compacts all-tombstoned leaves
            before ever reaching the split path. Never allocate/relink a page
            for an empty live set. */
+        BT_MM_SUB(mm_bytes);
         free(recs); free(buf); free(hashbuf);
         errno = EIO;
         return 0;
@@ -2394,6 +2431,7 @@ static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
     /* Set old's next_leaf to new before rebuild so rebuild preserves it. */
     old_h->next_leaf = new_id;
     leaf_rebuild(old_pg, recs, split_at);
+    BT_MM_SUB(mm_bytes);
     free(recs); free(buf); free(hashbuf);
 
     return new_id;
@@ -4229,6 +4267,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
         errno = ENOMEM;
         return -1;
     }
+    BT_MM_ADD(leaf_cap * sizeof(uint32_t));
 
     /* First leaf is page 1 (already allocated) */
     uint32_t cur_leaf = 1;
@@ -4261,9 +4300,15 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
 
             cur_leaf = new_leaf;
             if (leaf_count >= leaf_cap) {
+                size_t old_cap = leaf_cap;
                 leaf_cap *= 2;
                 uint32_t *t = realloc(leaf_ids, leaf_cap * sizeof(uint32_t));
-                if (!t) { free(leaf_ids); leaf_ids = NULL; goto leaf_oom; }
+                if (!t) {
+                    BT_MM_SUB(old_cap * sizeof(uint32_t));
+                    free(leaf_ids); leaf_ids = NULL; goto leaf_oom;
+                }
+                BT_MM_SUB(old_cap * sizeof(uint32_t));
+                BT_MM_ADD(leaf_cap * sizeof(uint32_t));
                 leaf_ids = t;
             }
             leaf_ids[leaf_count++] = cur_leaf;
@@ -4276,6 +4321,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
                                   entries[i].value, entries[i].vlen,
                                   entries[i].hash, last_key, &last_key_len);
             if (ins != 0) {
+                BT_MM_SUB(leaf_cap * sizeof(uint32_t));
                 free(leaf_ids);
                 bt_release(&bt);
                 unlink(tmp_path);
@@ -4291,11 +4337,13 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
     /* Build internal nodes bottom-up */
     uint32_t *child_ids = leaf_ids;
     size_t child_count = leaf_count;
+    size_t child_cap = leaf_cap;
 
     BtFileHeader *fh;
     while (child_count > 1) {
         size_t parent_cap = (child_count + 1) / 2 + 1;
         uint32_t *parent_ids = malloc(parent_cap * sizeof(uint32_t));
+        if (parent_ids) BT_MM_ADD(parent_cap * sizeof(uint32_t));
         size_t parent_count = 0;
 
         uint32_t cur_parent = bt_alloc_page(&bt);
@@ -4357,8 +4405,12 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
             }
         }
 
-        if (child_ids != leaf_ids) free(child_ids);
+        if (child_ids != leaf_ids) {
+            BT_MM_SUB(child_cap * sizeof(uint32_t));
+            free(child_ids);
+        }
         child_ids = parent_ids;
+        child_cap = parent_cap;
         child_count = parent_count;
     }
 
@@ -4381,7 +4433,11 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
         pg = ph->next_leaf; /* leftmost child */
     }
 
-    if (child_ids != leaf_ids) free(child_ids);
+    if (child_ids != leaf_ids) {
+        BT_MM_SUB(child_cap * sizeof(uint32_t));
+        free(child_ids);
+    }
+    BT_MM_SUB(leaf_cap * sizeof(uint32_t));
     free(leaf_ids);
     bt_release(&bt);
 
@@ -4706,6 +4762,7 @@ static BtEntry *bt_extract_all(const char *path, size_t *out_count,
     size_t count = 0;
     size_t cap = 0;
     int saved_errno = 0;
+    int mm_entries = 0;
     size_t mapped_pages = bt.map_size / (size_t)bt_page_size;
 
 #define BT_EXTRACT_FAIL(err) do { \
@@ -4738,6 +4795,8 @@ static BtEntry *bt_extract_all(const char *path, size_t *out_count,
                   path, cap);
         BT_EXTRACT_FAIL(ENOMEM);
     }
+    BT_MM_ADD(cap * sizeof(*entries));
+    mm_entries = 1;
 
     /* Walk down to the leftmost leaf through the internal-page child chain.
        The hop bound is mandatory: a corrupt child pointer must not spin the
@@ -4834,6 +4893,7 @@ static BtEntry *bt_extract_all(const char *path, size_t *out_count,
             char *vcopy = malloc(it.key_len + 1);
             if (!vcopy)
                 BT_EXTRACT_FAIL(ENOMEM);
+            BT_MM_ADD(it.key_len + 1);
             memcpy(vcopy, it.key_buf, it.key_len);
             vcopy[it.key_len] = '\0';
             entries[count].value = vcopy;
@@ -4854,6 +4914,7 @@ static BtEntry *bt_extract_all(const char *path, size_t *out_count,
     bt_release(&bt);
     *out_count = count;
     if (count == 0) {
+        BT_MM_SUB(cap * sizeof(*entries));
         free(entries);
         return NULL;
     }
@@ -4861,8 +4922,11 @@ static BtEntry *bt_extract_all(const char *path, size_t *out_count,
     return entries;
 
 extract_failed:
-    for (size_t i = 0; i < count; i++)
+    for (size_t i = 0; i < count; i++) {
+        BT_MM_SUB(entries[i].vlen + 1);
         free((char *)entries[i].value);
+    }
+    if (entries && mm_entries) BT_MM_SUB(cap * sizeof(*entries));
     free(entries);
     bt_release(&bt);
     *out_failed = 1;
@@ -4909,6 +4973,139 @@ static int bt_cmp_entry(const void *a, const void *b) {
    serialize via a per-path mutation gate acquired through bt_mutation_lock_for.
    Different .idx files still parallelize. */
 
+static size_t bt_est_add(size_t a, size_t b) {
+    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+static size_t bt_est_mul(size_t a, size_t b) {
+    if (a && b > SIZE_MAX / a) return SIZE_MAX;
+    return a * b;
+}
+size_t btree_bulk_merge_ratio(void) {
+    const char *env = getenv("SHARDKV_BULK_RATIO");
+    if (!env) return 16;
+    int ratio = atoi(env);
+    return ratio > 0 ? (size_t)ratio : 0;
+}
+static int bt_merge_uses_inplace_ratio(size_t existing_count, size_t new_count,
+                                       size_t ratio) {
+    if (ratio == 0 || new_count == 0 || existing_count <= 1000) return 0;
+    if (new_count > SIZE_MAX / ratio) return 0;
+    return existing_count > new_count * ratio;
+}
+int btree_bulk_merge_uses_inplace(size_t existing_count, size_t new_count) {
+    return bt_merge_uses_inplace_ratio(existing_count, new_count,
+                                       btree_bulk_merge_ratio());
+}
+size_t btree_bulk_merge_existing_entries(const char *path) {
+#ifdef TEST_BUILD
+    atomic_fetch_add(&g_shard_test_bt_merge_probe_opens, 1);
+#endif
+    if (!path) return 0;
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        size_t prefix = offsetof(BtFileHeader, entry_count) +
+                        sizeof(((BtFileHeader *)0)->entry_count);
+        unsigned char hdr[64];
+        size_t got = 0;
+        if (prefix <= sizeof(hdr)) {
+            while (got < prefix) {
+                ssize_t r = read(fd, hdr + got, prefix - got);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+        }
+        if (got == prefix) {
+            uint32_t magic;
+            uint64_t entry_count;
+            memcpy(&magic, hdr, sizeof(magic));
+            memcpy(&entry_count, hdr + offsetof(BtFileHeader, entry_count),
+                   sizeof(entry_count));
+            if (magic == BT_MAGIC) {
+                close(fd);
+                return (size_t)entry_count;
+            }
+        }
+        /* Header absent/short/corrupt: fall back to the file-size bound.
+           Only this path needs fstat — the normal valid-header path pays
+           open+read+close, not an extra stat syscall. */
+        struct stat st;
+        int have_st = fstat(fd, &st) == 0;
+        close(fd);
+        if (have_st) {
+            if (!S_ISREG(st.st_mode) || st.st_size <= 0) return 0;
+            return (size_t)st.st_size / 21;
+        }
+    }
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
+        return 0;
+    /* A valid btree leaf entry is at least 21 bytes (1-byte key length +
+       BT_HASH_SIZE + header), so st_size / 21 is a safe upper bound for a
+       header that is missing, short, or not a BT_MAGIC tree. */
+    return (size_t)st.st_size / 21;
+}
+size_t btree_inplace_scratch_bytes(void) {
+    size_t max = leaf_max_entries();
+    if (max == 0) return 0;
+    size_t patch_cap = 2 + 2 * ((max + BT_LEAF_RESTART_K - 1) / BT_LEAF_RESTART_K) + 2;
+    size_t v = bt_est_mul(patch_cap, sizeof(LeafPatch));
+    v = bt_est_add(v, bt_est_mul(max + 1, sizeof(uint16_t)));
+    v = bt_est_add(v, bt_est_mul(max,
+        sizeof(LeafRec) + BT_MAX_VAL_LEN + BT_HASH_SIZE));
+    return v;
+}
+static size_t bt_merge_estimate_ratio(size_t existing_count, size_t new_count,
+                                      size_t ratio) {
+    if (new_count == 0) return 0;
+    if (bt_merge_uses_inplace_ratio(existing_count, new_count, ratio))
+        return btree_inplace_scratch_bytes();
+    size_t E = existing_count, M = new_count;
+    size_t v = bt_est_mul(bt_est_add(E, 64), sizeof(BtEntry));
+    v = bt_est_add(v, bt_est_mul(bt_est_add(E, 64), BT_MAX_VAL_LEN + 1));
+    v = bt_est_add(v, bt_est_mul(M, sizeof(BtEntry)));
+    if (E)
+        v = bt_est_add(v, bt_est_mul(bt_est_add(E, M), sizeof(BtEntry)));
+    v = bt_est_add(v, bt_est_mul(bt_est_add(E, M), 4 * sizeof(uint32_t)));
+    v = bt_est_add(v, 4096);
+    return v;
+}
+size_t btree_bulk_merge_estimate_bytes(size_t existing_count, size_t new_count) {
+    return bt_merge_estimate_ratio(existing_count, new_count,
+                                   btree_bulk_merge_ratio());
+}
+size_t btree_bulk_merge_peak_bytes_ratio(size_t existing_count,
+                                         size_t request_new_total,
+                                         size_t span_req, int deletes_possible,
+                                         size_t ratio) {
+#ifdef TEST_BUILD
+    atomic_fetch_add(&g_shard_test_bt_merge_peak_calls, 1);
+#endif
+    if (request_new_total == 0 || span_req == 0) return 0;
+    size_t D = deletes_possible ? request_new_total : 0;
+    size_t E_lo = existing_count > D ? existing_count - D : 0;
+    size_t E_hi = bt_est_add(existing_count, request_new_total);
+    size_t ceiling;
+    if (ratio == 0) {
+        ceiling = SIZE_MAX;
+    } else {
+        size_t lim = bt_est_mul(ratio, span_req);
+        ceiling = lim > 1000 ? lim : 1000;
+    }
+    size_t in = btree_inplace_scratch_bytes();
+    if (E_lo > ceiling) return in;
+    size_t E_reb = E_hi < ceiling ? E_hi : ceiling;
+    size_t r = bt_merge_estimate_ratio(E_reb, span_req, ratio);
+    return r > in ? r : in;
+}
+size_t btree_bulk_merge_peak_bytes(size_t existing_count,
+                                   size_t request_new_total,
+                                   size_t span_req, int deletes_possible) {
+    return btree_bulk_merge_peak_bytes_ratio(existing_count, request_new_total,
+                                             span_req, deletes_possible,
+                                             btree_bulk_merge_ratio());
+}
+
 int btree_bulk_merge(const char *path, BtEntry *new_entries, size_t new_count) {
     g_bt_last_bulk_merge_publish = BT_PUBLISH_NOT_ATTEMPTED;
     if (new_count == 0) return 0;
@@ -4916,11 +5113,19 @@ int btree_bulk_merge(const char *path, BtEntry *new_entries, size_t new_count) {
     pthread_mutex_t *lock = NULL;
     if (bt_mutation_lock_for(path, &lock) != 0) return -1;
     bt_mutation_lock(lock);
+#ifdef TEST_BUILD
+    bt_merge_tls_active = 1;
+    bt_merge_tls_live = 0;
+    bt_merge_tls_scratch_bytes = 0;
+    bt_merge_tls_scratch_counted = 0;
+    atomic_store(&g_shard_test_bt_merge_hwm, 0);
+#endif
 
     int rc = 0;
     BtEntry *existing = NULL;
     BtEntry *combined = NULL;
     size_t exist_count = 0;
+    size_t combined_bytes = 0;
 
     /* Adaptive strategy: if the existing tree is much larger than the batch,
        point-insert into it is cheaper (O(M log N)) than extract+merge+rebuild
@@ -4948,12 +5153,7 @@ int btree_bulk_merge(const char *path, BtEntry *new_entries, size_t new_count) {
        For N=62K (per-shard tree size in the invoice bench),
        log(N)≈16, so insert wins for K < ~3.9K per shard. Lowered default
        ratio to 16; tunable via SHARDKV_BULK_RATIO. */
-    int ratio = 16;
-    const char *env = getenv("SHARDKV_BULK_RATIO");
-    if (env) ratio = atoi(env);
-
-    if (ratio > 0 && existing_count > 1000 &&
-        existing_count > new_count * (size_t)ratio) {
+    if (btree_bulk_merge_uses_inplace(existing_count, new_count)) {
         /* Small batch into a large tree — splice via btree_insert_batch_locked.
            The outer mutation gate serialises every logical writer of this path;
            btree_insert_batch_locked then takes the existing BtFile writer lock. */
@@ -4987,6 +5187,8 @@ int btree_bulk_merge(const char *path, BtEntry *new_entries, size_t new_count) {
             rc = -1;
             goto done;
         }
+        combined_bytes = total * sizeof(BtEntry);
+        BT_MM_ADD(combined_bytes);
 
         size_t ei = 0, ni = 0, ci = 0;
         while (ei < exist_count && ni < new_count) {
@@ -5017,11 +5219,22 @@ int btree_bulk_merge(const char *path, BtEntry *new_entries, size_t new_count) {
 done:
     {
         int saved_errno = errno;
-        if (combined) free(combined);
+        if (combined) { BT_MM_SUB(combined_bytes); free(combined); }
         if (existing) {
-            for (size_t xi = 0; xi < exist_count; xi++) free((char *)existing[xi].value);
+            for (size_t xi = 0; xi < exist_count; xi++) {
+                BT_MM_SUB(existing[xi].vlen + 1);
+                free((char *)existing[xi].value);
+            }
+            BT_MM_SUB((exist_count + 64) * sizeof(BtEntry));
             free(existing);
         }
+#ifdef TEST_BUILD
+        if (bt_merge_tls_scratch_bytes)
+            BT_MM_SUB(bt_merge_tls_scratch_bytes);
+        bt_merge_tls_active = 0;
+        bt_merge_tls_scratch_bytes = 0;
+        bt_merge_tls_scratch_counted = 0;
+#endif
         bt_mutation_unlock(lock);
         errno = saved_errno;
     }

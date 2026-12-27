@@ -207,6 +207,10 @@ _Atomic size_t g_shard_test_bulk_est_index;
 _Atomic size_t g_shard_test_bulk_est_engine;
 _Atomic size_t g_shard_test_bulk_hwm_index;
 _Atomic size_t g_shard_test_bulk_hwm_engine;
+_Atomic size_t g_shard_test_bt_merge_hwm;
+_Atomic size_t g_shard_test_bt_merge_probe_opens;
+_Atomic size_t g_shard_test_bt_merge_peak_calls;
+_Atomic size_t g_shard_test_bulk_used_at_check;
 static _Atomic size_t g_shard_test_bulk_live_engine;
 static _Atomic size_t g_shard_test_bulk_live_index;
 static void bulk_test_hwm_raise(_Atomic size_t *hwm, size_t v) {

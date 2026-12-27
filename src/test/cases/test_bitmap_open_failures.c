@@ -3428,7 +3428,7 @@ static int test_bitmap_candidate_budget_run(void) {
         }
         ASSERT_TRUE(failures == 0, "exact sizing, simultaneous charges, rollback, racing reservations");
     }
-    if (bmf_daemon_setup(&d, "8", "d9", "t9", 60000, 8, 2000) != 0) {
+    if (bmf_daemon_setup(&d, "8", "d9", "t9", 60000, 8, 50) != 0) {
         TAP_DIAG("# setup failed\n");
         bmf_daemon_stop(&d);
         ASSERT_TRUE(0, "0");
@@ -3483,7 +3483,7 @@ static int test_bitmap_candidate_budget_run(void) {
         BmfOracle add_o;
         memcpy(&add_o, &d.o, sizeof(add_o));
         while (cursor <= to) {
-            int built = bmf_build_bulk_insert(&add_o, &cursor, to, 2000, 0,
+            int built = bmf_build_bulk_insert(&add_o, &cursor, to, 100, 0,
                                               req, (size_t)2000 * 220 + 512);
             if (built <= 0) { failures++; break; }
             char *resp = NULL;

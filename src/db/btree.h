@@ -212,6 +212,18 @@ int btree_insert_batch(const char *path, BtEntry *entries, size_t count);
 /* Sort new_entries, merge with existing tree contents, rebuild — O(N log N) sequential.
    Use for bulk insert operations instead of btree_insert_batch. */
 int btree_bulk_merge(const char *path, BtEntry *new_entries, size_t new_count);
+int btree_bulk_merge_uses_inplace(size_t existing_count, size_t new_count);
+size_t btree_bulk_merge_ratio(void);
+size_t btree_bulk_merge_existing_entries(const char *path);
+size_t btree_inplace_scratch_bytes(void);
+size_t btree_bulk_merge_estimate_bytes(size_t existing_count, size_t new_count);
+size_t btree_bulk_merge_peak_bytes(size_t existing_count,
+                                   size_t request_new_total,
+                                   size_t span_req, int deletes_possible);
+size_t btree_bulk_merge_peak_bytes_ratio(size_t existing_count,
+                                         size_t request_new_total,
+                                         size_t span_req, int deletes_possible,
+                                         size_t ratio);
 
 typedef void (*btree_test_after_extract_fn)(void *ctx);
 
