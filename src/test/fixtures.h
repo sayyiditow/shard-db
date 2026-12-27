@@ -33,6 +33,12 @@ int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override);
    Returns the previous value so a specialized case can restore it. */
 int test_fixture_set_jobs(int jobs);
 
+/* THREADS (compute pool) written into spawned daemons' db.env. Defaults to
+   the pinned 2 so concurrent test daemons keep a bounded CPU fan-out; the
+   bench runner sets 0 (daemon default) so bench numbers reflect a
+   production-sized pool. Returns the previous value. */
+int test_fixture_set_threads(int threads);
+
 /* Remove scratch dirs a finished worker left behind (crash, signal, watchdog
    kill skip test_env_stop). Dirs are named shard-db-test-<pid>-<idx> under
    SHARD_TEST_TMPDIR (default /tmp); <pid> is the worker's pid. */

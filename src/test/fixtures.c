@@ -191,6 +191,15 @@ int test_fixture_set_jobs(int jobs) {
     return previous;
 }
 
+/* THREADS (compute pool) written into every spawned daemon's db.env. */
+static int g_test_threads = 2;
+
+int test_fixture_set_threads(int threads) {
+    int previous = g_test_threads;
+    g_test_threads = threads;
+    return previous;
+}
+
 static int fixture_pool_size(void) {
     if (g_test_jobs <= 0) return 0;
     return g_test_jobs <= 4 ? 4 : 2;
@@ -657,9 +666,13 @@ int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override) {
         "export TIMEOUT=0\n"
         "export LOG_DIR=\"%s/logs\"\n"
         "export LOG_LEVEL=2\n"
-        "export THREADS=2\n"
-        /* MAX_CONCURRENT_QUERIES auto-derives from THREADS (slot_init()
-           in config.c floors it at max(4, min(parallel_threads(),32))),
+        "export THREADS=%d\n"
+        /* THREADS is the pinned 2 (g_test_threads) so concurrent test
+           daemons under run-all --jobs don't each fan out to an
+           nproc-sized compute pool; the bench runner lifts it through
+           test_fixture_set_threads.
+           MAX_CONCURRENT_QUERIES auto-derives from THREADS (slot_init()
+           in config.c floors it at max(4, min(parallel_threads(),32)),
            so shrinking THREADS to 2 above also silently floors the
            query-admission slot counter at 4 — well below the concurrency
            several tests exercise (e.g. test-registry-single-flight's 16
@@ -674,7 +687,7 @@ int test_env_start_ex(TestEnv *env, const char *qbuf_mb_override) {
         "export IO_THREADS=%d\n"
         "export FCACHE_MAX=4096\n"
         "export TLS_ENABLE=0\n",
-        env->db_root, env->port, base, pool_size, pool_size);
+        env->db_root, env->port, base, g_test_threads, pool_size, pool_size);
     /* Optional per-test override: a test that needs to exercise the
        per-query memory cap (e.g. forcing a bitmap KeySet past budget)
        passes qbuf_mb_override via test_env_start_ex. NULL → daemon
@@ -904,13 +917,13 @@ int test_env_start_at(TestEnv *env, const char *db_root, int port) {
             "export TIMEOUT=0\n"
             "export LOG_DIR=\"%s/logs\"\n"
             "export LOG_LEVEL=2\n"
-            "export THREADS=2\n"
+            "export THREADS=%d\n"
             /* See test_env_start_ex's comment: MAX_CONCURRENT_QUERIES
                auto-derives from THREADS, so pin it explicitly here too. */
             "export MAX_CONCURRENT_QUERIES=32\n"
             "export FCACHE_MAX=4096\n"
             "export TLS_ENABLE=0\n",
-            env->db_root, env->port, base);
+            env->db_root, env->port, base, g_test_threads);
         fclose(f);
     } else if (errno == EEXIST) {
         /* Existing file — parse PORT= so env->port matches what the
