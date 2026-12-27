@@ -5,7 +5,9 @@
  * function that prints latency stats instead of TAP assertions.
  */
 #include "test_runner.h"
+#include "fixtures.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int main(int argc, char **argv) {
@@ -14,6 +16,16 @@ int main(int argc, char **argv) {
        output appears all-at-once at process exit. Benches print
        progress while running — we want it visible immediately. */
     setvbuf(stdout, NULL, _IOLBF, 0);
+
+    /* Bench daemons run on the daemon's default compute pool (THREADS=0).
+       The harness pins THREADS=2 so concurrent test daemons keep a bounded
+       CPU fan-out; a bench inherits that pin unless it lifts it, and every
+       fan-out phase then runs on two threads. SHARD_BENCH_THREADS overrides
+       (2 reproduces the old pin on this same binary). */
+    {
+        const char *threads = getenv("SHARD_BENCH_THREADS");
+        test_fixture_set_threads(threads && *threads ? atoi(threads) : 0);
+    }
 
     if (argc < 2) {
         fprintf(stderr, "usage: shard-db-bench list | run <name> | run-all\n");
