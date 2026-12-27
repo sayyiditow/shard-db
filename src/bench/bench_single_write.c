@@ -116,7 +116,7 @@ static int bench_single_write_run(void) {
             size_t off = (size_t)snprintf(big, 256,
                 "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"w\",\"records\":{");
             for (int i = 0; i < m; i++)
-                off += (size_t)snprintf(big + off, 160,
+                BENCH_SB_APPEND(big, off, off + 160,
                     "%s\"pre%08d\":{\"name\":\"p%d\",\"n\":%d,\"cat\":\"c\",\"amount\":%d}",
                     i ? "," : "", base + i, base + i, (base + i) % 1000, base + i);
             snprintf(big + off, 8, "}}");

@@ -18,6 +18,7 @@
 #include "bitmap.h"
 #include "slotcask.h"
 #include "types.h"
+#include "bappend.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1230,7 +1231,7 @@ static int test_bitmap_index_run(void) {
         int off = snprintf(req, sizeof(req),
             "{\"mode\":\"bulk-insert\",\"dir\":\"t\",\"object\":\"bulkcapovf\",\"records\":[");
         for (int k = 0; k < 20 && (size_t)off < sizeof(req); k++) {
-            off += snprintf(req + off, sizeof(req) - (size_t)off,
+            off = tappendf(req, sizeof(req), off,
                 "%s{\"key\":\"bc%d\",\"value\":{\"v\":\"bcv%d\"}}", k ? "," : "", k, k);
         }
         if ((size_t)off < sizeof(req)) snprintf(req + off, sizeof(req) - (size_t)off, "]}");

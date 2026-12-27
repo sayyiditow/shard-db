@@ -89,7 +89,7 @@ static char *bulk_req(const char *obj, int base, int m) {
     size_t off = (size_t)snprintf(big, 256,
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"%s\",\"records\":{", obj);
     for (int i = 0; i < m; i++)
-        off += (size_t)snprintf(big + off, 160,
+        BENCH_SB_APPEND(big, off, off + 160,
             "%s\"k%08d\":{\"name\":\"nm%d\",\"n\":%d,\"cat\":\"c%d\",\"amount\":%d}",
             i ? "," : "", base + i, base + i, (base + i) % 1000, (base + i) % 7,
             ((base + i) * 7) % 100000);

@@ -15,6 +15,7 @@
 #include "test_client.h"
 #include "fixtures.h"
 #include "trigram.h"
+#include "bappend.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -742,7 +743,7 @@ static int run_streaming_stress_assertions(TestEnv *env) {
             const char *w1 = (r & 1) ? "quick" : "lazy";
             const char *w2 = ((r >> 1) & 1) ? "brown" : "grey";
             const char *w3 = ((r >> 2) & 1) ? "fox" : "wolf";
-            pos += (size_t)snprintf(buf + pos, cap - pos,
+            pos = tappendf(buf, cap, pos,
                 "%s{\"key\":\"k%d\",\"value\":{\"text\":"
                 "\"the %s %s %s jumps over the lazy dog number %d\"}}",
                 i ? "," : "", id, w1, w2, w3, id);
@@ -844,7 +845,7 @@ static int run_reindex_completeness_assertions(TestEnv *env) {
     char title_buf[1024];
     size_t tpos = 0;
     for (int j = 0; j < 20 && tpos < sizeof(title_buf) - 50; j++) {
-        tpos += (size_t)snprintf(title_buf + tpos, sizeof(title_buf) - tpos,
+        tpos = tappendf(title_buf, sizeof(title_buf), tpos,
                         "the quick brown fox jumps over the lazy dog ");
     }
     /* Ensure null-terminated (snprintf guarantees this). */

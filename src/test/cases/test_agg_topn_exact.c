@@ -26,6 +26,7 @@
 #include "../db/query_internal.h"
 #include "../db/agg_exact.h"
 #include "../db/shard_db.h"
+#include "bappend.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,9 +83,9 @@ static const char *agg_json(const char *obj, const char *group,
         "\"order_by\":\"%s\",\"order\":\"%s\",\"limit\":%d",
         obj, group, specs, order, dir, limit);
     if (total && n > 0 && n < (int)sizeof buf)
-        n += snprintf(buf + n, sizeof buf - (size_t)n, ",\"total\":true");
+        n = tappendf(buf, sizeof buf, n, ",\"total\":true");
     if (criteria && n > 0 && n < (int)sizeof buf)
-        n += snprintf(buf + n, sizeof buf - (size_t)n,
+        n = tappendf(buf, sizeof buf, n,
                       ",\"criteria\":%s", criteria);
     if (n > 0 && n < (int)sizeof buf)
         snprintf(buf + n, sizeof buf - (size_t)n, "}");

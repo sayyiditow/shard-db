@@ -8,6 +8,7 @@
 #include <string.h>
 #include "test_runner.h"
 #include "test_assert.h"
+#include "bappend.h"
 #include "fixtures.h"
 #include "types.h"
 #include "typed_row.h"
@@ -46,13 +47,13 @@ static int test_bulk_json_value_alias(void) {
     ASSERT_NOT_NULL(req, "request buffer");
     if (!req) { db->query_buffer_max_bytes = saved; return t_ctx->failed > 0 ? 1 : 0; }
     size_t off = 0;
-    off += (size_t)snprintf(req + off, cap - off,
+    off = tappendf(req, cap, off,
         "{\"mode\":\"bulk-insert\",\"dir\":\"%s\",\"object\":\"obj\",\"records\":[", DIR);
     for (size_t i = 0; i < N; i++)
-        off += (size_t)snprintf(req + off, cap - off,
+        off = tappendf(req, cap, off,
             "%s{\"key\":\"k%05zu\",\"value\":{\"a\":%zu,\"p\":\"value-%zu\"}}",
             i ? "," : "", i, i, i);
-    snprintf(req + off, cap - off, "]}");
+    tappendf(req, cap, off, "]}");
     char *out = NULL;
     int rc = tu_pdb_request(db, req, &out);
     int ok = rc == 0 && out && !strstr(out, "\"error\"") && !strstr(out, "\"errors\"");
@@ -108,13 +109,13 @@ static int test_bulk_json_direct_decode(void) {
     char *body = malloc(cap);
     ASSERT_NOT_NULL(body, "request buffer");
     if (!body) { db->query_buffer_max_bytes = saved; return t_ctx->failed > 0 ? 1 : 0; }
-    off += (size_t)snprintf(body + off, cap - off,
+    off = tappendf(body, cap, off,
         "{\"mode\":\"bulk-insert\",\"dir\":\"%s\",\"object\":\"dd\",\"records\":[", DIR);
     for (size_t i = 0; i < N; i++)
-        off += (size_t)snprintf(body + off, cap - off,
+        off = tappendf(body, cap, off,
             "%s{\"key\":\"k%05zu\",\"value\":{\"a\":%zu,\"p\":\"value-%zu\"}}",
             i ? "," : "", i, i, i);
-    snprintf(body + off, cap - off, "]}");
+    tappendf(body, cap, off, "]}");
     char *out = NULL;
     int rc = tu_pdb_request(db, body, &out);
     int ok = rc == 0 && out && !strstr(out, "\"error\"") && !strstr(out, "\"errors\"");
@@ -220,13 +221,13 @@ static int test_bulk_btree_apply_staging(void) {
     char *body = malloc(cap);
     ASSERT_NOT_NULL(body, "request buffer");
     if (!body) { db->bulk_commit_window = saved_window; db->query_buffer_max_bytes = saved_budget; return t_ctx->failed > 0 ? 1 : 0; }
-    off += (size_t)snprintf(body + off, cap - off,
+    off = tappendf(body, cap, off,
         "{\"mode\":\"bulk-insert\",\"dir\":\"%s\",\"object\":\"stg\",\"records\":[", DIR);
     for (size_t i = 0; i < N; i++)
-        off += (size_t)snprintf(body + off, cap - off,
+        off = tappendf(body, cap, off,
             "%s{\"key\":\"k%05zu\",\"value\":{\"a\":%zu,\"s\":\"v-%zu\"}}",
             i ? "," : "", i, i, i);
-    snprintf(body + off, cap - off, "]}");
+    tappendf(body, cap, off, "]}");
     char *out = NULL;
     int rc = tu_pdb_request(db, body, &out);
     int ok = rc == 0 && out && !strstr(out, "\"error\"");
@@ -239,9 +240,9 @@ static int test_bulk_btree_apply_staging(void) {
     off = (size_t)snprintf(body, cap,
         "{\"mode\":\"bulk-update\",\"dir\":\"%s\",\"object\":\"stg\",\"records\":{", DIR);
     for (size_t i = 0; i < N; i++)
-        off += (size_t)snprintf(body + off, cap - off,
+        off = tappendf(body, cap, off,
             "%s\"k%05zu\":{\"a\":%zu,\"s\":\"u-%zu\"}", i ? "," : "", i, N + i, i);
-    snprintf(body + off, cap - off, "}}");
+    tappendf(body, cap, off, "}}");
     out = NULL;
     rc = tu_pdb_request(db, body, &out);
     ok = rc == 0 && out && !strstr(out, "\"error\"");

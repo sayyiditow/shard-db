@@ -16,6 +16,7 @@
 #include "typed_row.h"
 #include "packed_record.h"
 #include "packed_csv_command.h"
+#include "bappend.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -291,16 +292,16 @@ static int fetch_page(TestClient *tc, const char *dir, const char *obj,
     size_t off = (size_t)snprintf(q, sizeof(q),
         "{\"mode\":\"fetch\",\"dir\":\"%s\",\"object\":\"%s\",\"limit\":%d",
         dir, obj, limit);
-    if (fmt) off += (size_t)snprintf(q + off, sizeof(q) - off, ",\"format\":\"%s\"", fmt);
+    if (fmt) off = tappendf(q, sizeof(q), off, ",\"format\":\"%s\"", fmt);
     if (has_offset)
-        off += (size_t)snprintf(q + off, sizeof(q) - off, ",\"offset\":%d", offset);
+        off = tappendf(q, sizeof(q), off, ",\"offset\":%d", offset);
     if (cursor) {
         int esc = strchr(cursor, '"') || strchr(cursor, '\\');
         if (esc) {
             /* Tokens themselves are ASCII; invalid-token tests never hit this. */
             return -1;
         }
-        off += (size_t)snprintf(q + off, sizeof(q) - off, ",\"cursor\":\"%s\"", cursor);
+        off = tappendf(q, sizeof(q), off, ",\"cursor\":\"%s\"", cursor);
     }
     if (off >= sizeof(q)) return -1;
     req(tc, q, resp);

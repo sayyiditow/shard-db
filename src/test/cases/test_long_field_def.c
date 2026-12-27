@@ -17,6 +17,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -38,7 +39,7 @@ static char *enum_spec(const char *name, int nvalues, int vlen) {
     ASSERT_NOT_NULL(s, "malloc enum spec");
     int off = snprintf(s, cap, "%s:enum(", name);
     for (int i = 0; i < nvalues && off >= 0; i++)
-        off += snprintf(s + off, cap - (size_t)off, "%s%0*d",
+        off = tappendf(s, cap, off, "%s%0*d",
                         i ? "," : "", vlen, i);
     if (off >= 0) snprintf(s + off, cap - (size_t)off, ")");
     return s;

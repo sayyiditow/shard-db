@@ -9,6 +9,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,7 @@ static int run(void) {
         size_t off = (size_t)snprintf(req, cap, "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"t\",\"records\":[");
         int i = 0;
         while (off + 40 < target) {
-            off += (size_t)snprintf(req + off, cap + 200 - off, "%s{\"key\":\"k%d\",\"value\":5}", i ? "," : "", i);
+            off = tappendf(req, cap + 200, off, "%s{\"key\":\"k%d\",\"value\":5}", i ? "," : "", i);
             i++;
         }
         snprintf(req + off, cap + 200 - off, "]}");

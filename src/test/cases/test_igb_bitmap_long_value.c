@@ -51,6 +51,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,17 +119,17 @@ static void insert_fixture(TestClient *tc, const char *obj, int n,
     char *body = malloc((size_t)n * reclen + 16);
     ASSERT_NOT_NULL(body, "alloc body");
     size_t off = 0;
-    off += (size_t)snprintf(body + off, 8, "[");
+    off = tappendf(body, off + 8, off, "[");
     for (int i = 0; i < n; i++) {
         char key[32], val[VLEN + 16];
         row(i, key, sizeof(key), val, sizeof(val));
         /* value is textual JSON content — the long fillers are 'x'
          * (no escaping needed); short labels are alnum */
-        off += (size_t)snprintf(body + off, reclen, "%s{\"key\":\"%s\","
+        off = tappendf(body, off + reclen, off, "%s{\"key\":\"%s\","
                                 "\"value\":{\"v\":\"%s\"}}",
                                 i ? "," : "", key, val);
     }
-    off += (size_t)snprintf(body + off, 8, "]");
+    off = tappendf(body, off + 8, off, "]");
     char *req = malloc(off + 160);
     ASSERT_NOT_NULL(req, "alloc request");
     snprintf(req, off + 160,

@@ -40,6 +40,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,13 +58,13 @@ static void insert_rows(TestClient *tc, int n) {
     for (int base = 0; base < n; base += CHUNK) {
         int end = base + CHUNK < n ? base + CHUNK : n;
         size_t off = 0;
-        off += (size_t)snprintf(body + off, 8, "[");
+        off = tappendf(body, off + 8, off, "[");
         for (int i = base; i < end; i++) {
-            off += (size_t)snprintf(body + off, reclen,
+            off = tappendf(body, off + reclen, off,
                 "%s{\"key\":\"k%06d\",\"value\":{\"a\":%d,\"b\":%d}}",
                 i > base ? "," : "", i, i, i);
         }
-        off += (size_t)snprintf(body + off, 8, "]");
+        off = tappendf(body, off + 8, off, "]");
         char *req = malloc(off + 160);
         ASSERT_NOT_NULL(req, "alloc request");
         snprintf(req, off + 160,

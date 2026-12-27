@@ -47,6 +47,7 @@
 #include "test_client.h"
 #include "fixtures.h"
 #include "types.h" /* igb_pass1_parallel_*_for_test (TEST_BUILD) */
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,13 +161,13 @@ static int bulk_insert_rows(TestClient *tc, const char *obj, int first,
         char *body = malloc((size_t)(end - base) * reclen + 16);
         ASSERT_NOT_NULL(body, "alloc body");
         size_t off = 0;
-        off += (size_t)snprintf(body + off, 8, "[");
+        off = tappendf(body, off + 8, off, "[");
         for (int i = base; i < end; i++) {
-            off += (size_t)snprintf(body + off, reclen,
+            off = tappendf(body, off + reclen, off,
                 "%s{\"key\":\"k%06d\",\"value\":{\"v\":\"cat_%d\"}}",
                 i > base ? "," : "", i, i % NDISTINCT);
         }
-        off += (size_t)snprintf(body + off, 8, "]");
+        off = tappendf(body, off + 8, off, "]");
         char *req = malloc(off + 160);
         ASSERT_NOT_NULL(req, "alloc request");
         snprintf(req, off + 160,

@@ -12,16 +12,23 @@
 #include <unistd.h>
 
 typedef TypedBulkMemory BulkMemory;
-static int bulk_take_kind(BulkMemory *m,size_t n,int index_kind){
-    if(m->committing){
-#ifdef TEST_BUILD
-        if(index_kind) shard_test_bulk_index_add(n);
-        else shard_test_bulk_engine_add(n);
-#else
-        (void)n;(void)index_kind;
-#endif
-        return 0;
-    }
+/* Per-pool-worker credit line. Every per-row charge is an atomic update of
+   the request's one shared `used`, so decode and prebuild workers contend on
+   a single counter. A worker holding a credit line takes REFILL bytes from
+   the shared counter at once and serves its charges from that balance:
+     - the shared counter never under-counts (held credit stays in `used`);
+     - refusal is decided against real usage: a shared take that would exceed
+       the limit gives the credit back and retries the exact charge;
+     - over-refusal is bounded by (workers - 1) * REFILL, the credit the other
+       workers hold at that moment;
+     - a worker hands its balance back when it leaves its task, so once the
+       parallel phase returns `used` is exact again.
+   Only real pool threads get a line; the request thread (single chunk) keeps
+   the exact shared accounting. */
+#define BULK_ACCT_REFILL (512u * 1024u)
+typedef struct {BulkMemory *m;size_t credit;} BulkAcct;   /* credit <= BULK_ACCT_REFILL */
+static _Thread_local BulkAcct t_bulk_acct;                /* m == NULL: no line on this thread */
+static int bulk_take_shared(BulkMemory *m,size_t n){
     size_t used=atomic_load(&m->used);
     do{
         if(used>m->limit||n>m->limit-used){errno=ENOMEM;return -1;}
@@ -34,6 +41,27 @@ static int bulk_take_kind(BulkMemory *m,size_t n,int index_kind){
 #endif
     return 0;
 }
+static void bulk_release_shared(BulkMemory *m,size_t n){atomic_fetch_sub(&m->used,n);}
+static int bulk_take_kind(BulkMemory *m,size_t n,int index_kind){
+    if(m->committing){
+#ifdef TEST_BUILD
+        if(index_kind) shard_test_bulk_index_add(n);
+        else shard_test_bulk_engine_add(n);
+#else
+        (void)n;(void)index_kind;
+#endif
+        return 0;
+    }
+    BulkAcct *a=t_bulk_acct.m?&t_bulk_acct:NULL;
+    if(!a||a->m!=m) return bulk_take_shared(m,n);
+    if(n<=a->credit){a->credit-=n;return 0;}
+    /* Slow path: the charge plus a refill, less the credit it consumes. */
+    size_t want=n-a->credit;
+    if(want<=SIZE_MAX-BULK_ACCT_REFILL) want+=BULK_ACCT_REFILL;
+    if(bulk_take_shared(m,want)==0){a->credit=a->credit+want-n;return 0;}
+    if(a->credit){bulk_release_shared(m,a->credit);a->credit=0;}
+    return bulk_take_shared(m,n);   /* refused, or charged exactly with no credit left */
+}
 static void bulk_release_kind(BulkMemory *m,size_t n,int index_kind){
     if(m->committing){
 #ifdef TEST_BUILD
@@ -44,7 +72,18 @@ static void bulk_release_kind(BulkMemory *m,size_t n,int index_kind){
 #endif
         return;
     }
-    atomic_fetch_sub(&m->used,n);
+    BulkAcct *a=t_bulk_acct.m?&t_bulk_acct:NULL;
+    if(a&&a->m==m){
+        size_t room=BULK_ACCT_REFILL-a->credit;
+        size_t keep=n<room?n:room;
+        a->credit+=keep;n-=keep;
+    }
+    if(n) bulk_release_shared(m,n);
+}
+/* Leave one worker task: hand this line's balance back and restore the caller's. */
+static void bulk_acct_leave(BulkAcct prev){
+    if(t_bulk_acct.credit) bulk_release_shared(t_bulk_acct.m,t_bulk_acct.credit);
+    t_bulk_acct=prev;
 }
 static int bulk_take(BulkMemory *m,size_t n){return bulk_take_kind(m,n,0);}
 static void bulk_release(BulkMemory *m,size_t n){bulk_release_kind(m,n,0);}
@@ -538,10 +577,14 @@ static void bulk_decode_one(BulkDecodeTask *t,size_t i){
 }
 static void *bulk_decode_worker(void *raw){
     BulkDecodeTask *t=raw;
+    int pooled=parallel_in_pool_worker();   /* the request thread (single chunk) keeps exact shared accounting */
+    BulkAcct prev=t_bulk_acct;
+    if(pooled)t_bulk_acct=(BulkAcct){&t->b->memory,0};
     for(size_t i=t->from;i<t->to;i++){
         bulk_decode_one(t,i);
         if(t->rows[i].flags&BULK_F_DECODE_ERR)break;
     }
+    if(pooled)bulk_acct_leave(prev);
     return NULL;
 }
 static void bulk_decode_cleanup_rows(BulkRows *b,size_t n){
@@ -883,7 +926,7 @@ int g_typed_bulk_force_inwindow=0;
 /* Plain-insert prebuild: every row's value is built here, before any shard lock, so the records ride
  * the batched P wave (parallel payload staging, one sync pass per file) instead of being staged and
  * synced per window after value_compute. Rows are independent; a failed row keeps its error. */
-typedef struct {BulkRow *rows;size_t from,to;char delimiter;} BulkPrebuild;
+typedef struct {BulkRow *rows;size_t from,to;char delimiter;BulkMemory *memory;} BulkPrebuild;
 static void bulk_prebuild_release_json(BulkRow *r){
     int kind=bulk_row_kind(r);
     if(kind==BULK_INPUT_JSON_OWNED||kind==BULK_INPUT_JSON_ALIAS){
@@ -902,6 +945,9 @@ static void bulk_prebuild_release_json(BulkRow *r){
 static int bulk_prebuild_oom_error(int e){return e==ENOMEM||e==ENOBUFS;}
 static void *bulk_prebuild_worker(void *raw){
     BulkPrebuild *t=raw;
+    int pooled=t->memory&&parallel_in_pool_worker();
+    BulkAcct prev=t_bulk_acct;
+    if(pooled)t_bulk_acct=(BulkAcct){t->memory,0};
     for(size_t i=t->from;i<t->to;i++){
         BulkRow *r=&t->rows[i];BulkCell cell={r};
         size_t built=0;
@@ -911,23 +957,25 @@ static void *bulk_prebuild_worker(void *raw){
             if(!r->error)r->vlen=built;
         }
     }
+    if(pooled)bulk_acct_leave(prev);
     return NULL;
 }
 static int bulk_prebuild_rows(BulkRow *rows,size_t count,char delimiter){
     const size_t chunk=2048;
     size_t n=(count+chunk-1)/chunk;if(!n)return 0;
-    if(n==1){BulkPrebuild t={rows,0,count,delimiter};bulk_prebuild_worker(&t);}
+    BulkMemory *memory=rows[0].x?rows[0].x->memory:NULL;
+    if(n==1){BulkPrebuild t={rows,0,count,delimiter,memory};bulk_prebuild_worker(&t);}
     else{
       if(n>64)n=64;
       size_t per=(count+n-1)/n;
       BulkPrebuild *tasks=calloc(n,sizeof(*tasks));
-      if(!tasks){BulkPrebuild t={rows,0,count,delimiter};bulk_prebuild_worker(&t);}
+      if(!tasks){BulkPrebuild t={rows,0,count,delimiter,memory};bulk_prebuild_worker(&t);}
       else{
         size_t used=0;
         for(size_t k=0;k<n;k++){
             size_t from=k*per;if(from>=count)break;
             size_t to=from+per;if(to>count)to=count;
-            tasks[used++]=(BulkPrebuild){rows,from,to,delimiter};
+            tasks[used++]=(BulkPrebuild){rows,from,to,delimiter,memory};
         }
         parallel_for(bulk_prebuild_worker,tasks,(int)used,sizeof(*tasks));
         free(tasks);

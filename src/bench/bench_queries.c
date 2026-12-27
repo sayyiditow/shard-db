@@ -470,7 +470,7 @@ static int bench_queries_run(void) {
                Use BENCH_SB_APPEND so a) per-call snprintf return doesn't
                overflow `off`, and b) sizeof(buf) - off can't underflow if
                an earlier append already saturated. CodeQL flagged the raw
-               n += snprintf(...) idiom; this macro is the documented safe
+               `n += snprintf(...)` idiom; this macro is the documented safe
                replacement (see bench_stats.h header comment). */
             char add_req[512];
             size_t off = 0;

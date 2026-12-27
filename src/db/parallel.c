@@ -239,6 +239,11 @@ void parallel_pool_shutdown(void) {
 
 int parallel_pool_size(void) { return g_pool_running ? g_pool_nthreads : 0; }
 
+/* True while the calling thread is running as a worker of either pool. Lets a
+   task function tell a real pool thread from the request thread, which runs
+   the same function inline when there is a single task. */
+int parallel_in_pool_worker(void) { return t_in_pool_worker != 0; }
+
 static void enqueue_locked(PoolTask t) {
     while (g_q_count >= POOL_QUEUE_CAP)
         pthread_cond_wait(&g_q_not_full, &g_q_lock);

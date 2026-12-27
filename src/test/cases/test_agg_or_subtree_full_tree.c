@@ -39,6 +39,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,13 +199,13 @@ static void insert_fixture(TestClient *tc, const char *obj) {
     char *body = malloc((size_t)NROWS * reclen + 16);
     ASSERT_NOT_NULL(body, "alloc fixture body");
     size_t off = 0;
-    off += (size_t)snprintf(body + off, 8, "{");
+    off = tappendf(body, off + 8, off, "{");
     for (int i = 0; i < NROWS; i++) {
-        off += (size_t)snprintf(body + off, reclen,
+        off = tappendf(body, off + reclen, off,
             "%s\"k%03d\":{\"v\":\"cat_%d\",\"u\":%d,\"t\":%d,\"w\":\"w_%d\"}",
             i ? "," : "", i, i % 5, i % 13, i, i % 3);
     }
-    off += (size_t)snprintf(body + off, 8, "}");
+    off = tappendf(body, off + 8, off, "}");
     char *req = malloc(off + 128);
     ASSERT_NOT_NULL(req, "alloc fixture request");
     snprintf(req, off + 128,
@@ -231,14 +232,14 @@ static void insert_big_fixture(TestClient *tc, const char *obj) {
     ASSERT_NOT_NULL(req, "alloc big request");
     for (int base = 0; base < NROWS; base += CHUNK) {
         size_t off = 0;
-        off += (size_t)snprintf(body + off, 8, "{");
+        off = tappendf(body, off + 8, off, "{");
         for (int i = base; i < base + CHUNK; i++) {
-            off += (size_t)snprintf(body + off, reclen,
+            off = tappendf(body, off + reclen, off,
                 "%s\"k%06d\":{\"v\":\"%s\",\"w\":\"w_%d\",\"u\":%d}",
                 i == base ? "" : ",", i,
                 (i % 2) ? "b" : "a", (i / 2) % 2, i % 13);
         }
-        off += (size_t)snprintf(body + off, 8, "}");
+        off = tappendf(body, off + 8, off, "}");
         snprintf(req, (size_t)CHUNK * reclen + 256,
                  "{\"mode\":\"bulk-insert\",\"dir\":\"default\","
                  "\"object\":\"%s\",\"records\":%s}", obj, body);

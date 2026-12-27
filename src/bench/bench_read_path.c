@@ -95,7 +95,7 @@ static void *writer_main(void *arg) {
         size_t off = (size_t)snprintf(big, 256,
             "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"r\",\"records\":{");
         for (int i = 0; i < 500; i++)
-            off += (size_t)snprintf(big + off, 160,
+            BENCH_SB_APPEND(big, off, off + 160,
                 "%s\"w%09d\":{\"name\":\"n%d\",\"n\":%d,\"cat\":\"c%d\",\"amount\":%d}",
                 i ? "," : "", w->base + round * 500 + i, i, i % 1000, i % 7, i);
         snprintf(big + off, 8, "}}");
@@ -159,7 +159,7 @@ static int bench_read_path_run(void) {
         size_t off = (size_t)snprintf(big, 256,
             "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"r\",\"records\":{");
         for (int i = 0; i < m; i++)
-            off += (size_t)snprintf(big + off, 200,
+            BENCH_SB_APPEND(big, off, off + 200,
                 "%s\"k%08d\":{\"name\":\"nm%d\",\"n\":%d,\"cat\":\"c%d\",\"amount\":%d,\"u\":%d}",
                 i ? "," : "", base + i, base + i, (base + i) % 1000, (base + i) % 7,
                 ((base + i) * 7) % 100000, (base + i) % 1000);
@@ -208,7 +208,7 @@ static int bench_read_path_run(void) {
         size_t off = (size_t)snprintf(q, sizeof q,
             "{\"mode\":\"get\",\"dir\":\"default\",\"object\":\"r\",\"keys\":[");
         for (int k = 0; k < 20; k++)
-            off += (size_t)snprintf(q + off, sizeof q - off, "%s\"k%08d\"", k ? "," : "",
+            BENCH_SB_APPEND(q, off, sizeof q, "%s\"k%08d\"", k ? "," : "",
                                     pick(i * 20 + k + 9000, records));
         snprintf(q + off, sizeof q - off, "]}");
         uint64_t t0 = bench_now_ns();
