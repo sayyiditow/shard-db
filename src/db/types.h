@@ -884,6 +884,7 @@ static inline int typed_json_string_type(enum FieldType t) {
 /* JSON helpers */
 const char *json_skip(const char *p);
 const char *json_skip_value(const char *p);
+const char *json_skip_value_span(const char *p, const char *end);
 const char *json_raw_string_end(const char *p);
 
 /* ========== Single-pass JSON object parser ==========
@@ -1817,6 +1818,8 @@ int cmd_bulk_insert_ex(const char *db_root, const char *object, const char *inpu
                        int if_not_exists, int dry);
 int cmd_bulk_insert_string_ex(const char *db_root, const char *object, char *json_str,
                               int if_not_exists, int dry);
+int cmd_bulk_insert_span_ex(const char *db_root, const char *object, const char *json,
+                            size_t len, int if_not_exists, int dry);
 int cmd_bulk_insert_delimited_ex(const char *db_root, const char *object,
                                  const char *filepath, char delimiter,
                                  int if_not_exists, int dry);
@@ -1851,6 +1854,8 @@ int cmd_bulk_update_json_ex(const char *db_root, const char *object, const char 
                             const char *if_json, const char *if_by_key, int dry);
 int cmd_bulk_update_json_string_ex(const char *db_root, const char *object, char *json_str,
                                     const char *if_json, const char *if_by_key, int dry);
+int cmd_bulk_update_json_span_ex(const char *db_root, const char *object, const char *json,
+                                 size_t len, const char *if_json, const char *if_by_key, int dry);
 int cmd_bulk_update_delimited_ex(const char *db_root, const char *object,
                                   const char *filepath, char delimiter, int dry);
 int cmd_bulk_update_delimited_string_ex(const char *db_root, const char *object,

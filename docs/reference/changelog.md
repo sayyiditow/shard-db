@@ -4,6 +4,18 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (bulk write memory diet)
+
+**Bulk insert/update/upsert hold substantially less RAM per request (audit items 2–7).** The up-front `QUERY_BUFFER_MB` estimate and reserved memory now match a slimmer pipeline:
+
+- JSON record values are borrowed spans into the request text instead of being copied per row; the inline `records` body is no longer duplicated by the server (`bulk-insert`/`bulk-update` dispatch uses a length-bounded span parser).
+- JSON decode writes directly into a pre-sized row array, dropping the per-row `BulkDec` intermediate array and row-array doubling slack.
+- Per-row bookkeeping was slimmed: `BulkRow` is 80 bytes (down from ~144), the per-row `V2BulkInsCtx` is replaced by a per-shard bridge context with a 32-byte record, and `BulkCell` is a row pointer only. Rare per-row error/CAS metadata uses a lazily allocated side struct.
+- Slotcask per-record state is 80 bytes (down from ~136) and the cross-window reservation map entry is 16 bytes (down from 48, storing the slot and record pointer); unused/duplicated plan fields and plan hashes were removed.
+- B-tree new-entry keys and old-key delete ops are no longer materialized for every window during prepare; apply derives them from the winning records one field/window at a time (trigram/bitmap staging unchanged). Per-request index memory estimates were updated accordingly; merge-memory accounting from the previous entry is unchanged.
+
+No wire, on-disk, config or CLI change. Budget estimates/charges drop with real memory, so some requests near the limit may now fit. Measured A/B (interleaved rounds, tmpfs) showed no regression above noise and speedups on the JSON-heavy paths.
+
 ## Unreleased (bulk reserve-upfront)
 
 **Bulk writes (insert, update, upsert, criteria update) check their `QUERY_BUFFER_MB` memory need once, before writing.** The typed bulk path previously took the budget piece by piece while committing, so a request near the limit could drop rows mid-commit (`commit failed` / `INDEX_OOM`), report partial success, or return `durability outcome pending`. It now adds up the per-shard engine, old-value, index and in-window constructor need up front (the largest K shards where K is the IO pool size), samples up to 512 old record sizes from up to 4 shards only when the schema-maximum estimate does not fit, and refuses an over-limit request with one error before any record is written:

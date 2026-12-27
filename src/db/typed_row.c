@@ -426,6 +426,74 @@ static int row_json_value(const char **cursor,unsigned depth){
     }
     *cursor=p;return 0;
 }
+/* End-bounded JSON scanners for spans that are not NUL-terminated. The
+   existing NUL helpers above remain for validated/NUL callers. */
+static const char *row_json_space_n(const char *p,const char *end){
+    while(p<end&&(*p==' '||*p=='\t'||*p=='\r'||*p=='\n'))p++;
+    return p;
+}
+static int row_json_string_n(const char **cursor,const char *end){
+    const unsigned char *p=(const unsigned char*)*cursor;
+    if(p>=end||*p++!='"')return -1;
+    while(p<end&&*p!='"'){
+        if(*p<0x20)return -1;
+        if(*p++!='\\')continue;
+        if(p>=end)return -1;
+        unsigned char c=*p++;
+        if(c=='u'){
+            for(int i=0;i<4;i++){
+                if(p>=end)return -1;
+                unsigned char h=*p++;
+                if(!((h>='0'&&h<='9')||(h>='a'&&h<='f')||(h>='A'&&h<='F')))return -1;
+            }
+        }else if(c!='"'&&c!='\\'&&c!='/'&&c!='b'&&c!='f'&&c!='n'&&c!='r'&&c!='t')return -1;
+    }
+    if(p>=end||*p!='"')return -1;
+    *cursor=(const char*)p+1;return 0;
+}
+static int row_json_value_n(const char **cursor,unsigned depth,const char *end){
+    const char *p=row_json_space_n(*cursor,end);
+    if(p>=end)return -1;
+    if(*p=='"'){
+        if(row_json_string_n(&p,end))return -1;
+    }else if(*p=='{'||*p=='['){
+        if(depth>=64)return -1;
+        int object=*p=='{';char close=object?'}':']';p=row_json_space_n(p+1,end);
+        if(p>=end)return -1;
+        if(*p!=close)for(;;){
+            if(object){
+                if(row_json_string_n(&p,end))return -1;
+                p=row_json_space_n(p,end);if(p>=end||*p++!=':')return -1;
+            }
+            if(row_json_value_n(&p,depth+1,end))return -1;
+            p=row_json_space_n(p,end);if(p>=end)return -1;
+            if(*p==close)break;
+            if(*p++!=',')return -1;
+            p=row_json_space_n(p,end);if(p>=end)return -1;
+        }
+        p++;
+    }else if(end-p>=4&&!memcmp(p,"null",4))p+=4;
+    else if(end-p>=4&&!memcmp(p,"true",4))p+=4;
+    else if(end-p>=5&&!memcmp(p,"false",5))p+=5;
+    else{
+        if(*p=='-'){p++;if(p>=end)return -1;}
+        if(*p=='0')p++;
+        else{
+            if(*p<'1'||*p>'9')return -1;
+            do{p++;}while(p<end&&*p>='0'&&*p<='9');
+        }
+        if(p<end&&*p=='.'){
+            p++;if(p>=end||*p<'0'||*p>'9')return -1;
+            do{p++;}while(p<end&&*p>='0'&&*p<='9');
+        }
+        if(p<end&&(*p=='e'||*p=='E')){
+            p++;if(p<end&&(*p=='+'||*p=='-'))p++;
+            if(p>=end||*p<'0'||*p>'9')return -1;
+            do{p++;}while(p<end&&*p>='0'&&*p<='9');
+        }
+    }
+    *cursor=p;return 0;
+}
 #include <math.h>
 /* Computed operands are borrowed JSON spans; results own their payloads. */
 typedef struct {int op,source;const char *literal;size_t len;int quoted;} RowCompute;
@@ -579,30 +647,33 @@ static int row_compute_apply(TypedPrepared *p,const SlotcaskOldRecord *old,
     return 0;
 }
 
-static int prepare_json(const TypedSchema *ts,const char *json,int defaults,
+static int prepare_json_n(const TypedSchema *ts,const char *json,size_t len,int defaults,
                           const char *root,const char *object,TypedPrepared *out,const SlotcaskOldRecord *old,int computed,
                           unsigned flags,char *err,size_t cap){
-    if(!json)return row_error(err,cap,EINVAL,"invalid record JSON");
-    size_t request_length=strnlen(json,g_query_buffer_max_bytes);
-    if(request_length>=g_query_buffer_max_bytes/8)return row_error(err,cap,ENOMEM,"query memory buffer exceeded");
+    if(!json||len==0||len==SIZE_MAX||(uintptr_t)json>UINTPTR_MAX-len)
+        return row_error(err,cap,EINVAL,"invalid record JSON");
+    if(len>=g_query_buffer_max_bytes/8)return row_error(err,cap,ENOMEM,"query memory buffer exceeded");
+    if(memchr(json,0,len))return row_error(err,cap,EINVAL,"invalid record JSON");
+    const char *end=json+len;
     const char *valid=json;
-    if(row_json_value(&valid,0)||*row_json_space(valid))
+    if(row_json_value_n(&valid,0,end)||row_json_space_n(valid,end)!=end)
         return row_error(err,cap,EINVAL,"invalid record JSON");
     if(old?typed_prepared_old(ts,old,out,err,cap):typed_prepared_zero(ts,out,err,cap))return -1;
     RowCompute computes[MAX_FIELDS]={0};
-    const char *p=row_json_space(json);if(*p++!='{')goto bad;
+    const char *p=row_json_space_n(json,end);if(p>=end||*p++!='{')goto bad;
     int first=1;
     while(1){
-        p=row_json_space(p);if(*p=='}'){p++;break;}
-        if(!first){if(*p++!=',')goto bad;p=row_json_space(p);}
+        p=row_json_space_n(p,end);if(p>=end)goto bad;
+        if(*p=='}'){p++;break;}
+        if(!first){if(*p++!=',')goto bad;p=row_json_space_n(p,end);if(p>=end)goto bad;}
         if(*p!='"')goto bad;
         const char *key=p+1,*after=p;
-        if(row_json_string(&after))goto bad;
-        size_t kn=(size_t)(after-key-1);p=row_json_space(after);
-        if(*p++!=':')goto bad;
-        p=row_json_space(p);
+        if(row_json_string_n(&after,end))goto bad;
+        size_t kn=(size_t)(after-key-1);p=row_json_space_n(after,end);
+        if(p>=end||*p++!=':')goto bad;
+        p=row_json_space_n(p,end);
         const char *v=p;
-        if(row_json_value(&p,0))goto bad;
+        if(row_json_value_n(&p,0,end))goto bad;
         size_t n=(size_t)(p-v);char *name=NULL;size_t name_len=0;
         /* Longer encoded keys cannot equal a <=255-byte schema name. */
         if(kn<=6*(sizeof(ts->fields[0].name)-1)){
@@ -631,8 +702,6 @@ static int prepare_json(const TypedSchema *ts,const char *json,int defaults,
             break;
         }
         if(!hit&&(flags&TYPED_PREP_STRICT)){
-            /* Single writes reject a member naming no live field (a typo, or
-             * a removed field). snprintf, not row_error: it is not printf-style. */
             if(err&&cap){
                 if(name)snprintf(err,cap,"unknown field '%s'",name);
                 else snprintf(err,cap,"unknown field (name too long)");
@@ -641,7 +710,7 @@ static int prepare_json(const TypedSchema *ts,const char *json,int defaults,
         }
         free(name);first=0;
     }
-    if(*row_json_space(p))goto bad;
+    if(row_json_space_n(p,end)!=end)goto bad;
     if(computed)for(int i=0;i<ts->nfields;i++)if(computes[i].op==2&&computes[computes[i].source].op){
         row_error(err,cap,EINVAL,"copy source is computed");goto fail;
     }
@@ -649,6 +718,14 @@ static int prepare_json(const TypedSchema *ts,const char *json,int defaults,
     return 0;
 bad:row_error(err,cap,EINVAL,"invalid record JSON");
 fail:typed_prepared_free(out);return -1;
+}
+static int prepare_json(const TypedSchema *ts,const char *json,int defaults,
+                          const char *root,const char *object,TypedPrepared *out,const SlotcaskOldRecord *old,int computed,
+                          unsigned flags,char *err,size_t cap){
+    if(!json)return row_error(err,cap,EINVAL,"invalid record JSON");
+    size_t request_length=strnlen(json,g_query_buffer_max_bytes);
+    if(request_length>=g_query_buffer_max_bytes/8)return row_error(err,cap,ENOMEM,"query memory buffer exceeded");
+    return prepare_json_n(ts,json,request_length,defaults,root,object,out,old,computed,flags,err,cap);
 }
 int typed_encode_alloc(const TypedSchema *ts,const char *json,int defaults,
                          const char *root,const char *object,uint8_t **out,
@@ -667,6 +744,14 @@ int typed_json_validate(const char *json){
     if(!json)return row_error(NULL,0,EINVAL,"invalid JSON");
     const char *p=json;
     if(row_json_value(&p,0)||*row_json_space(p))
+        return row_error(NULL,0,EINVAL,"invalid JSON");
+    return 0;
+}
+int typed_json_validate_span(const char *json,size_t len){
+    if(!json||len==0||len==SIZE_MAX||(uintptr_t)json>UINTPTR_MAX-len||memchr(json,0,len))
+        return row_error(NULL,0,EINVAL,"invalid JSON");
+    const char *end=json+len,*p=json;
+    if(row_json_value_n(&p,0,end)||row_json_space_n(p,end)!=end)
         return row_error(NULL,0,EINVAL,"invalid JSON");
     return 0;
 }
@@ -701,6 +786,18 @@ int typed_insert_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
     int rc=prepare_json(ts,json,0,root,object,&p,NULL,0,flags,err,cap);
     if(!rc)rc=prepared_defaults_mode(&p,root,object,1,flags,err,cap);
     if(!rc)rc=prepared_insert_finish(&p,old,out,len,err,cap);
+    typed_prepared_free(&p);return rc;
+}
+int typed_insert_alloc_span_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
+    const char *json,size_t len,const char *root,const char *object,unsigned flags,
+    uint8_t **out,size_t *out_len,char *err,size_t cap){
+    if(!out||!out_len)return row_error(err,cap,EINVAL,"invalid output");
+    *out=NULL;*out_len=0;
+    if(!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
+    TypedPrepared p;typed_prepared_init(&p);
+    int rc=prepare_json_n(ts,json,len,0,root,object,&p,NULL,0,flags,err,cap);
+    if(!rc)rc=prepared_defaults_mode(&p,root,object,1,flags,err,cap);
+    if(!rc)rc=prepared_insert_finish(&p,old,out,out_len,err,cap);
     typed_prepared_free(&p);return rc;
 }
 int typed_insert_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
@@ -747,6 +844,17 @@ int typed_update_computed_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord
     typed_prepared_free(&p);return rc;
 }
 
+int typed_update_computed_alloc_span_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
+    const char *json,size_t len,unsigned flags,uint8_t **out,size_t *out_len,char *err,size_t cap){
+    if(!out||!out_len)return row_error(err,cap,EINVAL,"invalid output");
+    *out=NULL;*out_len=0;
+    if(!packed_schema_ok(ts)||!old)return row_error(err,cap,EINVAL,"invalid update");
+    TypedPrepared p;typed_prepared_init(&p);
+    int rc=prepare_json_n(ts,json,len,0,NULL,NULL,&p,old,1,flags,err,cap);
+    if(!rc)rc=typed_prepared_stamp(&p,DK_AUTO_UPDATE,err,cap);
+    if(!rc)rc=typed_prepared_alloc(&p,out,out_len,err,cap);
+    typed_prepared_free(&p);return rc;
+}
 int typed_update_computed_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
     const char *json,uint8_t **out,size_t *len,char *err,size_t cap){
     return typed_update_computed_alloc_ex(ts,old,json,0,out,len,err,cap);

@@ -223,9 +223,8 @@ static void s3_body_charge(void) {
                 "S3 (Task 3): body charged once / not copied (>= 0.9 L drop)");
 }
 
-/* ---- S4 (Task 4): every prebuilt row's value copy
- * (strlen(json)+1 bytes) is freed and released; the counter must equal
- * N*8 for {"a":5}. */
+/* ---- S4 (Task 4): value spans are aliased into the request text now;
+ * no per-row JSON copy charge is taken, so the released-copy counter is 0. */
 static void s4_value_copy_release(void) {
     const size_t N = 5000;
     char *req = build_array_insert("arr", N, 1, 0, NULL);
@@ -236,9 +235,9 @@ static void s4_value_copy_release(void) {
     free(req);
     unsigned long long rel = atomic_load(&g_shard_test_bulk_mem_released_json);
     budget_end();
-    TAP_DIAG("S4 released_json=%llu expected=%zu\n", rel, N * 8);
-    ASSERT_EQ_INT((long long)rel, (long long)(N * 8),
-                  "S4 (Task 4): value-copy releases == sum of strlen(json)+1");
+    TAP_DIAG("S4 released_json=%llu expected=0 (aliased spans)\n", rel);
+    ASSERT_EQ_INT((long long)rel, 0,
+                  "S4 (Task 4): aliased value spans take no per-row charge");
 }
 
 /* ---- S5 (Task 5): leaked charges no longer sit in `resident`.

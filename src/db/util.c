@@ -7,6 +7,10 @@
 
 #define XXH_INLINE_ALL
 #include "xxhash.h"
+#ifdef TEST_BUILD
+#include "shard_test_ctl.h"
+_Atomic size_t g_shard_test_bulk_records_copy_bytes = 0;
+#endif
 
 /* Fill buf with n cryptographically-secure random bytes. Primary source is
    getentropy(2) — no fd, so it cannot fail from fd exhaustion and works in
@@ -177,6 +181,45 @@ const char *json_skip_value(const char *p) {
         return p;
     }
     while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n') p++;
+    return p;
+}
+
+const char *json_skip_value_span(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    if (p >= end) return p;
+    if (*p == '"') {
+        p++;
+        while (p < end && *p != '"') {
+            if (*p == '\\' && p + 1 < end) p += 2;
+            else p++;
+        }
+        if (p < end && *p == '"') p++;
+        return p;
+    }
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = open == '{' ? '}' : ']';
+        int depth = 0;
+        while (p < end) {
+            if (*p == '"') {
+                p++;
+                while (p < end && *p != '"') {
+                    if (*p == '\\' && p + 1 < end) p += 2;
+                    else p++;
+                }
+                if (p < end) p++;
+                continue;
+            }
+            if (*p == open) depth++;
+            else if (*p == close) {
+                depth--;
+                if (depth == 0) { p++; break; }
+            }
+            p++;
+        }
+        return p;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') p++;
     return p;
 }
 
@@ -691,6 +734,10 @@ char *json_obj_strdup(const JsonObj *o, const char *key) {
 char *json_obj_strdup_raw(const JsonObj *o, const char *key) {
     const char *v; size_t vl;
     if (!json_obj_get(o, key, &v, &vl)) return NULL;
+#ifdef TEST_BUILD
+    if (key && strcmp(key, "records") == 0)
+        atomic_fetch_add(&g_shard_test_bulk_records_copy_bytes, vl + 1);
+#endif
     char *s = malloc(vl + 1);
     if (!s) {
         fprintf(stderr, "json_obj_strdup_raw: malloc(%zu) failed for key '%s'\n", vl + 1, key);
