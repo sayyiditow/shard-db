@@ -858,3 +858,28 @@ TEST_REGISTER("test-bulk-merge-overflow", test_bulk_merge_overflow_run)
 TEST_REGISTER("test-bulk-merge-probe-multi", test_bulk_merge_probe_multi_run)
 TEST_REGISTER("test-bulk-merge-chunk-stale", test_bulk_merge_chunk_stale_run)
 TEST_REGISTER("test-bulk-merge-touched-routing", test_bulk_merge_touched_routing_run)
+
+/* The auto_key keys[] index is charged before the memory check, so the
+ * estimate must not add it a second time. */
+static int test_bulk_auto_key_estimate_run(void) {
+    b_begin();
+    char *r = NULL;
+    req("{\"mode\":\"add-dir\",\"dir\":\"" DIR "\"}", &r);
+    shard_db_free_result(r); r = NULL;
+    ASSERT_TRUE(req_ok("{\"mode\":\"create-object\",\"dir\":\"" DIR "\",\"object\":\"akest\",\"splits\":8,"
+                       "\"max_key\":16,\"auto_key\":\"uuid\",\"fields\":[\"a:int\"]}", &r) == 0, "create");
+    shard_db_free_result(r); r = NULL;
+    atomic_store(&g_shard_test_bulk_need, 0);
+    ASSERT_TRUE(req_ok("{\"mode\":\"bulk-insert\",\"dir\":\"" DIR "\",\"object\":\"akest\","
+                       "\"records\":[{\"value\":{\"a\":1}},{\"value\":{\"a\":2}},{\"value\":{\"a\":3}}]}", &r) == 0,
+                "auto_key insert");
+    shard_db_free_result(r); r = NULL;
+    size_t need = atomic_load(&g_shard_test_bulk_need);
+    ASSERT_TRUE(need > 0, "need recorded");
+    ASSERT_TRUE(need == atomic_load(&g_shard_test_bulk_est_engine) + atomic_load(&g_shard_test_bulk_est_index),
+                "estimate is engine + index only");
+    tu_pdb_drop_object(pdb, DIR, "akest");
+    b_end();
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+TEST_REGISTER("test-bulk-auto-key-estimate", test_bulk_auto_key_estimate_run)

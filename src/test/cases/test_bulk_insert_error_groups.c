@@ -55,6 +55,44 @@ static int run(void) {
         ASSERT_CONTAINS(resp, "\"more\":4", "group lists 8 keys and counts the rest");
         ASSERT_CONTAINS(resp, "\"k00\",\"k01\",\"k02\",\"k03\",\"k04\",\"k05\",\"k06\",\"k07\"]", "first 8 keys by input order");
     }
+    /* a dry run lists the same first 8 as the real insert */
+    DO("{\"mode\":\"bulk-insert\"," OBJ ",\"dry_run\":true,\"records\":{\"k00\":{\"zz\":1},\"k01\":{\"zz\":1},"
+       "\"k02\":{\"zz\":1},\"k03\":{\"zz\":1},\"k04\":{\"zz\":1},\"k05\":{\"zz\":1},\"k06\":{\"zz\":1},"
+       "\"k07\":{\"zz\":1},\"k08\":{\"zz\":1}}}");
+    ASSERT_CONTAINS(resp, "\"k00\",\"k01\",\"k02\",\"k03\",\"k04\",\"k05\",\"k06\",\"k07\"]", "dry run: first 8 by input order");
+    /* bulk-update errors: parse and engine rejects across shards, merged by
+     * input order and capped at 100 */
+    {
+        static char req[16384], want[16384];
+        size_t off = 0, w = 0;
+        tu_appendf(req, sizeof(req), &off, "{\"mode\":\"bulk-insert\"," OBJ ",\"records\":{");
+        for (int i = 0; i < 120; i++)
+            tu_appendf(req, sizeof(req), &off, "%s\"m%03d\":{\"req\":\"r\"}", i ? "," : "", i);
+        tu_appendf(req, sizeof(req), &off, "}}");
+        DO(req);
+        ASSERT_CONTAINS(resp, "\"inserted\":120", "update seed");
+        off = 0;
+        tu_appendf(req, sizeof(req), &off, "{\"mode\":\"bulk-update\"," OBJ ",\"records\":[");
+        tu_appendf(want, sizeof(want), &w, "\"errors\":[");
+        for (int i = 0; i < 120; i++) {
+            /* every third record is rejected at parse time */
+            tu_appendf(req, sizeof(req), &off, "%s{\"key\":\"m%03d\",\"value\":%s}", i ? "," : "", i,
+                       i % 3 == 1 ? "5" : "{\"zz\":1}");
+            if (i < 100)
+                tu_appendf(want, sizeof(want), &w, "%s{\"key\":\"m%03d\",", i ? "|" : "", i);
+        }
+        tu_appendf(req, sizeof(req), &off, "]}");
+        DO(req);
+        ASSERT_CONTAINS(resp, "\"error_count\":120,\"errors_more\":20", "update errors capped");
+        const char *at = resp ? strstr(resp, "\"errors\":[") : NULL;
+        int ordered = at != NULL;
+        for (char *k = strtok(want + strlen("\"errors\":["), "|"); k && ordered; k = strtok(NULL, "|")) {
+            at = strstr(at, "{\"key\":");
+            ordered = at && strncmp(at, k, strlen(k)) == 0;
+            if (at) at++;
+        }
+        ASSERT_TRUE(ordered, "update errors are the first 100 by input order");
+    }
     /* an error text containing a quote is JSON-escaped */
     DO("{\"mode\":\"bulk-insert\"," OBJ ",\"records\":{\"q1\":{\"a\\\"b\":1,\"req\":\"r\"}}}");
     ASSERT_CONTAINS(resp, "unknown field 'a\\\"b'", "field name escaped in the group text");
