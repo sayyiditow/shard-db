@@ -216,6 +216,8 @@ typedef struct {
     size_t seen;                   /* input ordinal counter (every record) */
     size_t cas_charge;             /* budget taken for the `if` tree being added (released on reject) */
     size_t *dropped,ndropped,dropped_cap; /* ordinals rejected before the engine */
+    size_t *pos;                   /* auto-key inserts: ordinal->rows[] index; built and charged in
+                                    * the pre-engine setup, so the keys[] reply cannot fail */
     BulkErrGroup groups[BULK_GROUPS];size_t ngroups;int groups_truncated;
     struct BulkIfEnt *ifm;size_t nifm;   /* dict-form `if_by_key`, sorted by key */
 } BulkRows;
@@ -246,7 +248,7 @@ static void bulk_free(BulkRows *b){
     for(size_t i=0;i<b->nurej;i++)free(b->urej[i].key);
     free(b->urej);free_criteria_tree(b->top_cas);
     for(size_t g=0;g<b->ngroups;g++)for(size_t k=0;k<BULK_GROUP_KEYS&&k<b->groups[g].n;k++)free(b->groups[g].keys[k]);
-    free(b->dropped);
+    free(b->dropped);free(b->pos);
     for(size_t i=0;i<b->nifm;i++)free(b->ifm[i].key);
     free(b->ifm);
     for(size_t i=0;i<b->nkeys;i++)free(b->keys[i].key);
@@ -1087,8 +1089,15 @@ static int bulk_normalize(BulkRows *b,const Schema *sc,const char *root,const ch
     free(uuids);free(dseen);
     return 0;
 }
-static int bulk_ordinal_order(const void *a,const void *b){
-    const BulkRow *x=a,*y=b;return x->ordinal<y->ordinal?-1:x->ordinal>y->ordinal;
+/* auto-key inserts: ordinal->rows[] index for the keys[] reply. Built and
+ * charged before the up-front memory check, so that check already counts it
+ * and the reply-side walk cannot fail. */
+static int bulk_pos_build(BulkRows *b){
+    if(bulk_take(&b->memory,(b->seen?b->seen:1)*sizeof(*b->pos)))return -1;
+    b->pos=malloc((b->seen?b->seen:1)*sizeof(*b->pos));
+    if(!b->pos)return -1;
+    for(size_t i=0;i<b->count;i++)b->pos[b->rows[i].ordinal]=i;
+    return 0;
 }
 /* Fixed cause -> group text for a row that failed after parse. */
 static const char *bulk_row_text(const BulkRow *r,int *why_out){
@@ -1101,16 +1110,63 @@ static const char *bulk_row_text(const BulkRow *r,int *why_out){
     if(w==W_CTOR)return r->extra&&r->extra->errtext?r->extra->errtext:"invalid record";
     return bulk_why_text[w];
 }
-/* Fill the error groups from rows that failed in/after the constructor or the
- * engine, in input order (single-threaded, after the engine has returned). */
-static void bulk_collect_groups(BulkRows *b,const Schema *sc,int dry){
-    if(b->count)qsort(b->rows,b->count,sizeof(*b->rows),bulk_ordinal_order);
-    for(size_t i=0;i<b->count;i++){
-        const BulkRow *r=&b->rows[i];int w;
-        if(!r->why&&!r->error)continue;
-        const char *text=bulk_row_text(r,&w);
+/* Error lists are capped, so they are filled in input order. b->rows is in
+ * engine (shard) order, but shard grouping is stable: it is a few runs of
+ * ascending ordinals. A heap over the run heads walks them in input order
+ * without moving rows, and only failing requests pay for it. After a commit
+ * there is at most one run per shard (64 KiB of heap at most, uncharged: no
+ * budget refusals are allowed there). If it cannot be allocated, rows are
+ * walked as they stand. */
+typedef struct {size_t next,end;} BulkRun;
+typedef struct {const BulkRow *rows;BulkRun *run;size_t nrun,seq,count;} BulkWalk;
+static void bulk_walk_sift(BulkWalk *w,size_t i){
+    for(;;){
+        size_t c=2*i+1;
+        if(c>=w->nrun)return;
+        if(c+1<w->nrun&&w->rows[w->run[c+1].next].ordinal<w->rows[w->run[c].next].ordinal)c++;
+        if(w->rows[w->run[i].next].ordinal<=w->rows[w->run[c].next].ordinal)return;
+        BulkRun t=w->run[i];w->run[i]=w->run[c];w->run[c]=t;i=c;
+    }
+}
+static void bulk_walk_open(BulkWalk *w,const BulkRows *b,size_t errors){
+    *w=(BulkWalk){.rows=b->rows,.count=errors?b->count:0};
+    size_t runs=w->count?1:0;
+    for(size_t i=1;i<w->count;i++)if(w->rows[i].ordinal<w->rows[i-1].ordinal)runs++;
+    if(runs<2)return;
+    w->run=malloc(runs*sizeof(*w->run));
+    if(!w->run)return;
+    for(size_t i=0,from=0;i<w->count;i++)
+        if(i+1==w->count||w->rows[i+1].ordinal<w->rows[i].ordinal){
+            w->run[w->nrun++]=(BulkRun){from,i+1};from=i+1;
+        }
+    for(size_t i=w->nrun/2;i--;)bulk_walk_sift(w,i);
+}
+/* Next row that failed in or after the engine, NULL when done. */
+static const BulkRow *bulk_walk_failed(BulkWalk *w){
+    for(;;){
+        const BulkRow *r;
+        if(w->run){
+            if(!w->nrun)return NULL;
+            r=&w->rows[w->run[0].next++];
+            if(w->run[0].next==w->run[0].end)w->run[0]=w->run[--w->nrun];
+            bulk_walk_sift(w,0);
+        }else{
+            if(w->seq>=w->count)return NULL;
+            r=&w->rows[w->seq++];
+        }
+        if(r->why||r->error)return r;
+    }
+}
+/* Fill the error groups from rows that failed in/after the engine. Decode-time
+ * rejects were noted at rejection time, also in input order. `errors` gates the
+ * walk: a clean request pays nothing. */
+static void bulk_collect_groups(BulkRows *b,const Schema *sc,int dry,size_t errors){
+    BulkWalk walk;bulk_walk_open(&walk,b,errors);
+    for(const BulkRow *r;(r=bulk_walk_failed(&walk))!=NULL;){
+        int w;const char *text=bulk_row_text(r,&w);
         bulk_note(b,sc,1,text,(dry&&bulk_row_generated(r))?NULL:r->key,r->klen);
     }
+    free(walk.run);
 }
 static void bulk_groups_out(const BulkRows *b){
     if(!b->ngroups)return;
@@ -1138,19 +1194,21 @@ static int bulk_insert_response(BulkRows *b,const Schema *sc,size_t inserted,siz
     if(errors)OUT(",\"errors\":%zu,\"error\":\"some_records_dropped\"",errors);
     bulk_groups_out(b);
     if(sc->auto_key!=AK_NONE){
-        if(b->count)qsort(b->rows,b->count,sizeof(*b->rows),bulk_ordinal_order);
-        OUT(",\"keys\":[");
         /* One entry per input record: the wire key for rows that reached the
          * engine, null for records rejected before it (ordinals kept in
-         * b->dropped), so keys[i] always belongs to input record i. */
-        size_t ri=0,di=0;
+         * b->dropped), so keys[i] always belongs to input record i. This is
+         * positional (documented).
+         * Resolved through b->pos (built and charged before the engine ran),
+         * so this walk allocates nothing and cannot fail; b->rows keeps the
+         * engine's shard order and is never sorted. */
+        OUT(",\"keys\":[");
+        size_t di=0;
         for(size_t ord=0;ord<b->seen;ord++){
             if(ord)OUT(",");
             if(di<b->ndropped&&b->dropped[di]==ord){OUT("null");di++;continue;}
-            if(ri>=b->count){OUT("null");continue;}
+            const BulkRow *r=&b->rows[b->pos[ord]];
             char wire[MAX_KEY_CEILING+1];
-            int n=format_wire_key(sc,b->rows[ri].key,b->rows[ri].klen,wire,sizeof(wire));
-            ri++;
+            int n=format_wire_key(sc,r->key,r->klen,wire,sizeof(wire));
             if(n<0){OUT("null");keyfail=1;continue;}   /* keep the reply well-formed */
             bulk_quote(wire,(size_t)n);
         }
@@ -1205,25 +1263,24 @@ static const char *bulk_upd_text(const BulkRow *r){
 }
 /* Fold one run's parse-time rejects and engine rows into the aggregate, merged
  * by input ordinal. wire keys: auto-key objects are formatted. */
-static void bulk_agg_collect(BulkUpdAgg *g,BulkRows *b,const Schema *sc){
-    if(b->count)qsort(b->rows,b->count,sizeof(*b->rows),bulk_ordinal_order);
-    size_t u=0,r=0;
-    for(;;){
-        while(r<b->count&&!b->rows[r].error)r++;
-        int have_u=u<b->nurej,have_r=r<b->count;
-        if(!have_u&&!have_r)break;
-        if(have_u&&(!have_r||b->urej[u].ordinal<b->rows[r].ordinal)){
+static void bulk_agg_collect(BulkUpdAgg *g,BulkRows *b,const Schema *sc,size_t errors){
+    BulkWalk walk;bulk_walk_open(&walk,b,errors);
+    const BulkRow *row=bulk_walk_failed(&walk);
+    size_t u=0;
+    while(u<b->nurej||row){
+        if(u<b->nurej&&(!row||b->urej[u].ordinal<row->ordinal)){
             bulk_agg_err(g,b->urej[u].key,b->urej[u].klen,!b->urej[u].key,b->urej[u].text);u++;
-        }else{
-            const BulkRow *row=&b->rows[r++];
-            char wire[MAX_KEY_CEILING+1];const char *key=row->key;size_t kn=row->klen;int isnull=0;
-            if(sc&&sc->auto_key!=AK_NONE){
-                int w=format_wire_key(sc,row->key,row->klen,wire,sizeof(wire));
-                if(w<0)isnull=1;else{key=wire;kn=(size_t)w;}
-            }
-            bulk_agg_err(g,key,kn,isnull,bulk_upd_text(row));
+            continue;
         }
+        char wire[MAX_KEY_CEILING+1];const char *key=row->key;size_t kn=row->klen;int isnull=0;
+        if(sc&&sc->auto_key!=AK_NONE){
+            int w=format_wire_key(sc,row->key,row->klen,wire,sizeof(wire));
+            if(w<0)isnull=1;else{key=wire;kn=(size_t)w;}
+        }
+        bulk_agg_err(g,key,kn,isnull,bulk_upd_text(row));
+        row=bulk_walk_failed(&walk);
     }
+    free(walk.run);
 }
 static void bulk_agg_errors_out(const BulkUpdAgg *g){
     if(g->nerr){
@@ -1843,7 +1900,7 @@ static int typed_bulk_command(const char *root,const char *object,
     }
     if(!b.count){
         if(update){
-            agg->skipped+=b.skipped;bulk_agg_collect(agg,&b,sc);
+            agg->skipped+=b.skipped;bulk_agg_collect(agg,&b,sc,0);   /* rejects only */
             int urc=o->agg?0:bulk_upd_agg_print(agg);
             if(!o->agg)bulk_upd_agg_free(agg);
             bulk_free(&b);return urc;
@@ -1899,16 +1956,22 @@ static int typed_bulk_command(const char *root,const char *object,
         }
         if(update){
             agg->matched+=b.count;agg->would+=would_update;agg->skipped+=b.skipped+dskipped;
-            bulk_agg_collect(agg,&b,sc);
+            bulk_agg_collect(agg,&b,sc,b.errors);
             int urc=o->agg?0:bulk_upd_agg_print(agg);
             if(!o->agg)bulk_upd_agg_free(agg);
             bulk_free(&b);return urc;
         }
-        bulk_collect_groups(&b,sc,1);
+        bulk_collect_groups(&b,sc,1,b.errors);
         int drc=bulk_dry_response(&b,would_insert,would_update,dskipped,b.errors);
         bulk_free(&b);return drc;
     }
     bulk_sort_rows(&b,sc->splits);
+    /* auto-key inserts: build the ordinal->row index for the keys[] reply now
+     * that the rows sit in their final (shard) order — the budget is still
+     * open, so failure here is the ordinary budget refusal, before the engine
+     * runs. A dry run emits no keys and update replies have none, hence the
+     * gate matching the reply's. */
+    if(!update&&!dry&&sc->auto_key!=AK_NONE&&b.seen&&bulk_pos_build(&b))goto fail;
     size_t groups=1;
     for(size_t i=1;i<b.count;i++)if(b.rows[i].shard!=b.rows[i-1].shard)groups++;
     size_t metadata=b.count*(sizeof(SlotcaskBulkRec)+sizeof(BulkCell));
@@ -2129,7 +2192,7 @@ static int typed_bulk_command(const char *root,const char *object,
         else{
             agg->matched+=b.count;agg->updated+=updated;agg->skipped+=skipped;
             if(global_error)agg->global_error=1;
-            bulk_agg_collect(agg,&b,sc);
+            bulk_agg_collect(agg,&b,sc,errors);
             urc=o->agg?(global_error?1:0):bulk_upd_agg_print(agg);
         }
         if(!o->agg)bulk_upd_agg_free(agg);
@@ -2141,7 +2204,7 @@ static int typed_bulk_command(const char *root,const char *object,
      * return that serves the response. */
     atomic_store(&g_shard_test_bulk_mem_resident,atomic_load(&b.memory.used));
 #endif
-    bulk_collect_groups(&b,sc,0);
+    bulk_collect_groups(&b,sc,0,errors);
     int response=bulk_insert_response(&b,sc,inserted,overwritten,skipped,errors);
     bulk_free(&b);return response;
 fail:{
