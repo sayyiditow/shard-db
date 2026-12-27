@@ -25,6 +25,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,21 +58,21 @@ static int test_agg_int_groupby_resize_run(void) {
     char *bulk_insert = malloc(BUF_SIZE);
     ASSERT_NOT_NULL(bulk_insert, "malloc bulk_insert buffer");
     int offset = 0;
-    offset += snprintf(bulk_insert + offset, BUF_SIZE - offset,
+    offset = tappendf(bulk_insert, BUF_SIZE, offset,
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"gb_resize\","
         "\"records\":[");
     int first = 1;
     for (int g = 1; g <= N_GROUPS; g++) {
         for (int r = 0; r < PER_GROUP; r++) {
             int rem = BUF_SIZE - offset;
-            if (!first && rem > 0) offset += snprintf(bulk_insert + offset, (size_t)rem, ",");
+            if (!first && rem > 0) offset = tappendf(bulk_insert, offset + (size_t)rem, offset, ",");
             first = 0;
             rem = BUF_SIZE - offset;
-            if (rem > 0) offset += snprintf(bulk_insert + offset, (size_t)rem,
+            if (rem > 0) offset = tappendf(bulk_insert, offset + (size_t)rem, offset,
                 "{\"key\":\"k%d_%d\",\"value\":{\"grp\":%d}}", g, r, g);
         }
     }
-    { int rem = BUF_SIZE - offset; if (rem > 0) offset += snprintf(bulk_insert + offset, (size_t)rem, "]}"); }
+    { int rem = BUF_SIZE - offset; if (rem > 0) offset = tappendf(bulk_insert, offset + (size_t)rem, offset, "]}"); }
 
     tc_request(tc, bulk_insert, &resp);
     ASSERT_CONTAINS(resp, "\"inserted\":1800", "bulk-insert: 1800 inserted");

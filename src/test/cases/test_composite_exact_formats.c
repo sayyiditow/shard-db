@@ -28,6 +28,7 @@
 #include "test_client.h"
 #include "test_assert.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,13 +44,13 @@ static void insert_fixture(TestClient *tc, const char *obj) {
     char *body = malloc((size_t)NRECS * reclen + 16);
     ASSERT_NOT_NULL(body, "alloc body");
     size_t off = 0;
-    off += (size_t)snprintf(body + off, 8, "[");
+    off = tappendf(body, off + 8, off, "[");
     for (int i = 0; i < NRECS; i++) {
-        off += (size_t)snprintf(body + off, reclen,
+        off = tappendf(body, off + reclen, off,
             "%s{\"key\":\"k%04d\",\"value\":{\"a\":%d,\"b\":%d,\"c\":%d}}",
             i ? "," : "", i, i % 3, i % 2, i);
     }
-    off += (size_t)snprintf(body + off, 8, "]");
+    off = tappendf(body, off + 8, off, "]");
     char *req = malloc(off + 160);
     ASSERT_NOT_NULL(req, "alloc request");
     snprintf(req, off + 160,
@@ -133,15 +134,15 @@ static int test_composite_exact_formats_run(void) {
         char *body = malloc((size_t)NRECS * reclen + 16);
         ASSERT_NOT_NULL(body, "alloc j2 body");
         size_t off = 0;
-        off += (size_t)snprintf(body + off, 8, "[");
+        off = tappendf(body, off + 8, off, "[");
         for (int i = 0; i < NRECS; i++) {
             /* keys mirror cef_join's c values so the join's
                local=c -> remote=key lookup hits every row */
-            off += (size_t)snprintf(body + off, reclen,
+            off = tappendf(body, off + reclen, off,
                 "%s{\"key\":\"%d\",\"value\":{\"tag\":\"t%d\"}}",
                 i ? "," : "", i, i % 3);
         }
-        off += (size_t)snprintf(body + off, 8, "]");
+        off = tappendf(body, off + 8, off, "]");
         char *req = malloc(off + 160);
         snprintf(req, off + 160,
                  "{\"mode\":\"bulk-insert\",\"dir\":\"default\","

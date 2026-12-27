@@ -13,6 +13,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,17 +73,17 @@ static int test_cursor_sparse_prefetch(void) {
     char *bulk = malloc(SPARSE_PREFETCH_BUF_SIZE);
     ASSERT_NOT_NULL(bulk, "malloc bulk-insert buffer");
     int off = 0;
-    off += snprintf(bulk + off, SPARSE_PREFETCH_BUF_SIZE - off,
+    off = tappendf(bulk, SPARSE_PREFETCH_BUF_SIZE, off,
         "{\"mode\":\"bulk-insert\",\"dir\":\"sp\",\"object\":\"spobj\",\"records\":[");
     for (int i = 0; i < N; i++) {
         const char *type = (i < rare_K) ? "rare" : "common";
         int rem = SPARSE_PREFETCH_BUF_SIZE - off;
-        if (rem > 0) off += snprintf(bulk + off, (size_t)rem,
+        if (rem > 0) off = tappendf(bulk, off + (size_t)rem, off,
             "%s{\"key\":\"k%05d\",\"value\":{\"type\":\"%s\",\"score\":%d}}",
             i ? "," : "", i, type, i);
     }
     { int rem = SPARSE_PREFETCH_BUF_SIZE - off;
-      if (rem > 0) off += snprintf(bulk + off, (size_t)rem, "]}"); }
+      if (rem > 0) off = tappendf(bulk, off + (size_t)rem, off, "]}"); }
     tc_request(tc, bulk, &resp);
     ASSERT_CONTAINS(resp, "\"inserted\":20000", "bulk-insert: 20000 inserted");
     free(resp); resp=NULL;

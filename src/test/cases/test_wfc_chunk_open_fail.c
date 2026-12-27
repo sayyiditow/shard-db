@@ -48,6 +48,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,14 +62,14 @@ static void insert_fixture(TestClient *tc, const char *obj, int with_ix) {
     char *body = malloc((size_t)NROWS * reclen + 16);
     ASSERT_NOT_NULL(body, "alloc body");
     size_t off = 0;
-    off += (size_t)snprintf(body + off, 8, "[");
+    off = tappendf(body, off + 8, off, "[");
     for (int i = 0; i < NROWS; i++) {
-        off += (size_t)snprintf(body + off, reclen,
+        off = tappendf(body, off + reclen, off,
             "%s{\"key\":\"k%04d\",\"value\":{\"a\":%d,\"b\":%d,"
             "\"c\":%d,\"u\":%d}}",
             i ? "," : "", i, i % 2, (i + 1) % 2, i, i);
     }
-    off += (size_t)snprintf(body + off, 8, "]");
+    off = tappendf(body, off + 8, off, "]");
     char *req = malloc(off + 200);
     ASSERT_NOT_NULL(req, "alloc request");
     snprintf(req, off + 200,

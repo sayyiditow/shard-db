@@ -13,6 +13,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,7 +92,7 @@ static int test_secure_random_keys_run(void) {
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"uuidtest\","
         "\"records\":[");
     for (int i = 0; i < 100 && off < (int)cap - 128; i++) {
-        off += snprintf(bulk + off, cap - (size_t)off,
+        off = tappendf(bulk, cap, off,
             "%s{\"value\":{\"name\":\"b%d\"}}", i > 0 ? "," : "", i);
     }
     snprintf(bulk + off, cap - (size_t)off, "]}");

@@ -1,6 +1,9 @@
 #!/bin/bash
 set -e
 
+# Reject the unsafe `off += snprintf(...)` idiom before CodeQL does.
+"$(dirname "$0")/scripts/check-unsafe-appends.sh"
+
 # OpenSSL detection — Linux uses system paths; macOS uses Homebrew openssl@3
 # (Apple's bundled LibreSSL has no public headers and is deprecated for app use).
 # Override with OPENSSL_PREFIX=... if you installed elsewhere (MacPorts, source).

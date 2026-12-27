@@ -862,7 +862,7 @@ static void layout_diag_key(char *out, size_t cap, const void *key, size_t klen)
     for (size_t i = 0; i < n; i++) if (k[i] < 0x20 || k[i] > 0x7e) printable = 0;
     size_t o = 0;
     for (size_t i = 0; i < n && o + 3 < cap; i++)
-        o += (size_t)snprintf(out + o, cap - o, printable ? "%c" : "%02x", k[i]);
+        SB_APPEND(out, o, cap, printable ? "%c" : "%02x", k[i]);
     if (klen > n && o + 4 < cap) snprintf(out + o, cap - o, "...");
     else if (o < cap) out[o] = '\0';
 }
@@ -1372,7 +1372,7 @@ static int rebuild_bitmap_indexes(const char *db_root, const char *object,
     if (!json) { fclose(ic); return -1; }
     size_t pos = 0;
     int n = 0, rc = 0;
-    pos += (size_t)snprintf(json + pos, cap - pos, "[");
+    SB_APPEND(json, pos, cap, "[");
     char line[INDEX_CONF_LINE_MAX + 1];
     int lineno = 0;
     for (;;) {
@@ -1412,7 +1412,7 @@ static int rebuild_bitmap_indexes(const char *db_root, const char *object,
            the size argument is not seen as derived-from-return-value. */
         if (n >= MAX_FIELDS || pos + sizeof(line) + 4 > cap ||
             strchr(line, '"') || strchr(line, '\\')) { rc = -1; break; }
-        pos += (size_t)snprintf(json + pos, cap - pos, "%s\"%s\"", n ? "," : "", line);
+        SB_APPEND(json, pos, cap, "%s\"%s\"", n ? "," : "", line);
         n++;
     }
     fclose(ic);

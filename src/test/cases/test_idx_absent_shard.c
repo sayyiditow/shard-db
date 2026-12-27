@@ -71,6 +71,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -585,7 +586,7 @@ static int test_idx_absent_shard_run(void) {
             for (int b = 0; b < ND1REC; b += NCHUNK) {
                 size_t off = (size_t)snprintf(body, 32, "[");
                 for (int i = b; i < b + NCHUNK; i++)
-                    off += (size_t)snprintf(body + off, 64,
+                    off = tappendf(body, off + 64, off,
                         "%s{\"key\":\"k%05d\",\"value\":{\"a\":1,\"b\":1,\"c\":%d}}",
                         i > b ? "," : "", i, i);
                 snprintf(body + off, 8, "]");

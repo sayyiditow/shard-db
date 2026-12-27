@@ -31,6 +31,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <errno.h>
 #include <ctype.h>
 #include <fcntl.h>
@@ -121,13 +122,13 @@ static int test_kf_deleted_underflow_run(void) {
     char *body = malloc((size_t)NRECS_A * reclen + 16);
     ASSERT_NOT_NULL(body, "alloc case A body");
     size_t off = 0;
-    off += (size_t)snprintf(body + off, 8, "[");
+    off = tappendf(body, off + 8, off, "[");
     for (int i = 0; i < NRECS_A; i++) {
-        off += (size_t)snprintf(body + off, reclen,
+        off = tappendf(body, off + reclen, off,
             "%s{\"key\":\"k%03d\",\"value\":{\"v\":\"v%d\"}}",
             i ? "," : "", i, i % NDISTINCT);
     }
-    off += (size_t)snprintf(body + off, 8, "]");
+    off = tappendf(body, off + 8, off, "]");
     char *req = malloc(off + 160);
     ASSERT_NOT_NULL(req, "alloc case A request");
     snprintf(req, off + 160,

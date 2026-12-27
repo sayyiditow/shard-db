@@ -12,6 +12,7 @@
 #include "test_client.h"
 #include "fixtures.h"
 #include "types.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -123,7 +124,7 @@ static int test_json_escape_run(void) {
     char big[5000];
     size_t bp = 0;
     for (int rep = 0; rep < 80 && bp + 60 < sizeof(big); rep++) {
-        bp += (size_t)snprintf(big + bp, sizeof(big) - bp,
+        bp = tappendf(big, sizeof(big), bp,
             "line %d with a \\\"quote\\\" and a \\\\ slash; tabs:\\there.\\n",
             rep);
     }

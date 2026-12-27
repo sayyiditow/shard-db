@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "test_runner.h"
+#include "bappend.h"
 #include "test_assert.h"
 #include "types.h"
 #include "slotcask.h"
@@ -306,7 +307,7 @@ static pid_t trigger_bulk_insert(TestEnv *env, const char *object,
         "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"%s\",\"records\":[",
         object);
     for (int i = 0; i < count && (size_t)off < cap; i++) {
-        off += snprintf(req + off, cap - (size_t)off,
+        off = tappendf(req, cap, off,
             "%s{\"key\":\"%s\",\"value\":{\"score\":%d,\"title\":\"t%d\"}}",
             i == 0 ? "" : ",", keys[i], i, i);
     }
@@ -1319,7 +1320,7 @@ static int test_durability_bulk_window_boundary_mixed_indexes(void) {
             "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"%s\",\"records\":[",
             object);
         for (int i = 0; i < nrecords && (size_t)off < cap; i++) {
-            off += snprintf(breq + off, cap - (size_t)off,
+            off = tappendf(breq, cap, off,
                 "%s{\"key\":\"mix%04d\",\"value\":{\"score\":%d,"
                 "\"title\":\"needle%04d haystack\",\"cat\":\"c%d\"}}",
                 i == 0 ? "" : ",", i, i, i, i % cat_mod);

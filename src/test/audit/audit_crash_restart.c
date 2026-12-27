@@ -62,6 +62,7 @@
 #include "slotcask.h"
 #include "types.h"    /* compute_hash_raw — crafted-mode key solve */
 #include "shard_test_ctl.h"
+#include "../bappend.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -398,11 +399,11 @@ static int aud_op_request(const AudOp *op, const AudModel *m, const char *obj,
         for (int j = 0; j < op->n && off < (int)cap - 128; j++) {
             int kidx = op->chosen[j];
             if (kidx < 0) continue;
-            off += snprintf(buf + off, cap - (size_t)off,
+            off = tappendf(buf, cap, off,
                             "%s{\"key\":\"%s\",\"value\":{\"v\":\"bi%s_%d\"}}",
                             j ? "," : "", m->keys[kidx], op->val, kidx);
         }
-        off += snprintf(buf + off, cap - (size_t)off, "]}");
+        off = tappendf(buf, cap, off, "]}");
         return off;
     }
     case 4: {
@@ -410,9 +411,9 @@ static int aud_op_request(const AudOp *op, const AudModel *m, const char *obj,
                            "{\"mode\":\"bulk-delete\",\"dir\":\"default\","
                            "\"object\":\"%s\",\"keys\":[", obj);
         for (int j = 0; j < op->n && off < (int)cap - 16; j++)
-            off += snprintf(buf + off, cap - (size_t)off,
+            off = tappendf(buf, cap, off,
                             "%s\"%s\"", j ? "," : "", m->keys[op->chosen[j]]);
-        off += snprintf(buf + off, cap - (size_t)off, "]}");
+        off = tappendf(buf, cap, off, "]}");
         return off;
     }
     case 5:

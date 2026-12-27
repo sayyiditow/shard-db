@@ -19,6 +19,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -168,14 +169,14 @@ static int test_igb_bitmap_group_fallback_run(void) {
     char *recs = malloc(NROWS * reclen + 16);
     ASSERT_NOT_NULL(recs, "alloc records");
     size_t off = 0;
-    off += (size_t)snprintf(recs + off, 8, "[");
+    off = tappendf(recs, off + 8, off, "[");
     for (int i = 0; i < NROWS; i++) {
-        off += (size_t)snprintf(recs + off, reclen,
+        off = tappendf(recs, off + reclen, off,
             "%s{\"key\":\"k%05d\",\"value\":{\"v\":\"cat_%d\","
             "\"t\":%d,\"u\":%d}}",
             i ? "," : "", i, i % 4, i, i % 13);
     }
-    off += (size_t)snprintf(recs + off, 8, "]");
+    off = tappendf(recs, off + 8, off, "]");
     char *ins = malloc(off + 128);
     ASSERT_NOT_NULL(ins, "alloc insert");
     snprintf(ins, off + 128,

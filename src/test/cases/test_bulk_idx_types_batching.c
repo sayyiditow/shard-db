@@ -20,7 +20,7 @@ static void expect(int cond, const char *what) {
 }
 
 /* snprintf-append with truncation handling. CodeQL flags the raw
-   "p += snprintf(buf + p, cap - p, ...)" idiom: an unchecked return past
+   `p += snprintf(buf + p, cap - p, ...)` idiom: an unchecked return past
    the remaining space wraps `cap - p` on the next call and writes past
    the buffer. This clamps, fails the test, and pins the offset at cap so
    every later call is a size-0 no-op. */

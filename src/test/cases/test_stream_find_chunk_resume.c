@@ -18,6 +18,7 @@
 #include "types.h"
 #include "fixtures.h"
 #include "test_client.h"
+#include "bappend.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,18 +81,18 @@ static int build_fixture(TestEnv *env) {
         int lens = ROWS - (start - 1);
         if (lens > BULK_CHUNK) lens = BULK_CHUNK;
         size_t off = 0;
-        off += (size_t)snprintf(bulk_body + off, sizeof(bulk_body) - off,
+        off = tappendf(bulk_body, sizeof(bulk_body), off,
                                 "[");
         for (int i = 0; i < lens; i++) {
             int idx = start + i;
-            off += (size_t)snprintf(bulk_body + off, sizeof(bulk_body) - off,
+            off = tappendf(bulk_body, sizeof(bulk_body), off,
                 "%s{\"key\":\"k%04d\",\"value\":{\"k\":%d,\"v\":%s}}",
                 i ? "," : "", idx, idx,
                 (idx % 3 == 0) ? "\"qq-data\"" : "\"plain\"");
             ASSERT_TRUE(off < sizeof(bulk_body) - 512,
                         "bulk body fits scratch buffer");
         }
-        off += (size_t)snprintf(bulk_body + off, sizeof(bulk_body) - off, "]");
+        off = tappendf(bulk_body, sizeof(bulk_body), off, "]");
         snprintf(bulk_req, sizeof(bulk_req),
                  "{\"mode\":\"bulk-insert\",\"dir\":\"default\","
                  "\"object\":\"%s\",\"records\":%s}", g_obj, bulk_body);

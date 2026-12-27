@@ -36,6 +36,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -113,22 +114,22 @@ static void insert_rows(TestClient *tc, const char *obj, int nrows,
     ASSERT_NOT_NULL(req, "alloc request");
     for (int base = 0; base < nrows; base += CHUNK) {
         size_t off = 0;
-        off += (size_t)snprintf(body + off, 8, "[");
+        off = tappendf(body, off + 8, off, "[");
         int end = base + CHUNK < nrows ? base + CHUNK : nrows;
         for (int i = base; i < end; i++) {
             if (wide)
-                off += (size_t)snprintf(body + off, reclen,
+                off = tappendf(body, off + reclen, off,
                     "%s{\"key\":\"k%05d\",\"value\":{\"v\":\"v%d\","
                     "\"w\":\"w%d\",\"b\":\"b_%d\",\"t\":%d,\"u\":%d}}",
                     i == base ? "" : ",", i, i % 2, (i / 2) % 2,
                     i % 2, i, i);
             else
-                off += (size_t)snprintf(body + off, reclen,
+                off = tappendf(body, off + reclen, off,
                     "%s{\"key\":\"k%04d\",\"value\":{\"v\":\"cat_%d\","
                     "\"w\":\"w_%d\",\"t\":%d,\"u\":%d}}",
                     i == base ? "" : ",", i, i % 5, i % 3, i, i);
         }
-        off += (size_t)snprintf(body + off, 8, "]");
+        off = tappendf(body, off + 8, off, "]");
         snprintf(req, (size_t)CHUNK * reclen + 256,
                  "{\"mode\":\"bulk-insert\",\"dir\":\"default\","
                  "\"object\":\"%s\",\"records\":%s}", obj, body);

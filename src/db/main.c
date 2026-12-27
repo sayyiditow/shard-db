@@ -423,12 +423,12 @@ int main(int argc, char *argv[]) {
                    + (hav  ? strlen(hav)  : 0) + 256;
         char *json = malloc(cap);
         if (!json) { free(gb_json); fprintf(stderr, "Error: out of memory\n"); return 1; }
-        int n = snprintf(json, cap,
+        size_t n = (size_t)snprintf(json, cap,
             "{\"mode\":\"aggregate\",\"dir\":\"%s\",\"object\":\"%s\",\"aggregates\":%s",
             argv[2], argv[3], aggs);
-        if (gb_json) n += snprintf(json + n, cap - n, ",\"group_by\":%s", gb_json);
-        if (crit)    n += snprintf(json + n, cap - n, ",\"criteria\":%s", crit);
-        if (hav)     n += snprintf(json + n, cap - n, ",\"having\":%s", hav);
+        if (gb_json) SB_APPEND(json, n, cap, ",\"group_by\":%s", gb_json);
+        if (crit)    SB_APPEND(json, n, cap, ",\"criteria\":%s", crit);
+        if (hav)     SB_APPEND(json, n, cap, ",\"having\":%s", hav);
         snprintf(json + n, cap - n, "}");
 
         int rc = cmd_query_json(port, json);

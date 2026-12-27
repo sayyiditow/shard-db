@@ -13,6 +13,7 @@
 #include "test_assert.h"
 #include "test_client.h"
 #include "fixtures.h"
+#include "bappend.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,27 +63,27 @@ static int test_bulk_delete_criteria_indexed_run(void) {
     /* Bulk-insert 500 records: 200 paid, 300 pending */
     char *bulk_insert = malloc(200000);
     int offset = 0;
-    offset += snprintf(bulk_insert + offset, 200000 - offset,
+    offset = tappendf(bulk_insert, 200000, offset,
         "{\"mode\":\"bulk-insert\",\"dir\":\"bdc_idx_dir\",\"object\":\"bdc_idx\","
         "\"records\":[");
 
     for (int i = 0; i < 200; i++) {
         int rem = 200000 - offset;
-        if (i > 0 && rem > 0) offset += snprintf(bulk_insert + offset, (size_t)rem, ",");
+        if (i > 0 && rem > 0) offset = tappendf(bulk_insert, offset + (size_t)rem, offset, ",");
         rem = 200000 - offset;
-        if (rem > 0) offset += snprintf(bulk_insert + offset, (size_t)rem,
+        if (rem > 0) offset = tappendf(bulk_insert, offset + (size_t)rem, offset,
             "{\"key\":\"paid_%d\",\"value\":{\"status\":\"paid\",\"score\":%d}}",
             i, i % 100);
     }
     for (int i = 0; i < 300; i++) {
         int rem = 200000 - offset;
-        if (rem > 0) offset += snprintf(bulk_insert + offset, (size_t)rem, ",");
+        if (rem > 0) offset = tappendf(bulk_insert, offset + (size_t)rem, offset, ",");
         rem = 200000 - offset;
-        if (rem > 0) offset += snprintf(bulk_insert + offset, (size_t)rem,
+        if (rem > 0) offset = tappendf(bulk_insert, offset + (size_t)rem, offset,
             "{\"key\":\"pending_%d\",\"value\":{\"status\":\"pending\",\"score\":%d}}",
             i, i % 100);
     }
-    { int rem = 200000 - offset; if (rem > 0) offset += snprintf(bulk_insert + offset, (size_t)rem, "]}"); }
+    { int rem = 200000 - offset; if (rem > 0) offset = tappendf(bulk_insert, offset + (size_t)rem, offset, "]}"); }
 
     tc_request(tc, bulk_insert, &resp);
     ASSERT_CONTAINS(resp, "\"inserted\":500", "bulk-insert: 500 inserted");
