@@ -204,13 +204,12 @@ static int test_finalize_index_apply_fail_once(void) {
 
     /* A later write on the same kf shard runs the marker gate; its replay
        re-derives the index work (including bitmap) from the marker. */
-    resp = malloc(256);
-    ASSERT_NOT_NULL(resp, "alloc follow-up reply");
-    snprintf(resp, 256,
+    char follow[256];
+    snprintf(follow, sizeof(follow),
              "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"" OBJ "\","
              "\"records\":[{\"key\":\"%s\",\"value\":{\"v\":\"vlast\","
              "\"flag\":\"true\"}}]}", keys[NK]);
-    tc_request(tc, resp, &resp);
+    tc_request(tc, follow, &resp);
     ASSERT_CONTAINS(resp, "\"inserted\":1", "follow-up write acked (gate replay ran)");
     free(resp); resp = NULL;
 

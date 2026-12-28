@@ -324,6 +324,13 @@ static int ar_limits_run(void) {
                 "bounded-memory rejection is an error, not a partial success");
     shard_db_free_result(r);
     ar_db->query_buffer_max_bytes = saved_budget.cap;
+    /* In-process so LeakSanitizer sees it: validating a numeric having
+       literal must not keep the parsed decimal. */
+    r = ar_req("{\"mode\":\"aggregate\",\"dir\":\"default\",\"object\":\"r3many\","
+               "\"group_by\":[\"l\"],\"aggregates\":[{\"fn\":\"count\",\"alias\":\"c\"}],"
+               "\"having\":[{\"field\":\"c\",\"op\":\"in\",\"value\":[\"7\",\"123456789.5\"]}]}");
+    ASSERT_TRUE(r && !strstr(r, "\"error\""), "numeric having literals are accepted");
+    shard_db_free_result(r);
     tu_pdb_drop_object(ar_db, "default", "r3many");
 
     /* Task 6: budget exhaustion on every fast path is one whole-aggregate

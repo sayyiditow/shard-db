@@ -461,6 +461,45 @@ int match_criterion_vlen(const char *val, size_t vlen,
     }
 }
 
+/* match_criterion caches one compiled regex per thread. It lives on the
+   heap and the key destructor gets that pointer: on macOS a thread's
+   __thread block is freed before later key destructors run, so the
+   destructor must not touch TLS. */
+typedef struct {
+    regex_t re;
+    char    pat[1024];
+    int     compiled;
+} RegexCache;
+
+static pthread_key_t  regex_cache_key;
+static pthread_once_t regex_cache_once = PTHREAD_ONCE_INIT;
+static int            regex_cache_key_ok;
+
+static void regex_cache_free(void *p) {
+    RegexCache *rc = p;
+    if (rc->compiled) regfree(&rc->re);
+    free(rc);
+}
+
+static void regex_cache_key_init(void) {
+    regex_cache_key_ok =
+        pthread_key_create(&regex_cache_key, regex_cache_free) == 0;
+}
+
+/* NULL when the cache cannot be set up. */
+static RegexCache *regex_cache_get(void) {
+    pthread_once(&regex_cache_once, regex_cache_key_init);
+    if (!regex_cache_key_ok) return NULL;
+    RegexCache *rc = pthread_getspecific(regex_cache_key);
+    if (rc) return rc;
+    rc = calloc(1, sizeof(*rc));
+    if (rc && pthread_setspecific(regex_cache_key, rc) != 0) {
+        free(rc);
+        rc = NULL;
+    }
+    return rc;
+}
+
 int match_criterion(const char *val_str, const SearchCriterion *c) {
     if (!val_str && c->op != OP_NOT_EXISTS && c->op != OP_EXISTS) return 0;
 
@@ -559,26 +598,33 @@ int match_criterion(const char *val_str, const SearchCriterion *c) {
         case OP_REGEX:
         case OP_NOT_REGEX:
             /* Legacy/composite path: no pre-compiled regex on SearchCriterion
-               (CompiledCriterion lives in the typed path). Per-thread cache
-               of (pattern → regex_t) so regcomp fires once per thread per
-               distinct pattern, not once per match. Hot on indexed-regex
-               callbacks (collect_hash_cb / idx_count_cb) where every leaf
-               entry hits this branch. */
+               (CompiledCriterion lives in the typed path). The per-thread
+               cache makes regcomp fire once per thread per distinct pattern,
+               not once per match. Hot on indexed-regex callbacks
+               (collect_hash_cb / idx_count_cb) where every leaf entry hits
+               this branch. */
             {
-                static __thread regex_t  re_cached;
-                static __thread char     pat_cached[1024];
-                static __thread int      pat_compiled = 0;
-                if (search_criterion_value(c)[0] == '\0')
+                const char *pattern = search_criterion_value(c);
+                if (pattern[0] == '\0')
                     return c->op == OP_REGEX ? 1 : 0;
-                if (!pat_compiled || strcmp(pat_cached, search_criterion_value(c)) != 0) {
-                    if (pat_compiled) { regfree(&re_cached); pat_compiled = 0; }
-                    if (regcomp(&re_cached, search_criterion_value(c), REG_EXTENDED | REG_NOSUB) != 0)
+                /* A pattern that does not fit the cache key is compiled per
+                   call: a truncated key could match a different pattern. */
+                RegexCache *rc = strlen(pattern) < sizeof(((RegexCache *)0)->pat)
+                                 ? regex_cache_get() : NULL;
+                regex_t uncached;
+                regex_t *re = rc ? &rc->re : &uncached;
+                if (!rc || !rc->compiled || strcmp(rc->pat, pattern) != 0) {
+                    if (rc && rc->compiled) { regfree(&rc->re); rc->compiled = 0; }
+                    if (regcomp(re, pattern, REG_EXTENDED | REG_NOSUB) != 0)
                         return c->op == OP_REGEX ? 0 : 1;
-                    strncpy(pat_cached, search_criterion_value(c), sizeof(pat_cached) - 1);
-                    pat_cached[sizeof(pat_cached) - 1] = '\0';
-                    pat_compiled = 1;
+                    if (rc) {
+                        strncpy(rc->pat, pattern, sizeof(rc->pat) - 1);
+                        rc->pat[sizeof(rc->pat) - 1] = '\0';
+                        rc->compiled = 1;
+                    }
                 }
-                int hit = (regexec(&re_cached, val_str, 0, NULL, 0) == 0);
+                int hit = (regexec(re, val_str, 0, NULL, 0) == 0);
+                if (!rc) regfree(&uncached);
                 return c->op == OP_REGEX ? hit : !hit;
             }
         case OP_LEN_EQ:
