@@ -367,6 +367,11 @@ int read_record_ref_try(const char *db_root, const char *object,
                         RecordRef *out);
 
 /* query.c — bulk criteria (used by query_bulk.c::cmd_bulk_delete_criteria) */
+/* One matched (or listed) key of a criteria update / bulk delete, ordered by
+ * (kf shard, key) so chunks cover contiguous shard runs. vlen is the value
+ * length seen when the key was matched or sized. */
+typedef struct { char *key; size_t klen, vlen; int shard; } BulkMatch;
+
 int bulk_criteria_append(BulkCriteriaCtx *bc, const void *key, size_t klen, size_t vlen);
 int bulk_delete_phase1_indexed(const char *db_root, const char *object,
                                const Schema *sch, FieldSchema *fs,

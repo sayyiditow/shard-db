@@ -606,6 +606,13 @@ int slotcask_get_ex(SlotcaskDb *db,
                     void **val_out, size_t *vlen_out,
                     uint8_t *out_hdr2);
 
+/* Stored value length of `key`, for sizing only: 0 when the lookup finds no
+ * verified entry (absent, or its key could not be verified, in which case the
+ * delete engine cannot read the value either), `on_error` when a handle or the
+ * record cannot be read. */
+size_t slotcask_value_len(SlotcaskDb *db, const void *key, size_t klen,
+                          size_t on_error);
+
 /* Stripped-down lookup. Returns 1 if the key exists (not tombstoned), 0 if
    missing, -1 on I/O error. No value copy. */
 int slotcask_exists(SlotcaskDb *db, const void *key, size_t klen);

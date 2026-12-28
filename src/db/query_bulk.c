@@ -3,6 +3,7 @@
 #include "typed_bulk_insert.h"
 #include "slotcask.h"
 #include "query_internal.h"
+#include "shard_test_ctl.h"
 #include <stdatomic.h>
 #include <dirent.h>
 #include <pthread.h>
@@ -341,44 +342,6 @@ struct BulkInsShardWork {
     void *index_memory; /* packed bridge only: existing BulkMemory owner */
     int (*original_compute)(const SlotcaskOldRecord *, SlotcaskBulkRec *);
 };
-
-/* Build the shard→worker mapping used by every parallel bulk path
-   (bulk_insert, bulk_update, bulk_delete, both JSON and delimited
-   forms). Caller has already counted records per shard.
-
-   Outputs (caller frees on success):
-     *out_worker_shards[g] = shard id of worker g, g in [0, nworkers)
-     *out_s2w[s]           = worker index for shard s, or -1 if shard
-                             has no records
-
-   Returns nworkers (count of non-empty shards) on success. Returns -1
-   on OOM with both out pointers set to NULL (nothing to free).
-
-   Callers still allocate their own per-worker struct array (the
-   worker type varies per bulk operation) and the per-worker record
-   buffer (record type varies). This helper covers only the
-   stable scaffolding. */
-static int build_shard_worker_map(const int *shard_counts, int splits,
-                                   int **out_worker_shards, int **out_s2w) {
-    int nw = 0;
-    for (int s = 0; s < splits; s++) if (shard_counts[s] > 0) nw++;
-    int *worker_shards = nw > 0 ? malloc((size_t)nw * sizeof(int)) : NULL;
-    int *s2w = malloc((size_t)splits * sizeof(int));
-    if ((nw > 0 && !worker_shards) || !s2w) {
-        LOG_ERROR(LOG_SUB_QUERY, "build_shard_worker_map: malloc failed (splits=%d, nw=%d)", splits, nw);
-        free(worker_shards); free(s2w);
-        *out_worker_shards = NULL; *out_s2w = NULL;
-        return -1;
-    }
-    int g = 0;
-    for (int s = 0; s < splits; s++) {
-        if (shard_counts[s] > 0) { worker_shards[g] = s; s2w[s] = g; g++; }
-        else                       s2w[s] = -1;
-    }
-    *out_worker_shards = worker_shards;
-    *out_s2w = s2w;
-    return nw;
-}
 
 /* === Slotcask bulk-insert worker ===
  *
@@ -1551,35 +1514,6 @@ int cmd_bulk_insert_delimited_string_ex(const char *db_root, const char *object,
 }
 /* ========== BULK DELETE ========== */
 
-/* Per-shard bulk delete worker */
-typedef struct {
-    const char *db_root;
-    const char *object;
-    Schema *sch;
-    /* Keys for this shard */
-    char **keys;
-    size_t *klens;
-    uint8_t (*hashes)[16];
-    int *shard_slots;
-    int key_count;
-    /* Index info */
-    char (*idx_fields)[256];
-    const enum IndexType *idx_types;  /* [nidx] — NULL = all btree */
-    int nidx;
-    TypedSchema *ts;
-    /* Results */
-    int deleted;
-    int durability_degraded;
-    /* Collected index deletions: [nidx][key_count] — parallel (val, vlen).
-       val is malloc'd index-key bytes (or NULL). */
-    uint8_t ***idx_vals;
-    size_t  **idx_lens;
-    /* Deferred-request input + worker-owned scratch, alive until
-       bulk_del_finish_request. */
-    SlotcaskBulkShardInput input;
-    int             prepared;
-    SlotcaskBulkRec *batch;
-} BulkDelShardWork;
 
 /* === v2 bulk-delete (key-list) worker ===
  *
@@ -1619,6 +1553,42 @@ static UpdateIdxArg make_index_diff_arg(const char *db_root, const char *object,
     return a;
 }
 
+/* ===== bulk delete (key list and criteria) =====
+   Both forms sort their keys by (kf shard, key) and run them in chunks that
+   fit what QUERY_BUFFER_MB leaves beside the key set. Each chunk is one
+   deferred request with one worker per shard run; the record, context, worker
+   and input arrays are allocated once and reused. */
+typedef struct {
+    SlotcaskDb     *sdb;
+    const char     *db_root;
+    const char     *object;
+    const Schema   *sch;
+    TypedSchema    *ts;
+    char          (*idx_fields)[256];
+    const enum IndexType *idx_types;  /* [nidx] — NULL = all btree */
+    int             nidx;
+    /* criteria form only; tree == NULL for a key list */
+    CriteriaNode   *tree;
+    FieldSchema    *fs;
+    CriteriaNode   *cas_tree;
+    FieldSchema    *cas_fs;
+} BulkDelPlan;
+
+typedef struct {
+    const BulkDelPlan *plan;
+    int             durability_degraded;
+} BulkDelShardWork;
+
+typedef struct {
+    const BulkDelPlan *plan;
+    int             error;
+} V2BulkDelCritCtx;
+
+typedef struct {
+    size_t deleted, skipped, errors;
+    int    durability_degraded;
+} BulkDelResult;
+
 /* Batch apply_window for indexed bulk deletes: fires once per window after
    the batch delete marker is durable, performs the forward index diff
    (old=OLD, new=NULL) for every active record. BulkDelShardWork* is passed
@@ -1628,8 +1598,9 @@ static int v2_bulk_del_apply_window(SlotcaskBulkRec *recs,
                                      const size_t *active, size_t nactive,
                                      void *ctx, void *window_state) {
     (void)window_state;
-    BulkDelShardWork *sw = (BulkDelShardWork *)ctx;
-    if (!sw || sw->nidx == 0 || !sw->ts) return 0;
+    const BulkDelShardWork *sw = (const BulkDelShardWork *)ctx;
+    const BulkDelPlan *p = sw ? sw->plan : NULL;
+    if (!p || p->nidx == 0 || !p->ts) return 0;
 
     int idx_failed = 0;
     for (size_t a = 0; a < nactive; a++) {
@@ -1641,107 +1612,257 @@ static int v2_bulk_del_apply_window(SlotcaskBulkRec *recs,
         uint8_t hash[16];
         compute_hash_raw(r->key, r->klen, hash);
 
-        for (int fi = 0; fi < sw->nidx; fi++) {
-            enum IndexType itype = sw->idx_types ? sw->idx_types[fi] : IT_BTREE;
+        for (int fi = 0; fi < p->nidx; fi++) {
+            enum IndexType itype = p->idx_types ? p->idx_types[fi] : IT_BTREE;
             /* tg/bm consumers index the RAW payload (no tier byte) —
                see v2_bulk_upd_delim_pre_commit_bulk. */
             int raw_payload = (itype == IT_BITMAP || itype == IT_TRIGRAM);
             uint8_t *buf = NULL; size_t blen = 0;
             int have = raw_payload
-                ? build_index_payload_from_record(sw->ts, r->old_value, r->old_vlen, r->old_hdr2,
-                                                  sw->idx_fields[fi], &buf, &blen)
-                : typed_index_old_record_key(sw->ts, r->old_value, r->old_vlen, r->old_hdr2,
-                                              sw->idx_fields[fi],
-                                              &buf, &blen);
+                ? build_index_payload_from_record(p->ts, r->old_value, r->old_vlen, r->old_hdr2,
+                                                  p->idx_fields[fi], &buf, &blen)
+                : typed_index_old_record_key(p->ts, r->old_value, r->old_vlen, r->old_hdr2,
+                                              p->idx_fields[fi], &buf, &blen);
             if(have<0){idx_failed=1;free(buf);continue;}
             if (!have)
                 continue;
-            UpdateIdxArg a2 = make_index_diff_arg(sw->db_root, sw->object,
-                                                   sw->idx_fields[fi], sw->sch->splits,
+#ifdef TEST_BUILD
+            shard_test_bulk_index_add(blen);
+#endif
+            UpdateIdxArg a2 = make_index_diff_arg(p->db_root, p->object,
+                                                   p->idx_fields[fi], p->sch->splits,
                                                    itype, NULL, 0, buf, blen, hash,
                                                    r->kf_shard, r->kf_slot);
             update_idx_fn(&a2);
             if (a2.out_error) idx_failed = 1;
+#ifdef TEST_BUILD
+            shard_test_bulk_index_sub(blen);
+#endif
             free(buf);
         }
     }
     return idx_failed ? -1 : 0;
 }
 
-static void *bulk_del_shard_worker_v2(BulkDelShardWork *sw) {
-    SlotcaskSchemaInfo info = {
-        .splits = sw->sch->splits, .slot_size = sw->sch->slot_size,
-        .streams = sw->sch->streams,
-    };
-    SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(sw->db_root, sw->object, &info);
-    if (!sdb) {
-        LOG_WARN(LOG_SUB_SLOTCASK, "bulk_del_shard_worker_v2: slotcask_registry_get failed for %s/%s", sw->db_root, sw->object);
-        return NULL;
+/* Legacy per-record hook for criteria-based bulk delete (no indexes).
+   Only does criteria + CAS check; index drops are handled by the
+   windowed apply_window path when nidx > 0. */
+static int bulk_del_crit_check(V2BulkDelCritCtx *ctx,const uint8_t *value,
+    size_t len,uint8_t flags){
+    const BulkDelPlan *w=ctx->plan;int matched=0;
+    if(criteria_match_tree_checked(value,len,w->tree,w->fs,flags,&matched)){
+        ctx->error=errno?errno:EILSEQ;return -1;
     }
-
-    /* All keys in this worker hash to the same kf shard (dispatcher
-       aligned shard_id with compute_record_shard, see cmd_bulk_delete). */
-    int kf_shard_id = compute_record_shard(sw->hashes[0], sw->sch->splits);
-
-    SlotcaskBulkRec *batch = calloc(sw->key_count, sizeof(SlotcaskBulkRec));
-    if (!batch) {
-        LOG_ERROR(LOG_SUB_QUERY, "bulk_del_shard_worker_v2: alloc failed, dropping %d deletes", sw->key_count);
-        free(batch); return NULL;
+    if(!matched)return -1;
+    if(w->cas_tree){
+        int result=cas_match_tree_checked(value,len,w->cas_tree,w->cas_fs,flags);
+        if(result<0)ctx->error=errno?errno:EILSEQ;
+        if(result<=0)return -1;
     }
-
-    for (int ki = 0; ki < sw->key_count; ki++) {
-        batch[ki].key       = sw->keys[ki];
-        batch[ki].klen      = sw->klens[ki];
-        batch[ki].value     = NULL;
-        batch[ki].vlen      = 0;
-        batch[ki].user_ctx  = NULL;
-        batch[ki].old_value = NULL;
-        batch[ki].old_vlen  = 0;
-        batch[ki].status    = 0;
-        batch[ki].was_update = 0;
-    }
-
-    SlotcaskBulkDeleteOpts opts = {
-        .has_indexed_fields = (sw->nidx > 0),
-    };
-    sw->durability_degraded = 0;
-    opts.out_durability_degraded = &sw->durability_degraded;
-    if (sw->nidx > 0) {
-        opts.apply_window = v2_bulk_del_apply_window;
-        opts.bulk_hook_ctx = sw;
-    }
-    /* Deferred-request preparation: no mutation here. */
-    sw->batch = batch;
-    memset(&sw->input, 0, sizeof(sw->input));
-    sw->input.kf_shard_id = kf_shard_id;
-    sw->input.recs = batch;
-    sw->input.nrecs = (size_t)sw->key_count;
-    sw->input.kind = SLOTCASK_BULK_INPUT_DELETE;
-    sw->input.opts.delete_ = opts;
-    sw->prepared = 1;
-    return NULL;
+    return 0;
 }
 
-/* Command-thread tail for the key-list delete workers. */
-static void bulk_del_finish_request(BulkDelShardWork *sw) {
-    if (!sw->prepared) return;
-    SlotcaskBulkRec *batch = sw->batch;
-    if (sw->input.rc != 0) {
-        for (int ki = 0; ki < sw->key_count; ki++)
-            if (batch[ki].status == 0) batch[ki].status = -1;
-    }
-    for (int ki = 0; ki < sw->key_count; ki++) {
-        if (batch[ki].status == 0) sw->deleted++;
-        /* status=-2 (not found) and status=-1 (error) are not counted. */
-    }
-    free(sw->batch);
-    sw->batch = NULL;
+static int v2_bulk_del_crit_pre_commit_bulk(const SlotcaskOldRecord *old,
+    SlotcaskBulkRec *rec){
+    V2BulkDelCritCtx *ctx=rec->user_ctx;
+    if(!old)return -1;
+    return bulk_del_crit_check(ctx,old->value,old->vlen,old->hdr2);
 }
 
-static void *bulk_del_shard_worker(void *arg) {
-    BulkDelShardWork *sw = (BulkDelShardWork *)arg;
-    if (sw->key_count == 0) return NULL;
-    return bulk_del_shard_worker_v2(sw);
+/* Batch prepare_window for criteria-based indexed bulk deletes: fires once
+   per window BEFORE the batch marker, rejects records that fail criteria
+   match or CAS check. The shard work is passed via ctx. Returns 0
+   (some records survived) or -1 (all rejected — the primitive will skip
+   the marker for this window). */
+static int v2_bulk_del_crit_prepare_window(SlotcaskBulkRec *recs,
+    const size_t *active,size_t nactive,void *ctx,void **out_window_state){
+    (void)ctx;*out_window_state=NULL;
+    for(size_t a=0;a<nactive;a++){
+        SlotcaskBulkRec *r=&recs[active[a]];
+        if(r->status!=0)continue;
+        if(!r->old_value){r->status=-1;continue;}
+        if(bulk_del_crit_check(r->user_ctx,r->old_value,r->old_vlen,r->old_hdr2))
+            r->status=-1;
+    }
+    return 0;
+}
+
+static int bulk_match_cmp(const void *a, const void *b) {
+    const BulkMatch *x = a, *y = b;
+    if (x->shard != y->shard) return x->shard < y->shard ? -1 : 1;
+    if (x->klen != y->klen) return x->klen < y->klen ? -1 : 1;
+    return memcmp(x->key, y->key, x->klen);
+}
+
+static int bulk_del_run_chunk(const BulkDelPlan *p, const BulkMatch *m, size_t n,
+                              SlotcaskBulkRec *recs, V2BulkDelCritCtx *ctxs,
+                              BulkDelShardWork *works, SlotcaskBulkShardInput *inputs,
+                              const char *db_root, BulkDelResult *res) {
+    size_t groups = 0;
+    for (size_t i = 0; i < n; i++)
+        if (i == 0 || m[i].shard != m[i - 1].shard) groups++;
+    /* The engine leaves old_value pointing at freed memory and skips the OLD
+       read when it is set, so every reused slot starts from zero. */
+    memset(recs, 0, n * sizeof(*recs));
+    if (ctxs) memset(ctxs, 0, n * sizeof(*ctxs));
+    memset(works, 0, groups * sizeof(*works));
+    memset(inputs, 0, groups * sizeof(*inputs));
+
+    for (size_t i = 0; i < n; i++) {
+        recs[i].key = m[i].key;
+        recs[i].klen = m[i].klen;
+        if (ctxs) { ctxs[i].plan = p; recs[i].user_ctx = &ctxs[i]; }
+    }
+    size_t g = 0;
+    for (size_t from = 0, i = 1; i <= n; i++) {
+        if (i < n && m[i].shard == m[from].shard) continue;
+        works[g].plan = p;
+        SlotcaskBulkDeleteOpts opts = {
+            .has_indexed_fields = (p->nidx > 0),
+            .out_durability_degraded = &works[g].durability_degraded,
+        };
+        if (p->nidx > 0) {
+            if (p->tree) opts.prepare_window = v2_bulk_del_crit_prepare_window;
+            opts.apply_window = v2_bulk_del_apply_window;
+            opts.bulk_hook_ctx = &works[g];
+        } else if (p->tree) {
+            opts.pre_commit = v2_bulk_del_crit_pre_commit_bulk;
+            /* CAS re-verification needs OLD even if there are no indexes;
+               force the batched read regardless of nidx. */
+            opts.pre_commit_needs_old = 1;
+        }
+        inputs[g].kf_shard_id = m[from].shard;
+        inputs[g].recs = &recs[from];
+        inputs[g].nrecs = i - from;
+        inputs[g].kind = SLOTCASK_BULK_INPUT_DELETE;
+        inputs[g].opts.delete_ = opts;
+        g++;
+        from = i;
+    }
+
+    uint64_t t0 = now_us();
+    int xrc = bulk_execute_prepared(p->sdb, inputs, groups, 0);
+    commit_lock_hold_record(t0, db_root, p->object);
+    if (xrc != 0) {
+        /* A request that failed before any shard ran leaves every rc and
+           record status at 0: nothing was deleted. */
+        size_t set = 0;
+        for (size_t k = 0; k < groups; k++) set += inputs[k].rc != 0;
+        if (!set)
+            for (size_t k = 0; k < groups; k++) inputs[k].rc = -1;
+    }
+    for (size_t k = 0; k < groups; k++) {
+        res->durability_degraded |= works[k].durability_degraded;
+        for (size_t r = 0; r < inputs[k].nrecs; r++) {
+            SlotcaskBulkRec *rec = &inputs[k].recs[r];
+            V2BulkDelCritCtx *c = rec->user_ctx;
+            if (inputs[k].rc != 0 && rec->status == 0) rec->status = -1;
+            if (c && c->error) res->errors++;
+            else if (rec->status == 0) res->deleted++;
+            else res->skipped++;
+        }
+    }
+    return 0;
+}
+
+enum { BULK_DEL_OK = 0, BULK_DEL_BUDGET = -1, BULK_DEL_OOM = -2 };
+
+/* Delete m[0..n) (sorted by shard, key). `held` is what the command already
+ * retains. `sized` = vlen already holds the value lengths (criteria match);
+ * otherwise they are filled here, only when the engine will read old values.
+ * Every chunk runs, whatever earlier ones returned. Returns BULK_DEL_OK, or a
+ * failure with nothing mutated. */
+static int bulk_delete_chunks(const BulkDelPlan *p, const BulkMatch *m, size_t n,
+                              size_t held, int sized, const char *db_root,
+                              BulkDelResult *res) {
+    size_t budget = g_query_buffer_max_bytes;
+    size_t per_array = n * (sizeof(int) + sizeof(size_t));
+    /* criteria delete's per-match charge already covers these two arrays */
+    if (!sized) held += per_array;
+    if (held > budget) return BULK_DEL_BUDGET;
+
+    int *shards = NULL; size_t *old_lens = NULL;
+    SlotcaskBulkRec *recs = NULL; V2BulkDelCritCtx *ctxs = NULL;
+    BulkDelShardWork *works = NULL; SlotcaskBulkShardInput *inputs = NULL;
+    int rc = BULK_DEL_OOM;
+    shards = malloc(n * sizeof(*shards));
+    old_lens = malloc(n * sizeof(*old_lens));
+    if (!shards || !old_lens) goto done;
+
+    int raw_payload = 0;
+    for (int i = 0; i < p->nidx; i++)
+        if (p->idx_types[i] == IT_BITMAP || p->idx_types[i] == IT_TRIGRAM) raw_payload = 1;
+    size_t max_value = p->sch->max_value > 0 ? (size_t)p->sch->max_value : 0;
+    int lookup = !sized && p->nidx > 0;
+    for (size_t i = 0; i < n; i++) {
+        shards[i] = m[i].shard;
+        old_lens[i] = sized ? m[i].vlen : lookup ? max_value : 0;
+    }
+
+    size_t rec_size = sizeof(*recs) + (p->tree ? sizeof(*ctxs) : 0);
+    size_t max_records = (budget - held) / 4 / rec_size;
+    if (max_records < 1) max_records = 1;
+    if (max_records > n) max_records = n;
+    size_t max_groups, avail, fixed;
+    for (;;) {
+        max_groups = max_records < (size_t)p->sch->splits ? max_records : (size_t)p->sch->splits;
+        fixed = max_records * rec_size +
+                max_groups * (sizeof(*works) + sizeof(*inputs));
+        int fits = fixed <= budget - held;
+        avail = fits ? budget - held - fixed : 0;
+        size_t end = 0, need = 0;
+        if (fits && lookup) {
+            /* The schema bound is enough when everything fits in one chunk
+               under it; otherwise read the stored lengths. */
+            if (!max_value ||
+                typed_bulk_delete_chunk_end(p->sdb, shards, old_lens, n, 0, max_records,
+                                            p->nidx, raw_payload, avail, &end, &need) ||
+                end != n) {
+                for (size_t i = 0; i < n; i++)
+                    old_lens[i] = slotcask_value_len(p->sdb, m[i].key, m[i].klen, max_value);
+#ifdef TEST_BUILD
+                atomic_fetch_add(&g_shard_test_bulk_del_lookups, n);
+#endif
+            }
+            lookup = 0;
+        }
+        /* Validate every boundary before the first write. */
+        for (size_t pos = 0; fits && pos < n; pos = end)
+            if (typed_bulk_delete_chunk_end(p->sdb, shards, old_lens, n, pos, max_records,
+                                            p->nidx, raw_payload, avail, &end, &need))
+                fits = 0;
+        if (fits) break;
+        if (max_records == 1) { rc = BULK_DEL_BUDGET; goto done; }
+        max_records /= 2;   /* smaller fixed arrays leave more for a record */
+    }
+
+    recs = malloc(max_records * sizeof(*recs));
+    if (p->tree) ctxs = malloc(max_records * sizeof(*ctxs));
+    works = malloc(max_groups * sizeof(*works));
+    inputs = malloc(max_groups * sizeof(*inputs));
+    if (!recs || (p->tree && !ctxs) || !works || !inputs) goto done;
+
+#ifdef TEST_BUILD
+    atomic_store(&g_shard_test_bulk_del_held, held + fixed);
+#endif
+    for (size_t pos = 0, end = 0; pos < n; pos = end) {
+        size_t need = 0;
+        /* Same inputs as the validating walk, so it cannot fail here. */
+        if (typed_bulk_delete_chunk_end(p->sdb, shards, old_lens, n, pos, max_records,
+                                        p->nidx, raw_payload, avail, &end, &need))
+            break;
+#ifdef TEST_BUILD
+        atomic_fetch_add(&g_shard_test_bulk_del_chunks, 1);
+        if (need > atomic_load(&g_shard_test_bulk_del_need))
+            atomic_store(&g_shard_test_bulk_del_need, need);
+#endif
+        bulk_del_run_chunk(p, m + pos, end - pos, recs, ctxs, works, inputs, db_root, res);
+    }
+    rc = BULK_DEL_OK;
+done:
+    free(shards); free(old_lens);
+    free(recs); free(ctxs); free(works); free(inputs);
+    return rc;
 }
 
 /* A wire key -> stored key bytes. Plain objects store the text as given; auto-key
@@ -1763,40 +1884,48 @@ static int bulk_key_to_storage(const Schema *sc, const char *text, size_t len,
     return 0;
 }
 
-typedef struct { char *key; size_t len; } BulkDelKey;
-static int bulk_delkey_cmp(const void *a, const void *b) {
-    const BulkDelKey *x = a, *y = b;
-    if (x->len != y->len) return x->len < y->len ? -1 : 1;
-    return memcmp(x->key, y->key, x->len);
-}
-
 static void bulk_delete_dry_reply(size_t matched, size_t skipped) {
     OUT("{\"matched\":%zu,\"deleted\":0,\"skipped\":%zu,\"dry_run\":true}\n", matched, skipped);
 }
 
-/* Internal: takes a malloc'd buffer of keys and runs parse + parallel tombstone.
+#define BULK_DEL_KEYS_ERR \
+    "{\"error\":\"query memory buffer exceeded; split the key list or raise QUERY_BUFFER_MB\"}\n"
+
+/* Internal: takes a malloc'd buffer of keys and runs parse + chunked delete.
    `source` 0 = inline `keys` (must be a JSON array of strings), 1 = file body
    (JSON array of strings, or newline-separated). Always frees `raw`. Both
    cmd_bulk_delete (file/stdin path) and cmd_bulk_delete_string (in-memory path
    from wire dispatch) call this. */
 static int bulk_delete_run(const char *db_root, const char *object,
                             char *raw, size_t len, int source, int dry) {
-    (void)len;
     if (!raw) { OUT("{\"error\":\"cannot read file\"}\n"); return 1; }
 
-    BulkDelKey *dk = NULL;
+    BulkMatch *dk = NULL;
     size_t key_count = 0, key_cap = 0;
     Schema sch = load_schema(db_root, object);
     const char *err = NULL;
+    int over_budget = 0;
+    /* What this command retains: the source while parsing, the key array and
+       every key copy. Releases use the decoded length, so they never release
+       more than was charged. */
+    size_t budget = g_query_buffer_max_bytes, held = len + 1;
+    if (held > budget) { over_budget = 1; goto parse_fail; }
 
+#define BD_CHARGE(N) do { \
+        size_t n_ = (N); \
+        if (n_ > budget - held) { over_budget = 1; goto parse_fail; } \
+        held += n_; \
+    } while (0)
 #define BD_PUSH(KEY, LEN) do { \
         if (key_count == key_cap) { \
             size_t nc = key_cap ? key_cap * 2 : 1024; \
-            BulkDelKey *t = realloc(dk, nc * sizeof(*dk)); \
+            if (nc * sizeof(*dk) > budget - held) { free(KEY); over_budget = 1; goto parse_fail; } \
+            BulkMatch *t = realloc(dk, nc * sizeof(*dk)); \
             if (!t) { free(KEY); err = "out of memory"; goto parse_fail; } \
+            held += (nc - key_cap) * sizeof(*dk); \
             dk = t; key_cap = nc; \
         } \
-        dk[key_count].key = (KEY); dk[key_count].len = (LEN); key_count++; \
+        dk[key_count] = (BulkMatch){ (KEY), (LEN), 0, 0 }; key_count++; \
     } while (0)
 
     const char *p = json_skip(raw);
@@ -1809,6 +1938,7 @@ static int bulk_delete_run(const char *db_root, const char *object,
             const char *start = p;
             while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
             if (*p != '"') { err = "invalid key"; goto parse_fail; }
+            BD_CHARGE((size_t)(p - start) + 1);   /* json_unescape_key's allocation */
             char *dkey = NULL; size_t dklen = 0;
             int drc = json_unescape_key(start, (size_t)(p - start), &dkey, &dklen, 1);
             if (drc || !dklen) { free(dkey); err = drc == -2 ? "out of memory" : "invalid key"; goto parse_fail; }
@@ -1828,73 +1958,70 @@ static int bulk_delete_run(const char *db_root, const char *object,
         while (line) {
             if (line[0] != '\0') {
                 size_t ll = strlen(line);
-                if (ll) { char *c = strdup(line); if (!c) { err = "out of memory"; goto parse_fail; } BD_PUSH(c, ll); }
+                BD_CHARGE(ll + 1);
+                char *c = strdup(line); if (!c) { err = "out of memory"; goto parse_fail; }
+                BD_PUSH(c, ll);
             }
             line = strtok_r(NULL, "\n", &save);
         }
     }
-#undef BD_PUSH
+    free(raw); raw = NULL;
+    held -= len + 1;
 
     /* Wire -> stored form (auto-key objects), BEFORE dedupe so spelling variants merge. */
     if (sch.auto_key != AK_NONE) {
         for (size_t i = 0; i < key_count; i++) {
             uint8_t sb[16]; size_t sl = 0;
-            if (bulk_key_to_storage(&sch, dk[i].key, dk[i].len, sb, &sl)) { err = "invalid key"; goto parse_fail; }
+            if (bulk_key_to_storage(&sch, dk[i].key, dk[i].klen, sb, &sl)) { err = "invalid key"; goto parse_fail; }
+            BD_CHARGE(sl + 1);
             char *nk = malloc(sl + 1);
             if (!nk) { err = "out of memory"; goto parse_fail; }
             memcpy(nk, sb, sl); nk[sl] = '\0';
-            free(dk[i].key); dk[i].key = nk; dk[i].len = sl;
+            held -= dk[i].klen + 1;
+            free(dk[i].key); dk[i].key = nk; dk[i].klen = sl;
         }
     }
-    /* Dedupe: a key listed twice is deleted and counted once. */
+#undef BD_PUSH
+#undef BD_CHARGE
+    for (size_t i = 0; i < key_count; i++) {
+        uint8_t h[16];
+        compute_hash_raw(dk[i].key, dk[i].klen, h);
+        dk[i].shard = compute_record_shard(h, sch.splits);
+    }
+    /* Dedupe: a key listed twice is deleted and counted once. Equal keys share
+       a shard, so the (shard, key) order also serves the chunks. */
     if (key_count > 1) {
-        qsort(dk, key_count, sizeof(*dk), bulk_delkey_cmp);
+        qsort(dk, key_count, sizeof(*dk), bulk_match_cmp);
         size_t w = 1;
         for (size_t i = 1; i < key_count; i++) {
-            if (!bulk_delkey_cmp(&dk[w - 1], &dk[i])) { free(dk[i].key); continue; }
+            if (!bulk_match_cmp(&dk[w - 1], &dk[i])) { held -= dk[i].klen + 1; free(dk[i].key); continue; }
             dk[w++] = dk[i];
         }
         key_count = w;
     }
 
+    int ret = 0;
     if (key_count == 0) {
         if (dry) bulk_delete_dry_reply(0, 0); else OUT("{\"deleted\":0}\n");
-        free(dk); free(raw);
-        return 0;
+        goto done;
     }
 
+    SlotcaskSchemaInfo info = { .splits = sch.splits, .slot_size = sch.slot_size, .streams = sch.streams };
     if (dry) {
-        SlotcaskSchemaInfo dinfo = { .splits = sch.splits, .slot_size = sch.slot_size, .streams = sch.streams };
-        SlotcaskDb *dsdb SDB_REG_REF = slotcask_registry_get(db_root, object, &dinfo);
+        SlotcaskDb *dsdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
         size_t found = 0;
         int bad = !dsdb;
         for (size_t i = 0; !bad && i < key_count; i++) {
-            int ex = slotcask_exists(dsdb, dk[i].key, dk[i].len);
+            int ex = slotcask_exists(dsdb, dk[i].key, dk[i].klen);
             if (ex < 0) bad = 1; else found += (size_t)ex;
         }
         if (bad) OUT("{\"error\":\"storage read failed\"}\n");
         else bulk_delete_dry_reply(found, key_count - found);
-        for (size_t i = 0; i < key_count; i++) free(dk[i].key);
-        free(dk); free(raw);
-        return bad ? 1 : 0;
+        ret = bad ? 1 : 0;
+        goto done;
     }
     if (key_count > (size_t)INT_MAX) { err = "out of memory"; goto parse_fail; }
 
-    char **keys = malloc(key_count * sizeof(char *));
-    size_t *klens = malloc(key_count * sizeof(size_t));
-    if (!keys || !klens) { free(keys); free(klens); err = "out of memory"; goto parse_fail; }
-    for (size_t i = 0; i < key_count; i++) { keys[i] = dk[i].key; klens[i] = dk[i].len; }
-    free(dk); dk = NULL;
-    int key_count_i = (int)key_count;
-    goto parsed;
-
-parse_fail:
-    for (size_t i = 0; i < key_count; i++) free(dk[i].key);
-    free(dk); free(raw);
-    OUT("{\"error\":\"%s\"}\n", err ? err : "invalid key");
-    return 1;
-
-parsed:;
     char idx_fields[MAX_FIELDS][256];
     enum IndexType idx_types[MAX_FIELDS];
     int nidx = load_index_specs(db_root, object, idx_fields, idx_types,
@@ -1903,169 +2030,59 @@ parsed:;
         /* D16: fail before any mutation rather than skip index upkeep. */
         int e = errno ? errno : EIO;
         OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
-        for (int i = 0; i < key_count_i; i++) free(keys[i]);
-        free(keys); free(klens); free(raw);
-        return 1;
+        ret = 1;
+        goto done;
     }
     for (int _i = 0; _i < nidx; _i++) idx_fields[_i][255] = '\0';  /* re-term for static analyzer; see storage.c:991 comment */
-    TypedSchema *ts = load_typed_schema(db_root, object);
 
-    /* Compute hashes + shard_ids; bucket-sort into per-shard worker arrays.
-       Was insertion sort O(n²) — at 10K keys with random shard distribution
-       that's ~50M swaps before parallel_for even starts. Bucket-sort is
-       O(n + splits), matches the bulk-insert / bulk-update pattern. */
-    uint8_t (*hashes)[16] = malloc(key_count_i * sizeof(uint8_t[16]));
-    int *shard_ids = malloc(key_count_i * sizeof(int));
-    int *start_slots = malloc(key_count_i * sizeof(int));
-
-    for (int i = 0; i < key_count_i; i++) {
-        compute_hash_raw(keys[i], klens[i], hashes[i]);
-        shard_ids[i] = compute_record_shard(hashes[i], sch.splits);
-        start_slots[i] = 0;
-    }
-
-    int *shard_counts = calloc(sch.splits, sizeof(int));
-    for (int i = 0; i < key_count_i; i++) shard_counts[shard_ids[i]]++;
-    int *worker_shards = NULL, *shard_to_worker = NULL;
-    int nshard_groups = build_shard_worker_map(shard_counts, sch.splits,
-                                                &worker_shards, &shard_to_worker);
-
-    BulkDelShardWork *workers = nshard_groups > 0
-        ? calloc(nshard_groups, sizeof(BulkDelShardWork)) : NULL;
-    for (int g = 0; g < nshard_groups; g++) {
-        int s = worker_shards[g];
-        int cnt = shard_counts[s];
-        workers[g].db_root = db_root;
-        workers[g].object = object;
-        workers[g].sch = &sch;
-        workers[g].keys = malloc(cnt * sizeof(char *));
-        workers[g].klens = malloc(cnt * sizeof(size_t));
-        workers[g].hashes = malloc(cnt * sizeof(uint8_t[16]));
-        workers[g].shard_slots = malloc(cnt * sizeof(int));
-        workers[g].key_count = 0;
-        workers[g].idx_fields = idx_fields;
-        workers[g].idx_types = idx_types;
-        workers[g].nidx = nidx;
-        workers[g].ts = ts;
-        workers[g].deleted = 0;
-        workers[g].idx_vals = calloc(nidx, sizeof(uint8_t **));
-        workers[g].idx_lens = calloc(nidx, sizeof(size_t *));
-        for (int fi = 0; fi < nidx; fi++) {
-            workers[g].idx_vals[fi] = calloc(cnt, sizeof(uint8_t *));
-            workers[g].idx_lens[fi] = calloc(cnt, sizeof(size_t));
+    BulkDelResult res = {0};
+    {   /* scope: the registry ref must not be live across the labels below */
+    SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
+    if (sdb) {
+        BulkDelPlan plan = {
+            .sdb = sdb, .db_root = db_root, .object = object, .sch = &sch,
+            .ts = load_typed_schema(db_root, object),
+            .idx_fields = idx_fields, .idx_types = idx_types, .nidx = nidx,
+        };
+        int brc = bulk_delete_chunks(&plan, dk, key_count, held, 0, db_root, &res);
+        if (brc != BULK_DEL_OK) {
+            if (brc == BULK_DEL_BUDGET) OUT(BULK_DEL_KEYS_ERR);
+            else OUT("{\"error\":\"out of memory\"}\n");
+            ret = 1;
+            goto done;
         }
+    } else {
+        LOG_WARN(LOG_SUB_SLOTCASK, "bulk-delete: slotcask_registry_get failed for %s/%s", db_root, object);
     }
-    /* Single pass — place each record into its bucket's next slot. */
-    for (int i = 0; i < key_count_i; i++) {
-        int w = shard_to_worker[shard_ids[i]];
-        int slot = workers[w].key_count++;
-        workers[w].keys[slot] = keys[i];
-        workers[w].klens[slot] = klens[i];
-        memcpy(workers[w].hashes[slot], hashes[i], 16);
-        workers[w].shard_slots[slot] = start_slots[i];
-    }
-    free(shard_counts); free(worker_shards); free(shard_to_worker);
-
-    /* Phase 1: Parallel shard tombstoning */
-    parallel_for_io(bulk_del_shard_worker, workers, nshard_groups, sizeof(BulkDelShardWork));
-
-    /* Request execution: one deferred request over every worker's prepared
-       input (ascending shard order). Exactly one execute per command. */
-    {
-        size_t np = 0;
-        for (int g = 0; g < nshard_groups; g++)
-            if (workers[g].prepared) np++;
-        SlotcaskBulkShardInput *inputs = np ? calloc(np, sizeof(*inputs)) : NULL;
-        size_t k = 0;
-        for (int g = 0; g < nshard_groups; g++)
-            if (workers[g].prepared) inputs[k++] = workers[g].input;
-        if (np && !inputs) {
-            for (int g = 0; g < nshard_groups; g++)
-                if (workers[g].prepared) workers[g].input.rc = -1;
-        } else if (np) {
-            SlotcaskSchemaInfo info = {
-                .splits = sch.splits, .slot_size = sch.slot_size,
-                .streams = sch.streams,
-            };
-            SlotcaskDb *xsdb SDB_REG_REF =
-                slotcask_registry_get(db_root, object, &info);
-            uint64_t _commit_t0 = now_us();
-            int xrc = xsdb ? bulk_execute_prepared(xsdb, inputs, np, 0) : -1;
-            commit_lock_hold_record(_commit_t0, db_root, object);
-            (void)xrc;
-            k = 0;
-            for (int g = 0; g < nshard_groups; g++)
-                if (workers[g].prepared) workers[g].input.rc = inputs[k++].rc;
-        }
-        free(inputs);
-        for (int g = 0; g < nshard_groups; g++)
-            bulk_del_finish_request(&workers[g]);
     }
 
-    /* Phase 2: Parallel index cleanup — one thread per index. Skipped for
-       v2: the per-record pre_commit hook in bulk_del_shard_worker_v2 already
-       drops the btree entries under the kf-shard wrlock. */
-    int total_deleted = 0;
-    int any_durability_degraded = 0;
-    for (int g = 0; g < nshard_groups; g++) {
-        total_deleted += workers[g].deleted;
-        any_durability_degraded |= workers[g].durability_degraded;
+    if (res.deleted > 0) {
+        update_count(db_root, object, -(int)res.deleted);
+        update_deleted_count(db_root, object, (int)res.deleted);
     }
-
-    /* v2 drops btree index entries inside the per-record pre_commit hook
-       in bulk_del_shard_worker_v2 (under the kf-shard wrlock), so no
-       post-pass index cleanup is needed here. */
-
-    /* Cleanup workers */
-    for (int g = 0; g < nshard_groups; g++) {
-        free(workers[g].keys);
-        free(workers[g].klens);
-        free(workers[g].hashes);
-        free(workers[g].shard_slots);
-        for (int fi = 0; fi < nidx; fi++) {
-            free(workers[g].idx_vals[fi]);
-            free(workers[g].idx_lens[fi]);
-        }
-        free(workers[g].idx_vals);
-        free(workers[g].idx_lens);
-    }
-    free(workers);
-
-    if (total_deleted > 0) {
-        update_count(db_root, object, -total_deleted);
-        update_deleted_count(db_root, object, total_deleted);
-    }
-
-    if (any_durability_degraded)
+    if (res.durability_degraded)
         OUT("{\"error\":\"durability outcome pending; do not retry blindly\"}\n");
     else
-        OUT("{\"deleted\":%d}\n", total_deleted);
-    for (int i = 0; i < key_count_i; i++) free(keys[i]);
-    free(keys); free(klens); free(hashes); free(shard_ids); free(start_slots); free(raw);
-    return any_durability_degraded ? 1 : 0;
+        OUT("{\"deleted\":%zu}\n", res.deleted);
+    ret = res.durability_degraded ? 1 : 0;
+    goto done;
+
+parse_fail:
+    if (over_budget) OUT(BULK_DEL_KEYS_ERR);
+    else OUT("{\"error\":\"%s\"}\n", err ? err : "invalid key");
+    ret = 1;
+done:
+    for (size_t i = 0; i < key_count; i++) free(dk[i].key);
+    free(dk); free(raw);
+    return ret;
 }
 
 int cmd_bulk_delete_ex(const char *db_root, const char *object, const char *input, int dry) {
     size_t len = 0;
     char *raw = NULL;
-    if (input) {
-        raw = read_file(input, &len);
-    } else {
-        size_t cap = 65536, pos = 0;
-        raw = malloc(cap);
-        if (raw) {
-            int c;
-            while ((c = fgetc(stdin)) != EOF) {
-                if (pos >= cap - 1) {
-                    cap *= 2;
-                    char *t = xrealloc_or_free(raw, cap);
-                    if (!t) { raw = NULL; break; }
-                    raw = t;
-                }
-                raw[pos++] = c;
-            }
-            if (raw) { raw[pos] = '\0'; len = pos; }
-        }
+    if (typed_bulk_read_source(input, &raw, &len) && errno == ENOMEM) {
+        OUT(BULK_DEL_KEYS_ERR);
+        return 1;
     }
     return bulk_delete_run(db_root, object, raw, len, 1, dry);
 }
@@ -2224,215 +2241,6 @@ int cmd_bulk_update_json_string(const char *db_root, const char *object, char *j
     return bulk_upd_json_run(db_root, object, json_str, 0, NULL, NULL, 0);
 }
 
-/* === v2 bulk-delete-criteria parallel-shard infrastructure ===
- * The criteria scan in Phase 1 produces a flat list of matched keys.
- * Phase 2 buckets them by their kf shard (slotcask byte order) and fans
- * out one worker per bucket. Each worker calls
- * slotcask_bulk_delete_in_kfshard with the bucket's records under one
- * kf wrlock. The pre_commit hook fires per record under the wrlock and
- * folds CAS re-verification + index drop into a single callback —
- * non-zero return skips the record (CAS rejection) so the kf entry
- * stays live. */
-
-typedef struct {
-    SlotcaskDb     *sdb;
-    const char     *db_root;
-    const char     *object;
-    const Schema   *sch;
-    TypedSchema    *ts;
-    CriteriaNode   *tree;
-    FieldSchema    *fs;
-    CriteriaNode *cas_tree;
-    FieldSchema *cas_fs;
-    char          (*idx_fields)[256];
-    const enum IndexType *idx_types;  /* [nidx] — NULL = all btree */
-    int             nidx;
-    /* per-shard records */
-    char          **keys;
-    size_t         *klens;
-    uint8_t       (*hashes)[16];
-    int             count;
-    /* result */
-    int             deleted;
-    int             skipped;
-    int             errors;
-    int             durability_degraded;
-    /* Deferred-request input + worker-owned scratch. */
-    SlotcaskBulkShardInput input;
-    int             prepared;
-    SlotcaskBulkRec *batch;
-    void            *ctxs;
-} BulkDelCritShardWork;
-
-typedef struct {
-    BulkDelCritShardWork *w;
-    int                    ki;
-    int                    error;
-} V2BulkDelCritCtx;
-
-/* Legacy per-record hook for criteria-based bulk delete (no indexes).
-   Only does criteria + CAS check; index drops are handled by the
-   windowed apply_window path when nidx > 0. */
-static int bulk_del_crit_check(V2BulkDelCritCtx *ctx,const uint8_t *value,
-    size_t len,uint8_t flags){
-    BulkDelCritShardWork *w=ctx->w;int matched=0;
-    if(criteria_match_tree_checked(value,len,w->tree,w->fs,flags,&matched)){
-        ctx->error=errno?errno:EILSEQ;return -1;
-    }
-    if(!matched)return -1;
-    if(w->cas_tree){
-        int result=cas_match_tree_checked(value,len,w->cas_tree,w->cas_fs,flags);
-        if(result<0)ctx->error=errno?errno:EILSEQ;
-        if(result<=0)return -1;
-    }
-    return 0;
-}
-
-static int v2_bulk_del_crit_pre_commit_bulk(const SlotcaskOldRecord *old,
-    SlotcaskBulkRec *rec){
-    V2BulkDelCritCtx *ctx=rec->user_ctx;
-    if(!old)return -1;
-    return bulk_del_crit_check(ctx,old->value,old->vlen,old->hdr2);
-}
-
-/* Batch prepare_window for criteria-based indexed bulk deletes: fires once
-   per window BEFORE the batch marker, rejects records that fail criteria
-   match or CAS check. BulkDelCritShardWork* is passed via ctx. Returns 0
-   (some records survived) or -1 (all rejected — the primitive will skip
-   the marker for this window). */
-static int v2_bulk_del_crit_prepare_window(SlotcaskBulkRec *recs,
-    const size_t *active,size_t nactive,void *ctx,void **out_window_state){
-    (void)ctx;*out_window_state=NULL;
-    for(size_t a=0;a<nactive;a++){
-        SlotcaskBulkRec *r=&recs[active[a]];
-        if(r->status!=0)continue;
-        if(!r->old_value){r->status=-1;continue;}
-        if(bulk_del_crit_check(r->user_ctx,r->old_value,r->old_vlen,r->old_hdr2))
-            r->status=-1;
-    }
-    return 0;
-}
-
-/* Batch apply_window for criteria-based indexed bulk deletes: fires once
-   per window AFTER the batch marker, performs the forward index diff
-   (old=OLD, new=NULL) for every active record. BulkDelCritShardWork* is
-   passed via ctx. Returns 0 on success, non-zero on I/O/OOM (triggers
-   batch abort sidecar + inverse in the primitive). */
-static int v2_bulk_del_crit_apply_window(SlotcaskBulkRec *recs,
-                                          const size_t *active, size_t nactive,
-                                          void *ctx, void *window_state) {
-    (void)window_state;
-    BulkDelCritShardWork *w = (BulkDelCritShardWork *)ctx;
-    int idx_failed = 0;
-    for (size_t a = 0; a < nactive; a++) {
-        size_t j = active[a];
-        SlotcaskBulkRec *r = &recs[j];
-        if (r->status != 0) continue;
-        if (!r->old_value) continue;
-
-        uint8_t hash[16];
-        compute_hash_raw(r->key, r->klen, hash);
-
-        for (int fi = 0; fi < w->nidx; fi++) {
-            enum IndexType itype = w->idx_types ? w->idx_types[fi] : IT_BTREE;
-            /* tg/bm consumers index the RAW payload (no tier byte) —
-               see v2_bulk_upd_delim_pre_commit_bulk. */
-            int raw_payload = (itype == IT_BITMAP || itype == IT_TRIGRAM);
-            uint8_t *buf = NULL; size_t blen = 0;
-            int have = raw_payload
-                ? build_index_payload_from_record(w->ts, r->old_value, r->old_vlen, r->old_hdr2,
-                                                  w->idx_fields[fi], &buf, &blen)
-                : typed_index_old_record_key(w->ts, r->old_value, r->old_vlen, r->old_hdr2,
-                                              w->idx_fields[fi], &buf, &blen);
-            if(have<0){idx_failed=1;free(buf);continue;}
-            if (!have)
-                continue;
-            UpdateIdxArg a2 = make_index_diff_arg(w->db_root, w->object,
-                                                   w->idx_fields[fi], w->sch->splits,
-                                                   itype, NULL, 0, buf, blen, hash,
-                                                   r->kf_shard, r->kf_slot);
-            update_idx_fn(&a2);
-            if (a2.out_error) idx_failed = 1;
-            free(buf);
-        }
-    }
-    return idx_failed ? -1 : 0;
-}
-
-static void *bulk_del_crit_shard_worker(void *arg) {
-    BulkDelCritShardWork *w = (BulkDelCritShardWork *)arg;
-    if (w->count == 0) return NULL;
-
-    /* All keys in this worker hash to the same kf shard (dispatcher
-       pre-sorted by compute_record_shard). */
-    int kf_shard_id = compute_record_shard(w->hashes[0], w->sch->splits);
-
-    SlotcaskBulkRec  *batch = calloc((size_t)w->count, sizeof(SlotcaskBulkRec));
-    V2BulkDelCritCtx *ctxs = calloc((size_t)w->count,sizeof(*ctxs));
-    if (!batch || !ctxs) {
-        LOG_ERROR(LOG_SUB_QUERY, "bulk_del_crit_shard_worker: alloc failed, skipping %d deletes", w->count);
-        free(batch); free(ctxs);
-        w->skipped = w->count;
-        return NULL;
-    }
-    for (int i = 0; i < w->count; i++) {
-        ctxs[i].w  = w;
-        ctxs[i].ki = i;
-        batch[i].key       = w->keys[i];
-        batch[i].klen      = w->klens[i];
-        batch[i].value     = NULL;
-        batch[i].vlen      = 0;
-        batch[i].user_ctx  = &ctxs[i];
-        batch[i].old_value = NULL;
-        batch[i].old_vlen  = 0;
-        batch[i].status    = 0;
-        batch[i].was_update = 0;
-    }
-    SlotcaskBulkDeleteOpts opts = {
-        .has_indexed_fields = (w->nidx > 0),
-    };
-    if (w->nidx > 0) {
-        opts.prepare_window = v2_bulk_del_crit_prepare_window;
-        opts.apply_window   = v2_bulk_del_crit_apply_window;
-        opts.bulk_hook_ctx  = w;
-    } else {
-        opts.pre_commit           = v2_bulk_del_crit_pre_commit_bulk;
-        /* CAS re-verification needs OLD even if there are no indexes;
-           force the batched read regardless of nidx. */
-        opts.pre_commit_needs_old = 1;
-    }
-    /* Deferred-request preparation: no mutation here. */
-    w->durability_degraded = 0;
-    opts.out_durability_degraded = &w->durability_degraded;
-    w->batch = batch; w->ctxs = ctxs;
-    memset(&w->input, 0, sizeof(w->input));
-    w->input.kf_shard_id = kf_shard_id;
-    w->input.recs = batch;
-    w->input.nrecs = (size_t)w->count;
-    w->input.kind = SLOTCASK_BULK_INPUT_DELETE;
-    w->input.opts.delete_ = opts;
-    w->prepared = 1;
-    return NULL;
-}
-
-/* Command-thread tail for the criteria-delete workers. */
-static void bulk_del_crit_finish_request(BulkDelCritShardWork *w) {
-    if (!w->prepared) return;
-    SlotcaskBulkRec *batch = w->batch;
-    if (w->input.rc != 0) {
-        for (int i = 0; i < w->count; i++)
-            if (batch[i].status == 0) batch[i].status = -1;
-    }
-    for (int i = 0; i < w->count; i++) {
-        V2BulkDelCritCtx *contexts=w->ctxs;
-        if(contexts[i].error)w->errors++;
-        else if(batch[i].status==0)w->deleted++;
-        else w->skipped++;
-    }
-    free(w->batch); free(w->ctxs);
-    w->batch = NULL; w->ctxs = NULL;
-}
-
 static void bulk_criteria_free(BulkCriteriaCtx *c) {
     for (int i = 0; i < c->count; i++) free(c->keys[i]);
     free(c->keys); free(c->klens); free(c->vlens);
@@ -2562,17 +2370,10 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         return 0;
     }
 
-    /* Phase 2: Write — for each key, acquire wrlock, re-verify, tombstone */
+    /* Phase 2: delete in chunks; the hooks re-verify criteria + CAS under the
+       kf wrlock and drop index entries for each deleted record. */
     TypedSchema *ts = load_typed_schema(db_root, object);
-    int deleted = 0, skipped = 0, errors = 0;
-    int any_durability_degraded = 0;
-
-    /* v2 fast path: bucket matched keys by kf shard, then fan out one
-       worker per bucket. Each worker calls slotcask_bulk_delete_in_kfshard
-       once — same lock-amortisation pattern bulk-insert / bulk-update /
-       bulk-delete (key-list) all use. The pre_commit hook re-verifies
-       criteria + CAS under the kf wrlock (returning non-zero skips the
-       record) and drops index entries for the deleted record. */
+    BulkDelResult res = {0};
     SlotcaskSchemaInfo info = {
         .splits = sch.splits, .slot_size = sch.slot_size,
         .streams = sch.streams,
@@ -2602,115 +2403,35 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         return 0;
     }
 
-    /* Compute hash + shard-id per matched key; bucket-sort into per-shard
-       workers. Same O(n + splits) pattern as cmd_bulk_insert and
-       cmd_bulk_delete (replaces the old O(n²) insertion sort). */
-    uint8_t (*hashes)[16] = malloc((size_t)matched * sizeof(uint8_t[16]));
-    int      *shard_ids   = malloc((size_t)matched * sizeof(int));
-    if (!hashes || !shard_ids) {
-        free(hashes); free(shard_ids);
-        OUT("{\"error\":\"oom: bulk_delete_criteria\"}\n");
-        free_criteria_tree(cas_tree);
-        bulk_criteria_free(&ctx); free_criteria_tree(tree);
-        return 1;
-    }
-    for (int i = 0; i < matched; i++) {
-        compute_hash_raw(ctx.keys[i], ctx.klens[i], hashes[i]);
-        shard_ids[i] = compute_record_shard(hashes[i], sch.splits);
-    }
-
-    int *shard_counts = calloc(sch.splits, sizeof(int));
-    if (!shard_counts) {
-        free(hashes); free(shard_ids);
-        OUT("{\"error\":\"oom: bulk_delete_criteria buckets\"}\n");
-        free_criteria_tree(cas_tree);
-        bulk_criteria_free(&ctx); free_criteria_tree(tree);
-        return 1;
-    }
-    for (int i = 0; i < matched; i++) shard_counts[shard_ids[i]]++;
-    int *worker_shards = NULL, *shard_to_worker = NULL;
-    int nshard_groups = build_shard_worker_map(shard_counts, sch.splits,
-                                                &worker_shards, &shard_to_worker);
-
-    BulkDelCritShardWork *workers = nshard_groups > 0
-        ? calloc(nshard_groups, sizeof(BulkDelCritShardWork)) : NULL;
-    if (nshard_groups < 0 || (nshard_groups > 0 && !workers)) {
-        free(workers); free(worker_shards); free(shard_to_worker);
-        free(shard_counts); free(hashes); free(shard_ids);
-        OUT("{\"error\":\"oom: bulk_delete_criteria workers\"}\n");
-        free_criteria_tree(cas_tree);
-        bulk_criteria_free(&ctx); free_criteria_tree(tree);
-        return 1;
-    }
-    for (int g = 0; g < nshard_groups; g++) {
-        int s = worker_shards[g];
-        int cnt = shard_counts[s];
-        workers[g].sdb = sdb;
-        workers[g].db_root = db_root;
-        workers[g].object  = object;
-        workers[g].sch     = &sch;
-        workers[g].ts      = ts;
-        workers[g].tree    = tree;
-        workers[g].fs      = &fs;
-        workers[g].cas_tree = cas_tree;
-        workers[g].cas_fs = &cas_fs;
-        workers[g].idx_fields = idx_fields;
-        workers[g].idx_types  = idx_types;
-        workers[g].nidx       = nidx;
-        workers[g].keys   = malloc((size_t)cnt * sizeof(char *));
-        workers[g].klens  = malloc((size_t)cnt * sizeof(size_t));
-        workers[g].hashes = malloc((size_t)cnt * sizeof(uint8_t[16]));
-        workers[g].count  = 0;
-    }
-    for (int i = 0; i < matched; i++) {
-        int w = shard_to_worker[shard_ids[i]];
-        int slot = workers[w].count++;
-        workers[w].keys[slot] = ctx.keys[i];   /* shallow ref; freed once below */
-        workers[w].klens[slot] = ctx.klens[i];
-        memcpy(workers[w].hashes[slot], hashes[i], 16);
-    }
-
-    parallel_for(bulk_del_crit_shard_worker, workers, nshard_groups,
-                  sizeof(BulkDelCritShardWork));
-
-    /* Request execution: one deferred request over every worker's prepared
-       input (ascending shard order). Exactly one execute per command. */
-    {
-        size_t np = 0;
-        for (int g = 0; g < nshard_groups; g++)
-            if (workers[g].prepared) np++;
-        SlotcaskBulkShardInput *inputs = np ? calloc(np, sizeof(*inputs)) : NULL;
-        size_t k = 0;
-        for (int g = 0; g < nshard_groups; g++)
-            if (workers[g].prepared) inputs[k++] = workers[g].input;
-        if (np && !inputs) {
-            for (int g = 0; g < nshard_groups; g++)
-                if (workers[g].prepared) workers[g].input.rc = -1;
-        } else if (np) {
-            uint64_t _commit_t0 = now_us();
-            int xrc = bulk_execute_prepared(sdb, inputs, np, 0);
-            commit_lock_hold_record(_commit_t0, db_root, object);
-            (void)xrc;
-            k = 0;
-            for (int g = 0; g < nshard_groups; g++)
-                if (workers[g].prepared) workers[g].input.rc = inputs[k++].rc;
+    BulkDelPlan plan = {
+        .sdb = sdb, .db_root = db_root, .object = object, .sch = &sch, .ts = ts,
+        .idx_fields = idx_fields, .idx_types = idx_types, .nidx = nidx,
+        .tree = tree, .fs = &fs, .cas_tree = cas_tree, .cas_fs = &cas_fs,
+    };
+    BulkMatch *m = malloc((size_t)matched * sizeof(*m));
+    int brc = m ? BULK_DEL_OK : BULK_DEL_OOM;
+    if (m) {
+        for (int i = 0; i < matched; i++) {
+            uint8_t h[16];
+            compute_hash_raw(ctx.keys[i], ctx.klens[i], h);
+            m[i] = (BulkMatch){ ctx.keys[i], ctx.klens[i], ctx.vlens[i],
+                                compute_record_shard(h, sch.splits) };
         }
-        free(inputs);
-        for (int g = 0; g < nshard_groups; g++)
-            bulk_del_crit_finish_request(&workers[g]);
+        /* No dedupe: a repeated match is found once and then skipped. */
+        qsort(m, (size_t)matched, sizeof(*m), bulk_match_cmp);
+        brc = bulk_delete_chunks(&plan, m, (size_t)matched, ctx.buffer_bytes, 1,
+                                 db_root, &res);
     }
-
-    for (int g = 0; g < nshard_groups; g++) {
-        deleted += workers[g].deleted;
-        skipped += workers[g].skipped;
-        errors += workers[g].errors;
-        any_durability_degraded |= workers[g].durability_degraded;
-        free(workers[g].keys);
-        free(workers[g].klens);
-        free(workers[g].hashes);
+    free(m);
+    if (brc != BULK_DEL_OK) {
+        if (brc == BULK_DEL_BUDGET) OUT(QUERY_BUFFER_ERR);
+        else OUT("{\"error\":\"out of memory\"}\n");
+        free_criteria_tree(cas_tree);
+        bulk_criteria_free(&ctx); free_criteria_tree(tree);
+        return 1;
     }
-    free(workers); free(hashes); free(shard_ids);
-    free(shard_counts); free(worker_shards); free(shard_to_worker);
+    int deleted = (int)res.deleted, skipped = (int)res.skipped, errors = (int)res.errors;
+    int any_durability_degraded = res.durability_degraded;
 
     if (deleted > 0) {
         update_count(db_root, object, -deleted);
@@ -2737,13 +2458,6 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
    chunks sized to the query memory budget (typed_bulk_update_matched): every row is
    re-checked against the criteria and `if` under the kf-shard lock, so a record that
    changed since matching is skipped. Replies aggregate over chunks. */
-typedef struct { char *key; size_t klen, vlen; int shard; } BulkMatch;
-static int bulk_match_cmp(const void *a, const void *b) {
-    const BulkMatch *x = a, *y = b;
-    if (x->shard != y->shard) return x->shard < y->shard ? -1 : 1;
-    if (x->klen != y->klen) return x->klen < y->klen ? -1 : 1;
-    return memcmp(x->key, y->key, x->klen);
-}
 
 int cmd_bulk_update(const char *db_root, const char *object,
                     const char *criteria_json, const char *value_json,
@@ -2905,7 +2619,17 @@ int cmd_bulk_update(const char *db_root, const char *object,
         for (size_t i = pos; i < pos + end; i++) { keys[i] = m[i].key; klens[i] = m[i].klen; }
         rc = typed_bulk_update_matched(db_root, object, &sch, ts, NULL, keys + pos, klens + pos,
                                        end, value_json, tree, &fs, cas, &cas_fs,
-                                       mvlens + pos, dry_run, &agg, probe, n);
+                                       mvlens + pos, dry_run, &agg, probe, n,
+                                       br || dry_run ? 0 : qlimit - ctx.buffer_bytes);
+#ifdef TEST_BUILD
+        {
+            size_t peak = ctx.buffer_bytes +
+                          atomic_load(&g_shard_test_bulk_used_at_check) +
+                          atomic_load(&g_shard_test_bulk_need);
+            if (peak > atomic_load(&g_shard_test_bulk_upd_peak))
+                atomic_store(&g_shard_test_bulk_upd_peak, peak);
+        }
+#endif
         pos += end;
         if (agg.pending || agg.global_error || rc) {
             agg.global_error |= !agg.pending;

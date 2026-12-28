@@ -239,6 +239,16 @@ extern _Atomic size_t g_shard_test_bt_merge_hwm;
 extern _Atomic size_t g_shard_test_bt_merge_probe_opens;
 extern _Atomic size_t g_shard_test_bt_merge_peak_calls;
 extern _Atomic size_t g_shard_test_bulk_used_at_check;
+/* Budgeted bulk delete / criteria update (query_bulk.c): chunks executed,
+ * the largest per-chunk need, the bytes held beside the chunks, value-size
+ * lookups, the largest held+used+estimate of any criteria-update chunk, and a
+ * one-shot failure of the next bulk request setup. */
+extern _Atomic size_t g_shard_test_bulk_del_chunks;
+extern _Atomic size_t g_shard_test_bulk_del_need;
+extern _Atomic size_t g_shard_test_bulk_del_held;
+extern _Atomic size_t g_shard_test_bulk_del_lookups;
+extern _Atomic size_t g_shard_test_bulk_upd_peak;
+extern _Atomic int g_shard_test_fail_request_begin;
 void shard_test_bulk_engine_add(size_t n);
 void shard_test_bulk_engine_sub(size_t n);
 void shard_test_bulk_index_add(size_t n);
@@ -320,6 +330,12 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bt_merge_probe_opens, 0);
     atomic_store(&g_shard_test_bt_merge_peak_calls, 0);
     atomic_store(&g_shard_test_bulk_used_at_check, 0);
+    atomic_store(&g_shard_test_bulk_del_chunks, 0);
+    atomic_store(&g_shard_test_bulk_del_need, 0);
+    atomic_store(&g_shard_test_bulk_del_held, 0);
+    atomic_store(&g_shard_test_bulk_del_lookups, 0);
+    atomic_store(&g_shard_test_bulk_upd_peak, 0);
+    atomic_store(&g_shard_test_fail_request_begin, 0);
     shard_test_bulk_live_reset();
 }
 

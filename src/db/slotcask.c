@@ -211,6 +211,12 @@ _Atomic size_t g_shard_test_bt_merge_hwm;
 _Atomic size_t g_shard_test_bt_merge_probe_opens;
 _Atomic size_t g_shard_test_bt_merge_peak_calls;
 _Atomic size_t g_shard_test_bulk_used_at_check;
+_Atomic size_t g_shard_test_bulk_del_chunks;
+_Atomic size_t g_shard_test_bulk_del_need;
+_Atomic size_t g_shard_test_bulk_del_held;
+_Atomic size_t g_shard_test_bulk_del_lookups;
+_Atomic size_t g_shard_test_bulk_upd_peak;
+_Atomic int g_shard_test_fail_request_begin;
 static _Atomic size_t g_shard_test_bulk_live_engine;
 static _Atomic size_t g_shard_test_bulk_live_index;
 static void bulk_test_hwm_raise(_Atomic size_t *hwm, size_t v) {
@@ -6689,6 +6695,53 @@ int slotcask_get_ex(SlotcaskDb *db,
     return -1;
 }
 
+size_t slotcask_value_len(SlotcaskDb *db, const void *key, size_t klen,
+                          size_t on_error) {
+    uint8_t hash[16];
+    compute_hash(key, klen, hash);
+    int sid_kf = shard_for_hash(hash, db->num_shards);
+    char kf_path[PATH_MAX];
+    kf_path_for(kf_path, db->data_dir, sid_kf);
+    SlotRef *kf_ref = (db->kf_slot_refs) ? &db->kf_slot_refs[sid_kf] : NULL;
+
+    for (int attempt = 0; attempt < SLOTCASK_GET_MAX_RETRIES; attempt++) {
+        SlotcaskKfHandle kh;
+        if (kfcache_acquire_direct(&kh, kf_ref, kf_path,
+                                   db->slots_per_shard, db, sid_kf) != 0)
+            return on_error;
+        uint8_t flag, stream_id;
+        uint16_t file_id;
+        uint32_t offset;
+        if (kf_lookup(&kh, hash, key, klen, db->data_dir,
+                      &flag, &stream_id, &file_id, &offset) < 0) {
+            kfcache_release(&kh);
+            return 0;
+        }
+        char path[PATH_MAX];
+        seg_path_for(path, db->data_dir, stream_id, file_id);
+        SlotcaskSegHandle sh;
+        SlotRef *seg_ref = seg_ref_for(db, stream_id, file_id);
+        if (segcache_acquire_direct(&sh, seg_ref, path) != 0) {
+            kfcache_release(&kh);
+            return on_error;
+        }
+        if (!seg_rec_extent_ok(sh.map, sh.map_size, offset)) {
+            segcache_release(&sh);
+            kfcache_release(&kh);
+            return on_error;
+        }
+        const uint8_t *rec = sh.map + offset;
+        int match = seg_rec_live_with_hash(rec, hash) &&
+                    seg_rec_klen(rec) == klen &&
+                    memcmp(rec + 24, key, klen) == 0;
+        size_t vlen = match ? seg_rec_vlen(rec) : 0;
+        segcache_release(&sh);
+        kfcache_release(&kh);
+        if (match) return vlen;
+    }
+    return on_error;
+}
+
 /* ============================================================ Open / close */
 
 static int data_file_id_from_name(const char *name) {
@@ -8389,6 +8442,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
         cand_cnt  = calloc(span, sizeof(*cand_cnt));
         cand_done = calloc(span, sizeof(*cand_done));
         if (!cands || !cand_base || !cand_cnt || !cand_done) goto oom;
+        BULK_ENG_ADD(span * (4 * sizeof(*cands) + 3 * sizeof(int)));
     }
 
     for (size_t i = begin; i < end; i++) {
@@ -8526,6 +8580,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
                 s->needs_write = 0;
             }
         }
+        BULK_ENG_SUB(span * (4 * sizeof(*cands) + 3 * sizeof(int)));
         free(cands); free(cand_base); free(cand_cnt); free(cand_done);
         cands = NULL; cand_base = NULL; cand_cnt = NULL; cand_done = NULL;
     }
@@ -10481,6 +10536,12 @@ static void bulk_mutation_txn_free_state(BulkMutationTxn *txn) {
 static SlotcaskBulkRequest *slotcask_bulk_request_begin(
         SlotcaskDb *db, const int *touched_shards, size_t ntouched) {
     if (!db || !touched_shards || ntouched == 0) return NULL;
+#ifdef TEST_BUILD
+    if (atomic_exchange(&g_shard_test_fail_request_begin, 0)) {
+        errno = ENOMEM;
+        return NULL;
+    }
+#endif
     SlotcaskBulkRequest *req = calloc(1, sizeof(*req));
     if (!req) return NULL;
     BULK_ENG_ADD(sizeof(*req));

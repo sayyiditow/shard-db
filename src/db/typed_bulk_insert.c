@@ -428,6 +428,14 @@ static int bulk_check_duplicates(BulkRows *b){
         for(size_t i=1;i<b->nkeys;i++)
             if(!bulk_key_order(&b->keys[i-1],&b->keys[i]))return bulk_fail(EEXIST);
     }
+    /* The copies exist only for this check: free them and release exactly
+     * what bulk_track_key took. */
+    for(size_t i=0;i<b->nkeys;i++){
+        bulk_release(&b->memory,b->keys[i].len+1);
+        free(b->keys[i].key);
+    }
+    bulk_release(&b->memory,b->key_cap*sizeof(*b->keys));
+    free(b->keys);b->keys=NULL;b->nkeys=b->key_cap=0;
     return 0;
 }
 /* Decode a JSON string span. validate: 0 none, 1 reject NUL/control (record
@@ -1508,6 +1516,10 @@ typedef struct {
     BulkUpdAgg *agg;                     /* accumulate instead of printing (matched mode) */
     const TypedBulkIndexProbe *probe;    /* borrowed request-scoped index probe */
     size_t request_records;              /* whole criteria update (0 -> this command) */
+    /* Budget for this command; 0 = all of QUERY_BUFFER_MB. A criteria update
+     * passes what its match set leaves, which is never 0 here: the chunk
+     * boundary check refuses first. */
+    size_t mem_limit;
 } BulkOpts;
 
 static int bulk_from_matched(BulkRows *b,const BulkOpts *o){
@@ -1632,14 +1644,16 @@ size_t typed_bulk_update_matched_chunk_boundary(const Schema *sc,const TypedSche
     dummy.bulk_commit_window=g_db?g_db->bulk_commit_window:0;
     BulkChunkPlan p={&dummy,sc,ts,fields,types,nidx,mvlens,shards,patch,patch_len,pool,probe,
                      request_total,dry_run};
-    size_t cap=limit/2;
-    if(limit>buffer_bytes&&limit-buffer_bytes>cap)cap=limit-buffer_bytes;
+    /* One budget: a chunk gets what the retained match set leaves. A dry run
+     * writes nothing and keeps the full budget, so it never degrades to one
+     * row per chunk. */
+    size_t cap=dry_run?limit:limit>buffer_bytes?limit-buffer_bytes:0;
     /* The need only grows with the prefix, so gallop and then bisect for the
-     * longest prefix within cap; one row may use the whole limit. */
+     * longest prefix within cap. */
     size_t lo=1,hi=0,lo_need=0,step=1;
     if(bulk_chunk_need(&p,1,&lo_need))goto bad;
-    if(lo_need>limit){
-        if(err&&errcap)bulk_need_format_error(err,errcap,lo_need);
+    if(lo_need>cap){
+        if(err&&errcap)bulk_need_format_error(err,errcap,need_add(lo_need,buffer_bytes));
         return 1;
     }
     while(lo_need<=cap&&lo<nremaining){
@@ -1659,6 +1673,41 @@ size_t typed_bulk_update_matched_chunk_boundary(const Schema *sc,const TypedSche
 bad:
     if(err&&errcap)snprintf(err,errcap,errno==ENOMEM?"out of memory":"invalid packed bulk input");
     return 1;
+}
+
+/* The engine's delete planning arrays and marker slot, per record, which
+ * slotcask_bulk_commit_bytes does not name. */
+#define BULK_DEL_PLAN_BYTES 160u
+static size_t bulk_del_group_need(const SlotcaskDb *db,size_t n,size_t max_old,int nidx,int raw_payload){
+    size_t need=slotcask_bulk_commit_bytes(db,n);
+    if(raw_payload)need=need_add(need,max_old);   /* apply_window builds the raw field */
+    if(nidx>0)need=need_add(need,BT_MAX_VAL_LEN);
+    return need;
+}
+int typed_bulk_delete_chunk_end(const SlotcaskDb *db,const int *shards,const size_t *old_lens,
+    size_t n,size_t pos,size_t max_records,int nidx,int raw_payload,size_t avail,
+    size_t *end_out,size_t *need_out){
+    size_t closed=0,per_rec=0,groups=0,count=0,max_old=0,need=0,end=pos;
+    while(end<n&&end-pos<max_records){
+        int fresh=end==pos||shards[end]!=shards[end-1];
+        size_t c=closed,g=groups,k=count,m=max_old;
+        if(fresh){
+            if(g)c=need_add(c,bulk_del_group_need(db,k,m,nidx,raw_payload));
+            g++;k=0;m=0;
+        }
+        k++;
+        if(old_lens[end]>m)m=old_lens[end];
+        size_t r=need_add(per_rec,need_add(old_lens[end],BULK_DEL_PLAN_BYTES));
+        size_t total=need_add(slotcask_bulk_request_bytes(db->num_shards,g),
+                              need_add(r,need_add(c,bulk_del_group_need(db,k,m,nidx,raw_payload))));
+        if(total>avail){
+            if(end==pos){*end_out=pos;*need_out=total;return -1;}
+            break;
+        }
+        closed=c;groups=g;count=k;max_old=m;per_rec=r;need=total;end++;
+    }
+    *end_out=end;*need_out=need;
+    return 0;
 }
 
 static size_t bulk_row_est_old(const BulkRow *r,const BulkShared *x){
@@ -1832,7 +1881,7 @@ static int typed_bulk_command(const char *root,const char *object,
         OUT("{\"error\":\"%s\"}\n",ixerr);return 1;
     }
     SlotcaskDb *owned SDB_REG_REF=NULL;
-    BulkRows b={.update=update};b.memory.limit=g_query_buffer_max_bytes;
+    BulkRows b={.update=update};b.memory.limit=o->mem_limit?o->mem_limit:g_query_buffer_max_bytes;
     atomic_init(&b.memory.used,0);
     BulkShared shared={.ts=ts,.sc=sc,.root=root,.object=object,.indexes=(const char (*)[256])indexes,
         .index_types=index_types,.nidx=nidx,.patch=o->patch,.patch_len=o->patch?strlen(o->patch):0,
@@ -2249,15 +2298,15 @@ int typed_bulk_update_matched(const char *root,const char *object,const Schema *
     const TypedSchema *ts,SlotcaskDb *borrowed,char **keys,const size_t *klens,size_t n,
     const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
     const size_t *mvlens,int dry,BulkUpdAgg *agg,
-    const TypedBulkIndexProbe *probe,size_t request_records){
+    const TypedBulkIndexProbe *probe,size_t request_records,size_t mem_limit){
     BulkOpts o={.update=1,.dry=dry,.mkeys=keys,.mklens=klens,.mvlens=mvlens,.nm=n,.patch=patch,
         .crit=crit,.crit_fs=crit_fs,.cas=cas,.cas_fs=cas_fs,.agg=agg,.probe=probe,
-        .request_records=request_records};
+        .request_records=request_records,.mem_limit=mem_limit};
     return typed_bulk_command(root,object,sc,ts,borrowed,NULL,0,0,0,&o);
 }
 /* File and inline JSON meet here before any legacy parser/default/index access.
  * A short read is a request failure; the full buffer lives through execute. */
-static int bulk_read_source(const char *path,char **out,size_t *length){
+int typed_bulk_read_source(const char *path,char **out,size_t *length){
     *out=NULL;*length=0;
     int fd=path?open(path,O_RDONLY):dup(STDIN_FILENO);if(fd<0)return -1;
     size_t limit=g_query_buffer_max_bytes,capacity=limit/4<16384?limit/4:16384;
@@ -2289,7 +2338,7 @@ static int bulk_read_source(const char *path,char **out,size_t *length){
 int typed_bulk_insert_source_ex(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,const char *input,int format,char delimiter,int if_not_exists,int dry){
     char *data=NULL;size_t len=0;
-    if(bulk_read_source(input,&data,&len)){
+    if(typed_bulk_read_source(input,&data,&len)){
         OUT("{\"error\":\"cannot read packed insert source within query memory limit\"}\n");return 1;}
     int rc=typed_bulk_insert_command_ex(root,object,sc,ts,NULL,data,len,format,delimiter,if_not_exists,dry);
     int saved=errno;free(data);errno=saved;return rc;

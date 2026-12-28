@@ -4,6 +4,15 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (bulk delete and update memory)
+
+- `bulk-delete` now stays within `QUERY_BUFFER_MB`: the key list is charged and large deletes run in chunks. **Behaviour change:** a key list (or a single record) that does not fit is refused with `query memory buffer exceeded`, nothing deleted.
+- Criteria `bulk-update` uses one budget for the match set and the chunk being written, instead of up to about twice. **Behaviour change:** large match sets run in smaller chunks, and one near the limit can be refused.
+- Keyed `bulk-update` frees its duplicate-check key copies before writing.
+- Fixed: a delete whose request failed during setup reported its rows as deleted.
+
+No wire, on-disk or config change.
+
 ## Unreleased (memory leaks)
 
 - Fixed a leak on every aggregate query with a numeric `having` value, and one per exiting thread that had evaluated a `regex` filter on an index.
