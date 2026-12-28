@@ -11,6 +11,8 @@
 #include <string.h>
 #include <stdio.h>
 
+#define DEC_SMALL_DIGITS 64   /* digit strings this short stay on the stack */
+
 void dec_init(dec_t *d) {
     d->weight = 0;
     d->dscale = 0;
@@ -18,9 +20,21 @@ void dec_init(dec_t *d) {
     d->ndigits = 0;
     d->cap = 0;
     d->digits = NULL;
+    d->borrowed = 0;
+}
+
+void dec_init_buf(dec_t *d, uint16_t *buf, uint16_t cap) {
+    dec_init(d);
+    d->digits = buf;
+    d->cap = cap;
+    d->borrowed = 1;
 }
 
 void dec_free(dec_t *d) {
+    if (d->borrowed) {   /* keep the buffer, drop the value */
+        d->weight = 0; d->dscale = 0; d->sign = DEC_SIGN_ZERO; d->ndigits = 0;
+        return;
+    }
     free(d->digits);
     dec_init(d);
 }
@@ -33,8 +47,14 @@ dec_status dec_reserve(dec_t *d, uint16_t limbs) {
         if (ncap > UINT16_MAX / 2) { ncap = limbs; break; }
         ncap = (uint16_t)(ncap * 2);
     }
-    uint16_t *grown = realloc(d->digits, (size_t)ncap * sizeof(uint16_t));
+    uint16_t *grown = d->borrowed
+        ? malloc((size_t)ncap * sizeof(uint16_t))
+        : realloc(d->digits, (size_t)ncap * sizeof(uint16_t));
     if (!grown) return DEC_ERR_NOMEM;
+    if (d->borrowed) {
+        memcpy(grown, d->digits, (size_t)d->cap * sizeof(uint16_t));
+        d->borrowed = 0;
+    }
     d->digits = grown;
     d->cap = ncap;
     return DEC_OK;
@@ -77,7 +97,7 @@ static int32_t dec_ddigits(const dec_t *d) {
 static dec_status dec_from_digits(dec_t *out, dec_sign sign,
                                   const char *dg, size_t ndig,
                                   long long m, int32_t dscale) {
-    dec_init(out);
+    dec_free(out);   /* out is initialised; a borrowed buffer is kept */
     out->dscale = dscale;
     out->sign = sign;
 
@@ -270,14 +290,14 @@ dec_status dec_parse(const char *val, size_t vlen, dec_t *out,
     long long m = E - (long long)frac_len + trail;
 
     if (ndig < 1 || ndig > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
-    size_t digit_bytes = (size_t)ndig;
-    char *dg = malloc(digit_bytes);
+    char small[DEC_SMALL_DIGITS];
+    char *dg = (size_t)ndig <= sizeof(small) ? small : malloc((size_t)ndig);
     if (!dg) return DEC_ERR_NOMEM;
     for (long long p = 0; p < ndig; p++)
         dg[p] = dec_run_digit(val, int_start, int_len, (size_t)(lz + p));
     dec_status st = dec_from_digits(out, neg ? DEC_SIGN_NEG : DEC_SIGN_POS,
                                     dg, (size_t)ndig, m, (int32_t)dscale);
-    free(dg);
+    if (dg != small) free(dg);
     return st;
 }
 
@@ -740,6 +760,7 @@ dec_status dec_div_avg(const dec_t *sum, uint64_t count, dec_t *out) {
         dg[nd - 1 - k] = c;
     }
     dec_t dv;
+    dec_init(&dv);
     dec_status st = dec_from_digits(&dv, DEC_SIGN_POS, dg, (size_t)nd, 0, 0);
     if (st != DEC_OK) return st;
 
@@ -950,26 +971,26 @@ dec_status dec_unpack(const uint8_t *buf, size_t len, dec_t *out) {
     if (dscale < (m < 0 ? -m : 0)) return DEC_ERR_PAYLOAD;
 
     if (nd < 1 || nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
-    size_t digit_bytes = (size_t)nd;
-    char *dg = malloc(digit_bytes);
+    char small[DEC_SMALL_DIGITS];
+    char *dg = (size_t)nd <= sizeof(small) ? small : malloc((size_t)nd);
     if (!dg) return DEC_ERR_NOMEM;
     for (long long k = 0; k < nd; k++) {
         uint8_t byte = buf[DEC_PAYLOAD_HEADER + k / 2];
         int nib = (k % 2 == 0) ? (byte >> 4) : (byte & 0x0F);
-        if (nib > 9) { free(dg); return DEC_ERR_PAYLOAD; }
+        if (nib > 9) { if (dg != small) free(dg); return DEC_ERR_PAYLOAD; }
         dg[k] = (char)('0' + nib);
     }
     if (dg[0] == '0' || dg[nd - 1] == '0') {
-        free(dg);
+        if (dg != small) free(dg);
         return DEC_ERR_PAYLOAD;   /* digit string must be canonical */
     }
     if (nd % 2 == 1 &&
         (buf[DEC_PAYLOAD_HEADER + nd / 2] & 0x0F) != 0) {
-        free(dg);
+        if (dg != small) free(dg);
         return DEC_ERR_PAYLOAD;   /* unused low nibble must be zero pad */
     }
     dec_status st = dec_from_digits(out, sign, dg, (size_t)nd, m,
                                     (int32_t)dscale);
-    free(dg);
+    if (dg != small) free(dg);
     return st;
 }

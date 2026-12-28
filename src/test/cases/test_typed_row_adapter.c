@@ -1,6 +1,7 @@
 #include "test_runner.h"
 #include "test_assert.h"
 #include "typed_row.h"
+#include "decnum.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -418,8 +419,93 @@ static void enum_membership_regressions(void){
     schema_free(ts);
 }
 
+/* Cells live in the row's inline scratch until it is full, then on the heap;
+ * numerics parse in borrowed digit buffers until they outgrow them. */
+static void scratch_and_borrowed_buffers(void){
+    const char *types[]={"varchar:2048","varchar:2048","varchar:2048","numeric:200,2","int"};
+    TypedSchema *ts=schema_new(types,5);ASSERT_NOT_NULL(ts,"scratch schema");if(!ts)return;
+    char a[701],b[701],c[701],num[152],json[8192],err[256];
+    memset(a,'a',700);a[700]=0;memset(b,'b',700);b[700]=0;memset(c,'c',700);c[700]=0;
+    for(int i=0;i<150;i++)num[i]=(char)('1'+i%9);
+    num[150]=0;
+    /* the repeated f0 is the first to overflow the scratch */
+    snprintf(json,sizeof(json),"{\"f0\":\"%s\",\"f0\":\"%s\",\"f1\":\"%s\",\"f2\":\"%s\",\"f3\":\"%s.25\",\"f4\":7}",
+             c,a,b,c,num);
+    uint8_t *out=NULL;size_t n=0;
+    ASSERT_EQ_INT(typed_encode_alloc(ts,json,1,NULL,NULL,&out,&n,err,sizeof(err)),0,"encode past the scratch");
+    if(out){
+        char *text=typed_packed_decode(ts,out,n,PKR_FLAGS,65536);
+        ASSERT_NOT_NULL(text,"decode");
+        if(text){
+            ASSERT_CONTAINS(text,a,"first varchar, last duplicate wins");
+            ASSERT_CONTAINS(text,b,"second varchar");
+            ASSERT_CONTAINS(text,c,"third varchar");
+            ASSERT_CONTAINS(text,num,"150-digit numeric exact");
+            ASSERT_CONTAINS(text,".25","numeric fraction");
+            ASSERT_CONTAINS(text,"\"f4\":7","fixed field after overflow");
+            free(text);
+        }
+        free(out);
+    }
+    /* field names and values with escapes are still decoded */
+    out=NULL;
+    ASSERT_EQ_INT(typed_encode_alloc(ts,"{\"f\\u0030\":\"x\\ty\",\"f4\":\"9\"}",1,NULL,NULL,&out,&n,err,sizeof(err)),0,"escaped name and value");
+    if(out){
+        char *text=typed_packed_decode(ts,out,n,PKR_FLAGS,65536);
+        ASSERT_NOT_NULL(text,"decode escaped");
+        if(text){ASSERT_CONTAINS(text,"\"f0\":\"x\\ty\"","escape round-trips");free(text);}
+        free(out);
+    }
+    const char *bad="{\"zzz\":1,\"f4\":2}";
+    out=NULL;
+    ASSERT_EQ_INT(typed_insert_alloc_span_ex(ts,NULL,bad,strlen(bad),NULL,NULL,TYPED_PREP_STRICT,&out,&n,err,sizeof(err)),-1,"unknown field rejects");
+    ASSERT_CONTAINS(err,"unknown field 'zzz'","unescaped name is bounded in the error");
+    free(out);
+
+    TypedPrepared p;typed_prepared_init(&p);
+    ASSERT_EQ_INT(typed_prepared_zero(ts,&p,err,sizeof(err)),0,"scratch zero row");
+    size_t base=p.inl_used;
+    TypedInput small={"hi",2,1,0,0},big={c,700,1,0,0},full={a,0,1,0,0};
+    ASSERT_EQ_INT(typed_prepared_set(&p,0,&small,err,sizeof(err)),0,"small set");
+    ASSERT_TRUE(!p.owned[0]&&p.cells[0].data>=p.inl&&p.cells[0].data<p.inl+sizeof(p.inl),"small cell lives in the scratch");
+    ASSERT_EQ_INT(typed_prepared_set(&p,1,&big,err,sizeof(err)),0,"first big set");
+    full.len=sizeof(p.inl)-p.inl_used;
+    ASSERT_TRUE(full.len<=700,"remainder fits the fill buffer");
+    ASSERT_EQ_INT(typed_prepared_set(&p,2,&full,err,sizeof(err)),0,"fill the scratch exactly");
+    ASSERT_TRUE(!p.owned[2]&&p.inl_used==sizeof(p.inl),"last byte of scratch used");
+    ASSERT_EQ_INT(typed_prepared_set(&p,0,&big,err,sizeof(err)),0,"big over small");
+    ASSERT_TRUE(p.owned[0]!=NULL&&p.heap>=700,"full scratch falls back to the heap");
+    typed_prepared_free(&p);
+    ASSERT_EQ_INT(p.inl_used,0,"free resets the scratch");
+    ASSERT_EQ_INT(typed_prepared_zero(ts,&p,err,sizeof(err)),0,"reused row");
+    ASSERT_EQ_INT(p.inl_used,base,"reused row starts from an empty scratch");
+    ASSERT_EQ_INT(typed_prepared_set(&p,0,&big,err,sizeof(err)),0,"scratch again");
+    ASSERT_EQ_INT(typed_prepared_set(&p,1,&big,err,sizeof(err)),0,"heap cell");
+    ASSERT_TRUE(p.owned[1]!=NULL,"second big cell is on the heap");
+    size_t heap=p.heap;
+    ASSERT_TRUE(p.inl_used<sizeof(p.inl),"scratch has room for the small value");
+    ASSERT_EQ_INT(typed_prepared_set(&p,1,&small,err,sizeof(err)),0,"small over heap");
+        ASSERT_TRUE(!p.owned[1]&&p.heap==heap-700,"heap cell released and uncounted");
+    TypedInput nul={"1\0",2,1,0,1};
+    ASSERT_EQ_INT(typed_prepared_set(&p,3,&nul,err,sizeof(err)),-1,"raw NUL in a quoted numeric rejects");
+    ASSERT_CONTAINS(err,"invalid JSON string","rejected by the string check");
+    typed_prepared_free(&p);
+    schema_free(ts);
+
+    uint16_t limbs[2];dec_t d;dec_init_buf(&d,limbs,2);
+    ASSERT_EQ_INT(dec_parse("12345.5",7,&d,NULL,0),DEC_OK,"parse past the borrowed buffer");
+    ASSERT_TRUE(d.digits!=limbs&&!d.borrowed,"grown onto the heap");
+    char buf[64]={0};size_t len=0;
+    ASSERT_EQ_INT(dec_to_text(&d,buf,sizeof(buf)-1,&len),DEC_OK,"render");
+    ASSERT_EQ_STR(buf,"12345.5","value survives growth");
+    dec_free(&d);
+    dec_init_buf(&d,limbs,2);
+    ASSERT_EQ_INT(dec_parse("7",1,&d,NULL,0),DEC_OK,"parse into the buffer");
+    dec_free(&d);
+    ASSERT_TRUE(d.digits==limbs&&d.borrowed&&!d.ndigits,"free keeps the borrowed buffer");
+}
 static int test_typed_row_adapter_run(void){
-    encoding();updates_and_reuse();maximum_and_binary();review_regressions();schema_and_failure_contracts();decimal_limits_and_types();json_contracts();automatic_fields();blind_review_boundaries();enum_membership_regressions();
+    encoding();updates_and_reuse();maximum_and_binary();review_regressions();schema_and_failure_contracts();decimal_limits_and_types();json_contracts();automatic_fields();blind_review_boundaries();enum_membership_regressions();scratch_and_borrowed_buffers();
     return t_ctx->failed?1:0;
 }
 TEST_REGISTER("test-typed-row-adapter",test_typed_row_adapter_run)

@@ -138,7 +138,9 @@ dec_status pkr_numeric_encode(const PkrField *f, const char *text, size_t n,
     *used = 0;
     if (!field_ok(f) || f->kind != PKR_NUMERIC || !text || !out)
         return DEC_ERR_INVALID;
-    dec_t parsed, rounded; dec_init(&parsed); dec_init(&rounded);
+    dec_t parsed, rounded;
+    uint16_t pb[DEC_INLINE_LIMBS], rb[DEC_INLINE_LIMBS];
+    dec_init_buf(&parsed, pb, DEC_INLINE_LIMBS); dec_init_buf(&rounded, rb, DEC_INLINE_LIMBS);
     dec_status st = dec_parse(text, n, &parsed, err, errsz);
     const dec_t *value = &parsed;
     if (st == DEC_OK && !f->bare) {
@@ -151,7 +153,9 @@ dec_status pkr_numeric_encode(const PkrField *f, const char *text, size_t n,
     dec_free(&rounded); dec_free(&parsed); return st;
 }
 static dec_status numeric_payload(const PkrField *f, const uint8_t *p, size_t n) {
-    dec_t d, r; dec_init(&d); dec_init(&r);
+    dec_t d, r;
+    uint16_t db[DEC_INLINE_LIMBS], rb[DEC_INLINE_LIMBS];
+    dec_init_buf(&d, db, DEC_INLINE_LIMBS); dec_init_buf(&r, rb, DEC_INLINE_LIMBS);
     dec_status st = dec_unpack(p, n, &d);
     if (st == DEC_OK && !f->bare) {
         st = dec_apply_precision(&d, f->precision, f->scale, &r, NULL, 0);

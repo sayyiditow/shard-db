@@ -145,7 +145,7 @@ void typed_prepared_free(TypedPrepared *p){
     memset(p->cells,0,n*sizeof(p->cells[0]));
     memset(p->owned,0,n*sizeof(p->owned[0]));
     memset(p->seen,0,n*sizeof(p->seen[0]));
-    p->schema=NULL;p->bytes=0;p->heap=0;p->checked=0;
+    p->schema=NULL;p->bytes=0;p->heap=0;p->checked=0;p->inl_used=0;
 }
 static int prepared_check(const TypedPrepared *p,char *err,size_t cap){
     if(!p||(!(p->checked&&p->schema)&&!packed_schema_ok(p->schema)))
@@ -181,6 +181,14 @@ static int replace_cell(TypedPrepared *p,size_t i,uint8_t *owner,
     if(owner)p->heap+=n?n:1;
     p->bytes=p->bytes-prior+added;return 0;
 }
+/* n bytes for one cell: from the row's scratch (*own stays NULL), else the heap. */
+static uint8_t *cell_buf(TypedPrepared *p,size_t n,uint8_t **own){
+    if(!n)n=1;
+    if(n<=sizeof(p->inl)-p->inl_used){
+        uint8_t *b=p->inl+p->inl_used;p->inl_used+=n;return b;
+    }
+    return *own=malloc(n);
+}
 int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
                         char *err,size_t cap){
     if(prepared_check(p,err,cap)||!in||i>=(size_t)p->schema->nfields)
@@ -205,6 +213,7 @@ int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
         f->type==FT_DATETIMEMS||f->type==FT_TIME||f->type==FT_UUID||
         f->type==FT_IPV4||f->type==FT_IPV6;
     int was_quoted=in->quoted;
+    if(was_quoted&&string_type&&!memchr(text,'\\',n)&&(f->type==FT_VARCHAR||!memchr(text,0,n)))was_quoted=0;
     if(was_quoted&&string_type){
         errno=0;
         int rc=f->type==FT_VARCHAR?json_unescape_string(text,n,&decoded,&n):
@@ -212,21 +221,22 @@ int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
         if(rc)return row_error(err,cap,errno==ENOMEM?ENOMEM:EINVAL,"invalid JSON string");
         text=decoded;was_quoted=0;
     }
-    uint8_t *bytes=NULL;size_t used=0;int rc=-1;
+    uint8_t *bytes=NULL,*own=NULL;size_t used=0;int rc=-1;
     if(pf->kind==PKR_VARCHAR){
         if(n>pf->payload_max){row_error(err,cap,ERANGE,"varchar content exceeds declaration");goto done;}
-        bytes=malloc(n?n:1);if(!bytes){row_error(err,cap,ENOMEM,"oom");goto done;}
+        bytes=cell_buf(p,n,&own);if(!bytes){row_error(err,cap,ENOMEM,"oom");goto done;}
         if(n)memcpy(bytes,text,n);
         used=n;
     }else if(pf->kind==PKR_NUMERIC){
-        dec_t a,b;dec_init(&a);dec_init(&b);
+        dec_t a,b;uint16_t ab[DEC_INLINE_LIMBS],bb[DEC_INLINE_LIMBS];
+        dec_init_buf(&a,ab,DEC_INLINE_LIMBS);dec_init_buf(&b,bb,DEC_INLINE_LIMBS);
         dec_status st=dec_parse(text,n,&a,err,cap);const dec_t *value=&a;
         if(st==DEC_OK&&!pf->bare){
             st=dec_apply_precision(&a,pf->precision,pf->scale,&b,err,cap);value=&b;}
         if(st==DEC_OK){
             used=dec_payload_len(value);
             if(used>pf->payload_max)st=DEC_ERR_RANGE;
-            else{bytes=malloc(used);if(!bytes)st=DEC_ERR_NOMEM;
+            else{bytes=cell_buf(p,used,&own);if(!bytes)st=DEC_ERR_NOMEM;
                 else st=dec_pack(value,bytes,used,&used);}
         }
         dec_free(&b);dec_free(&a);
@@ -235,14 +245,15 @@ int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
         /* R4: no sentinel downgrade and no separate enum pre-check —
            row_encode_fixed reaches encode_field_checked, which enforces
            the strict grammar (malformed input is an error, never NULL). */
-        bytes=calloc(1,pf->width);if(!bytes){row_error(err,cap,ENOMEM,"oom");goto done;}
+        bytes=cell_buf(p,pf->width,&own);if(!bytes){row_error(err,cap,ENOMEM,"oom");goto done;}
+        memset(bytes,0,pf->width);
         if(row_encode_fixed(f,text,n,was_quoted,bytes,err,cap)!=0)goto done;
         used=pf->width;
     }
-    rc=replace_cell(p,i,bytes,bytes,used,0,err,cap);bytes=NULL;
+    rc=replace_cell(p,i,own,bytes,used,0,err,cap);own=NULL;
 done:if(!rc)p->seen[i]=1;
     int saved_errno=errno;
-    free(bytes);free(decoded);
+    free(own);free(decoded);
     if(rc)errno=saved_errno;
     return rc;
 }
@@ -674,12 +685,16 @@ static int prepare_json_n(const TypedSchema *ts,const char *json,size_t len,int 
         p=row_json_space_n(p,end);
         const char *v=p;
         if(row_json_value_n(&p,0,end))goto bad;
-        size_t n=(size_t)(p-v);char *name=NULL;size_t name_len=0;
+        size_t n=(size_t)(p-v);char *owned_name=NULL;const char *name=NULL;size_t name_len=0;
         /* Longer encoded keys cannot equal a <=255-byte schema name. */
         if(kn<=6*(sizeof(ts->fields[0].name)-1)){
-            errno=0;
-            if(json_unescape_string(key,kn,&name,&name_len)){
-                row_error(err,cap,errno==ENOMEM?ENOMEM:EINVAL,"invalid field name");goto fail;
+            if(!memchr(key,'\\',kn)){name=key;name_len=kn;}
+            else{
+                errno=0;
+                if(json_unescape_string(key,kn,&owned_name,&name_len)){
+                    row_error(err,cap,errno==ENOMEM?ENOMEM:EINVAL,"invalid field name");goto fail;
+                }
+                name=owned_name;
             }
         }
         int hit=0;
@@ -689,26 +704,26 @@ static int prepare_json_n(const TypedSchema *ts,const char *json,size_t len,int 
             hit=1;
             int quoted=n>=2&&v[0]=='"'&&v[n-1]=='"';
             if(!quoted&&(v[0]=='{'||v[0]=='[')){
-                if(!computed||!old||v[0]!='{'){free(name);goto bad;}
-                if(row_compute_parse(ts,(size_t)i,v,n,&computes[i],err,cap)){free(name);goto fail;}
+                if(!computed||!old||v[0]!='{'){free(owned_name);goto bad;}
+                if(row_compute_parse(ts,(size_t)i,v,n,&computes[i],err,cap)){free(owned_name);goto fail;}
                 RowCompute one[MAX_FIELDS]={0};one[i]=computes[i];
-                if(row_compute_apply(out,old,one,err,cap)){free(name);goto fail;}
+                if(row_compute_apply(out,old,one,err,cap)){free(owned_name);goto fail;}
                 break;
             }
             computes[i]=(RowCompute){0};
             TypedInput in={quoted?v+1:v,quoted?n-2:n,1,
                 (uint8_t)(!quoted&&json_span_is_null(v,n)),(uint8_t)quoted};
-            if(typed_prepared_set(out,(size_t)i,&in,err,cap)){free(name);goto fail;}
+            if(typed_prepared_set(out,(size_t)i,&in,err,cap)){free(owned_name);goto fail;}
             break;
         }
         if(!hit&&(flags&TYPED_PREP_STRICT)){
             if(err&&cap){
-                if(name)snprintf(err,cap,"unknown field '%s'",name);
+                if(name)snprintf(err,cap,"unknown field '%.*s'",(int)name_len,name);
                 else snprintf(err,cap,"unknown field (name too long)");
             }
-            errno=EINVAL;free(name);goto fail;
+            errno=EINVAL;free(owned_name);goto fail;
         }
-        free(name);first=0;
+        free(owned_name);first=0;
     }
     if(row_json_space_n(p,end)!=end)goto bad;
     if(computed)for(int i=0;i<ts->nfields;i++)if(computes[i].op==2&&computes[computes[i].source].op){

@@ -68,11 +68,19 @@ typedef enum {
 typedef struct {
     int32_t  weight;
     int32_t  dscale;
-    dec_sign sign;
+    uint8_t  sign;        /* a dec_sign, stored in one byte */
+    uint8_t  borrowed;    /* digits is the caller's buffer, not freed */
     uint16_t ndigits;
     uint16_t cap;
     uint16_t *digits;
 } dec_t;
+/* Aggregate accumulators and compiled IN lists charge by this size. */
+_Static_assert(sizeof(dec_t) <= 16 + sizeof(uint16_t *), "dec_t grew");
+
+#define DEC_INLINE_LIMBS 16
+/* Like dec_init, using buf until a value needs more than cap limbs. Such a
+   dec_t must not outlive buf or be moved by struct assignment. */
+void dec_init_buf(dec_t *d, uint16_t *buf, uint16_t cap);
 
 /* Lifecycle. dec_init leaves a canonical zero with no buffer.
    dec_free accepts an initialized or already-freed value.

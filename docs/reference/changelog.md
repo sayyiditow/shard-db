@@ -4,6 +4,12 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (fewer allocations per row)
+
+- Building a row no longer allocates once per field: names and strings are copied only when they contain escapes, small values share a per-row buffer, and `numeric` parsing uses a stack buffer. Measured on a 20-field bulk workload: about 95% fewer allocations (78 to 4 per JSON insert row, 48 to 2 per CSV row) and 9-12% less user CPU; no clear change in elapsed time.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (faster single writes)
 
 - **Sequences are reserved in blocks of 100.** `sequence next`, `auto_key=seq` and `default=seq` cost one durable counter write per 100 values instead of one per call. Behavior change: after a crash or kill, up to 99 values are skipped; after a clean restart or a backup/restore there is no gap. While the server runs, the counter file holds the reserved bound.
