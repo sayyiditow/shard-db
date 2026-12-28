@@ -76,6 +76,23 @@ static int test_sequence_durability_run(void) {
 }
 TEST_REGISTER("test-sequence-durability", test_sequence_durability_run)
 
+/* Publish `body` over `path` by rename, as truncate and restore do. */
+static int replace_file(const char *path, const char *body) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    size_t n = strlen(body);
+    int ok = write(fd, body, n) == (ssize_t)n;
+    ok = close(fd) == 0 && ok;
+    return ok ? rename(tmp, path) : -1;
+}
+
+static void drop_counter(const char *path, const char *lock) {
+    unlink(path);
+    unlink(lock);
+}
+
 static long long stored_value(const char *base, const char *name) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/obj/metadata/sequences/%s", base, name);
@@ -139,18 +156,13 @@ static int test_sequence_blocks_run(void) {
     expect(seq_next_val(base, "obj", "a") == 11, "backwards set takes effect at once");
 
     /* truncate, drop and restore replace or remove the file behind the block */
-    char path[PATH_MAX], lock[PATH_MAX], tmp[PATH_MAX];
+    char path[PATH_MAX], lock[PATH_MAX];
     snprintf(path, sizeof(path), "%s/obj/metadata/sequences/a", base);
     snprintf(lock, sizeof(lock), "%s.lock", path);
-    snprintf(tmp, sizeof(tmp), "%s.new", path);
-    FILE *f = fopen(tmp, "w");
-    ASSERT_NOT_NULL(f, "replacement file");
-    if (f) { fputs("7000\n", f); fclose(f); }
-    expect(rename(tmp, path) == 0, "replace the counter file");
+    expect(replace_file(path, "7000\n") == 0, "replace the counter file");
     expect(seq_next_val(base, "obj", "a") == 7001, "replaced file drops the block");
 
-    unlink(path);
-    unlink(lock);
+    drop_counter(path, lock);
     seq_release(NULL);
     expect(access(path, F_OK) != 0 && access(lock, F_OK) != 0,
            "release recreates nothing after a drop");
