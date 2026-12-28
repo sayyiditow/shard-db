@@ -1355,6 +1355,7 @@ void shard_db_close(ShardDb *db) {
     g_db = db;
 
     bg_threads_stop(db);
+    seq_release(NULL);
     parallel_io_pool_shutdown();
     parallel_pool_shutdown();
     counts_flush_all();

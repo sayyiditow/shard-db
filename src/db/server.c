@@ -5496,6 +5496,7 @@ int cmd_server(const char *db_root, int daemonize) {
        may be inside pool work or hold object/cache locks, so joining later
        would race cache rwlock destruction and mapped-entry teardown. */
     bg_threads_stop(g_shard_db_instance);
+    seq_release(NULL);         /* requests and maintenance are joined */
 
     parallel_io_pool_shutdown();
     parallel_pool_shutdown();

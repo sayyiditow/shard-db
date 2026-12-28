@@ -9,6 +9,11 @@
 #include <stdarg.h>
 #include <assert.h>
 
+#ifdef TEST_BUILD
+static _Atomic long g_test_seq_writes;
+long seq_test_write_count(void) { return atomic_load(&g_test_seq_writes); }
+#endif
+
 /* ========== Config ========== */
 
 _Thread_local uint32_t g_request_timeout_ms = 0;  /* per-request override; 0 = use g_timeout */
@@ -4305,7 +4310,191 @@ static int seq_state_write(const char *seq_dir, const char *seq_path,
     }
     if (rename(tmp, seq_path) != 0) { int e = errno; unlink(tmp); errno = e; return -1; }
     if (fsync_parent_dir(seq_path) != 0) return -1;
+#ifdef TEST_BUILD
+    atomic_fetch_add(&g_test_seq_writes, 1);
+#endif
     return 0;
+}
+
+/* ---- Sequence blocks ----
+   The counter file holds the reserved upper bound; values are handed out from
+   memory, SEQ_BLOCK at a time. The file is never below an issued value, so a
+   crash only skips the unused rest of a block; clean shutdown and backup write
+   the unused values back (seq_release). A block is valid only while the
+   counter file is the one this process last wrote (stat identity), so set,
+   truncate, drop and restore need no invalidation calls of their own.
+   Lock order: table mutex (released before the entry mutex), entry mutex,
+   per-sequence flock. An entry is freed only at zero pins. */
+#define SEQ_BLOCK     100
+#define SEQ_TABLE_CAP 1024
+#define SEQ_BUCKETS   256
+
+#ifdef __APPLE__
+#define SEQ_MTIM(st) ((st).st_mtimespec)
+#define SEQ_CTIM(st) ((st).st_ctimespec)
+#else
+#define SEQ_MTIM(st) ((st).st_mtim)
+#define SEQ_CTIM(st) ((st).st_ctim)
+#endif
+
+typedef struct {
+    dev_t dev; ino_t ino; off_t size;
+    struct timespec mtim, ctim;
+} SeqIdent;
+
+typedef struct SeqEntry {
+    struct SeqEntry *chain;
+    char *path;
+    pthread_mutex_t mu;
+    int pins;                 /* table mutex */
+    int valid;                /* mu: next/hi/id describe the file */
+    long long next, hi;       /* mu: hand out [next, hi] */
+    SeqIdent id;              /* mu: the file that holds hi */
+} SeqEntry;
+
+static pthread_mutex_t g_seq_table_mu = PTHREAD_MUTEX_INITIALIZER;
+static SeqEntry *g_seq_table[SEQ_BUCKETS];
+static int g_seq_entries;
+static unsigned g_seq_evict_cursor;
+
+static unsigned seq_bucket(const char *path) {
+    unsigned h = 2166136261u;
+    for (; *path; path++) h = (h ^ (unsigned char)*path) * 16777619u;
+    return h % SEQ_BUCKETS;
+}
+
+static void seq_entry_free(SeqEntry *e) {
+    pthread_mutex_destroy(&e->mu);
+    free(e->path);
+    free(e);
+}
+
+/* At the cap, look for dropped sequences in one bucket only (bounded work). */
+static void seq_evict_locked(void) {
+    SeqEntry **pp = &g_seq_table[g_seq_evict_cursor++ % SEQ_BUCKETS];
+    while (*pp) {
+        SeqEntry *e = *pp;
+        struct stat st;
+        if (e->pins == 0 && stat(e->path, &st) != 0 && errno == ENOENT) {
+            *pp = e->chain;
+            seq_entry_free(e);
+            g_seq_entries--;
+        } else {
+            pp = &e->chain;
+        }
+    }
+}
+
+/* Returns the pinned entry, or NULL (not present with create == 0, table
+   full, or out of memory): the caller then works on the file alone. */
+static SeqEntry *seq_entry_pin(const char *path, int create) {
+    unsigned b = seq_bucket(path);
+    pthread_mutex_lock(&g_seq_table_mu);
+    SeqEntry *e = g_seq_table[b];
+    while (e && strcmp(e->path, path) != 0) e = e->chain;
+    if (!e && create) {
+        if (g_seq_entries >= SEQ_TABLE_CAP) seq_evict_locked();
+        if (g_seq_entries < SEQ_TABLE_CAP && (e = calloc(1, sizeof(*e)))) {
+            e->path = strdup(path);
+            if (!e->path) {
+                free(e);
+                e = NULL;
+            } else {
+                pthread_mutex_init(&e->mu, NULL);
+                e->chain = g_seq_table[b];
+                g_seq_table[b] = e;
+                g_seq_entries++;
+            }
+        }
+    }
+    if (e) e->pins++;
+    pthread_mutex_unlock(&g_seq_table_mu);
+    return e;
+}
+
+static void seq_entry_unpin(SeqEntry *e) {
+    pthread_mutex_lock(&g_seq_table_mu);
+    e->pins--;
+    pthread_mutex_unlock(&g_seq_table_mu);
+}
+
+static int seq_ident_get(const char *path, SeqIdent *id) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    *id = (SeqIdent){ st.st_dev, st.st_ino, st.st_size, SEQ_MTIM(st), SEQ_CTIM(st) };
+    return 0;
+}
+
+/* True while the counter file is still the one that holds e->hi. */
+static int seq_ident_same(const SeqEntry *e) {
+    SeqIdent id;
+    if (seq_ident_get(e->path, &id) != 0) return 0;
+    return id.dev == e->id.dev && id.ino == e->id.ino && id.size == e->id.size &&
+           id.mtim.tv_sec == e->id.mtim.tv_sec && id.mtim.tv_nsec == e->id.mtim.tv_nsec &&
+           id.ctim.tv_sec == e->id.ctim.tv_sec && id.ctim.tv_nsec == e->id.ctim.tv_nsec;
+}
+
+/* Write one entry's unused values back. A failure only leaves a gap. */
+static void seq_entry_give_back(SeqEntry *e) {
+    pthread_mutex_lock(&e->mu);
+    /* Check the file before touching the lock file: after a drop or truncate
+       nothing may be recreated. */
+    if (e->valid && e->next - 1 != e->hi && seq_ident_same(e)) {
+        char lock_path[PATH_MAX], seq_dir[PATH_MAX];
+        snprintf(lock_path, sizeof(lock_path), "%s.lock", e->path);
+        snprintf(seq_dir, sizeof(seq_dir), "%s", e->path);
+        char *slash = strrchr(seq_dir, '/');
+        if (slash) *slash = '\0';
+        int lockfd = open(lock_path, O_RDWR);
+        if (lockfd >= 0) {
+            flock(lockfd, LOCK_EX);
+            if (seq_ident_same(e) &&
+                seq_state_write(seq_dir, e->path, e->next - 1) != 0)
+                LOG_WARN(LOG_SUB_CONFIG, "sequence [%s]: unused values not written back: %s",
+                         e->path, strerror(errno));
+            flock(lockfd, LOCK_UN);
+            close(lockfd);
+        }
+    }
+    e->valid = 0;
+    pthread_mutex_unlock(&e->mu);
+}
+
+/* Give unused values back. path_prefix NULL means every sequence (shutdown),
+   which also frees the entries. */
+void seq_release(const char *path_prefix) {
+    size_t plen = path_prefix ? strlen(path_prefix) : 0;
+    for (int b = 0; b < SEQ_BUCKETS; b++) {
+        /* Walk the bucket by position: entries are only ever added at the
+           head and freed at zero pins, so the pinned one stays linked. */
+        pthread_mutex_lock(&g_seq_table_mu);
+        SeqEntry *e = g_seq_table[b];
+        if (e) e->pins++;
+        pthread_mutex_unlock(&g_seq_table_mu);
+        while (e) {
+            if (!path_prefix || strncmp(e->path, path_prefix, plen) == 0)
+                seq_entry_give_back(e);
+            pthread_mutex_lock(&g_seq_table_mu);
+            SeqEntry *n = e->chain;
+            if (n) n->pins++;
+            e->pins--;
+            pthread_mutex_unlock(&g_seq_table_mu);
+            e = n;
+        }
+        if (path_prefix) continue;
+        pthread_mutex_lock(&g_seq_table_mu);
+        for (SeqEntry **pp = &g_seq_table[b]; *pp;) {
+            SeqEntry *x = *pp;
+            if (x->pins == 0) {
+                *pp = x->chain;
+                seq_entry_free(x);
+                g_seq_entries--;
+            } else {
+                pp = &x->chain;
+            }
+        }
+        pthread_mutex_unlock(&g_seq_table_mu);
+    }
 }
 
 /* Durable set of one sequence to `value` (reset is set 0). Like PostgreSQL's
@@ -4322,13 +4511,24 @@ int seq_state_set(const char *db_root, const char *object,
     mkdirp(seq_dir);
     snprintf(seq_path, sizeof(seq_path), "%s/%s", seq_dir, seq_name);
     snprintf(lock_path, sizeof(lock_path), "%s/%s.lock", seq_dir, seq_name);
+    SeqEntry *ent = seq_entry_pin(seq_path, 0);
+    if (ent) pthread_mutex_lock(&ent->mu);
+    int rc = -1, e;
     int lockfd = open(lock_path, O_RDWR | O_CREAT, 0644);
-    if (lockfd < 0) return -1;
-    flock(lockfd, LOCK_EX);
-    int rc = seq_state_write(seq_dir, seq_path, value);
-    int e = errno;
-    flock(lockfd, LOCK_UN);
-    close(lockfd);
+    if (lockfd >= 0) {
+        flock(lockfd, LOCK_EX);
+        rc = seq_state_write(seq_dir, seq_path, value);
+        e = errno;
+        if (ent) ent->valid = 0;
+        flock(lockfd, LOCK_UN);
+        close(lockfd);
+    } else {
+        e = errno;
+    }
+    if (ent) {
+        pthread_mutex_unlock(&ent->mu);
+        seq_entry_unpin(ent);
+    }
     errno = e;
     return rc;
 }
@@ -4369,9 +4569,9 @@ static int seq_state_read(const char *seq_path, long long *out) {
     return 0;
 }
 
-/* Read-only current value for the `sequence current` action. Lock-free:
-   the state file is only ever replaced by rename, so a reader sees the old
-   or the new value, never a torn one. Creates nothing. Returns 0, or -1
+/* Read-only current value for the `sequence current` action: the last value
+   handed out while this process holds a block, else the file. It can wait
+   behind a durable write. Creates nothing. Returns 0, or -1
    with errno (EINVAL bad name, EOVERFLOW corrupt state, or the open errno). */
 int seq_current(const char *db_root, const char *object,
                 const char *seq_name, long long *out) {
@@ -4379,15 +4579,28 @@ int seq_current(const char *db_root, const char *object,
     char seq_path[PATH_MAX];
     snprintf(seq_path, sizeof(seq_path), "%s/%s/metadata/sequences/%s",
              db_root, object, seq_name);
-    return seq_state_read(seq_path, out);
+    SeqEntry *e = seq_entry_pin(seq_path, 0);
+    if (!e) return seq_state_read(seq_path, out);
+    int rc = 0, saved = 0;
+    pthread_mutex_lock(&e->mu);
+    if (e->valid && seq_ident_same(e)) {
+        *out = e->next - 1;
+    } else {
+        rc = seq_state_read(seq_path, out);
+        saved = errno;
+    }
+    pthread_mutex_unlock(&e->mu);
+    seq_entry_unpin(e);
+    if (rc != 0) errno = saved;
+    return rc;
 }
 
-/* Allocate `n` consecutive values under the per-sequence flock and persist
-   the new counter durably. Returns the new counter value (the last
-   allocated), with *start_out = that - n + 1; or -1 with errno: EINVAL (bad
-   name, n < 1), EOVERFLOW (state corrupt/negative/exhausted), or the errno
-   of the failing open/write. Shared by seq_next_val, seq_next_val_batch
-   and `sequence next`. */
+/* Allocate `n` consecutive values. Served from this process's block when it
+   fits; otherwise the counter is durably moved to a new reserved bound first.
+   Returns the last allocated value, with *start_out = that - n + 1; or -1 with
+   errno: EINVAL (bad name, n < 1), EOVERFLOW (state corrupt/negative/
+   exhausted), or the errno of the failing open/write. Shared by seq_next_val,
+   seq_next_val_batch and `sequence next`. */
 long long seq_apply(const char *db_root, const char *object,
                     const char *seq_name, int n, long long *start_out) {
     if (n <= 0 || !seq_name_path_safe(seq_name)) { errno = EINVAL; return -1; }
@@ -4397,42 +4610,69 @@ long long seq_apply(const char *db_root, const char *object,
     snprintf(seq_path, sizeof(seq_path), "%s/%s", seq_dir, seq_name);
     snprintf(lock_path, sizeof(lock_path), "%s/%s.lock", seq_dir, seq_name);
 
+    SeqEntry *e = seq_entry_pin(seq_path, 1);
+    if (e) pthread_mutex_lock(&e->mu);
+
+    long long rc = -1, start = 0;
+    int saved = 0;
     int lockfd = open(lock_path, O_RDWR | O_CREAT, 0644);
     if (lockfd < 0) {
-        int e = errno;
-        LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: open(%s): %s", lock_path, strerror(e));
-        errno = e;
-        return -1;
+        saved = errno;
+        LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: open(%s): %s", lock_path, strerror(saved));
+        goto out;
     }
     flock(lockfd, LOCK_EX);
 
-    long long val = 0;
-    long long rc;
-    int saved;
-    if (seq_state_read(seq_path, &val) != 0) {
-        saved = errno;
-        LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: sequence [%s] state unreadable or corrupt: %s",
-                  seq_name, strerror(saved));
-        rc = -1;
-    } else if (val < 0 || (long long)n > LLONG_MAX - val - 1) {
-        saved = EOVERFLOW;
-        LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: sequence [%s] exhausted (val=%lld, n=%d)", seq_name, val, n);
-        rc = -1;
+    if (e && e->valid && !seq_ident_same(e)) e->valid = 0;
+    if (e && e->valid && (long long)n <= e->hi - e->next + 1) {
+        start = e->next;
+        e->next += n;
+        rc = start + n - 1;
     } else {
+        /* A valid block that is too small continues from its next value, so
+           running processes never skip. */
+        long long val = 0;
+        if (e && e->valid) {
+            val = e->next - 1;
+        } else if (seq_state_read(seq_path, &val) != 0) {
+            saved = errno;
+            LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: sequence [%s] state unreadable or corrupt: %s",
+                      seq_name, strerror(saved));
+            goto unlock;
+        }
+        if (val < 0 || (long long)n > LLONG_MAX - val - 1) {
+            saved = EOVERFLOW;
+            LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: sequence [%s] exhausted (val=%lld, n=%d)",
+                      seq_name, val, n);
+            goto unlock;
+        }
         long long end = val + n;
-        if (seq_state_write(seq_dir, seq_path, end) != 0) {
+        long long extra = e ? SEQ_BLOCK - 1 : 0;
+        if (extra > LLONG_MAX - 1 - end) extra = LLONG_MAX - 1 - end;
+        if (seq_state_write(seq_dir, seq_path, end + extra) != 0) {
             saved = errno;
             LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: durable write failed for [%s]: %s",
                       seq_name, strerror(saved));
-            rc = -1;
-        } else {
-            saved = 0;
-            if (start_out) *start_out = val + 1;
-            rc = end;
+            if (e) e->valid = 0;
+            goto unlock;
         }
+        if (e) {
+            e->next = end + 1;
+            e->hi = end + extra;
+            e->valid = seq_ident_get(seq_path, &e->id) == 0;
+        }
+        start = val + 1;
+        rc = end;
     }
+    if (start_out) *start_out = start;
+unlock:
     flock(lockfd, LOCK_UN);
     close(lockfd);
+out:
+    if (e) {
+        pthread_mutex_unlock(&e->mu);
+        seq_entry_unpin(e);
+    }
     if (rc < 0) errno = saved;
     return rc;
 }

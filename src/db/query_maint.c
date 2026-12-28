@@ -834,6 +834,11 @@ int cmd_backup(const char *db_root, const char *object) {
        layouts. */
     Schema sch = load_schema(db_root, object);
     char src_sub[PATH_MAX], dst_sub[PATH_MAX];
+    /* The exclusive object lock is held: give reserved sequence values back so
+       a restore continues at the last issued value. */
+    char seq_prefix[PATH_MAX];
+    snprintf(seq_prefix, sizeof(seq_prefix), "%s/%s/metadata/sequences/", db_root, object);
+    seq_release(seq_prefix);
     const char *subs[] = { "data", "indexes", "metadata" };
     for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]) && !failed; i++) {
         snprintf(src_sub, sizeof(src_sub), "%s/%s", src_dir, subs[i]);
