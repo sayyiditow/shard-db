@@ -424,6 +424,11 @@ void slotcask_test_kf_dirsync_reset(void);
 /* Bytes msync'd by kfcache_sync_slots_locked since the last reset. */
 void slotcask_test_kf_sync_bytes_reset(void);
 uint64_t slotcask_test_kf_sync_bytes(void);
+/* Sync jobs outstanding at the last single write's index sync; -1 = none. */
+int slotcask_test_overlap_jobs(void);
+void slotcask_test_kf_pwrite_fail_sticky(int err);
+int slotcask_test_seg_flag_durable_count(void);
+long slotcask_test_kf_pwrites(void);
 /* kf shards msync'd by segment compaction since the last reset. */
 void slotcask_test_compact_kf_syncs_reset(void);
 uint64_t slotcask_test_compact_kf_syncs(void);
@@ -1022,6 +1027,8 @@ typedef struct {
     int                         *out_published;
 } SlotcaskBulkOpts;
 
+/* 1 while this thread's index hooks must record files instead of syncing. */
+int idx_touch_active(void);
 /* Record one (field, idx shard) index file the current bulk window mutated,
    so bulk_apply_and_sync_indexes_locked can fdatasync each unique file once
    before the marker is cleared instead of every mutation syncing inline.

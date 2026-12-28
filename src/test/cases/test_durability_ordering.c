@@ -181,6 +181,9 @@ static int test_ordering_delete_marker_free(void) {
 
 /* ───────────── Task 7 — recovery-sweep daemon tests ───────────── */
 
+/* Set by the crash matrix: add a trigram index on title and a bitmap field. */
+static int g_dw_all_index_kinds;
+
 static int create_indexed_object_with_records(TestEnv *env, const char *object,
                                                int count) {
     TestClientCfg cfg = { .port = env->port, .io_timeout_ms = 30000 };
@@ -199,8 +202,10 @@ static int create_indexed_object_with_records(TestEnv *env, const char *object,
     snprintf(req, sizeof(req),
         "{\"mode\":\"create-object\",\"dir\":\"default\","
         "\"object\":\"%s\",\"splits\":8,\"streams\":1,\"max_key\":16,"
-        "\"fields\":[\"score:int\",\"title:varchar:64\"],"
-        "\"indexes\":[\"score\"]}", object);
+        "\"fields\":[\"score:int\",\"title:varchar:64\"%s],"
+        "\"indexes\":[\"score\"%s]}", object,
+        g_dw_all_index_kinds ? ",\"kind:varchar:8\"" : "",
+        g_dw_all_index_kinds ? ",\"title:trigram\",\"kind:bitmap\"" : "");
     resp = NULL;
     if (tc_request(tc, req, &resp) != 0 ||
         !SAFE_STRSTR(resp, "\"status\":\"created\"")) {
@@ -214,8 +219,9 @@ static int create_indexed_object_with_records(TestEnv *env, const char *object,
         snprintf(req, sizeof(req),
             "{\"mode\":\"insert\",\"dir\":\"default\","
             "\"object\":\"%s\",\"key\":\"item%04d\","
-            "\"value\":{\"score\":%d,\"title\":\"t%d\"}}",
-            object, i, i * 5, i);
+            "\"value\":{\"score\":%d,\"title\":\"rec%04d\"%s}}",
+            object, i, i * 5, i,
+            g_dw_all_index_kinds ? ",\"kind\":\"old\"" : "");
         resp = NULL;
         if (tc_request(tc, req, &resp) != 0 ||
             !SAFE_STRSTR(resp, "\"status\":\"inserted\"")) {
@@ -1988,8 +1994,9 @@ static pid_t dw_trigger_op(TestEnv *env, const char *object, const char *mode,
     } else {
         snprintf(req, sizeof(req),
                  "{\"mode\":\"%s\",\"dir\":\"default\",\"object\":\"%s\","
-                 "\"key\":\"%s\",\"value\":{\"score\":%d,\"title\":\"crash\"}}",
-                 mode, object, key, score);
+                 "\"key\":\"%s\",\"value\":{\"score\":%d,\"title\":\"crash\"%s}}",
+                 mode, object, key, score,
+                 g_dw_all_index_kinds ? ",\"kind\":\"new\"" : "");
     }
     int rc = tc_request(tc, req, &resp);
     free(resp);
@@ -2072,6 +2079,23 @@ static const char *dw_phases[] = {
     "win-P", "win-M", "win-A", "win-I", "win-K", "win-T", "win-C",
 };
 
+static int dw_count_str(TestEnv *env, const char *object, const char *field,
+                        const char *op, const char *value) {
+    TestClientCfg cfg = { .port = env->port, .io_timeout_ms = 30000 };
+    TestClient *tc = tc_connect(&cfg);
+    if (!tc) return -1;
+    char req[512], *resp = NULL;
+    snprintf(req, sizeof(req),
+             "{\"mode\":\"count\",\"dir\":\"default\",\"object\":\"%s\","
+             "\"criteria\":[{\"field\":\"%s\",\"op\":\"%s\","
+             "\"value\":\"%s\"}]}", object, field, op, value);
+    int rc = tc_request(tc, req, &resp);
+    int n = (rc == 0) ? tu_parse_count(resp) : -1;
+    free(resp);
+    tc_close(tc);
+    return n;
+}
+
 static int test_win_crash_matrix(void) {
     static const char *modes[] = { "insert", "update", "delete" };
 
@@ -2085,6 +2109,7 @@ static int test_win_crash_matrix(void) {
             char obj[64];
             snprintf(obj, sizeof(obj), "dwmx%02zu%zu", ph, mo);
 
+            g_dw_all_index_kinds = 1;
             ASSERT_EQ_INT(create_indexed_object_with_records(&env, obj, 20), 0,
                           "crash-matrix fixture");
             test_env_stop_keep(&env);
@@ -2136,6 +2161,10 @@ static int test_win_crash_matrix(void) {
                             "insert crash: indexed hit pre-or-post");
                 ASSERT_EQ_INT(total, 20 + hit,
                               "insert crash: total agrees with criteria");
+                ASSERT_EQ_INT(dw_count_str(&env, obj, "title", "contains", "crash"),
+                              hit, "insert crash: trigram agrees");
+                ASSERT_EQ_INT(dw_count_str(&env, obj, "kind", "eq", "new"),
+                              hit, "insert crash: bitmap agrees");
             } else if (mo == 1) {                /* update */
                 int total = request_count(&env, obj);
                 int hit = dw_count_eq(&env, obj, newscore, 30000);
@@ -2145,6 +2174,10 @@ static int test_win_crash_matrix(void) {
                             "update crash: indexed pre-or-post");
                 ASSERT_EQ_INT(hit + old, 1,
                               "update crash: exactly one version indexed");
+                ASSERT_EQ_INT(dw_count_str(&env, obj, "title", "contains", "crash"),
+                              hit, "update crash: trigram agrees");
+                ASSERT_EQ_INT(dw_count_str(&env, obj, "kind", "eq", "new"),
+                              hit, "update crash: bitmap agrees");
             } else {                             /* delete */
                 int total = request_count(&env, obj);
                 int old = dw_count_eq(&env, obj, 25, 30000);
@@ -2152,8 +2185,13 @@ static int test_win_crash_matrix(void) {
                             "delete crash: total pre-or-post");
                 ASSERT_EQ_INT(total, 19 + old,
                               "delete crash: total agrees with criteria");
+                ASSERT_EQ_INT(dw_count_str(&env, obj, "title", "contains", "rec0005"),
+                              old, "delete crash: trigram agrees");
+                ASSERT_EQ_INT(dw_count_str(&env, obj, "kind", "eq", "old"),
+                              19 + old, "delete crash: bitmap agrees");
             }
             test_env_stop(&env);
+            g_dw_all_index_kinds = 0;
             if (t_ctx->failed) return 1;         /* fail fast per combo */
         }
     }

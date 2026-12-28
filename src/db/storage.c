@@ -583,6 +583,26 @@ static int capture_index_update_error(char *err_buf, size_t err_cap,
     return 1;
 }
 
+/* Make one record's index writes durable: record the files when the commit
+   window collects them, else sync now. Runs on the hook's own thread, after
+   any fan-out (the touch set is thread-local). */
+static int v2_sync_indexes(const char *db_root, const char *object, int splits,
+                           int kf_shard, const uint8_t hash[16],
+                           const char *const *fields,
+                           const enum IndexType *types, int n) {
+    if (!idx_touch_active())
+        return index_sync_record_fields(db_root, object, splits, hash,
+                                        fields, types, n);
+    for (int i = 0; i < n; i++) {
+        if (types[i] == IT_BITMAP)
+            idx_touch_record(fields[i], kf_shard, IT_BITMAP, NULL);
+        else
+            idx_touch_record(fields[i], idx_shard_for_hash(hash, splits),
+                             types[i], hash);
+    }
+    return 0;
+}
+
 /* Fires for both fresh-insert and update-resolved records, before the
    commit-intent marker exists (see slotcask.h's slotcask_pre_commit_fn doc
    comment). Fresh inserts do nothing here — they're entirely handled by
@@ -864,6 +884,7 @@ static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
         for (int i = 0; i < c->n_upd_args; i++) {
             c->upd_args[i].kf_shard = c->kf_shard;
             c->upd_args[i].kf_slot  = c->kf_slot;
+            if (idx_touch_active()) c->upd_args[i].sync_after = 0;
         }
         parallel_for(update_idx_fn, c->upd_args, c->n_upd_args, sizeof(UpdateIdxArg));
         for (int i = 0; i < c->n_upd_args; i++) {
@@ -877,9 +898,8 @@ static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
         }
         int n_applied = c->n_upd_args;
         c->n_upd_args = 0;
-        if (index_sync_record_fields(c->db_root, c->object, c->splits,
-                                     c->hash, ch_fields, ch_types,
-                                     n_applied) != 0)
+        if (v2_sync_indexes(c->db_root, c->object, c->splits, c->kf_shard,
+                            c->hash, ch_fields, ch_types, n_applied) != 0)
             idx_failed = 1;
         bm_flush_thread_bitmap_cache();
         return (eng2_fail || idx_failed) ? -1 : 0;
@@ -931,8 +951,8 @@ static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
         }
         for (int i = 0; i < n_owned; i++) free(owned[i]);
         if (!idx_failed2 && n_bt > 0 &&
-            index_sync_record_fields(c->db_root, c->object, c->splits,
-                                     c->hash, bt_fields, bt_types, n_bt) != 0)
+            v2_sync_indexes(c->db_root, c->object, c->splits, c->kf_shard,
+                            c->hash, bt_fields, bt_types, n_bt) != 0)
             idx_failed2 = 1;
         if (idx_failed2) {
             bitmap_prepare_set_free(&c->bm_prep);
@@ -1011,9 +1031,8 @@ static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
     if (n_tg > 0) {
         enum IndexType tg_types[MAX_FIELDS];
         for (int i = 0; i < n_tg; i++) tg_types[i] = IT_TRIGRAM;
-        if (index_sync_record_fields(c->db_root, c->object, c->splits,
-                                     c->hash, tg_fields, tg_types,
-                                     n_tg) != 0)
+        if (v2_sync_indexes(c->db_root, c->object, c->splits, c->kf_shard,
+                            c->hash, tg_fields, tg_types, n_tg) != 0)
             idx_failed = 1;
     }
     return (eng2_fail || idx_failed) ? -1 : 0;
@@ -1586,7 +1605,8 @@ static int apply_index_diff(const IndexDiffApplyArgs *a) {
             ch_types[n_args] = a->idx_types ? a->idx_types[i] : IT_BTREE;
             /* Bitmap keeps sync_after=1 (I3); btree/trigram move to the
                collector below. */
-            args[n_args].sync_after = (ch_types[n_args] == IT_BITMAP) ? 1 : 0;
+            args[n_args].sync_after = ch_types[n_args] == IT_BITMAP &&
+                                      !idx_touch_active();
             n_args++;
         }
     }
@@ -1601,9 +1621,8 @@ static int apply_index_diff(const IndexDiffApplyArgs *a) {
         }
     }
     if (n_args > 0 &&
-        index_sync_record_fields(a->db_root, a->object, a->splits,
-                                 a->hash, ch_fields, ch_types,
-                                 n_args) != 0)
+        v2_sync_indexes(a->db_root, a->object, a->splits, a->kf_shard,
+                        a->hash, ch_fields, ch_types, n_args) != 0)
         idx_failed = 1;
     for (int i = 0; i < n_fb; i++) free(fb_bufs[i]);
     free(arena);
@@ -2089,7 +2108,8 @@ static int v2_delete_apply_commit(const SlotcaskOldRecord *old,
            btree/trigram fields synced only if garbage said so). Bitmap
            keeps 1 so bm_sync fires inside bitmap_update (I3); the rest
            move to the collector below. */
-        args[n_args].sync_after = (ch_types[n_args] == IT_BITMAP) ? 1 : 0;
+        args[n_args].sync_after = ch_types[n_args] == IT_BITMAP &&
+                                      !idx_touch_active();
         n_args++;
     }
 
@@ -2103,9 +2123,8 @@ static int v2_delete_apply_commit(const SlotcaskOldRecord *old,
         }
     }
     if (n_args > 0 &&
-        index_sync_record_fields(c->db_root, c->object, c->splits,
-                                 c->hash, ch_fields, ch_types,
-                                 n_args) != 0)
+        v2_sync_indexes(c->db_root, c->object, c->splits, c->kf_shard,
+                        c->hash, ch_fields, ch_types, n_args) != 0)
         idx_failed = 1;
     for (int i = 0; i < n_fb; i++) free(fb_bufs[i]);
     free(arena);

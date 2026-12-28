@@ -724,6 +724,11 @@ void parallel_pool_init(int nthreads);
 void parallel_pool_shutdown(void);
 int  parallel_pool_size(void);
 int  parallel_in_pool_worker(void);   /* calling thread is a worker of either pool */
+/* One IO-pool job; finish() runs it on the caller if no worker has claimed it.
+   start() runs fn inline and returns NULL when it cannot queue. */
+struct IoJob;
+struct IoJob *parallel_io_start(void *(*fn)(void *), void *arg);
+void parallel_io_finish(struct IoJob *j);
 void parallel_for(void *(*fn)(void *), void *args, int n, size_t stride);
 /* Scoped inline dispatch (conditional-writes F2): while the depth is > 0
    on this thread, parallel_for and parallel_for_io run all sub-tasks

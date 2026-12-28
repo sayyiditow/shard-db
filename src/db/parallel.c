@@ -331,6 +331,82 @@ void parallel_for(void *(*fn)(void *), void *args, int n, size_t stride) {
     pthread_cond_destroy(&group.cv);
 }
 
+/* One IO-pool job its submitter can take back. Whoever claims it first runs
+   it (a worker, or the submitter inside finish), so a waiter never depends on
+   a free worker: bulk-delete workers take writer gates on this pool, and a
+   gate holder waiting on a queued job would deadlock. Two references, queue
+   and submitter; a worker popping a claimed job never touches arg. */
+struct IoJob {
+    void *(*fn)(void *);
+    void *arg;
+    _Atomic int claimed, refs;
+    int done;                 /* mu */
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+};
+
+static void io_job_unref(struct IoJob *j) {
+    if (atomic_fetch_sub(&j->refs, 1) == 1) {
+        pthread_mutex_destroy(&j->mu);
+        pthread_cond_destroy(&j->cv);
+        free(j);
+    }
+}
+
+static void *io_job_run(void *p) {
+    struct IoJob *j = p;
+    int unclaimed = 0;
+    if (atomic_compare_exchange_strong(&j->claimed, &unclaimed, 1)) {
+        j->fn(j->arg);
+        pthread_mutex_lock(&j->mu);
+        j->done = 1;
+        pthread_cond_signal(&j->cv);
+        pthread_mutex_unlock(&j->mu);
+    }
+    io_job_unref(j);
+    return NULL;
+}
+
+struct IoJob *parallel_io_start(void *(*fn)(void *), void *arg) {
+    struct IoJob *j = NULL;
+    if (!t_in_pool_worker && !t_parallel_inline_depth) j = calloc(1, sizeof(*j));
+    if (j) {
+        j->fn = fn;
+        j->arg = arg;
+        atomic_init(&j->claimed, 0);
+        atomic_init(&j->refs, 2);
+        pthread_mutex_init(&j->mu, NULL);
+        pthread_cond_init(&j->cv, NULL);
+        pthread_mutex_lock(&g_io_q_lock);
+        if (g_io_running && g_io_q_count < IO_QUEUE_CAP) {
+            g_io_queue[g_io_q_tail] = (PoolTask){ io_job_run, j, NULL, g_db };
+            g_io_q_tail = (g_io_q_tail + 1) % IO_QUEUE_CAP;
+            g_io_q_count++;
+            pthread_cond_signal(&g_io_q_not_empty);
+            pthread_mutex_unlock(&g_io_q_lock);
+            return j;
+        }
+        pthread_mutex_unlock(&g_io_q_lock);
+        atomic_store(&j->refs, 1);
+        io_job_unref(j);
+    }
+    fn(arg);
+    return NULL;
+}
+
+void parallel_io_finish(struct IoJob *j) {
+    if (!j) return;
+    int unclaimed = 0;
+    if (atomic_compare_exchange_strong(&j->claimed, &unclaimed, 1)) {
+        j->fn(j->arg);
+    } else {
+        pthread_mutex_lock(&j->mu);
+        while (!j->done) pthread_cond_wait(&j->cv, &j->mu);
+        pthread_mutex_unlock(&j->mu);
+    }
+    io_job_unref(j);
+}
+
 /* IO pool worker — runs tasks from the IO queue. Same pattern as
    pool_worker; sets the shared t_in_pool_worker flag so parallel_for and
    parallel_for_io both recognise this thread as a pool worker for
@@ -349,7 +425,8 @@ static void *io_pool_worker(void *arg) {
         pthread_mutex_unlock(&g_io_q_lock);
         g_db = t.db ? t.db : g_shard_db_instance;
         t_in_pool_worker = 1;
-        run_task_finish(t);
+        if (t.group) run_task_finish(t);
+        else t.fn(t.arg);             /* IoJob: no batch to complete */
         t_in_pool_worker = 0;
     }
 }

@@ -730,7 +730,10 @@ int bitmap_prepare_set_apply(BitmapPrepareSet *set) {
                 if (bm_set_commit(bm, e->new_val, e->new_len, e->kf_slot) != 0) rc = -1;
             }
             if (e->sync_after) {
-                if (bm_sync(bm) != 0) rc = -1;
+                if (idx_touch_active())
+                    idx_touch_record(e->field, e->kf_shard, IT_BITMAP, NULL);
+                else if (bm_sync(bm) != 0)
+                    rc = -1;
             }
         }
         bm_close(bm);
