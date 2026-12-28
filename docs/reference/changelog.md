@@ -4,6 +4,14 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (faster single writes)
+
+- **Sequences are reserved in blocks of 100.** `sequence next`, `auto_key=seq` and `default=seq` cost one durable counter write per 100 values instead of one per call. Behavior change: after a crash or kill, up to 99 values are skipped; after a clean restart or a backup/restore there is no gap. While the server runs, the counter file holds the reserved bound.
+- **Single insert/update/delete overlap their syncs.** The segment and keyfile syncs run on the IO pool while the indexes sync; nothing is tombstoned or cleared until all of them succeeded. A failed index sync now leaves the new record visible while the write is reported pending.
+- Marker replay now syncs every flag, slot and tombstone it finds already in place before clearing the marker.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (bulk write memory diet)
 
 **Bulk insert/update/upsert hold substantially less RAM per request (audit items 2–7).** The up-front `QUERY_BUFFER_MB` estimate and reserved memory now match a slimmer pipeline:

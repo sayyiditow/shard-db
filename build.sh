@@ -206,6 +206,8 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_like_full_grammar.c \
     src/test/cases/test_offset_paging_ties.c \
     src/test/cases/test_count_excluded_keys.c \
+    src/test/cases/test_parallel_io_job.c \
+    src/test/cases/test_single_write_overlap.c \
     src/test/cases/test_query_error_contracts.c \
     src/test/cases/test_find_timeout_after_rows.c \
     src/test/cases/test_criteria_empty_value.c \

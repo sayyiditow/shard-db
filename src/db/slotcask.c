@@ -2177,6 +2177,16 @@ static int kf_pwrite_take_err(void) {
 #ifdef TEST_BUILD
 static __thread int tls_test_kf_pwrite_fail;
 static __thread int tls_test_kf_pwrite_countdown;
+static __thread int tls_test_kf_pwrite_sticky;
+static _Atomic long g_test_kf_pwrites;
+long slotcask_test_kf_pwrites(void) { return atomic_load(&g_test_kf_pwrites); }
+/* Every kf pwrite of this thread fails until cleared with 0. */
+void slotcask_test_kf_pwrite_fail_sticky(int err) { tls_test_kf_pwrite_sticky = err; }
+/* Durable segment flag writes (only recovery uses them). */
+static _Atomic int g_test_seg_flag_durable;
+int slotcask_test_seg_flag_durable_count(void) {
+    return atomic_load(&g_test_seg_flag_durable);
+}
 static int g_test_kf_pwrite_surfaced;
 static __thread int tls_test_recount_runs;
 static __thread int tls_test_recount_writes;
@@ -2194,6 +2204,10 @@ int slotcask_test_kf_pwrite_surfaced(void) {
 }
 #endif
 
+static int kfcache_sync_ranges_locked(SlotcaskKfHandle *h,
+                              const size_t *slots, size_t nslots,
+                              int header_changed);
+
 static int kfcache_sync_slots_locked_impl(SlotcaskKfHandle *h,
                               const size_t *slots, size_t nslots,
                               int header_changed) {
@@ -2207,6 +2221,12 @@ static int kfcache_sync_slots_locked_impl(SlotcaskKfHandle *h,
         errno = pw_err;
         return -1;
     }
+    return kfcache_sync_ranges_locked(h, slots, nslots, header_changed);
+}
+
+static int kfcache_sync_ranges_locked(SlotcaskKfHandle *h,
+                              const size_t *slots, size_t nslots,
+                              int header_changed) {
     if (!h || !h->writer || !h->hdr || (!slots && nslots)) {
         errno = EINVAL;
         return -1;
@@ -4350,6 +4370,12 @@ static int kf_pwrite_at(const SlotcaskKfHandle *kh, off_t off,
                         const void *buf, size_t len) {
     const uint8_t *p = buf;
 #ifdef TEST_BUILD
+    atomic_fetch_add(&g_test_kf_pwrites, 1);
+    if (tls_test_kf_pwrite_sticky) {
+        if (!tls_kf_pwrite_err) tls_kf_pwrite_err = tls_test_kf_pwrite_sticky;
+        tls_kf_pwrite_fail_seq++;
+        return -1;
+    }
     if (tls_test_kf_pwrite_fail && --tls_test_kf_pwrite_countdown <= 0) {
         if (!tls_kf_pwrite_err) tls_kf_pwrite_err = tls_test_kf_pwrite_fail;
         tls_test_kf_pwrite_fail = 0;
@@ -4387,6 +4413,30 @@ static void kf_hdr_set_total(SlotcaskKfHandle *kh, uint64_t v) {
 static void kf_hdr_set_deleted(SlotcaskKfHandle *kh, uint64_t v) {
     if (kf_pw_ok(kh)) kf_pwrite_at(kh, (off_t)offsetof(SlotcaskKfHeader, deleted), &v, sizeof v);
     else kh->hdr->deleted = v;
+}
+
+/* Rewrite a slot (and with `header` the counters) that already holds the
+   wanted bytes, before syncing it. After a failed writeback the kernel can
+   leave the page clean, and a later fdatasync then succeeds without writing
+   anything, so whoever finds a change already in place must store it again. */
+static void kf_redirty_locked(SlotcaskKfHandle *kh, size_t slot, int header) {
+    SlotcaskKfEntry e = kh->map[slot];
+    if (kf_pw_ok(kh)) {
+        (void)kf_pwrite_at(kh, kf_slot_off(slot), &e, sizeof e);
+    } else {
+        volatile uint8_t *d = (volatile uint8_t *)&kh->map[slot];
+        const uint8_t *b = (const uint8_t *)&e;
+        for (size_t i = 0; i < sizeof e; i++) d[i] = b[i];
+    }
+    if (!header || !kh->hdr) return;
+    if (kf_pw_ok(kh)) {
+        kf_hdr_set_total(kh, kh->hdr->total);
+        kf_hdr_set_deleted(kh, kh->hdr->deleted);
+    } else {
+        volatile SlotcaskKfHeader *h = kh->hdr;
+        h->total = h->total;
+        h->deleted = h->deleted;
+    }
 }
 
 /* Recompute the header counters from the slots: total = flag 1 or 2,
@@ -4477,6 +4527,7 @@ static void kf_commit_planned_slot_ex(SlotcaskKfHandle *kh, size_t target_slot,
         memcmp(t->hash, hash, 16) == 0 &&
         t->stream_id == stream_id && t->file_id == file_id &&
         t->offset == offset) {
+        kf_redirty_locked(kh, target_slot, 1);
         if (out_slot) *out_slot = target_slot;
         return;
     }
@@ -5061,7 +5112,10 @@ static int kf_marker_replay_delete_entry_locked(const char *eff_root,
                                             marker->old_file_id,
                                             marker->old_offset);
         if (tomb == 1 && marker->kf_slot < kh->capacity &&
-            kh->map[marker->kf_slot].flag == 2)
+            kh->map[marker->kf_slot].flag == 2 &&
+            seg_write_flag_durable(data_dir, marker->old_stream_id,
+                                   marker->old_file_id,
+                                   marker->old_offset, 2) == 0)
             rc = 0;
         goto out;
     }
@@ -5076,7 +5130,10 @@ static int kf_marker_replay_delete_entry_locked(const char *eff_root,
            (slot reuse) or genuine I/O errors still fail closed. */
         if (marker->kf_slot < kh->capacity &&
             kh->map[marker->kf_slot].flag == 2) {
-            if (seg_write_flag_durable(data_dir, marker->old_stream_id,
+            size_t tomb_slot = marker->kf_slot;
+            kf_redirty_locked(kh, tomb_slot, 1);
+            if (kfcache_sync_slots_locked(kh, &tomb_slot, 1, 1) != 0 ||
+                seg_write_flag_durable(data_dir, marker->old_stream_id,
                                        marker->old_file_id,
                                        marker->old_offset, 2) != 0)
                 goto out;
@@ -5147,7 +5204,11 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
         return -1;
     }
 
-    /* Step 0: a crash between marker publication (M) and activation (A)
+    /* Replay never clears a marker on the strength of bytes it did not sync:
+       a live flag, a placed slot or a tombstone found already in place may
+       exist only in page cache after a failed sync.
+
+       Step 0: a crash between marker publication (M) and activation (A)
        leaves the NEW payload durably written (P) but still flag==0
        (staged, not yet live) -- read_marker_new_live below requires
        flag==1 and would otherwise fail this replay closed permanently on
@@ -5157,12 +5218,12 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
     {
         int new_flag = seg_peek_flag(data_dir, marker->new_stream_id,
                                      marker->new_file_id, marker->new_offset);
-        if (new_flag == 0) {
+        if (new_flag == 0 || new_flag == 1) {
             if (seg_write_flag_durable(data_dir, marker->new_stream_id,
                                        marker->new_file_id,
                                        marker->new_offset, 1) != 0)
                 return -1;
-        } else if (new_flag != 1) {
+        } else {
             /* Tombstoned or unreadable -- not a valid forward-replay state
                for the NEW payload; fail closed. */
             errno = EILSEQ;
@@ -5193,7 +5254,10 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
             kh->map[marker->kf_slot].flag == 1 &&
             kh->map[marker->kf_slot].stream_id == marker->new_stream_id &&
             kh->map[marker->kf_slot].file_id == marker->new_file_id &&
-            kh->map[marker->kf_slot].offset == marker->new_offset)
+            kh->map[marker->kf_slot].offset == marker->new_offset &&
+            seg_write_flag_durable(data_dir, marker->old_stream_id,
+                                   marker->old_file_id,
+                                   marker->old_offset, 2) == 0)
             rc = 0;
         goto out;
     }
@@ -5278,6 +5342,7 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
                        here exactly like the branches around this one. */
                     resolved_kf_slot = (size_t)marker->kf_slot;
                     size_t own_slots[] = { resolved_kf_slot };
+                    kf_redirty_locked(kh, resolved_kf_slot, 1);
                     if (kfcache_sync_slots_locked(kh, own_slots, 1, 1) != 0)
                         step3_rc = -1;
 #ifdef TEST_BUILD
@@ -5324,6 +5389,9 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
             }
         } else {
             resolved_kf_slot = existing_slot;
+            size_t slots[] = { existing_slot };
+            kf_redirty_locked(kh, existing_slot, 1);
+            if (kfcache_sync_slots_locked(kh, slots, 1, 1) != 0) step3_rc = -1;
         }
     }
 
@@ -5990,7 +6058,10 @@ static int kf_tombstone_entry_locked(SlotcaskKfHandle *kh,
         int km = verify_stored_key(data_dir, e->stream_id, e->file_id,
                                    e->offset, key, klen);
         if (km < 0) return -1;
-        if (km == 1) return 0;
+        if (km == 1) {
+            kf_redirty_locked(kh, slot, 1);
+            return 0;
+        }
     }
     return -1;
 }
@@ -6530,6 +6601,9 @@ static int seg_write_flag_durable(const char *data_dir, uint8_t stream_id,
     }
     if (durability_sync_mapped_range(h.map, offset + 18, 1, h.fd) == 0)
         rc = 0;
+#ifdef TEST_BUILD
+    if (rc == 0) atomic_fetch_add(&g_test_seg_flag_durable, 1);
+#endif
     segcache_release(&h);
     return rc;
 }
@@ -7649,13 +7723,13 @@ typedef struct {
                       be cleared, on both the legacy and deferred paths */
 } IdxTouchSet;
 
-/* Installed by bulk_apply_and_sync_indexes_locked for the duration of the
-   caller's apply_window hook — bulk windows only (window_cap > 1; the
-   single-record adapter windows have window_cap == 1 and their own flush
-   contract) — so query_bulk.c's per-index-op callbacks can record what they
-   touched instead of syncing per-record themselves.
-   NULL outside of apply_window (single-record hooks still sync directly). */
+/* Installed by bulk_apply_indexes_locked for the duration of the caller's
+   apply_window hook (bulk windows, deferred requests and overlapped single
+   writes) so the index hooks record what they touched instead of syncing.
+   NULL otherwise: recovery and hooks outside a window sync directly. */
 static _Thread_local IdxTouchSet *tls_idx_touch;
+
+int idx_touch_active(void) { return tls_idx_touch != NULL; }
 
 static int idx_touch_cmp(const void *a, const void *b);
 
@@ -7715,6 +7789,9 @@ typedef struct {
     IdxTouchSet        touch;
     KfPlanRef         *abandoned;   /* reserved-but-rejected NEW-insert slots */
     size_t             nabandoned;
+    /* Single-record window committed by bulk_commit_single_overlapped: the
+       hooks record their index files instead of syncing them. */
+    int                overlap;
     /* Deferred-request owner: set before finalize/retry so every A/I/K/T
        step can route its durability waits into the request window. */
     ReqWindow         *req_window;
@@ -9033,10 +9110,9 @@ static int idx_touch_cmp(const void *a, const void *b) {
     return 0;
 }
 
-static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
-                                              BulkWindowPlan *plan) {
+static int bulk_apply_indexes_locked(BulkMutationTxn *txn,
+                                     BulkWindowPlan *plan) {
     BulkMutationShard *shard = plan->shard;
-    char eff_root[PATH_MAX], object[256];
     int rc = 0;
 
     /* ENG-2: the apply hook consumes its staged state on first entry, so
@@ -9051,14 +9127,11 @@ static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
         SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_I);
         durability_test_pause(txn->db->data_dir, "win-I");
 
-        /* Recording is bulk-only for the legacy path: single-record
-           mutations route through this same coordinator with window_cap
-           == 1, and their hooks already sync via their own apply_commit
-           flush (storage.c's index_sync_record_fields calls). Deferred
-           requests record their touches at ANY window size — the request
-           commit barrier needs every window's durability targets for the
-           merged flush. */
-        int record_touches = txn->req != NULL || txn->window_cap > 1;
+        /* Record instead of syncing whenever something syncs the set
+           afterwards: the bulk flush, the request commit barrier (every
+           window's targets), or an overlapped single write. */
+        int record_touches = txn->req != NULL || txn->window_cap > 1 ||
+                             plan->overlap;
         if (shard->kind == BULK_MUTATION_DELETE) {
             if (txn->delete_opts && txn->delete_opts->apply_window) {
                 if (record_touches) tls_idx_touch = &plan->touch;
@@ -9098,6 +9171,12 @@ static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
                   "window before marker clear");
         return -1;
     }
+    return 0;
+}
+
+static int bulk_sync_indexes_locked(BulkMutationTxn *txn,
+                                    BulkWindowPlan *plan) {
+    char eff_root[PATH_MAX], object[256];
 
     if (txn->req != NULL) {
         /* Deferred request: sort, dedupe, and shrink this window's touch
@@ -9202,6 +9281,12 @@ static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
         return -1;
     }
     return 0;
+}
+
+static int bulk_apply_and_sync_indexes_locked(BulkMutationTxn *txn,
+                                              BulkWindowPlan *plan) {
+    if (bulk_apply_indexes_locked(txn, plan) != 0) return -1;
+    return bulk_sync_indexes_locked(txn, plan);
 }
 
 static int size_cmp(const void *a, const void *b) {
@@ -9379,7 +9464,8 @@ static int bulk_tombstone_abandoned_durable_locked(SlotcaskKfHandle *kh,
 
 static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
                                               SlotcaskKfHandle *kh,
-                                              BulkWindowPlan *plan) {
+                                              BulkWindowPlan *plan,
+                                              int apply_only) {
     BulkMutationShard *shard = plan->shard;
     size_t used_delta = 0;
     int64_t dtot = 0, ddel = 0;   /* header counter deltas, written once after the loop */
@@ -9466,6 +9552,20 @@ static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
         rw->kf_header_changed |= plan->kf_header_changed;
         return 0;
     }
+    if (apply_only) {
+        /* The sync runs on a job thread, which cannot see this thread's
+           parked K-store error: take it here. */
+        int pw_err = kf_pwrite_take_err();
+        if (pw_err) {
+#ifdef TEST_BUILD
+            __atomic_add_fetch(&g_test_kf_pwrite_surfaced, 1,
+                               __ATOMIC_RELAXED);
+#endif
+            errno = pw_err;
+            return -1;
+        }
+        return 0;
+    }
     {
         int rc = kfcache_sync_slots_locked(kh, plan->kf_slots, plan->nkf_slots,
                                            plan->kf_header_changed);
@@ -9480,7 +9580,8 @@ static int bulk_apply_and_sync_kf_locked_impl(BulkMutationTxn *txn,
    would otherwise fail an unrelated later sync on the same pool thread. */
 static int bulk_apply_and_sync_kf_locked(BulkMutationTxn *txn,
                                          SlotcaskKfHandle *kh,
-                                         BulkWindowPlan *plan) {
+                                         BulkWindowPlan *plan,
+                                         int apply_only) {
     /* A window with enough records stores its keyfile slots and counters
        through the mapping (no per-record syscall); the pages are made
        durable by the same fdatasync. Pre-extended segments make the
@@ -9492,7 +9593,7 @@ static int bulk_apply_and_sync_kf_locked(BulkMutationTxn *txn,
     if (kh->map_stores) atomic_fetch_add(&g_shard_test_mapstore_windows, 1);
 #endif
 #endif
-    int rc = bulk_apply_and_sync_kf_locked_impl(txn, kh, plan);
+    int rc = bulk_apply_and_sync_kf_locked_impl(txn, kh, plan, apply_only);
     kh->map_stores = 0;
     if (rc != 0) {
         int saved = errno;
@@ -9626,7 +9727,7 @@ static int bulk_replay_window_forward_locked(BulkMutationTxn *txn,
        identity before acting, so re-running a partial failure is safe. */
     if (bulk_activate_new_payloads_locked(txn, plan) != 0) return -1;
     if (bulk_apply_and_sync_indexes_locked(txn, plan) != 0) return -1;
-    if (bulk_apply_and_sync_kf_locked(txn, kh, plan) != 0) return -1;
+    if (bulk_apply_and_sync_kf_locked(txn, kh, plan, 0) != 0) return -1;
     if (bulk_tombstone_old_payloads_locked(txn, plan) != 0) return -1;
     if (bulk_clear_window_marker_locked(txn, plan) != 0) return -1;
     bulk_reclaim_old_payloads_locked(txn, plan);
@@ -9652,6 +9753,100 @@ static void bulk_mark_own_published(BulkMutationShard *shard) {
              ? (shard->delete_opts ? shard->delete_opts->out_published : NULL)
              : (shard->upsert_opts ? shard->upsert_opts->out_published : NULL);
     if (out) *out = 1;
+}
+
+/* Single-record window, after the marker: the segment and keyfile syncs run
+   as IO-pool jobs while this thread syncs the indexes. Apply order is
+   unchanged (segment flag, indexes, keyfile); only the waits overlap, and
+   nothing is tombstoned or cleared until all three succeeded. Both jobs are
+   joined on every return: their arguments live on this stack. */
+typedef struct {
+    SlotcaskDb *db;
+    SegLoc      loc;
+    int         rc, err;
+} SegSyncJob;
+
+static void *seg_sync_job(void *raw) {
+    SegSyncJob *j = raw;
+    uint64_t t0 = now_us();
+    j->rc = bulk_seg_apply_and_sync(j->db, &j->loc, 1, 0, 1, 0);
+    if (j->rc != 0) j->err = errno;
+    commit_phase_us_record(&g_commit_segment_sync_us_total, t0);
+    commit_phase_us_record(&g_commit_segment_post_us_total, t0);
+    return NULL;
+}
+
+typedef struct {
+    SlotcaskKfHandle     *kh;
+    const BulkWindowPlan *plan;
+    int                   rc, err;
+} KfSyncJob;
+
+static void *kf_sync_job(void *raw) {
+    KfSyncJob *j = raw;
+    uint64_t t0 = now_us();
+    j->rc = kfcache_sync_ranges_locked(j->kh, j->plan->kf_slots,
+                                       j->plan->nkf_slots,
+                                       j->plan->kf_header_changed);
+    if (j->rc != 0) j->err = errno;
+    commit_sync_us_record(t0);
+    return NULL;
+}
+
+#ifdef TEST_BUILD
+static _Atomic int g_test_overlap_jobs = -1;
+int slotcask_test_overlap_jobs(void) {
+    return atomic_exchange(&g_test_overlap_jobs, -1);
+}
+#endif
+
+static int bulk_commit_single_overlapped(BulkMutationTxn *txn,
+                                         SlotcaskKfHandle *kh,
+                                         BulkWindowPlan *plan) {
+    SegSyncJob seg = { .db = txn->db };
+    KfSyncJob ks = { .kh = kh, .plan = plan };
+    struct IoJob *seg_job = NULL, *kf_job = NULL;
+    int rc = -1, saved = 0, seg_started = 0, kf_started = 0;
+
+    SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_A);
+    durability_test_pause(txn->db->data_dir, "win-A");
+    if (plan->shard->kind != BULK_MUTATION_DELETE) {
+        const BulkPlanEntry *e = &plan->entries[0];
+        seg.loc.sid = e->slot.new_stream_id;
+        seg.loc.fid = e->slot.new_file_id;
+        seg.loc.off = e->slot.new_offset;
+        if (bulk_seg_apply_flags(txn->db, &seg.loc, 1, 1) != 0) return -1;
+        seg_job = parallel_io_start(seg_sync_job, &seg);
+        seg_started = 1;
+    }
+    if (bulk_apply_indexes_locked(txn, plan) != 0) goto join;
+    if (bulk_apply_and_sync_kf_locked(txn, kh, plan, 1) != 0) goto join;
+    kf_job = parallel_io_start(kf_sync_job, &ks);
+    kf_started = 1;
+#ifdef TEST_BUILD
+    atomic_store(&g_test_overlap_jobs, seg_started + kf_started);
+#endif
+    if (bulk_sync_indexes_locked(txn, plan) != 0) {
+        /* Sticky for this window: a repeated fdatasync can report success
+           after the kernel dropped the pages. */
+        plan->i_rc = -1;
+        saved = errno;
+        goto join;
+    }
+    rc = 0;
+join:
+    parallel_io_finish(kf_job);
+    parallel_io_finish(seg_job);
+    if (seg_started) {
+        if (seg.rc != 0) { rc = -1; saved = seg.err; }
+        else if (SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_A)) rc = -1;
+    }
+    if (kf_started) {
+        if (ks.rc != 0) { rc = -1; saved = ks.err; }
+        else if (SHARD_TEST_NOTE_SYNC(SHARD_TEST_PHASE_K)) rc = -1;
+    }
+    if (saved) errno = saved;
+    return rc;
 }
 
 /* The production single-write engine (window_cap == 1: every
@@ -9710,10 +9905,16 @@ static int bulk_commit_one_kf_window(BulkMutationTxn *txn,
        unconfirmed). */
     if (prc >= 0 && plan.nactive > 0) published = 1;
     if (prc < 0) goto out;        /* pre-M: nothing was published */
+    plan.overlap = txn->req == NULL && txn->window_cap == 1 &&
+                   plan.nactive == 1;
     if (prc > 0) goto replay;     /* published, durability unconfirmed */
-    if (bulk_activate_new_payloads_locked(txn, &plan) != 0) goto replay;
-    if (bulk_apply_and_sync_indexes_locked(txn, &plan) != 0) goto replay;
-    if (bulk_apply_and_sync_kf_locked(txn, &kh, &plan) != 0) goto replay;
+    if (plan.overlap) {
+        if (bulk_commit_single_overlapped(txn, &kh, &plan) != 0) goto replay;
+    } else {
+        if (bulk_activate_new_payloads_locked(txn, &plan) != 0) goto replay;
+        if (bulk_apply_and_sync_indexes_locked(txn, &plan) != 0) goto replay;
+        if (bulk_apply_and_sync_kf_locked(txn, &kh, &plan, 0) != 0) goto replay;
+    }
     if (bulk_tombstone_old_payloads_locked(txn, &plan) != 0) goto replay;
     if (bulk_clear_window_marker_locked(txn, &plan) != 0) goto replay;
     bulk_reclaim_old_payloads_locked(txn, &plan);
@@ -10062,7 +10263,7 @@ static int bulk_finalize_one_kf_window(BulkMutationTxn *txn,
     rw->plan.req_window = rw;
     if (bulk_activate_new_payloads_locked(txn, &rw->plan) != 0) return -1;
     if (bulk_apply_and_sync_indexes_locked(txn, &rw->plan) != 0) return -1;
-    if (bulk_apply_and_sync_kf_locked(txn, kh, &rw->plan) != 0) return -1;
+    if (bulk_apply_and_sync_kf_locked(txn, kh, &rw->plan, 0) != 0) return -1;
 #ifdef TEST_BUILD
     if (atomic_load(&g_finalize_fail_after_kf) > 0) {
         atomic_fetch_sub(&g_finalize_fail_after_kf, 1);

@@ -195,6 +195,15 @@ clears it. There is no abort-sidecar path: recovery never rolls a marker back.
 Marker cleanup (unlink + directory sync) is the sole cleanup step; corrupt or
 unparseable marker evidence fails closed rather than being guessed at.
 
+**Single writes overlap their syncs.** After the marker, a single insert,
+update or delete applies in the usual order (segment flag, indexes, keyfile)
+but runs the segment and keyfile syncs on the IO pool while it syncs the index
+files. The old record is tombstoned and the marker cleared only after all of
+them succeed. A failed index sync is not retried by that write: the new record
+is visible, the reply is `durability outcome pending`, and the marker stays for
+the next gate or startup replay. Replay syncs every flag, slot and tombstone it
+finds already in place before clearing a marker.
+
 **Per-shard marker slot (2026.12.3).** When a shard has no other marker in
 flight and the marker fits (up to 1 MiB), the intent is published into a
 preallocated slot file `data/kf/<shard %03x>.mk` instead of a new marker file:

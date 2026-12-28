@@ -724,6 +724,11 @@ void parallel_pool_init(int nthreads);
 void parallel_pool_shutdown(void);
 int  parallel_pool_size(void);
 int  parallel_in_pool_worker(void);   /* calling thread is a worker of either pool */
+/* One IO-pool job; finish() runs it on the caller if no worker has claimed it.
+   start() runs fn inline and returns NULL when it cannot queue. */
+struct IoJob;
+struct IoJob *parallel_io_start(void *(*fn)(void *), void *arg);
+void parallel_io_finish(struct IoJob *j);
 void parallel_for(void *(*fn)(void *), void *args, int n, size_t stride);
 /* Scoped inline dispatch (conditional-writes F2): while the depth is > 0
    on this thread, parallel_for and parallel_for_io run all sub-tasks
@@ -1887,6 +1892,11 @@ int cmd_sequence(const char *db_root, const char *object, const char *seq_name, 
 int seq_state_set(const char *db_root, const char *object, const char *seq_name, long long value);
 long long seq_apply(const char *db_root, const char *object, const char *seq_name, int n, long long *start_out);
 int seq_current(const char *db_root, const char *object, const char *seq_name, long long *out);
+/* Write reserved-but-unused sequence values back (NULL = all, at shutdown). */
+void seq_release(const char *path_prefix);
+#ifdef TEST_BUILD
+long seq_test_write_count(void);   /* durable counter writes since start */
+#endif
 /* Aggregate spec for NQL direct path — no JSON intermediate */
 typedef struct {
     char fn[16];     /* "count" "sum" "avg" "min" "max" */
