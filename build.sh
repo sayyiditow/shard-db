@@ -433,6 +433,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_bulk_update_faults.c \
     src/test/cases/test_slotcask_v2_bulk_packed.c \
     src/test/cases/test_bulk_delete_criteria_indexed.c \
+    src/test/cases/test_bulk_delete_budget.c \
     src/test/cases/test_slotcask_v2_parity.c \
     src/test/cases/test_slotcask_v2_schema.c \
     src/test/cases/test_slotcask_v2_crash.c \

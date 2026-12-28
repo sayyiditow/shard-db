@@ -42,7 +42,7 @@ Or from a file:
 {"mode":"bulk-insert","dir":"<dir>","object":"<obj>","file":"/path/to/data.json"}
 ```
 
-A `file` source (JSON or CSV) is read whole and the parsed batch is held alongside it, all inside `QUERY_BUFFER_MB` (default 256). The budget counts the source once (JSON is parsed in place, without a second copy), per-row keys and values, the row arrays, an 8-byte-per-record generated-key index (`auto_key` inserts), the storage engine's per-record commit state, old-value buffers, index staging and btree bulk-merge memory (estimated from one header probe per touched btree index file per request (index files reachable by the request rows’ record-key routing; fallback to all files if routing is unknown); trigram uses the in-place btree scratch bound). The need is checked **once, before any record is written**: the estimate uses the schema's largest old record, and only when that does not fit does it sample up to 512 old rows from up to 4 shards (reading at most 64 MiB) before recomputing. If it still does not fit, the whole request is refused with one error (nothing written): `out of memory (query memory budget exceeded: needs about N MB, raise QUERY_BUFFER_MB or reduce the request size)`. There are no memory-budget refusals after the first write. Budget several × the file size, more with indexes (the `bench-kv-parallel` single-request phases use 10×); split the load into chunks (see [bulk loading](../operations/bulk-loading.md)) or raise `QUERY_BUFFER_MB`. Exceptions: sampling can let RAM exceed the setting when unsampled old records are unusually large (or refuse a request that would just fit); numeric `$incr` and per-row constructor checks have their own budget limits; a refused insert may still consume `auto_key` sequence numbers; `dry_run` does not predict these refusals (it skips the commit-path check); `bulk-delete` is not covered. Very small budgets have a floor: one record needs about 50 KiB on an 8-split object, and every write also costs about 400 bytes per split plus about 40 KiB per kf shard it touches, so keep batches small below a few MiB.
+A `file` source (JSON or CSV) is read whole and the parsed batch is held alongside it, all inside `QUERY_BUFFER_MB` (default 256). The budget counts the source once (JSON is parsed in place, without a second copy), per-row keys and values, the row arrays, an 8-byte-per-record generated-key index (`auto_key` inserts), the storage engine's per-record commit state, old-value buffers, index staging and btree bulk-merge memory (estimated from one header probe per touched btree index file per request (index files reachable by the request rows’ record-key routing; fallback to all files if routing is unknown); trigram uses the in-place btree scratch bound). The need is checked **once, before any record is written**: the estimate uses the schema's largest old record, and only when that does not fit does it sample up to 512 old rows from up to 4 shards (reading at most 64 MiB) before recomputing. If it still does not fit, the whole request is refused with one error (nothing written): `out of memory (query memory budget exceeded: needs about N MB, raise QUERY_BUFFER_MB or reduce the request size)`. There are no memory-budget refusals after the first write. Budget several × the file size, more with indexes (the `bench-kv-parallel` single-request phases use 10×); split the load into chunks (see [bulk loading](../operations/bulk-loading.md)) or raise `QUERY_BUFFER_MB`. Exceptions: sampling can let RAM exceed the setting when unsampled old records are unusually large (or refuse a request that would just fit); numeric `$incr` and per-row constructor checks have their own budget limits; a refused insert may still consume `auto_key` sequence numbers; `dry_run` does not predict these refusals (it skips the commit-path check); `bulk-delete` has its own rule (see [bulk-delete](#bulk-delete)). Very small budgets have a floor: one record needs about 50 KiB on an 8-split object, and every write also costs about 400 bytes per split plus about 40 KiB per kf shard it touches, so keep batches small below a few MiB.
 
 File content is the same JSON (either shape — one big object or one big array, not NDJSON).
 
@@ -187,6 +187,19 @@ No escaping. Pick a delimiter your data doesn't contain.
 
 ## bulk-delete
 
+A delete stays within `QUERY_BUFFER_MB` in both forms:
+
+- The key list (request text or `file` while parsing, then the keys) must fit, as must a criteria
+  match set. Otherwise the reply is `query memory buffer exceeded` and nothing is deleted. At the
+  256 MB default a key file of very roughly 45 MB (10-character keys) to 75 MB (36-character keys) fits;
+  split larger ones.
+- The deletes run in internal chunks sized to what the key set leaves. Every chunk boundary is checked
+  before the first write, so a record too large for the remaining budget refuses the whole request.
+  Every chunk runs even if an earlier one fails, and the reply is one aggregate. `dry_run` skips
+  this check, so it can report matches for a delete that the real run refuses.
+- Very small budgets have a floor on high-split objects (about 400 bytes per split per chunk), which can
+  refuse even a one-key delete. A match set close to the budget runs in many small chunks and is slower.
+
 ### By key list
 
 ```json
@@ -285,12 +298,12 @@ Response (actual):
   that changed since matching is `skipped`. `auto_update` fields bump, indexes stay in sync.
 - `limit` caps the update (same rules as bulk-delete; arbitrary selection).
 - Very large updates run in several internal chunks bounded by
-  `max(QUERY_BUFFER_MB - already-held match set, QUERY_BUFFER_MB / 2)`; every chunk boundary is validated
+  `QUERY_BUFFER_MB - already-held match set`; every chunk boundary is validated
   before the first chunk is written, so an over-budget request is refused with one `{"error":...}` and
-  nothing written (a one-row chunk is refused only if its own need exceeds the limit). Dry run skips the
+  nothing written (including a row that cannot fit beside the match set). Dry run skips the
   refusal check. Chunks use the same estimate as bulk insert, described above; the reply is one aggregate.
-  The query timeout applies to matching and to each chunk separately, and one request can transiently hold
-  up to about twice `QUERY_BUFFER_MB` (matched keys plus the chunk being written).
+  The query timeout applies to matching and to each chunk separately. A match set close to the budget
+  runs in many small chunks and is slower.
 - `dry_run:true` runs matching, the constructors and the re-checks without writing:
   `{"dry_run":true,"matched":2450,"would_update":2450,"skipped":0}`.
 

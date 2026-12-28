@@ -9732,10 +9732,13 @@ int bulk_criteria_append(BulkCriteriaCtx *bc, const void *key, size_t klen, size
         free(k);
         return 1;
     }
-    /* Per match: the key copy, the three parallel arrays held here, plus the
-       sorted BulkMatch row (32 B) and the keys/klens arrays (16 B) that criteria
-       bulk-update builds from them before chunking, so the cap covers the peak. */
-    size_t key_bytes = sizeof(char *) + 2 * sizeof(size_t) + klen + 1 + 56;
+    /* Per match: the key copy, the three parallel arrays held here, the sorted
+       BulkMatch row, and the keys/klens/mvlens/mshards arrays criteria update
+       builds from it (criteria delete needs fewer), so the cap covers the
+       peak. Spare capacity of the doubled arrays is not counted. */
+    size_t key_bytes = sizeof(char *) + 2 * sizeof(size_t) + klen + 1 +
+                       sizeof(BulkMatch) + sizeof(char *) + 2 * sizeof(size_t) +
+                       sizeof(int);
     if (bc->buffer_bytes + key_bytes > g_query_buffer_max_bytes) {
         bc->budget_exceeded = 1;
         pthread_mutex_unlock(&bc->lock);

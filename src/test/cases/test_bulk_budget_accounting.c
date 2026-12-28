@@ -49,6 +49,7 @@ static unsigned long long BASE_ROWS_ARRAY = 109213382ull;   /* S1: N=200000 arra
 static unsigned long long BASE_CSV = 93413331ull;           /* S2: N=200000 CSV */
 static unsigned long long BASE_BODY = 16222346ull;          /* S3: N=2000, ~1.9 KB padded values */
 static unsigned long long BASE_UPD = 13691972ull;           /* S7: N=20000 bulk-update array form */
+static unsigned long long BASE_UPD_USED = 5385570ull;          /* S7: used at the budget check */
 static unsigned long long BASE_RES_MAPKEY = 3845692ull;     /* S5a: map form, provided uuid keys */
 static unsigned long long BASE_RES_GENKEY = 3034060ull;     /* S5b: array form, omitted uuid keys */
 
@@ -346,7 +347,13 @@ static void s7_bulk_update(void) {
     ASSERT_TRUE(pdb_req_ok(req), "S7 bulk-update succeeds");
     free(req);
     unsigned long long pre = atomic_load(&g_shard_test_bulk_mem_hwm);
+    unsigned long long used = atomic_load(&g_shard_test_bulk_used_at_check);
     budget_end();
+    TAP_DIAG("S7 used_at_check=%llu base=%llu\n", used, BASE_UPD_USED);
+    /* the duplicate-check keys (20000 copies + the doubled array, ~850 KB)
+     * are released before the budget check */
+    ASSERT_TRUE(used > 0 && used + 700000ull <= BASE_UPD_USED,
+                "keyed update releases duplicate-check keys before the budget check");
     TAP_DIAG("S7 hwm=%llu base=%llu\n", pre, BASE_UPD);
     ASSERT_TRUE(pre > 0, "S7 hwm recorded");
     /* rows phantom at N=20000 (caps 32..32768, ~3.6 MB) + the body double

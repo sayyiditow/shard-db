@@ -53,12 +53,23 @@ void bulk_upd_agg_free(BulkUpdAgg *g);
 void bulk_upd_agg_not_attempted(BulkUpdAgg *g,const Schema *sc,const char *key,size_t klen);
 int bulk_upd_agg_print(const BulkUpdAgg *g);   /* prints the reply, returns the exit code */
 typedef struct TypedBulkIndexProbe TypedBulkIndexProbe;
+/* Read a whole bulk source (path, or stdin when NULL) within
+ * QUERY_BUFFER_MB; NUL-terminated. -1 with errno (ENOMEM: over budget). */
+int typed_bulk_read_source(const char *path,char **out,size_t *length);
+
+/* Longest run [pos,*end_out) of a (shard,key)-ordered delete whose engine
+ * memory fits `avail`, at most max_records long; *need_out is its estimate.
+ * -1 (with the single record's need) when the record at pos does not fit. */
+int typed_bulk_delete_chunk_end(const SlotcaskDb *db,const int *shards,const size_t *old_lens,
+    size_t n,size_t pos,size_t max_records,int nidx,int raw_payload,size_t avail,
+    size_t *end_out,size_t *need_out);
+
 /* One chunk of a criteria update: keys are stored bytes owned by the caller. */
 int typed_bulk_update_matched(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,SlotcaskDb *borrowed,char **keys,const size_t *klens,size_t n,
     const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
     const size_t *mvlens,int dry,BulkUpdAgg *agg,
-    const TypedBulkIndexProbe *probe,size_t request_records);
+    const TypedBulkIndexProbe *probe,size_t request_records,size_t mem_limit);
 int typed_bulk_insert_command_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter,int if_not_exists,int dry);
