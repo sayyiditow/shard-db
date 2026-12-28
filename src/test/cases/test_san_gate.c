@@ -8,15 +8,26 @@
 #endif
 #include "test_runner.h"
 #include "test_assert.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static void *volatile g_probe_sink;
 
-__attribute__((noinline)) static void probe_leak(void) {
-    g_probe_sink = malloc(4096);
+/* LeakSanitizer scans registers and live stacks conservatively, so one stale
+   pointer hides a block. Leak several, on a thread that is gone by the time
+   of the check. */
+static void *probe_leak_thread(void *arg) {
+    for (int i = 0; i < 16; i++) g_probe_sink = malloc(4096);
     g_probe_sink = NULL;
+    return arg;
+}
+
+static void probe_leak(void) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, probe_leak_thread, NULL) == 0)
+        pthread_join(t, NULL);
 }
 
 static int test_san_probe_run(void) {
