@@ -1058,6 +1058,14 @@ void test_env_kill(TestEnv *env) {
     /* No db_root cleanup — caller controls persistent state. */
 }
 
+/* 100 ms polls to wait after SIGTERM. A sanitizer daemon runs its leak check
+   on the way out. */
+#ifdef BUILD_ASAN
+#define STOP_WAIT_POLLS 600
+#else
+#define STOP_WAIT_POLLS 50
+#endif
+
 /* Graceful SIGTERM stop, NO cleanup of db_root. Used by bench when
    persistent mode wants the daemon to flush counts/logs/etc to disk
    before exit, but the data tree must survive the bench process. */
@@ -1066,7 +1074,7 @@ void test_env_stop_keep(TestEnv *env) {
     pid_t initial = fixture_waitpid(env->daemon_pid, NULL, WNOHANG);
     int reaped = initial == env->daemon_pid || (initial < 0 && errno == ECHILD);
     if (!reaped) kill(env->daemon_pid, SIGTERM);
-    for (int i = 0; !reaped && i < 50; i++) {
+    for (int i = 0; !reaped && i < STOP_WAIT_POLLS; i++) {
         pid_t reaped_pid = fixture_waitpid(env->daemon_pid, NULL, WNOHANG);
         if (reaped_pid == env->daemon_pid || (reaped_pid < 0 && errno == ECHILD)) {
             reaped = 1;
@@ -1075,6 +1083,8 @@ void test_env_stop_keep(TestEnv *env) {
         sleep_ms(100);
     }
     if (!reaped) {
+        fprintf(stderr, "# daemon pid=%d ignored SIGTERM, killing it (not leak-checked)\n",
+                (int)env->daemon_pid);
         if (fixture_kill_reap(&env->daemon_pid) != 0 && env->daemon_pid > 0) return;
     }
     env->daemon_pid = -1;
@@ -1090,7 +1100,7 @@ void test_env_stop(TestEnv *env) {
     pid_t initial = fixture_waitpid(env->daemon_pid, NULL, WNOHANG);
     int reaped = initial == env->daemon_pid || (initial < 0 && errno == ECHILD);
     if (!reaped) kill(env->daemon_pid, SIGTERM);
-    for (int i = 0; !reaped && i < 50; i++) {
+    for (int i = 0; !reaped && i < STOP_WAIT_POLLS; i++) {
         pid_t reaped_pid = fixture_waitpid(env->daemon_pid, NULL, WNOHANG);
         if (reaped_pid == env->daemon_pid || (reaped_pid < 0 && errno == ECHILD)) {
             reaped = 1;
@@ -1099,6 +1109,8 @@ void test_env_stop(TestEnv *env) {
         sleep_ms(100);
     }
     if (!reaped) {
+        fprintf(stderr, "# daemon pid=%d ignored SIGTERM, killing it (not leak-checked)\n",
+                (int)env->daemon_pid);
         if (fixture_kill_reap(&env->daemon_pid) != 0 && env->daemon_pid > 0) return;
     }
     env->daemon_pid = -1;

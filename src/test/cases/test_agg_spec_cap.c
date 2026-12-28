@@ -74,6 +74,7 @@ static int test_agg_spec_cap_run(void) {
     tc_request(tc,
         "{\"mode\":\"insert\",\"dir\":\"a\",\"object\":\"cap\",\"key\":\"k1\","
         "\"value\":{\"n\":3}}", &resp);
+    free(resp); resp = NULL;
 
     /* 40 distinct-alias sum specs on one indexed int field, no criteria:
        reaches the no-criteria stack arrays on the base build. */

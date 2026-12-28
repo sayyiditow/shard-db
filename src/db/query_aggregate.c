@@ -3370,8 +3370,11 @@ static int agg_having_leaf_ok(const AggCtx *ctx, const SearchCriterion *c,
                    canonical number grammar does not — reject it here so
                    validation and evaluation agree. */
                 size_t ll = strlen(lit);
+                dec_t parsed;
+                dec_init(&parsed);
                 bad = ll == 0 ||
-                      dec_parse(lit, ll, &(dec_t){0}, NULL, 0) != DEC_OK;
+                      dec_parse(lit, ll, &parsed, NULL, 0) != DEC_OK;
+                dec_free(&parsed);
                 if (!bad) {
                     char c0 = lit[0], cl = lit[ll - 1];
                     bad = c0 == ' ' || c0 == '\t' || c0 == '\r' || c0 == '\n' ||

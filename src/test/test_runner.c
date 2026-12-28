@@ -42,6 +42,76 @@ typedef struct {
     int failed;
 } TestResult;
 
+#if defined(BUILD_ASAN) && defined(__linux__)
+#include <dirent.h>
+#include <sanitizer/lsan_interface.h>
+
+/* Neither a `run-all` worker (leaves through _exit) nor a daemon (its exit
+   status is not checked) can fail a case through LeakSanitizer's own exit
+   code. Daemons started by the case write their reports into `dir` through
+   ASAN_OPTIONS log_path; this process is checked explicitly. */
+typedef struct {
+    char dir[64];
+    char *saved_options;
+} SanWatch;
+
+static int san_watch_start(SanWatch *w) {
+    snprintf(w->dir, sizeof(w->dir), "/tmp/shard-db-san-XXXXXX");
+    w->saved_options = NULL;
+    if (!mkdtemp(w->dir)) return -1;
+    const char *old = getenv("ASAN_OPTIONS");
+    if (old && !(w->saved_options = strdup(old))) goto fail;
+    char options[1024];
+    int n = snprintf(options, sizeof(options), "%s%slog_path=%s/report",
+                     old ? old : "", old ? ":" : "", w->dir);
+    if (n < 0 || (size_t)n >= sizeof(options)) goto fail;
+    if (setenv("ASAN_OPTIONS", options, 1) != 0) goto fail;
+    return 0;
+fail:
+    free(w->saved_options);
+    rmdir(w->dir);
+    return -1;
+}
+
+/* Returns the number of failures to add to the case. */
+static int san_watch_finish(SanWatch *w) {
+    int failures = 0;
+    if (__lsan_do_recoverable_leak_check()) {
+        printf("not ok - memory leaked in the test process (with --jobs 1, later cases repeat the first leak)\n");
+        failures++;
+    }
+    DIR *d = opendir(w->dir);
+    if (!d) {
+        printf("not ok - cannot read sanitizer reports in %s\n", w->dir);
+        failures++;
+    }
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", w->dir, e->d_name);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            printf("not ok - sanitizer report from a child process: %s\n",
+                   e->d_name);
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+                fwrite(buf, 1, n, stdout);
+            fclose(f);
+            failures++;
+        }
+        unlink(path);
+    }
+    if (d) closedir(d);
+    rmdir(w->dir);
+    if (w->saved_options) setenv("ASAN_OPTIONS", w->saved_options, 1);
+    else unsetenv("ASAN_OPTIONS");
+    free(w->saved_options);
+    return failures;
+}
+#endif
+
 /* Runs one test in this process and exposes its assertion totals to the
    process-pool parent. The usual `run` and sequential paths use the same
    body, so their TAP output remains unchanged. */
@@ -53,8 +123,19 @@ static int run_case_result(const TestCaseEntry *tc, TestResult *result) {
 #ifdef TEST_BUILD
     test_init_process_db();
 #endif
+#if defined(BUILD_ASAN) && defined(__linux__)
+    SanWatch watch;
+    int watching = san_watch_start(&watch) == 0;
+    if (!watching) {
+        printf("not ok - cannot set up sanitizer report collection\n");
+        ctx.failed++;
+    }
+#endif
     int rc = tc->fn();
     if (rc != 0 && ctx.failed == 0) ctx.failed = 1; /* fn signalled fail without assert */
+#if defined(BUILD_ASAN) && defined(__linux__)
+    if (watching) ctx.failed += san_watch_finish(&watch);
+#endif
     printf("# %s: %d passed, %d failed\n", tc->name, ctx.passed, ctx.failed);
     t_ctx = NULL;
     if (result) *result = (TestResult){ .passed = ctx.passed, .failed = ctx.failed };

@@ -639,6 +639,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_nql_order_by_direction.c \
     src/test/cases/test_json_aggregate_order_case.c \
     src/test/cases/test_runner_parallel.c \
+    src/test/cases/test_san_gate.c \
     src/test/cases/test_update_partial_concurrent.c \
     src/test/cases/test_version_compare.c \
     src/test/cases/test_version_compat.c \
