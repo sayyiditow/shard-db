@@ -138,43 +138,39 @@ typedef struct BulkShared {
     char delimiter;
     uint8_t update,dry,prebuild,if_not_exists;
     size_t base_const,want;int base_bad;
+    unsigned prep;             /* TYPED_PREP_SCHEMA_OK|BORROW|DRY_DEFAULTS */
+    int patch_valid;           /* the patch passed the grammar walk once */
+    const TypedIndexPlan *index_plan;
 } BulkShared;
-enum {
-    BULK_INPUT_NONE=0,
-    BULK_INPUT_JSON_OWNED=1,
-    BULK_INPUT_JSON_ALIAS=2,
-    BULK_INPUT_LINE=3
-};
+enum { BULK_INPUT_NONE=0, BULK_INPUT_JSON=1, BULK_INPUT_LINE=2 };
 #define BULK_F_GENERATED     0x01u
-#define BULK_F_BORROWED      0x02u
-#define BULK_F_SAMPLED_OLD   0x04u
-#define BULK_F_DECODE_ERR    0x08u
-#define BULK_F_INPUT_SHIFT   4
+#define BULK_F_SAMPLED_OLD   0x02u
+#define BULK_F_INPUT_SHIFT   2
 #define BULK_F_INPUT_MASK    (3u<<BULK_F_INPUT_SHIFT)
-#define BULK_F_CAS_TAKEN     0x40u
-#define BULK_F_INVALID       0x80u
+#define BULK_F_CAS_TAKEN     0x10u
 struct BulkRowExtra;
+/* Rows stay in input order for the whole request. */
 typedef struct BulkRow {
-    char *key;
+    char *key;                     /* into the input, the key arena or the caller; not NUL-terminated */
     union { char *json; const char *line; };
     size_t klen;
     union { size_t line_len; size_t vlen; };
     uint8_t *owned;
-    size_t ordinal;
+    uint32_t ordinal;
+    uint32_t copies;               /* `$copy` count of a JSON update row */
     size_t sampled_old;            /* filled by bulk_sample_old when SAMPLED_OLD set */
-    struct BulkRowExtra *extra;    /* cas/errtext/decode metadata, allocated lazily */
+    struct BulkRowExtra *extra;    /* cas/errtext/condition metadata, allocated lazily */
     const struct BulkShared *x;    /* request-wide constants */
     int32_t error;
     uint16_t shard;
     uint8_t flags;
     uint8_t why;
+    uint8_t hash[16];              /* of exactly key/klen */
 } BulkRow;
 static inline int bulk_row_kind(const BulkRow *r){
     return (int)((r->flags&BULK_F_INPUT_MASK)>>BULK_F_INPUT_SHIFT);
 }
-static inline int bulk_row_is_json(const BulkRow *r){
-    int k=bulk_row_kind(r);return k==BULK_INPUT_JSON_OWNED||k==BULK_INPUT_JSON_ALIAS;
-}
+static inline int bulk_row_is_json(const BulkRow *r){return bulk_row_kind(r)==BULK_INPUT_JSON;}
 static inline int bulk_row_is_line(const BulkRow *r){return bulk_row_kind(r)==BULK_INPUT_LINE;}
 static inline const char *bulk_row_json_text(const BulkRow *r){return bulk_row_is_json(r)?r->json:NULL;}
 static inline const char *bulk_row_line_text(const BulkRow *r){return bulk_row_is_line(r)?r->line:NULL;}
@@ -182,8 +178,14 @@ static inline void bulk_row_set_kind(BulkRow *r,int kind){
     r->flags=(uint8_t)((r->flags&~BULK_F_INPUT_MASK)|((unsigned)kind<<BULK_F_INPUT_SHIFT));
 }
 static inline int bulk_row_generated(const BulkRow *r){return (r->flags&BULK_F_GENERATED)!=0;}
-static inline int bulk_row_borrowed(const BulkRow *r){return (r->flags&BULK_F_BORROWED)!=0;}
-static inline void bulk_row_set_generated(BulkRow *r,int v){if(v)r->flags|=BULK_F_GENERATED;else r->flags&=(uint8_t)~BULK_F_GENERATED;}
+static void bulk_row_key(BulkRow *r,char *key,size_t klen,int splits){
+    r->key=key;r->klen=klen;
+    compute_hash_raw(key,klen,r->hash);
+#ifdef TEST_BUILD
+    atomic_fetch_add(&g_shard_test_bulk_key_hashes,1);
+#endif
+    r->shard=(uint16_t)compute_record_shard(r->hash,splits);
+}
 static inline int bulk_row_old_can(const BulkRow *r,const BulkShared *x){
     return (x->matched||x->update||x->nidx>0||!x->prebuild)&&!x->if_not_exists&&!bulk_row_generated(r);
 }
@@ -193,32 +195,38 @@ static inline size_t bulk_row_incoming(const BulkRow *r,const BulkShared *x){
     if(x->patch)return x->patch_len;
     return bulk_row_is_line(r)?r->line_len:0;
 }
-/* Parse-time rejection of an update row, reported in the `errors` array. */
-typedef struct {size_t ordinal;char *key;size_t klen;const char *text;} BulkUpdReject;
+/* Parse-time rejection of an update row, reported in the `errors` array.
+ * `key` points at the row's arena copy. */
+typedef struct {size_t ordinal;const char *key;size_t klen;const char *text;} BulkUpdReject;
 #define BULK_CAS_CHARGE 4096
-typedef struct {char *key;size_t len;} BulkKey;
 /* One `if_by_key` entry: the decoded record key and the raw `if` span (it points
  * into the request text, which outlives the call). */
 typedef struct BulkIfEnt {char *key;size_t kn;const char *ifs,*ife;int used;} BulkIfEnt;
 typedef struct BulkRowExtra {
     CriteriaNode *cas;
     char *errtext;
-    BulkIfEnt *hit;
+    const char *ifs,*ife;          /* condition span still to be compiled */
     const char *ctext;
     size_t cas_charge;
 } BulkRowExtra;
+/* Escaped, converted, generated and update keys. */
+/* Blocks double from the first size to the largest, so a small request pays little. */
+#define BULK_ARENA_FIRST (4u*1024u)
+#define BULK_ARENA_BLOCK (64u*1024u)
+typedef struct BulkBlock {struct BulkBlock *next;size_t used,cap;char data[];} BulkBlock;
 typedef struct {
     BulkRow *rows;size_t count,cap,errors,skipped;
-    BulkKey *keys;size_t nkeys,key_cap;
+    BulkBlock *arena;
+    size_t missing;                /* good auto-key inserts without a key */
+    size_t bad;                    /* rows carrying a parse-time cause */
+    size_t nif;                    /* rows carrying a condition span */
+    uint32_t *shard_n;             /* rows per kf shard */
     int update;BulkMemory memory;
     int stored;                    /* matched mode: keys are stored bytes (no normalisation) */
     BulkUpdReject *urej;size_t nurej,urej_cap;
     CriteriaNode *top_cas;FieldSchema cas_fs;
     size_t seen;                   /* input ordinal counter (every record) */
-    size_t cas_charge;             /* budget taken for the `if` tree being added (released on reject) */
     size_t *dropped,ndropped,dropped_cap; /* ordinals rejected before the engine */
-    size_t *pos;                   /* auto-key inserts: ordinal->rows[] index; built and charged in
-                                    * the pre-engine setup, so the keys[] reply cannot fail */
     BulkErrGroup groups[BULK_GROUPS];size_t ngroups;int groups_truncated;
     struct BulkIfEnt *ifm;size_t nifm;   /* dict-form `if_by_key`, sorted by key */
 } BulkRows;
@@ -235,8 +243,6 @@ static char *bulk_copy(const char *p,size_t n){
 static void bulk_free(BulkRows *b){
     for(size_t i=0;i<b->count;i++){
         BulkRow *r=&b->rows[i];
-        if(!bulk_row_borrowed(r))free(r->key);
-        if(bulk_row_kind(r)==BULK_INPUT_JSON_OWNED)free(r->json);
         free(r->owned);
         if(r->extra){
             free(r->extra->errtext);
@@ -246,17 +252,30 @@ static void bulk_free(BulkRows *b){
             r->extra=NULL;
         }
     }
-    for(size_t i=0;i<b->nurej;i++)free(b->urej[i].key);
     free(b->urej);free_criteria_tree(b->top_cas);
     for(size_t g=0;g<b->ngroups;g++)for(size_t k=0;k<BULK_GROUP_KEYS&&k<b->groups[g].n;k++)free(b->groups[g].keys[k]);
-    free(b->dropped);free(b->pos);
+    free(b->dropped);free(b->shard_n);
     for(size_t i=0;i<b->nifm;i++)free(b->ifm[i].key);
     free(b->ifm);
-    for(size_t i=0;i<b->nkeys;i++)free(b->keys[i].key);
-    free(b->keys);free(b->rows);memset(b,0,sizeof(*b));
+    for(BulkBlock *a=b->arena,*n;a;a=n){n=a->next;free(a);}
+    free(b->rows);memset(b,0,sizeof(*b));
 }
-/* Ownership of key/json transfers only on success. Row pointers are not exposed
- * to the engine until collection and sorting are complete. */
+/* `n` bytes of key storage that live until bulk_free; copies `p` when given. */
+static char *bulk_arena(BulkRows *b,const void *p,size_t n){
+    BulkBlock *a=b->arena;
+    if(!a||a->cap-a->used<n){
+        size_t cap=!a?BULK_ARENA_FIRST:a->cap>=BULK_ARENA_BLOCK/2?BULK_ARENA_BLOCK:a->cap*2;
+        if(n>cap)cap=n;
+        if(cap>SIZE_MAX-sizeof(*a)){errno=EOVERFLOW;return NULL;}
+        if(bulk_take(&b->memory,sizeof(*a)+cap))return NULL;
+        a=malloc(sizeof(*a)+cap);
+        if(!a){bulk_release(&b->memory,sizeof(BulkBlock)+cap);errno=ENOMEM;return NULL;}
+        a->next=b->arena;a->used=0;a->cap=cap;b->arena=a;
+    }
+    char *out=a->data+a->used;a->used+=n;
+    if(p&&n)memcpy(out,p,n);
+    return out;
+}
 static char *bulk_copy_b(BulkRows *b,const char *p,size_t n){
     if(n==SIZE_MAX){errno=EOVERFLOW;return NULL;}
     if(bulk_take(&b->memory,n+1))return NULL;
@@ -319,9 +338,7 @@ static int bulk_reject_text(BulkRows *b,const Schema *sc,const char *text,size_t
             BulkUpdReject *n=realloc(b->urej,cap*sizeof(*n));if(!n)return -1;
             b->urej=n;b->urej_cap=cap;
         }
-        char *copy=NULL;
-        if(key){copy=bulk_copy_b(b,key,kn);if(!copy)return -1;}
-        b->urej[b->nurej++]=(BulkUpdReject){ord,copy,kn,text};
+        b->urej[b->nurej++]=(BulkUpdReject){ord,key,kn,text};
         return 0;
     }
     b->errors++;
@@ -330,114 +347,6 @@ static int bulk_reject_text(BulkRows *b,const Schema *sc,const char *text,size_t
 }
 static int bulk_reject(BulkRows *b,const Schema *sc,int why,size_t ord,const char *key,size_t kn){
     return bulk_reject_text(b,sc,bulk_why_text[why],ord,key,kn);
-}
-static int bulk_track_key(BulkRows *b,const char *key,size_t len);
-static int bulk_add(BulkRows *b,char *key,size_t kn,const char *json,size_t json_len,
-    int json_owned,const char *line,size_t ln,const Schema *sc,int invalid,int key_only,
-    CriteriaNode *cas,const char *ctext){
-    size_t ord=b->seen++;
-    int why=0;
-    /* A provided auto-key that does not parse is a row error (insert only; update keeps
-     * its existing request-level handling). */
-    if(!invalid&&!b->update&&key&&kn&&sc->auto_key!=AK_NONE){
-        uint8_t tmp[16];int64_t num;
-        if(strlen(key)!=kn||(sc->auto_key==AK_UUID?parse_uuid_string(key,tmp):parse_seq_key(key,&num)))
-            invalid=1;
-    }
-    if(invalid)why=W_INVALID_KEY;
-    else if((!key||!kn)&&(b->update||sc->auto_key==AK_NONE))why=W_MISSING_KEY;
-    else if(kn>(sc->auto_key==AK_NONE?(size_t)sc->max_key:MAX_KEY_CEILING))why=W_KEY_LONG;
-    else if(key_only)why=W_FEW;   /* a bare key is never a record: row error before the engine */
-    else if(!json&&!line)why=W_NOT_OBJECT;
-    if(why||ctext){
-        /* Ownership transfers only on success: a failed bookkeeping step (budget,
-         * allocation) returns -1 with key/json/cas still owned by the caller. */
-        int rc=why?bulk_reject(b,sc,why,ord,key,kn):bulk_reject_text(b,sc,ctext,ord,key,kn);   /* key is NULL when it could not be decoded */
-        if(rc)return rc;
-        if(cas)bulk_release(&b->memory,b->cas_charge);
-        /* Release the rejected row's charges (success path of the rejection:
-         * the row is dropped, its memory goes with it). The key's take was
-         * bulk_key's escaped_len+1 or bulk_copy_b's klen+1 — both >= klen+1,
-         * so releasing klen+1 under-releases (safe). The value copy's charge
-         * is exactly strlen+1. The CAS charge is already released above. */
-        if(key)bulk_release(&b->memory,kn+1);
-        if(json&&json_owned){bulk_release(&b->memory,json_len+1);free((char*)json);}
-        free(key);free_criteria_tree(cas);return 0;
-    }
-    /* Insert: only rows that passed the key checks take part in duplicate detection, so
-     * rejected rows (invalid/too-long/not-an-object) are row errors, never a whole-request
-     * duplicate failure. Update tracks every key up front (partial patches must not
-     * compose independently against one OLD). */
-    if(!b->update&&sc->auto_key!=AK_NONE&&bulk_track_key(b,key,kn))return -1;   /* AK_NONE keys never change: bulk_normalize's one key sort is the duplicate check */
-    if(b->count==b->cap){
-        size_t cap=b->cap?b->cap*2:32;
-        if(cap<b->cap||cap>SIZE_MAX/sizeof(*b->rows))return bulk_fail(EOVERFLOW);
-        /* Delta charge (matches bulk_drop_ord): only the growth is new memory. */
-        size_t delta=(cap-b->cap)*sizeof(*b->rows);
-        if(bulk_take(&b->memory,delta))return -1;
-        BulkRow *r=realloc(b->rows,cap*sizeof(*r));
-        if(!r){bulk_release(&b->memory,delta);return -1;}
-        b->rows=r;b->cap=cap;
-    }
-    uint8_t hash[16]={0};if(key&&kn)compute_hash_raw(key,kn,hash);
-    BulkRow *nr=&b->rows[b->count];
-    memset(nr,0,sizeof(*nr));
-    nr->key=key;nr->klen=kn;nr->ordinal=ord;
-    nr->shard=(uint16_t)compute_record_shard(hash,sc->splits);
-    if(json){
-        nr->json=(char*)json;nr->line_len=json_len;
-        bulk_row_set_kind(nr,json_owned?BULK_INPUT_JSON_OWNED:BULK_INPUT_JSON_ALIAS);
-    }else if(line){
-        nr->line=line;nr->line_len=ln;
-        bulk_row_set_kind(nr,BULK_INPUT_LINE);
-    }else{
-        nr->line_len=ln;
-        bulk_row_set_kind(nr,BULK_INPUT_NONE);
-    }
-    if(cas){
-        if(bulk_take(&b->memory,sizeof(*nr->extra)))return -1;
-        nr->extra=calloc(1,sizeof(*nr->extra));
-        if(!nr->extra){bulk_release(&b->memory,sizeof(*nr->extra));return bulk_fail(ENOMEM);}
-        nr->extra->cas=cas;
-    }
-    b->count++;return 0;
-}
-/* Track every update storage key before patch/key-size validation. Partial
- * patches of one key must not compose independently against the same OLD. */
-static int bulk_track_key(BulkRows *b,const char *key,size_t len){
-    if(!key||!len)return 0;
-    if(b->nkeys==b->key_cap){
-        size_t cap=b->key_cap?b->key_cap*2:32;
-        if(cap<b->key_cap||cap>SIZE_MAX/sizeof(*b->keys))return bulk_fail(EOVERFLOW);
-        /* Delta charge: only the growth is new memory. */
-        size_t delta=(cap-b->key_cap)*sizeof(*b->keys);
-        if(bulk_take(&b->memory,delta))return -1;
-        BulkKey *p=realloc(b->keys,cap*sizeof(*p));
-        if(!p){bulk_release(&b->memory,delta);return -1;}
-        b->keys=p;b->key_cap=cap;
-    }
-    char *copy=bulk_copy_b(b,key,len);if(!copy)return -1;
-    b->keys[b->nkeys++]=(BulkKey){copy,len};return 0;
-}
-static int bulk_key_order(const void *a,const void *b){
-    const BulkKey *x=a,*y=b;size_t n=x->len<y->len?x->len:y->len;
-    int c=memcmp(x->key,y->key,n);return c?c:x->len<y->len?-1:x->len>y->len;
-}
-static int bulk_check_duplicates(BulkRows *b){
-    if(b->nkeys>1){
-        qsort(b->keys,b->nkeys,sizeof(*b->keys),bulk_key_order);
-        for(size_t i=1;i<b->nkeys;i++)
-            if(!bulk_key_order(&b->keys[i-1],&b->keys[i]))return bulk_fail(EEXIST);
-    }
-    /* The copies exist only for this check: free them and release exactly
-     * what bulk_track_key took. */
-    for(size_t i=0;i<b->nkeys;i++){
-        bulk_release(&b->memory,b->keys[i].len+1);
-        free(b->keys[i].key);
-    }
-    bulk_release(&b->memory,b->key_cap*sizeof(*b->keys));
-    free(b->keys);b->keys=NULL;b->nkeys=b->key_cap=0;
-    return 0;
 }
 /* Decode a JSON string span. validate: 0 none, 1 reject NUL/control (record
  * keys). A decode that is merely invalid (control byte, lone surrogate, NUL)
@@ -457,11 +366,6 @@ static int bulk_key(BulkRows *b,const char *p,const char *end,char **key,size_t 
     /* An explicit empty key is invalid for record keys (single insert rejects it too). */
     if(validate&&!*len){bulk_release(&b->memory,(size_t)(end-p-1));free(*key);*key=NULL;*len=0;if(invalid)*invalid=1;}
     return 0;
-}
-/* Delimited keys are raw cell bytes (never unescaped): NUL/control only. */
-static int bulk_key_bytes_valid(const char *p,size_t n){
-    for(size_t i=0;i<n;i++)if((unsigned char)p[i]<0x20)return 0;
-    return 1;
 }
 static int bulk_expired(const QueryDeadline *d){
     return d->timeout_ms&&now_ms_coarse()-d->t0_ms>(uint64_t)d->timeout_ms;
@@ -503,224 +407,233 @@ static int bulk_ifmap_parse(BulkRows *b,const char *text){
     }
     return 0;
 }
-/* Whole-document validation happens before this collector; skip_value never
- * sees malformed input. Non-object values are row errors, not partial JSON. */
 static BulkRowExtra *bulk_row_extra(BulkRow *r,BulkMemory *mem);
 static void bulk_maybe_free_extra(BulkRow *r,BulkMemory *mem);
 
-/* ---- JSON record decode, in parallel ------------------------------------------------------
- * The serial scan finds each record's span; per-record decode runs on the CPU
- * pool directly into a pre-sized BulkRow array; the serial pass then validates,
- * accounts and compacts in input order, preserving bulk_add's ordering, error
- * groups and counters without a BulkDec intermediate array. */
-typedef struct {const char *p,*end,*v,*ve;} BulkSpan;
+/* ---- record intake --------------------------------------------------------------------------
+ * The parsers never reject inline: they mark rows with a cause, and bulk_settle reports them in
+ * input order. */
+/* Row array: double up to 4096 rows, then grow by a quarter. */
+static BulkRow *bulk_row_new(BulkRows *b,const BulkShared *x){
+    if(b->count>=UINT32_MAX){errno=EOVERFLOW;return NULL;}
+    if(b->count==b->cap){
+        size_t cap=!b->cap?32:b->cap<4096?b->cap*2:b->cap+b->cap/4;
+        if(cap>SIZE_MAX/sizeof(*b->rows)){errno=EOVERFLOW;return NULL;}
+        size_t delta=(cap-b->cap)*sizeof(*b->rows);
+        if(bulk_take(&b->memory,delta))return NULL;
+        BulkRow *p=realloc(b->rows,cap*sizeof(*p));
+        if(!p){bulk_release(&b->memory,delta);errno=ENOMEM;return NULL;}
+        b->rows=p;b->cap=cap;
+    }
+    BulkRow *r=&b->rows[b->count];
+    memset(r,0,sizeof(*r));
+    r->ordinal=(uint32_t)b->count;r->x=x;
+    b->count++;b->seen=b->count;
+    return r;
+}
+static void bulk_rows_shrink(BulkRows *b){
+    if(!b->count||b->count==b->cap)return;
+    BulkRow *p=realloc(b->rows,b->count*sizeof(*p));
+    if(!p)return;
+    bulk_release(&b->memory,(b->cap-b->count)*sizeof(*p));
+    b->rows=p;b->cap=b->count;
+}
+/* An insert auto-key in wire form (not NUL-terminated) to its stored bytes. */
+static int bulk_auto_key(const Schema *sc,const char *key,size_t klen,uint8_t out[16]){
+    char text[64];
+    if(klen>=sizeof(text)||memchr(key,0,klen))return -1;
+    memcpy(text,key,klen);text[klen]=0;
+    if(sc->auto_key==AK_UUID)return parse_uuid_string(text,out);
+    int64_t number;
+    if(parse_seq_key(text,&number))return -1;
+    uint64_t v=(uint64_t)number;
+    for(int j=7;j>=0;j--){out[j]=(uint8_t)v;v>>=8;}
+    return 0;
+}
+/* Set the row's cause (first one wins: invalid key, missing key, key too long, too few
+ * cells, not an object). A row without one gets its final key hashed here, except update
+ * auto-keys and generated keys, which bulk_normalize completes. A rejected row keeps its
+ * wire key text for the report. */
+static int bulk_classify(BulkRows *b,const Schema *sc,BulkRow *r,int invalid,int key_only,int record){
+    uint8_t bytes[16];
+    int convert=!b->update&&sc->auto_key!=AK_NONE&&r->key&&r->klen;
+    if(!invalid&&convert&&bulk_auto_key(sc,r->key,r->klen,bytes))invalid=1;
+    int why=0;
+    if(invalid)why=W_INVALID_KEY;
+    else if((!r->key||!r->klen)&&(b->update||sc->auto_key==AK_NONE))why=W_MISSING_KEY;
+    else if(r->klen>(sc->auto_key==AK_NONE?(size_t)sc->max_key:MAX_KEY_CEILING))why=W_KEY_LONG;
+    else if(key_only)why=W_FEW;   /* a bare key is never a record */
+    else if(!record)why=W_NOT_OBJECT;
+    if(why){r->why=(uint8_t)why;b->bad++;return 0;}
+    if(sc->auto_key==AK_NONE)bulk_row_key(r,r->key,r->klen,sc->splits);
+    else if(!b->update){
+        if(!convert){b->missing++;return 0;}
+        size_t width=sc->auto_key==AK_UUID?16:8;
+        char *key=bulk_arena(b,bytes,width);if(!key)return -1;
+        bulk_row_key(r,key,width,sc->splits);
+    }
+    return 0;
+}
+/* A record key from its JSON string span (quotes included, already validated).
+ * A plain insert key is borrowed from the input. A key that is not a string, is
+ * empty or does not decode to a valid key leaves row->key NULL and sets *invalid. */
+static int bulk_record_key(BulkRows *b,BulkRow *r,const char *p,const char *end,int escaped,int *invalid){
+    if(end-p<2||p[0]!='"'){*invalid=1;return 0;}
+    const char *s=p+1;size_t n=(size_t)(end-p-2);
+    char *dec=NULL;
+    if(escaped){
+        if(bulk_take(&b->memory,n+1))return -1;
+        size_t dl=0;
+        int rc=json_unescape_key(s,n,&dec,&dl,1);
+        bulk_release(&b->memory,n+1);
+        if(rc==-1){*invalid=1;return 0;}
+        if(rc)return -1;
+        s=dec;n=dl;
+    }
+    if(!n){free(dec);*invalid=1;return 0;}
+    char *key=(char*)s;
+    if(escaped||b->update)key=bulk_arena(b,s,n);
+    free(dec);
+    if(!key)return -1;
+    r->key=key;r->klen=n;
+    return 0;
+}
+enum {BULK_M_OTHER=0,BULK_M_KEY,BULK_M_VALUE,BULK_M_IF};
+/* Which record member a name span (quotes included) names; -1 on allocation failure. */
+static int bulk_member(BulkRows *b,const char *p,const char *end,int escaped){
+    const char *s=p+1;size_t n=(size_t)(end-p-2);
+    char *dec=NULL;
+    if(escaped){
+        if(bulk_take(&b->memory,n+1))return -1;
+        size_t dl=0;
+        int rc=json_unescape_key(s,n,&dec,&dl,0);
+        bulk_release(&b->memory,n+1);
+        if(rc==-1)return BULK_M_OTHER;   /* valid JSON that cannot be decoded is ignored */
+        if(rc)return -1;
+        s=dec;n=dl;
+    }
+    int m=n==3&&!memcmp(s,"key",3)?BULK_M_KEY:n==5&&!memcmp(s,"value",5)?BULK_M_VALUE:
+        n==2&&!memcmp(s,"if",2)?BULK_M_IF:BULK_M_OTHER;
+    free(dec);
+    return m;
+}
+static const char *bulk_ws(const char *p,const char *end){
+    while(p<end&&(*p==' '||*p=='\t'||*p=='\r'||*p=='\n'))p++;
+    return p;
+}
+static int bulk_row_if(BulkRows *b,BulkRow *r,const char *ifs,const char *ife){
+    BulkRowExtra *e=bulk_row_extra(r,&b->memory);
+    if(!e)return bulk_fail(ENOMEM);
+    e->ifs=ifs;e->ife=ife;b->nif++;
+    return 0;
+}
+
+/* One walk over the records text: validates it and collects the rows. */
+static int bulk_json_records(BulkRows *b,const char *text,size_t len,const Schema *sc,
+    const BulkShared *x,QueryDeadline *dl){
+    if(!len)return bulk_fail(EINVAL);
+    const char *end=text+len,*p=bulk_ws(text,end);
+    if(p>=end||(*p!='{'&&*p!='['))return bulk_fail(EINVAL);
+    int dict=*p=='{';char close=dict?'}':']';
+    p=bulk_ws(p+1,end);
+    while(p>=end||*p!=close){
+        if((b->count&1023)==0&&bulk_expired(dl))return bulk_fail(ETIMEDOUT);
+        const char *k=NULL,*ke=NULL,*v=NULL,*ve=NULL,*ifs=NULL,*ife=NULL;
+        int kesc=0;
+        if(dict){
+            k=p;
+            if(typed_json_walk_string(&p,end,&kesc))return bulk_fail(EINVAL);
+            ke=p;p=bulk_ws(p,end);
+            if(p>=end||*p!=':')return bulk_fail(EINVAL);
+            p=bulk_ws(p+1,end);v=p;
+            if(typed_json_walk_value(&p,1,end))return bulk_fail(EINVAL);
+            ve=p;
+        }else if(p<end&&*p=='{'){
+            p=bulk_ws(p+1,end);
+            if(p>=end)return bulk_fail(EINVAL);
+            if(*p!='}')for(;;){
+                const char *name=p;int nesc=0,vesc=0;
+                if(typed_json_walk_string(&p,end,&nesc))return bulk_fail(EINVAL);
+                const char *ne=p;p=bulk_ws(p,end);
+                if(p>=end||*p!=':')return bulk_fail(EINVAL);
+                p=bulk_ws(p+1,end);
+                const char *xs=p;
+                if(p<end&&*p=='"'){if(typed_json_walk_string(&p,end,&vesc))return bulk_fail(EINVAL);}
+                else if(typed_json_walk_value(&p,2,end))return bulk_fail(EINVAL);
+                int m=bulk_member(b,name,ne,nesc);
+                if(m<0)return -1;
+                if(m==BULK_M_KEY){k=xs;ke=p;kesc=vesc;}
+                else if(m==BULK_M_VALUE){v=xs;ve=p;}
+                else if(m==BULK_M_IF&&b->update){ifs=xs;ife=p;}
+                p=bulk_ws(p,end);
+                if(p>=end)return bulk_fail(EINVAL);
+                if(*p=='}')break;
+                if(*p!=',')return bulk_fail(EINVAL);
+                p=bulk_ws(p+1,end);
+            }
+            p++;
+        }else if(typed_json_walk_value(&p,1,end))return bulk_fail(EINVAL);
+
+        BulkRow *r=bulk_row_new(b,x);
+        if(!r)return -1;
+        int invalid=0;
+        if(k&&bulk_record_key(b,r,k,ke,kesc,&invalid))return -1;
+        if(v&&*v=='{'){
+            r->json=(char*)v;r->line_len=(size_t)(ve-v);
+            bulk_row_set_kind(r,BULK_INPUT_JSON);
+        }
+        if(dict&&b->nifm&&r->key){
+            BulkIfEnt probe={.key=r->key,.kn=r->klen};
+            BulkIfEnt *hit=bsearch(&probe,b->ifm,b->nifm,sizeof(*b->ifm),bulk_ifent_order);
+            if(hit){hit->used=1;ifs=hit->ifs;ife=hit->ife;}
+        }
+        if(ifs&&bulk_row_if(b,r,ifs,ife))return -1;
+        if(bulk_classify(b,sc,r,invalid,0,bulk_row_is_json(r)))return -1;
+
+        p=bulk_ws(p,end);
+        if(p>=end)return bulk_fail(EINVAL);
+        if(*p==close)break;
+        if(*p!=',')return bulk_fail(EINVAL);
+        p=bulk_ws(p+1,end);
+        /* A trailing comma fails in the next record's walk; in an object form it
+         * must not be read as the closing bracket. */
+        if(p>=end||*p==close)return bulk_fail(EINVAL);
+    }
+    if(bulk_ws(p+1,end)!=end)return bulk_fail(EINVAL);
+    return 0;
+}
+
+/* ---- per-row `if`, compiled on the pool --------------------------------------------------- */
 typedef struct {
-    BulkRows *b;const TypedSchema *ts;const BulkSpan *spans;BulkRow *rows;
-    size_t from,to;int dict;const QueryDeadline *dl;const char *text_end;
-} BulkDecodeTask;
+    BulkRows *b;const TypedSchema *ts;size_t from,to;const QueryDeadline *dl;int error;
+} BulkIfTask;
 #ifdef TEST_BUILD
 size_t g_typed_bulk_chunk_records=0;   /* tests: force a chunk size (0 = default rule) */
 #endif
-static void bulk_decode_one(BulkDecodeTask *t,size_t i){
-    BulkRows *b=t->b;const BulkSpan *sp=&t->spans[i];BulkRow *row=&t->rows[i];
-    const char *p=sp->p,*end=sp->end,*v=sp->v,*ve=sp->ve,*ifs=NULL,*ife=NULL;
-    row->ordinal=i;
-    if(bulk_expired(t->dl)){row->error=ETIMEDOUT;row->flags|=BULK_F_DECODE_ERR;return;}
-    if(t->dict){
-        int inv=0;
-        if(bulk_key(b,p,end,&row->key,&row->klen,1,&inv)){
-            row->error=errno?errno:ENOMEM;row->flags|=BULK_F_DECODE_ERR;return;
-        }
-        if(inv)row->flags|=BULK_F_INVALID;
-        if(b->nifm&&row->key){
-            BulkIfEnt probe={.key=row->key,.kn=row->klen};
-            BulkIfEnt *hit=bsearch(&probe,b->ifm,b->nifm,sizeof(*b->ifm),bulk_ifent_order);
-            if(hit){
-                BulkRowExtra *e=bulk_row_extra(row,&b->memory);
-                if(!e){row->error=ENOMEM;row->flags|=BULK_F_DECODE_ERR;return;}
-                e->hit=hit;ifs=hit->ifs;ife=hit->ife;
-            }
-        }
-    }else{
-        v=NULL;ve=NULL;
-        if(*p=='{'){
-            const char *q=bulk_space(p+1);
-            while(*q!='}'){
-                const char *ke=json_skip_value_span(q,sp->end);char *name=NULL;size_t nn=0;
-                if(bulk_key(b,q,ke,&name,&nn,0,NULL)){
-                    row->error=errno?errno:ENOMEM;row->flags|=BULK_F_DECODE_ERR;
-                    free(row->key);row->key=NULL;return;
-                }
-                const char *x=bulk_space(bulk_space(ke)+1),*xe=json_skip_value_span(x,sp->end);
-                if(nn==3&&!memcmp(name,"key",3)){
-                    if(row->key)bulk_release(&b->memory,row->klen+1);
-                    free(row->key);row->key=NULL;row->klen=0;
-                    row->flags&=(uint8_t)~BULK_F_INVALID;
-                    int inv=0;
-                    if(bulk_key(b,x,xe,&row->key,&row->klen,1,&inv)){
-                        row->error=errno?errno:ENOMEM;row->flags|=BULK_F_DECODE_ERR;
-                        free(name);return;
-                    }
-                    if(inv)row->flags|=BULK_F_INVALID;
-                }else if(nn==5&&!memcmp(name,"value",5)){v=x;ve=xe;}
-                else if(b->update&&nn==2&&!memcmp(name,"if",2)){ifs=x;ife=xe;}
-                if(name)bulk_release(&b->memory,(size_t)(ke-q-1));
-                free(name);q=bulk_space(xe);if(*q==',')q=bulk_space(q+1);
-            }
-        }
-    }
-    if(v&&*v=='{'){
-        row->json=(char*)v;row->line_len=(size_t)(ve-v);
-        bulk_row_set_kind(row,BULK_INPUT_JSON_ALIAS);
-    }
-    if(ifs){
-        size_t il=(size_t)(ife-ifs);
-        char *ibuf=bulk_copy_b(b,ifs,il);
-        if(!ibuf){row->error=errno?errno:ENOMEM;row->flags|=BULK_F_DECODE_ERR;return;}
+static void *bulk_if_worker(void *raw){
+    BulkIfTask *t=raw;
+    BulkRows *b=t->b;
+    int pooled=parallel_in_pool_worker();   /* the request thread (single chunk) keeps exact shared accounting */
+    BulkAcct prev=t_bulk_acct;
+    if(pooled)t_bulk_acct=(BulkAcct){&b->memory,0};
+    for(size_t i=t->from;i<t->to&&!t->error;i++){
+        BulkRowExtra *e=b->rows[i].extra;
+        if(!e||!e->ifs)continue;
+        if(bulk_expired(t->dl)){t->error=ETIMEDOUT;break;}
+        size_t il=(size_t)(e->ife-e->ifs);
+        char *ibuf=bulk_copy_b(b,e->ifs,il);
+        if(!ibuf){t->error=errno?errno:ENOMEM;break;}
         char cerr[256];cerr[0]=0;
         CriteriaNode *tree=cas_prepare_tree(ibuf,(TypedSchema*)t->ts,1,cerr,sizeof(cerr));
         free(ibuf);bulk_release(&b->memory,il+1);
-        BulkRowExtra *e=bulk_row_extra(row,&b->memory);
-        if(!e){free_criteria_tree(tree);row->error=ENOMEM;row->flags|=BULK_F_DECODE_ERR;return;}
         if(!tree&&cerr[0])e->ctext="invalid if condition";
         else if(tree){e->cas=tree;e->cas_charge=BULK_CAS_CHARGE+8*il;}
-    }
-}
-static void *bulk_decode_worker(void *raw){
-    BulkDecodeTask *t=raw;
-    int pooled=parallel_in_pool_worker();   /* the request thread (single chunk) keeps exact shared accounting */
-    BulkAcct prev=t_bulk_acct;
-    if(pooled)t_bulk_acct=(BulkAcct){&t->b->memory,0};
-    for(size_t i=t->from;i<t->to;i++){
-        bulk_decode_one(t,i);
-        if(t->rows[i].flags&BULK_F_DECODE_ERR)break;
     }
     if(pooled)bulk_acct_leave(prev);
     return NULL;
 }
-static void bulk_decode_cleanup_rows(BulkRows *b,size_t n){
-    for(size_t i=0;i<n;i++){
-        BulkRow *r=&b->rows[i];
-        if(r->extra){
-            if(r->extra->errtext){
-                bulk_release(&b->memory,strlen(r->extra->errtext)+1);
-                free(r->extra->errtext);
-            }
-            if((r->flags&BULK_F_CAS_TAKEN)&&r->extra->cas_charge)
-                bulk_release(&b->memory,r->extra->cas_charge);
-            free_criteria_tree(r->extra->cas);
-            free(r->extra);
-            bulk_release(&b->memory,sizeof(*r->extra));
-            r->extra=NULL;
-        }
-        if(!bulk_row_borrowed(r)){
-            if(r->key)bulk_release(&b->memory,r->klen+1);
-            free(r->key);
-        }
-        if(bulk_row_kind(r)==BULK_INPUT_JSON_OWNED)free(r->json);
-        free(r->owned);
-        memset(r,0,sizeof(*r));
-    }
-    b->count=0;
-}
-static int bulk_finalize_decoded(BulkRows *b,const Schema *sc,size_t n){
-    size_t kept=0;
-    for(size_t i=0;i<n;i++){
-        BulkRow *src=&b->rows[i];
-        if(src->flags&BULK_F_DECODE_ERR){errno=src->error?src->error:EIO;return -1;}
-        int invalid=(src->flags&BULK_F_INVALID)!=0;
-        const char *json=bulk_row_json_text(src);
-        if(src->extra&&src->extra->hit){src->extra->hit->used=1;}
-        CriteriaNode *cas=src->extra?src->extra->cas:NULL;
-        const char *ctext=src->extra?src->extra->ctext:NULL;
-        if(cas){
-            b->cas_charge=src->extra->cas_charge;
-            if(bulk_take(&b->memory,b->cas_charge)){errno=ENOMEM;return -1;}
-            src->flags|=BULK_F_CAS_TAKEN;
-        }
-        if(b->update&&bulk_track_key(b,src->key,src->klen))return -1;
-        int why=0;
-        if(!invalid&&!b->update&&src->key&&src->klen&&sc->auto_key!=AK_NONE){
-            uint8_t tmp[16];int64_t num;
-            if(strlen(src->key)!=src->klen||(sc->auto_key==AK_UUID?parse_uuid_string(src->key,tmp):parse_seq_key(src->key,&num)))
-                invalid=1;
-        }
-        if(invalid)why=W_INVALID_KEY;
-        else if((!src->key||!src->klen)&&(b->update||sc->auto_key==AK_NONE))why=W_MISSING_KEY;
-        else if(src->klen>(sc->auto_key==AK_NONE?(size_t)sc->max_key:MAX_KEY_CEILING))why=W_KEY_LONG;
-        else if(!json)why=W_NOT_OBJECT;
-        if(why||ctext){
-            int rc=why?bulk_reject(b,sc,why,i,src->key,src->klen):bulk_reject_text(b,sc,ctext,i,src->key,src->klen);
-            if(rc)return -1;
-            if(cas&&(src->flags&BULK_F_CAS_TAKEN)){bulk_release(&b->memory,b->cas_charge);src->flags&=(uint8_t)~BULK_F_CAS_TAKEN;}
-            if(src->key)bulk_release(&b->memory,src->klen+1);
-            if(src->extra){
-                free(src->extra->errtext);
-                free_criteria_tree(src->extra->cas);
-                free(src->extra);
-                bulk_release(&b->memory,sizeof(*src->extra));
-                src->extra=NULL;
-            }
-            if(!bulk_row_borrowed(src))free(src->key);
-            memset(src,0,sizeof(*src));
-            continue;
-        }
-        if(!b->update&&sc->auto_key!=AK_NONE&&bulk_track_key(b,src->key,src->klen))return -1;
-        uint8_t hash[16]={0};if(src->key&&src->klen)compute_hash_raw(src->key,src->klen,hash);
-        src->shard=(uint16_t)compute_record_shard(hash,sc->splits);
-        if(src->extra){
-            src->extra->hit=NULL;src->extra->ctext=NULL;
-            bulk_maybe_free_extra(src,&b->memory);
-        }
-        if(kept!=i){b->rows[kept]=*src;memset(src,0,sizeof(*src));}
-        kept++;
-    }
-    b->count=kept;b->seen=n;
-    return 0;
-}
-static int bulk_json(BulkRows *b,const char *text,size_t len,const Schema *sc,const TypedSchema *ts,QueryDeadline *dl){
-    if(typed_json_validate_span(text,len))return -1;
-    const char *text_end=text+len;
-    const char *p=bulk_space(text);int dict=*p=='{';
-    if(!dict&&*p!='[')return bulk_fail(EINVAL);
-    char close=dict?'}':']';p=bulk_space(p+1);
-    /* Serial span scan: only finds where each record ends. */
-    BulkSpan *spans=NULL;size_t n=0,cap=0,charged=0;   /* charged: span-table bytes on the budget */
-#ifdef TEST_BUILD
-    size_t scan_base=atomic_load(&b->memory.used);
-#endif
-    int rc=-1;
-    while(p<text_end&&*p!=close){
-        if((n&4095)==0&&bulk_expired(dl)){errno=ETIMEDOUT;goto done;}
-        if(n==cap){
-            size_t nc=cap?cap*2:1024;
-            if(nc>SIZE_MAX/sizeof(*spans)){errno=EOVERFLOW;goto done;}
-            size_t delta=(nc-cap)*sizeof(*spans);
-            if(bulk_take(&b->memory,delta))goto done;
-            charged+=delta;
-            BulkSpan *ns=realloc(spans,nc*sizeof(*ns));if(!ns)goto done;
-            spans=ns;cap=nc;
-        }
-        BulkSpan *sp=&spans[n++];sp->p=p;sp->v=sp->ve=NULL;
-        sp->end=json_skip_value_span(p,text_end);
-        if(dict){sp->v=bulk_space(bulk_space(sp->end)+1);sp->ve=json_skip_value_span(sp->v,text_end);p=sp->ve;}
-        else p=sp->end;
-        if(p<text_end){p=bulk_space(p);if(p<text_end&&*p==',')p=bulk_space(p+1);}
-    }
-    if(!n){rc=0;goto done;}
-    if(cap>n){
-        BulkSpan *shr=realloc(spans,n*sizeof(*spans));
-        if(shr){spans=shr;bulk_release(&b->memory,(cap-n)*sizeof(*spans));charged-=(cap-n)*sizeof(*spans);}
-    }
-    if(n>SIZE_MAX/sizeof(BulkRow)){errno=EOVERFLOW;goto done;}
-    size_t rowbytes=n*sizeof(BulkRow);
-    if(bulk_take(&b->memory,rowbytes))goto done;
-    BulkRow *rows=calloc(n,sizeof(*rows));
-    if(!rows){bulk_release(&b->memory,rowbytes);goto done;}
-    b->rows=rows;b->cap=n;b->count=0;
-#ifdef TEST_BUILD
-    atomic_store(&g_shard_test_bulk_scan_charge,atomic_load(&b->memory.used)-scan_base);
-#endif
+static int bulk_compile_ifs(BulkRows *b,const TypedSchema *ts,const QueryDeadline *dl){
+    size_t n=b->count;
     /* Chunks: bounded task count; below 4096 records everything runs inline as one chunk. */
     size_t chunk=n<4096?n:(n+63)/64;if(chunk<2048&&n>=4096)chunk=2048;
 #ifdef TEST_BUILD
@@ -728,53 +641,103 @@ static int bulk_json(BulkRows *b,const char *text,size_t len,const Schema *sc,co
     {const char *e=getenv("SHARD_TEST_BULK_CHUNK");if(e&&atol(e)>0)chunk=(size_t)atol(e);}   /* suite-wide chunk forcing */
 #endif
     size_t ntasks=(n+chunk-1)/chunk;
-    BulkDecodeTask *tasks=malloc(ntasks*sizeof(*tasks));
-    if(!tasks){bulk_release(&b->memory,rowbytes);free(rows);b->rows=NULL;b->cap=0;goto done;}
-    for(size_t k=0;k<ntasks;k++){
-        tasks[k]=(BulkDecodeTask){b,ts,spans,rows,k*chunk,(k+1)*chunk<n?(k+1)*chunk:n,dict,dl,text_end};
+    BulkIfTask *tasks=malloc(ntasks*sizeof(*tasks));
+    if(!tasks)return bulk_fail(ENOMEM);
+    for(size_t k=0;k<ntasks;k++)
+        tasks[k]=(BulkIfTask){b,ts,k*chunk,(k+1)*chunk<n?(k+1)*chunk:n,dl,0};
+    if(ntasks==1)bulk_if_worker(&tasks[0]);
+    else parallel_for(bulk_if_worker,tasks,(int)ntasks,sizeof(*tasks));
+    int error=0;
+    for(size_t k=0;k<ntasks&&!error;k++)error=tasks[k].error;
+    free(tasks);
+    return error?bulk_fail(error):0;
+}
+/* Report marked rows in input order and close the gaps they leave. Runs only when a
+ * row is bad or carries a condition. */
+static int bulk_settle(BulkRows *b,const Schema *sc){
+    size_t kept=0;
+    for(size_t i=0;i<b->count;i++){
+        BulkRow *r=&b->rows[i];
+        BulkRowExtra *e=r->extra;
+        size_t charge=e&&e->cas?e->cas_charge:0;
+        if(charge){
+            if(bulk_take(&b->memory,charge))return bulk_fail(ENOMEM);
+            r->flags|=BULK_F_CAS_TAKEN;
+        }
+        const char *ctext=e?e->ctext:NULL;
+        if(r->why||ctext){
+            int rc=r->why?bulk_reject(b,sc,r->why,r->ordinal,r->key,r->klen):
+                bulk_reject_text(b,sc,ctext,r->ordinal,r->key,r->klen);
+            if(rc)return -1;
+            if(charge)bulk_release(&b->memory,charge);
+            if(e){
+                free_criteria_tree(e->cas);free(e);
+                bulk_release(&b->memory,sizeof(*e));
+            }
+            memset(r,0,sizeof(*r));
+            continue;
+        }
+        if(e){e->ifs=e->ife=NULL;bulk_maybe_free_extra(r,&b->memory);}
+        if(kept!=i){b->rows[kept]=*r;memset(r,0,sizeof(*r));}
+        kept++;
     }
-    if(ntasks==1)bulk_decode_worker(&tasks[0]);
-    else parallel_for(bulk_decode_worker,tasks,(int)ntasks,sizeof(*tasks));
-    free(tasks);free(spans);bulk_release(&b->memory,charged);
+    b->count=kept;
+    return 0;
+}
+static int bulk_json(BulkRows *b,const char *text,size_t len,const Schema *sc,const TypedSchema *ts,
+    const BulkShared *x,QueryDeadline *dl){
 #ifdef TEST_BUILD
+    size_t scan_base=atomic_load(&b->memory.used);
+#endif
+    if(bulk_json_records(b,text,len,sc,x,dl))return -1;
+    bulk_rows_shrink(b);
+#ifdef TEST_BUILD
+    atomic_store(&g_shard_test_bulk_scan_charge,atomic_load(&b->memory.used)-scan_base);
     atomic_store(&g_shard_test_bulk_parsed_charge,atomic_load(&b->memory.used)-scan_base);
 #endif
-    rc=bulk_finalize_decoded(b,sc,n);
-    if(rc){int e=errno;bulk_decode_cleanup_rows(b,n);errno=e;}
-    return rc;
-done:
-    {int e=errno;free(spans);bulk_release(&b->memory,charged);errno=e;}
-    return rc;
+    if(b->nif&&bulk_compile_ifs(b,ts,dl))return -1;
+    if((b->bad||b->nif)&&bulk_settle(b,sc))return -1;
+    return 0;
 }
 static int bulk_delimited(BulkRows *b,const char *data,size_t len,
-    const Schema *sc,char delimiter,QueryDeadline *dl){
+    const Schema *sc,char delimiter,const BulkShared *x,QueryDeadline *dl){
     if(!len||!delimiter||delimiter=='\n'||delimiter=='\r')return bulk_fail(EINVAL);
-    size_t at=0;
+    size_t at=0,lines=0;
     while(at<len){
-        if(bulk_expired(dl))return bulk_fail(ETIMEDOUT);
-        size_t start=at;while(at<len&&data[at]!='\n'&&data[at]!='\r')at++;
+        if((lines++&1023)==0&&bulk_expired(dl))return bulk_fail(ETIMEDOUT);
+        size_t start=at;int control=0;
+        while(at<len){
+            unsigned char c=(unsigned char)data[at];
+            if(c==(unsigned char)delimiter||c=='\n'||c=='\r')break;
+            if(c<0x20)control=1;
+            at++;
+        }
+        size_t key_end=at;
+        while(at<len&&data[at]!='\n'&&data[at]!='\r')at++;
         size_t end=at;
         if(at<len&&data[at]=='\r')at++;
         if(at<len&&data[at]=='\n')at++;
         if(end==start)continue;
-        size_t key_end=start;while(key_end<end&&data[key_end]!=delimiter)key_end++;
-        /* A key alone is not a positional record: bulk-update skips it (slice 3
-         * unchanged); insert counts it as a row error (`too few cells`). */
+        /* A key alone is not a positional record: bulk-update skips it; insert
+         * counts it as a row error (`too few cells`). */
         int key_only=key_end==end;
         if(key_only&&b->update)continue;
-        char *key=bulk_copy_b(b,data+start,key_end-start);if(!key)return -1;
-        int invalid=!b->update&&!bulk_key_bytes_valid(key,key_end-start);
-        if(b->update&&bulk_track_key(b,key,key_end-start)){free(key);return -1;}
-        const char *line=key_only?NULL:data+key_end+1;
-        size_t ln=key_only?0:(size_t)((data+end)-line);
-        if(bulk_add(b,key,key_end-start,NULL,0,0,line,ln,sc,invalid,key_only,NULL,NULL)){free(key);return -1;}
+        size_t klen=key_end-start;
+        BulkRow *r=bulk_row_new(b,x);
+        if(!r)return -1;
+        /* Update keys are copied: the CSV source is the user's file, mapped shared. */
+        r->key=b->update?bulk_arena(b,data+start,klen):(char*)(data+start);
+        if(!r->key)return -1;
+        r->klen=klen;
+        if(!key_only){
+            r->line=data+key_end+1;r->line_len=(size_t)((data+end)-r->line);
+            bulk_row_set_kind(r,BULK_INPUT_LINE);
+        }
+        if(bulk_classify(b,sc,r,!b->update&&control,key_only,!key_only))return -1;
     }
+    bulk_rows_shrink(b);
+    if(b->bad&&bulk_settle(b,sc))return -1;
     return 0;
-}
-static int bulk_order(const void *a,const void *b){
-    const BulkRow *x=a,*y=b;
-    if(x->shard!=y->shard)return x->shard<y->shard?-1:1;
-    return x->ordinal<y->ordinal?-1:x->ordinal>y->ordinal;
 }
 /* Immutable row pointer remains valid through synchronous join. */
 typedef struct {BulkRow *row;} BulkCell;
@@ -799,7 +762,7 @@ static BulkRowExtra *bulk_row_extra(BulkRow *r,BulkMemory *mem){
 static void bulk_maybe_free_extra(BulkRow *r,BulkMemory *mem){
     BulkRowExtra *e=r->extra;
     if(!e)return;
-    if(!e->cas&&!e->errtext&&!e->hit&&!e->ctext&&!e->cas_charge){
+    if(!e->cas&&!e->errtext&&!e->ifs&&!e->ctext&&!e->cas_charge){
         r->extra=NULL;free(e);
         bulk_release(mem,sizeof(*e));
     }
@@ -861,6 +824,12 @@ static int bulk_build(const SlotcaskOldRecord *old,const BulkCell *cell,size_t *
     const char *jtext=bulk_row_json_text(r);
     const char *ltext=bulk_row_line_text(r);
     free(r->owned);r->owned=NULL;r->error=0;r->why=0;bulk_clear_errtext(r);
+#ifdef TEST_BUILD
+    if(r->ordinal<64){
+        unsigned long long bit=1ull<<r->ordinal;
+        if(atomic_fetch_and(&g_shard_test_bulk_build_enomem_mask,~bit)&bit){r->error=ENOMEM;return -1;}
+    }
+#endif
     const char *patch=jtext?jtext:r->x->patch;   /* one effective patch for size and branch */
     size_t source=jtext?r->line_len:patch?r->x->patch_len:(ltext?r->line_len:0);
     if(r->x->base_bad){r->error=EOVERFLOW;return -1;}
@@ -877,7 +846,8 @@ static int bulk_build(const SlotcaskOldRecord *old,const BulkCell *cell,size_t *
         r->error=EILSEQ;bulk_release(mem,held);return -1;
     }
     size_t len=0;int rc;char eb[288];eb[0]=0;
-    unsigned prep=TYPED_PREP_STRICT|(r->x->dry?TYPED_PREP_DRY_DEFAULTS:0);
+    unsigned prep=TYPED_PREP_STRICT|r->x->prep|
+        (jtext||(patch&&r->x->patch_valid)?TYPED_PREP_VALIDATED:0);
     int is_update=r->x->update;
     if(is_update&&!old){r->error=EILSEQ;bulk_release(mem,held);return -1;}
     if(is_update){
@@ -889,40 +859,30 @@ static int bulk_build(const SlotcaskOldRecord *old,const BulkCell *cell,size_t *
         if(skip){bulk_release(mem,held);return -1;}
     }
     if(patch){
-        if(is_update)rc=typed_update_computed_alloc_span_ex(r->x->ts,old,patch,source,TYPED_PREP_STRICT,&r->owned,&len,eb,sizeof(eb));
+        if(is_update)rc=typed_update_computed_alloc_span_ex(r->x->ts,old,patch,source,prep,&r->owned,&len,eb,sizeof(eb));
         else rc=typed_insert_alloc_span_ex(r->x->ts,old,patch,source,r->x->root,r->x->object,prep,&r->owned,&len,eb,sizeof(eb));
     }
-    else if(is_update){
-        size_t want=r->x->want,cells=1;
-        for(size_t k=0;k<r->line_len;k++)if(ltext[k]==r->x->delimiter)cells++;
-        if(cells>want){
-            r->error=EINVAL;r->why=W_MANY;
-            bulk_release(mem,held);return -1;
-        }
-        TypedInput inputs[MAX_FIELDS];memset(inputs,0,(size_t)r->x->ts->nfields*sizeof(inputs[0]));size_t at=0;
-        for(int i=0;i<r->x->ts->nfields;i++){
-            if(r->x->ts->fields[i].removed)continue;
-            size_t begin=at;while(at<r->line_len&&ltext[at]!=r->x->delimiter)at++;
-            size_t n=at-begin;if(at<r->line_len)at++;
-            inputs[i]=(TypedInput){ltext+begin,n,(uint8_t)(n!=0),0,0};
-        }
-        rc=typed_update_alloc(r->x->ts,old,inputs,1,&r->owned,&len,eb,sizeof(eb));
-    }
     else{
-        size_t want=r->x->want,cells=1;
-        for(size_t k=0;k<r->line_len;k++)if(ltext[k]==r->x->delimiter)cells++;
-        if(cells!=want){
+        /* One pass splits the line into the live fields and counts the cells. */
+        const TypedSchema *ts=r->x->ts;
+        TypedInput inputs[MAX_FIELDS];memset(inputs,0,(size_t)ts->nfields*sizeof(inputs[0]));
+        const char *at=ltext,*stop=ltext+r->line_len;size_t want=r->x->want,cells=0;int field=0;
+        for(;;){
+            const char *cut=at<stop?memchr(at,r->x->delimiter,(size_t)(stop-at)):NULL;
+            size_t n=(size_t)((cut?cut:stop)-at);
+            while(field<ts->nfields&&ts->fields[field].removed)field++;
+            if(field<ts->nfields)inputs[field++]=(TypedInput){at,n,(uint8_t)(n!=0),0,0};
+            cells++;
+            if(!cut)break;
+            at=cut+1;
+        }
+        /* An update may name fewer cells than there are fields; an insert may not. */
+        if(cells>want||(!is_update&&cells!=want)){
             r->error=EINVAL;r->why=cells<want?W_FEW:W_MANY;
             bulk_release(mem,held);return -1;
         }
-        TypedInput inputs[MAX_FIELDS];memset(inputs,0,(size_t)r->x->ts->nfields*sizeof(inputs[0]));size_t at=0;
-        for(int i=0;i<r->x->ts->nfields;i++){
-            if(r->x->ts->fields[i].removed)continue;
-            size_t begin=at;while(at<r->line_len&&ltext[at]!=r->x->delimiter)at++;
-            size_t n=at-begin;if(at<r->line_len)at++;
-            inputs[i]=(TypedInput){ltext+begin,n,(uint8_t)(n!=0),0,0};
-        }
-        rc=typed_insert_inputs_alloc_ex(r->x->ts,old,inputs,prep,r->x->root,r->x->object,&r->owned,&len,eb,sizeof(eb));
+        if(is_update)rc=typed_update_alloc_ex(ts,old,inputs,1,prep,&r->owned,&len,eb,sizeof(eb));
+        else rc=typed_insert_inputs_alloc_ex(ts,old,inputs,prep,r->x->root,r->x->object,&r->owned,&len,eb,sizeof(eb));
     }
     size_t physical=0;
     if(rc||len>(size_t)r->x->sc->max_value||
@@ -932,8 +892,7 @@ static int bulk_build(const SlotcaskOldRecord *old,const BulkCell *cell,size_t *
         if(rc&&eb[0]){r->why=W_CTOR;bulk_set_errtext(r,eb);}
         free(r->owned);r->owned=NULL;bulk_release(mem,held);return -1;
     }
-    if(typed_index_validate_new(r->x->ts,r->owned,len,PKR_FLAGS,
-        r->x->indexes,r->x->index_types,r->x->nidx)){
+    if(typed_index_plan_check(r->x->index_plan,r->x->ts,r->owned,len,PKR_FLAGS)){
         r->error=errno?errno:EINVAL;r->why=W_CTOR;
         bulk_set_errtext(r,"indexed value exceeds the ordered-index key limit");free(r->owned);r->owned=NULL;
         bulk_release(mem,held);return -1;
@@ -954,23 +913,12 @@ int g_typed_bulk_force_inwindow=0;
 /* Plain-insert prebuild: every row's value is built here, before any shard lock, so the records ride
  * the batched P wave (parallel payload staging, one sync pass per file) instead of being staged and
  * synced per window after value_compute. Rows are independent; a failed row keeps its error. */
-typedef struct {BulkRow *rows;size_t from,to;char delimiter;BulkMemory *memory;} BulkPrebuild;
+/* The record text is not needed once its value is built. */
 static void bulk_prebuild_release_json(BulkRow *r){
-    int kind=bulk_row_kind(r);
-    if(kind==BULK_INPUT_JSON_OWNED||kind==BULK_INPUT_JSON_ALIAS){
-        if(kind==BULK_INPUT_JSON_ALIAS){
-            r->json=NULL;bulk_row_set_kind(r,BULK_INPUT_NONE);return;
-        }
-        size_t n=r->line_len?r->line_len:strlen(r->json);
-        n+=1;
-#ifdef TEST_BUILD
-        atomic_fetch_add(&g_shard_test_bulk_mem_released_json,n);
-#endif
-        free(r->json);r->json=NULL;bulk_row_set_kind(r,BULK_INPUT_NONE);
-        bulk_release(r->x->memory,n);
-    }
+    if(bulk_row_is_json(r)){r->json=NULL;bulk_row_set_kind(r,BULK_INPUT_NONE);}
 }
 static int bulk_prebuild_oom_error(int e){return e==ENOMEM||e==ENOBUFS;}
+typedef struct {BulkRow *rows;size_t from,to;BulkMemory *memory;size_t failed,oom;} BulkPrebuild;
 static void *bulk_prebuild_worker(void *raw){
     BulkPrebuild *t=raw;
     int pooled=t->memory&&parallel_in_pool_worker();
@@ -983,43 +931,48 @@ static void *bulk_prebuild_worker(void *raw){
         if(!bulk_prebuild_oom_error(r->error)){
             bulk_prebuild_release_json(r);
             if(!r->error)r->vlen=built;
-        }
+        }else t->oom++;
+        if(r->error||!r->owned)t->failed++;
     }
     if(pooled)bulk_acct_leave(prev);
     return NULL;
 }
-static int bulk_prebuild_rows(BulkRow *rows,size_t count,char delimiter){
+/* *failed_out: non-zero when some row has no value (the caller then corrects the
+ * shard counts). */
+static int bulk_prebuild_rows(BulkRow *rows,size_t count,size_t *failed_out){
     const size_t chunk=2048;
+    *failed_out=0;
     size_t n=(count+chunk-1)/chunk;if(!n)return 0;
     BulkMemory *memory=rows[0].x?rows[0].x->memory:NULL;
-    if(n==1){BulkPrebuild t={rows,0,count,delimiter,memory};bulk_prebuild_worker(&t);}
+    BulkPrebuild one={rows,0,count,memory,0,0},*tasks=NULL;
+    size_t used=1;
+    if(n>64)n=64;
+    if(n>1)tasks=calloc(n,sizeof(*tasks));
+    if(!tasks)bulk_prebuild_worker(&one);
     else{
-      if(n>64)n=64;
-      size_t per=(count+n-1)/n;
-      BulkPrebuild *tasks=calloc(n,sizeof(*tasks));
-      if(!tasks){BulkPrebuild t={rows,0,count,delimiter,memory};bulk_prebuild_worker(&t);}
-      else{
-        size_t used=0;
+        size_t per=(count+n-1)/n;used=0;
         for(size_t k=0;k<n;k++){
             size_t from=k*per;if(from>=count)break;
             size_t to=from+per;if(to>count)to=count;
-            tasks[used++]=(BulkPrebuild){rows,from,to,delimiter,memory};
+            tasks[used++]=(BulkPrebuild){rows,from,to,memory,0,0};
         }
         parallel_for(bulk_prebuild_worker,tasks,(int)used,sizeof(*tasks));
-        free(tasks);
-      }
     }
+    size_t failed=0,oom=0;
+    for(size_t k=0;k<used;k++){failed+=(tasks?tasks:&one)[k].failed;oom+=(tasks?tasks:&one)[k].oom;}
+    free(tasks);
+    *failed_out=failed;
     /* Retry memory-failed rows one at a time, with the bridge reserve still
      * held.  A row that still fails becomes the whole-request ENOMEM failure. */
-    for(size_t i=0;i<count;i++){
+    for(size_t i=0;oom&&i<count;i++){
         BulkRow *r=&rows[i];
         if(!bulk_prebuild_oom_error(r->error))continue;
         BulkCell cell={r};
         size_t built=0;
         (void)bulk_build(NULL,&cell,&built);
-        int failed=r->error&&bulk_prebuild_oom_error(r->error);
+        int still=r->error&&bulk_prebuild_oom_error(r->error);
         bulk_prebuild_release_json(r);
-        if(failed){errno=ENOMEM;return -1;}
+        if(still){errno=ENOMEM;return -1;}
         if(!r->error)r->vlen=built;
     }
     return 0;
@@ -1036,94 +989,149 @@ static void bulk_quote(const char *s,size_t n){
     }
     OUT("\"");
 }
-static int bulk_normalize(BulkRows *b,const Schema *sc,const char *root,const char *object,int dry){
-    if(sc->auto_key!=AK_NONE&&sc->auto_key!=AK_UUID&&sc->auto_key!=AK_SEQ)return bulk_fail(EINVAL);
-    size_t missing=0;for(size_t i=0;i<b->count;i++)if(!b->rows[i].klen)missing++;
-    if(missing&&(b->update||sc->auto_key==AK_NONE))return bulk_fail(EINVAL);
-    if(missing>INT_MAX)return bulk_fail(EOVERFLOW);
-    uint8_t *uuids=NULL;long long sequence=0;
-    if(dry&&missing){
-        /* Dry run: no generator moves. Omitted keys get unique in-memory
-         * placeholders (never rendered) so rows still flow through the
-         * constructors; they are excluded from OLD reads and duplicate checks. */
-    }else if(missing&&sc->auto_key==AK_UUID){
-        if(missing>SIZE_MAX/16||bulk_take(&b->memory,16*missing))return -1;
-        uuids=malloc(16*missing);
-        if(!uuids)return -1;
-        if(gen_uuid4_batch(uuids,(int)missing)){free(uuids);return bulk_fail(EIO);}
-    }else if(missing){
-        sequence=seq_next_val_batch(root,object,sc->auto_key_seq_name,(int)missing);
-        if(sequence<0||(uint64_t)sequence>(uint64_t)INT64_MAX-(missing-1)){free(uuids);return bulk_fail(EIO);}
-    }
-    /* Duplicate detection: one open-addressed table of row indexes keyed by the key hash, filled as
-     * each row's final key is known (replaces a sort of every key). Rows are compared byte for byte
-     * on a hash match, so a collision never reports a false duplicate. */
-    uint32_t *dseen=NULL;size_t dmask=0;
-    if(b->count>1&&!b->stored){
-        size_t cap=64;while(cap<b->count*2){if(cap>SIZE_MAX/4){free(uuids);free(dseen);return bulk_fail(EOVERFLOW);}cap<<=1;}
-        if(b->count>=UINT32_MAX||cap>SIZE_MAX/sizeof(*dseen)||bulk_take(&b->memory,cap*sizeof(*dseen))){free(uuids);free(dseen);return -1;}
-        dseen=calloc(cap,sizeof(*dseen));if(!dseen){free(uuids);free(dseen);return -1;}
-        dmask=cap-1;
-    }
-    size_t generated=0;
-    for(size_t i=0;i<b->count;i++){
-        BulkRow *r=&b->rows[i];
-        if(sc->auto_key!=AK_NONE&&!b->stored){
-            uint8_t bytes[16];size_t width=sc->auto_key==AK_UUID?16:8;
-            bulk_row_set_generated(r,!r->klen);
-            if(r->klen&&strlen(r->key)!=r->klen){free(uuids);free(dseen);return bulk_fail(EINVAL);}
-            if(dry&&!r->klen){
-                /* placeholder: 0xFD fill + counter, unique per omitted key */
-                uint64_t g=generated++;memset(bytes,0xFD,sizeof(bytes));
-                for(size_t j=width;j-->width-8;){bytes[j]=(uint8_t)g;g>>=8;}
-            }else if(sc->auto_key==AK_UUID){
-                if(!r->klen)memcpy(bytes,uuids+16*generated++,16);
-                else if(parse_uuid_string(r->key,bytes)){free(uuids);free(dseen);return bulk_fail(EINVAL);}
-            }else{
-                int64_t number;
-                if(!r->klen)number=(int64_t)(sequence+(long long)generated++);
-                else if(parse_seq_key(r->key,&number)){free(uuids);free(dseen);return bulk_fail(EINVAL);}
-                for(int j=7;j>=0;j--){bytes[j]=(uint8_t)(uint64_t)number;number=(int64_t)((uint64_t)number>>8);}
-            }
-            if(width>(size_t)sc->max_key||bulk_take(&b->memory,width+1)){free(uuids);free(dseen);return -1;}
-            char *key=bulk_copy((const char*)bytes,width);if(!key){free(uuids);free(dseen);return -1;}
-            /* A replaced (provided) key's charge goes with it: released by
-             * the under-release rule (bulk_key charged escaped_len+1 or
-             * bulk_copy_b/CSV klen+1 — both >= klen+1). The new key's
-             * width+1 charge above stays (it is the new key). */
-            if(r->key)bulk_release(&b->memory,r->klen+1);
-            free(r->key);r->key=key;r->klen=width;
-        }
-        uint8_t hash[16];compute_hash_raw(r->key,r->klen,hash);
-        r->shard=(uint16_t)compute_record_shard(hash,sc->splits);
-        if(dseen&&!(dry&&bulk_row_generated(r))){
-            uint64_t h;memcpy(&h,hash,sizeof(h));
-            for(size_t j=(size_t)h&dmask;;j=(j+1)&dmask){
-                uint32_t e=dseen[j];
-                if(!e){dseen[j]=(uint32_t)(i+1);break;}
-                const BulkRow *o=&b->rows[e-1];
-                if(o->klen==r->klen&&!memcmp(o->key,r->key,r->klen)){free(uuids);free(dseen);return bulk_fail(EEXIST);}
-            }
-        }
-    }
-    /* Success path: the generator batch and the duplicate table are dead —
-     * release exactly what was taken (uuids!=NULL / dseen!=NULL imply their
-     * takes succeeded). Error exits above discard the whole request, so they
-     * release nothing. */
-    if(uuids)bulk_release(&b->memory,16*missing);
-    if(dseen)bulk_release(&b->memory,(dmask+1)*sizeof(*dseen));
-    free(uuids);free(dseen);
+/* Open-addressed table of key numbers (rows first, then rejected update keys). */
+typedef struct {uint32_t *slot;size_t mask,bytes;} BulkDups;
+static int bulk_dups_init(BulkRows *b,BulkDups *d,size_t keys){
+    size_t cap=64;
+    while(cap<keys*2){if(cap>SIZE_MAX/8)return bulk_fail(EOVERFLOW);cap<<=1;}
+    if(keys>=UINT32_MAX||cap>SIZE_MAX/sizeof(*d->slot))return bulk_fail(EOVERFLOW);
+    if(bulk_take(&b->memory,cap*sizeof(*d->slot)))return -1;
+    d->slot=calloc(cap,sizeof(*d->slot));
+    if(!d->slot){bulk_release(&b->memory,cap*sizeof(*d->slot));return bulk_fail(ENOMEM);}
+    d->mask=cap-1;d->bytes=cap*sizeof(*d->slot);
     return 0;
 }
-/* auto-key inserts: ordinal->rows[] index for the keys[] reply. Built and
- * charged before the up-front memory check, so that check already counts it
- * and the reply-side walk cannot fail. */
-static int bulk_pos_build(BulkRows *b){
-    if(bulk_take(&b->memory,(b->seen?b->seen:1)*sizeof(*b->pos)))return -1;
-    b->pos=malloc((b->seen?b->seen:1)*sizeof(*b->pos));
-    if(!b->pos)return -1;
-    for(size_t i=0;i<b->count;i++)b->pos[b->rows[i].ordinal]=i;
+static void bulk_dups_free(BulkRows *b,BulkDups *d){
+    if(d->slot){bulk_release(&b->memory,d->bytes);free(d->slot);d->slot=NULL;}
+}
+static void bulk_dups_key(const BulkRows *b,size_t n,const char **key,size_t *len){
+    if(n<b->count){*key=b->rows[n].key;*len=b->rows[n].klen;}
+    else{*key=b->urej[n-b->count].key;*len=b->urej[n-b->count].klen;}
+}
+/* Adds key number `n`; -1 with EEXIST when an equal key is already there. */
+static int bulk_dups_add(const BulkRows *b,BulkDups *d,size_t n,const uint8_t hash[16]){
+    const char *key,*other;size_t len,olen;
+    bulk_dups_key(b,n,&key,&len);
+    uint64_t h;memcpy(&h,hash,sizeof(h));
+    for(size_t j=(size_t)h&d->mask;;j=(j+1)&d->mask){
+        uint32_t e=d->slot[j];
+        if(!e){d->slot[j]=(uint32_t)(n+1);return 0;}
+        bulk_dups_key(b,e-1,&other,&olen);
+        if(olen==len&&!memcmp(other,key,len))return bulk_fail(EEXIST);
+    }
+}
+/* Index shards touched by this request's keys, and the rows per kf shard. */
+typedef struct {BulkRows *b;const Schema *sc;uint64_t touched,full;int want;} BulkTally;
+static int bulk_tally_row(BulkTally *t,const BulkRow *r){
+    if(t->b->shard_n[r->shard]==UINT32_MAX-1)return bulk_fail(EOVERFLOW);
+    t->b->shard_n[r->shard]++;
+    if(t->want&&t->touched!=t->full&&t->touched!=UINT64_MAX)
+        t->touched=typed_bulk_index_touched_mask_add(t->sc,t->touched,r->hash);
     return 0;
+}
+/* Duplicate check over wire keys, for auto-key updates that have rejected rows:
+ * those keys are not converted, so rows are compared before conversion. */
+static int bulk_dups_wire(BulkRows *b,size_t usable){
+    BulkDups d={0};
+    if(b->count+usable<2)return 0;
+    if(bulk_dups_init(b,&d,b->count+usable))return -1;
+    int rc=0;
+    for(size_t n=0;!rc&&n<b->count+b->nurej;n++){
+        const char *key;size_t len;uint8_t hash[16];
+        bulk_dups_key(b,n,&key,&len);
+        if(!key||!len)continue;
+        compute_hash_raw(key,len,hash);
+        rc=bulk_dups_add(b,&d,n,hash);
+    }
+    int e=errno;bulk_dups_free(b,&d);errno=e;
+    return rc;
+}
+/* Each row once: finish its key, check it for duplicates, count its shard and fold
+ * its hash into the index mask (`*touched_out`, NULL when not wanted). */
+static int bulk_normalize(BulkRows *b,const Schema *sc,const char *root,const char *object,int dry,
+    uint64_t *touched_out){
+    if(sc->auto_key!=AK_NONE&&sc->auto_key!=AK_UUID&&sc->auto_key!=AK_SEQ)return bulk_fail(EINVAL);
+    size_t width=sc->auto_key==AK_UUID?16:8;
+    size_t missing=b->missing;
+    if(missing>INT_MAX)return bulk_fail(EOVERFLOW);
+    if(sc->auto_key!=AK_NONE&&!b->stored&&b->count&&width>(size_t)sc->max_key)return bulk_fail(EINVAL);
+    size_t splits=(size_t)sc->splits;
+    if(bulk_take(&b->memory,splits*sizeof(*b->shard_n)))return -1;
+    b->shard_n=calloc(splits,sizeof(*b->shard_n));
+    if(!b->shard_n)return bulk_fail(ENOMEM);
+    BulkTally tally={.b=b,.sc=sc,.want=touched_out!=NULL};
+    if(tally.want){
+        int in=index_splits_for(sc->splits);
+        tally.full=in>=64?UINT64_MAX:in<1?UINT64_MAX:(UINT64_C(1)<<in)-1;
+    }
+    size_t usable=0;
+    for(size_t i=0;i<b->nurej;i++)if(b->urej[i].key&&b->urej[i].klen)usable++;
+    int convert=b->update&&!b->stored&&sc->auto_key!=AK_NONE;
+    if(convert&&b->nurej&&bulk_dups_wire(b,usable))return -1;
+    if(convert)usable=0;
+    BulkDups d={0};
+    size_t supplied=b->count-missing;
+    if(!b->stored&&b->count+usable>1&&supplied+usable>0&&bulk_dups_init(b,&d,b->count+usable))return -1;
+    for(size_t i=0;i<b->count;i++){
+        BulkRow *r=&b->rows[i];
+        if(!r->klen)continue;   /* generated below */
+        if(convert){
+            uint8_t bytes[16];
+            if(bulk_auto_key(sc,r->key,r->klen,bytes)){errno=EINVAL;goto fail;}
+            char *key=bulk_arena(b,bytes,width);
+            if(!key)goto fail;
+            bulk_row_key(r,key,width,sc->splits);
+        }
+        if(d.slot&&bulk_dups_add(b,&d,i,r->hash))goto fail;
+        if(bulk_tally_row(&tally,r))goto fail;
+    }
+    for(size_t i=0;d.slot&&!convert&&i<b->nurej;i++){
+        if(!b->urej[i].key||!b->urej[i].klen)continue;
+        uint8_t hash[16];compute_hash_raw(b->urej[i].key,b->urej[i].klen,hash);
+        if(bulk_dups_add(b,&d,b->count+i,hash))goto fail;
+    }
+    if(missing){
+        /* Drawn only now, so a request refused above moves no generator. A dry run
+         * moves none at all: omitted keys get unique in-memory placeholders (never
+         * rendered), which take no part in OLD reads or duplicate checks. */
+        uint8_t *uuids=NULL;long long sequence=0;size_t generated=0;
+        if(!dry&&sc->auto_key==AK_UUID){
+            if(missing>SIZE_MAX/16||bulk_take(&b->memory,16*missing))goto fail;
+            uuids=malloc(16*missing);
+            if(!uuids){errno=ENOMEM;goto fail;}
+            if(gen_uuid4_batch(uuids,(int)missing)){free(uuids);errno=EIO;goto fail;}
+        }else if(!dry){
+            sequence=seq_next_val_batch(root,object,sc->auto_key_seq_name,(int)missing);
+            if(sequence<0||(uint64_t)sequence>(uint64_t)INT64_MAX-(missing-1)){errno=EIO;goto fail;}
+        }
+        for(size_t i=0;i<b->count;i++){
+            BulkRow *r=&b->rows[i];
+            if(r->klen)continue;
+            uint8_t bytes[16];
+            if(dry){
+                uint64_t g=generated++;memset(bytes,0xFD,sizeof(bytes));
+                for(size_t j=width;j-->width-8;){bytes[j]=(uint8_t)g;g>>=8;}
+            }else if(uuids)memcpy(bytes,uuids+16*generated++,16);
+            else{
+                uint64_t v=(uint64_t)(sequence+(long long)generated++);
+                for(int j=7;j>=0;j--){bytes[j]=(uint8_t)v;v>>=8;}
+            }
+            char *key=bulk_arena(b,bytes,width);
+            if(!key){free(uuids);goto fail;}
+            r->flags|=BULK_F_GENERATED;
+            bulk_row_key(r,key,width,sc->splits);
+            if((d.slot&&!dry&&bulk_dups_add(b,&d,i,r->hash))||bulk_tally_row(&tally,r)){
+                int e=errno;free(uuids);errno=e;goto fail;
+            }
+        }
+        if(uuids){bulk_release(&b->memory,16*missing);free(uuids);}
+    }
+    bulk_dups_free(b,&d);
+    if(touched_out)*touched_out=tally.touched?tally.touched:UINT64_MAX;
+    return 0;
+fail:;
+    int e=errno;bulk_dups_free(b,&d);errno=e;
+    return -1;
 }
 /* Fixed cause -> group text for a row that failed after parse. */
 static const char *bulk_row_text(const BulkRow *r,int *why_out){
@@ -1136,63 +1144,16 @@ static const char *bulk_row_text(const BulkRow *r,int *why_out){
     if(w==W_CTOR)return r->extra&&r->extra->errtext?r->extra->errtext:"invalid record";
     return bulk_why_text[w];
 }
-/* Error lists are capped, so they are filled in input order. b->rows is in
- * engine (shard) order, but shard grouping is stable: it is a few runs of
- * ascending ordinals. A heap over the run heads walks them in input order
- * without moving rows, and only failing requests pay for it. After a commit
- * there is at most one run per shard (64 KiB of heap at most, uncharged: no
- * budget refusals are allowed there). If it cannot be allocated, rows are
- * walked as they stand. */
-typedef struct {size_t next,end;} BulkRun;
-typedef struct {const BulkRow *rows;BulkRun *run;size_t nrun,seq,count;} BulkWalk;
-static void bulk_walk_sift(BulkWalk *w,size_t i){
-    for(;;){
-        size_t c=2*i+1;
-        if(c>=w->nrun)return;
-        if(c+1<w->nrun&&w->rows[w->run[c+1].next].ordinal<w->rows[w->run[c].next].ordinal)c++;
-        if(w->rows[w->run[i].next].ordinal<=w->rows[w->run[c].next].ordinal)return;
-        BulkRun t=w->run[i];w->run[i]=w->run[c];w->run[c]=t;i=c;
-    }
-}
-static void bulk_walk_open(BulkWalk *w,const BulkRows *b,size_t errors){
-    *w=(BulkWalk){.rows=b->rows,.count=errors?b->count:0};
-    size_t runs=w->count?1:0;
-    for(size_t i=1;i<w->count;i++)if(w->rows[i].ordinal<w->rows[i-1].ordinal)runs++;
-    if(runs<2)return;
-    w->run=malloc(runs*sizeof(*w->run));
-    if(!w->run)return;
-    for(size_t i=0,from=0;i<w->count;i++)
-        if(i+1==w->count||w->rows[i+1].ordinal<w->rows[i].ordinal){
-            w->run[w->nrun++]=(BulkRun){from,i+1};from=i+1;
-        }
-    for(size_t i=w->nrun/2;i--;)bulk_walk_sift(w,i);
-}
-/* Next row that failed in or after the engine, NULL when done. */
-static const BulkRow *bulk_walk_failed(BulkWalk *w){
-    for(;;){
-        const BulkRow *r;
-        if(w->run){
-            if(!w->nrun)return NULL;
-            r=&w->rows[w->run[0].next++];
-            if(w->run[0].next==w->run[0].end)w->run[0]=w->run[--w->nrun];
-            bulk_walk_sift(w,0);
-        }else{
-            if(w->seq>=w->count)return NULL;
-            r=&w->rows[w->seq++];
-        }
-        if(r->why||r->error)return r;
-    }
-}
 /* Fill the error groups from rows that failed in/after the engine. Decode-time
- * rejects were noted at rejection time, also in input order. `errors` gates the
- * walk: a clean request pays nothing. */
+ * rejects were noted at rejection time. Rows are in input order, so the capped
+ * lists fill in input order. `errors` gates the walk: a clean request pays nothing. */
 static void bulk_collect_groups(BulkRows *b,const Schema *sc,int dry,size_t errors){
-    BulkWalk walk;bulk_walk_open(&walk,b,errors);
-    for(const BulkRow *r;(r=bulk_walk_failed(&walk))!=NULL;){
+    for(size_t i=0;errors&&i<b->count;i++){
+        const BulkRow *r=&b->rows[i];
+        if(!r->why&&!r->error)continue;
         int w;const char *text=bulk_row_text(r,&w);
         bulk_note(b,sc,1,text,(dry&&bulk_row_generated(r))?NULL:r->key,r->klen);
     }
-    free(walk.run);
 }
 static void bulk_groups_out(const BulkRows *b){
     if(!b->ngroups)return;
@@ -1223,16 +1184,14 @@ static int bulk_insert_response(BulkRows *b,const Schema *sc,size_t inserted,siz
         /* One entry per input record: the wire key for rows that reached the
          * engine, null for records rejected before it (ordinals kept in
          * b->dropped), so keys[i] always belongs to input record i. This is
-         * positional (documented).
-         * Resolved through b->pos (built and charged before the engine ran),
-         * so this walk allocates nothing and cannot fail; b->rows keeps the
-         * engine's shard order and is never sorted. */
+         * positional (documented). b->rows is in input order, so this walk
+         * allocates nothing and cannot fail. */
         OUT(",\"keys\":[");
-        size_t di=0;
+        size_t di=0,at=0;
         for(size_t ord=0;ord<b->seen;ord++){
             if(ord)OUT(",");
             if(di<b->ndropped&&b->dropped[di]==ord){OUT("null");di++;continue;}
-            const BulkRow *r=&b->rows[b->pos[ord]];
+            const BulkRow *r=&b->rows[at++];
             char wire[MAX_KEY_CEILING+1];
             int n=format_wire_key(sc,r->key,r->klen,wire,sizeof(wire));
             if(n<0){OUT("null");keyfail=1;continue;}   /* keep the reply well-formed */
@@ -1290,10 +1249,11 @@ static const char *bulk_upd_text(const BulkRow *r){
 /* Fold one run's parse-time rejects and engine rows into the aggregate, merged
  * by input ordinal. wire keys: auto-key objects are formatted. */
 static void bulk_agg_collect(BulkUpdAgg *g,BulkRows *b,const Schema *sc,size_t errors){
-    BulkWalk walk;bulk_walk_open(&walk,b,errors);
-    const BulkRow *row=bulk_walk_failed(&walk);
-    size_t u=0;
-    while(u<b->nurej||row){
+    size_t u=0,i=0,n=errors?b->count:0;
+    for(;;){
+        while(i<n&&!b->rows[i].why&&!b->rows[i].error)i++;
+        const BulkRow *row=i<n?&b->rows[i]:NULL;
+        if(u>=b->nurej&&!row)return;
         if(u<b->nurej&&(!row||b->urej[u].ordinal<row->ordinal)){
             bulk_agg_err(g,b->urej[u].key,b->urej[u].klen,!b->urej[u].key,b->urej[u].text);u++;
             continue;
@@ -1304,9 +1264,8 @@ static void bulk_agg_collect(BulkUpdAgg *g,BulkRows *b,const Schema *sc,size_t e
             if(w<0)isnull=1;else{key=wire;kn=(size_t)w;}
         }
         bulk_agg_err(g,key,kn,isnull,bulk_upd_text(row));
-        row=bulk_walk_failed(&walk);
+        i++;
     }
-    free(walk.run);
 }
 static void bulk_agg_errors_out(const BulkUpdAgg *g){
     if(g->nerr){
@@ -1426,13 +1385,15 @@ done:
 }
 
 /* ---- Up-front bulk memory estimate (Task 4) ------------------------------------------ */
+/* What one kf shard's rows add up to. */
+typedef struct {size_t n,total,old,max_base,owned,top;} BulkGroupNeed;
 typedef struct {
     const Schema *sc;const TypedSchema *ts;const SlotcaskDb *db;
     const char (*fields)[256];const enum IndexType *types;int nidx;
     size_t K,window_cap,schema_const,shared_copy;
     int num_shards;size_t ninputs;
     int cur_valid,cur_shard;
-    size_t cur_n,cur_total,cur_old,cur_max_base;
+    BulkGroupNeed cur;
     size_t inwindow_owned,overlap_newlen;
     size_t *eng_top,*idx_top;           /* K entries each */
     size_t eng_n,idx_n;
@@ -1472,28 +1433,35 @@ static void need_top_push(size_t *top,size_t *cnt,size_t K,size_t v){
 }
 static void bulk_need_finish_shard(BulkNeedAcc *a){
     if(!a->cur_valid)return;
-    size_t eng=slotcask_bulk_commit_bytes(a->db,a->cur_n);
-    eng=need_add(eng,a->cur_old);
-    if(a->cur_max_base)eng=need_add(eng,need_add(need_mul(8,a->cur_max_base),4096));
+    const BulkGroupNeed *c=&a->cur;
+    size_t eng=slotcask_bulk_commit_bytes(a->db,c->n);
+    eng=need_add(eng,c->old);
+    if(c->max_base)eng=need_add(eng,need_add(need_mul(8,c->max_base),4096));
     size_t idx=typed_bulk_index_commit_bytes(a->sc,a->ts,a->fields,a->types,a->nidx,
-        a->cur_n,a->cur_total,a->cur_old,a->window_cap,a->merge_peak);
+        c->n,c->total,c->old,a->window_cap,a->merge_peak);
     need_top_push(a->eng_top,&a->eng_n,a->K,eng);
     need_top_push(a->idx_top,&a->idx_n,a->K,idx);
-    a->cur_valid=0;a->cur_n=0;a->cur_total=0;a->cur_old=0;a->cur_max_base=0;
+    a->inwindow_owned=need_add(a->inwindow_owned,c->owned);
+    if(c->top>a->overlap_newlen)a->overlap_newlen=c->top;
+    a->cur_valid=0;memset(&a->cur,0,sizeof(a->cur));
+}
+static void bulk_group_add(BulkGroupNeed *g,const Schema *sc,size_t new_len,size_t old_len,
+    size_t base_full,int in_window){
+    g->n++;
+    size_t est=new_len;
+    if(in_window&&sc->max_value>=0&&est>(size_t)sc->max_value)est=(size_t)sc->max_value;
+    g->total=need_add(g->total,est);
+    g->old=need_add(g->old,old_len);
+    if(in_window){
+        if(base_full>g->max_base)g->max_base=base_full;
+        g->owned=need_add(g->owned,est);
+        if(est>g->top)g->top=est;
+    }
 }
 static void bulk_need_add(BulkNeedAcc *a,int shard,size_t new_len,size_t old_len,
     size_t base_full,int in_window){
     if(!a->cur_valid||a->cur_shard!=shard){bulk_need_finish_shard(a);a->cur_valid=1;a->cur_shard=shard;}
-    a->cur_n++;
-    size_t est=new_len;
-    if(in_window&&a->sc->max_value>=0&&est>(size_t)a->sc->max_value)est=(size_t)a->sc->max_value;
-    a->cur_total=need_add(a->cur_total,est);
-    a->cur_old=need_add(a->cur_old,old_len);
-    if(in_window){
-        if(base_full>a->cur_max_base)a->cur_max_base=base_full;
-        a->inwindow_owned=need_add(a->inwindow_owned,est);
-        if(est>a->overlap_newlen)a->overlap_newlen=est;
-    }
+    bulk_group_add(&a->cur,a->sc,new_len,old_len,base_full,in_window);
 }
 static void bulk_need_total(BulkNeedAcc *a,size_t *eng_out,size_t *idx_out,size_t *total_out){
     bulk_need_finish_shard(a);
@@ -1528,6 +1496,7 @@ typedef struct {
     const char *if_json;                 /* top-level `if` (raw array), update only */
     const char *if_by_key;               /* dict-form per-key `if` (raw object), update only */
     char **mkeys;const size_t *mklens;const size_t *mvlens;size_t nm;   /* matched mode: stored key bytes */
+    const uint8_t *mhashes;              /* matched mode: 16 bytes per key, NULL = compute */
     const char *patch;
     CriteriaNode *crit;FieldSchema *crit_fs;
     CriteriaNode *cas;FieldSchema *cas_fs;
@@ -1540,14 +1509,18 @@ typedef struct {
     size_t mem_limit;
 } BulkOpts;
 
-static int bulk_from_matched(BulkRows *b,const BulkOpts *o){
-    if(o->nm>SIZE_MAX/sizeof(*b->rows)||bulk_take(&b->memory,o->nm*sizeof(*b->rows))){errno=ENOMEM;return -1;}
+static int bulk_from_matched(BulkRows *b,const BulkOpts *o,const BulkShared *x,int splits){
+    if(o->nm>=UINT32_MAX||o->nm>SIZE_MAX/sizeof(*b->rows)||bulk_take(&b->memory,o->nm*sizeof(*b->rows))){errno=ENOMEM;return -1;}
     b->rows=calloc(o->nm,sizeof(*b->rows));if(!b->rows)return -1;
     b->cap=o->nm;b->stored=1;
     for(size_t i=0;i<o->nm;i++){
-        b->rows[i].key=o->mkeys[i];b->rows[i].klen=o->mklens[i];b->rows[i].ordinal=i;
-        b->rows[i].flags|=BULK_F_BORROWED;
-        bulk_row_set_kind(&b->rows[i],BULK_INPUT_NONE);
+        BulkRow *r=&b->rows[i];
+        r->ordinal=(uint32_t)i;r->x=x;
+        if(o->mhashes){
+            r->key=o->mkeys[i];r->klen=o->mklens[i];
+            memcpy(r->hash,o->mhashes+16*i,16);
+            r->shard=(uint16_t)compute_record_shard(r->hash,splits);
+        }else bulk_row_key(r,o->mkeys[i],o->mklens[i],splits);
     }
     b->count=b->seen=o->nm;
     return 0;
@@ -1559,38 +1532,6 @@ static int bulk_from_matched(BulkRows *b,const BulkOpts *o){
 #define BULK_E_STORAGE ENOLINK
 #endif
 
-/* Group rows by kf shard, input order kept inside a shard. Rows are appended in ordinal order, so a
- * stable counting sort on the shard gives exactly the (shard, ordinal) order of bulk_order in linear
- * time; the rows are permuted in place (cycle following) through an index array charged to the
- * request budget. Anything unexpected (budget, allocation, shard out of range, ordinals out of
- * order) falls back to the comparison sort. */
-static void bulk_sort_rows(BulkRows *b,int splits){
-    size_t n=b->count;
-    if(n<2)return;
-    size_t *dest=NULL,*start=NULL;int ok=splits>0&&splits<=MAX_SPLITS&&n<=SIZE_MAX/sizeof(*dest);
-    for(size_t i=0;ok&&i<n;i++){
-        if((int)b->rows[i].shard>=splits)ok=0;
-        else if(i&&b->rows[i].ordinal<b->rows[i-1].ordinal)ok=0;
-    }
-    size_t charge=ok?n*sizeof(*dest):0;
-    if(ok&&bulk_take(&b->memory,charge))ok=0,charge=0;
-    if(ok){dest=malloc(n*sizeof(*dest));start=calloc((size_t)splits+1,sizeof(*start));}
-    if(!ok||!dest||!start){
-        if(charge)bulk_release(&b->memory,charge);
-        free(dest);free(start);
-        qsort(b->rows,n,sizeof(*b->rows),bulk_order);return;
-    }
-    for(size_t i=0;i<n;i++)start[(size_t)b->rows[i].shard+1]++;
-    for(int k=0;k<splits;k++)start[k+1]+=start[k];
-    for(size_t i=0;i<n;i++)dest[i]=start[b->rows[i].shard]++;
-    for(size_t i=0;i<n;i++)
-        while(dest[i]!=i){
-            size_t j=dest[i];BulkRow t=b->rows[i];
-            b->rows[i]=b->rows[j];b->rows[j]=t;
-            dest[i]=dest[j];dest[j]=j;
-        }
-    free(dest);free(start);bulk_release(&b->memory,charge);
-}
 static void bulk_need_format_error(char *buf,size_t cap,size_t need){
     size_t mib=(need+(1024*1024-1))/(1024*1024);
     if(!mib)mib=1;
@@ -1739,25 +1680,30 @@ static BulkRow *bulk_active_row(SlotcaskBulkShardInput *inputs,size_t g,size_t i
     size_t off=(size_t)(&inputs[g].recs[i]-rec_base);
     return cell_base[off].row;
 }
+/* One row's figures for the estimate. */
+static void bulk_need_row(const BulkRow *r,size_t schema_const,size_t shared_copy,const Schema *sc,
+    size_t *new_len,size_t *old_len,size_t *base_out,int *in_window_out){
+    const BulkShared *x=r->x;
+    int in_window=!x->prebuild;
+    size_t old=bulk_row_est_old(r,x);
+    size_t copies=bulk_row_json_text(r)?r->copies:(in_window?shared_copy:0);
+    size_t base=need_add(schema_const,need_add(old,bulk_row_incoming(r,x)));
+    if(copies)base=need_add(base,copies==UINT32_MAX?SIZE_MAX:need_mul(copies,old));
+    size_t len;
+    if(!in_window)len=r->vlen;
+    else{
+        len=base;
+        if(sc->max_value>=0&&len>(size_t)sc->max_value)len=(size_t)sc->max_value;
+    }
+    *new_len=len;*old_len=old;*base_out=base;*in_window_out=in_window;
+}
 static void bulk_need_feed(BulkNeedAcc *a,SlotcaskBulkShardInput *inputs,size_t groups,
     SlotcaskBulkRec *rec_base,BulkCell *cell_base){
     for(size_t g=0;g<groups;g++){
         for(size_t i=0;i<inputs[g].nrecs;i++){
             BulkRow *r=bulk_active_row(inputs,g,i,rec_base,cell_base);
-            const BulkShared *x=r->x;
-            int in_window=!x->prebuild;
-            size_t old_len=bulk_row_est_old(r,x);
-            const char *j=bulk_row_json_text(r);
-            size_t copies=j?(x->update?need_count_copy(j,r->line_len):0):(in_window?a->shared_copy:0);
-            size_t incoming=bulk_row_incoming(r,x);
-            size_t base=need_add(a->schema_const,need_add(old_len,incoming));
-            if(copies)base=need_add(base,need_mul(copies,old_len));
-            size_t new_len;
-            if(!in_window)new_len=r->vlen;
-            else{
-                new_len=base;
-                if(a->sc->max_value>=0&&new_len>(size_t)a->sc->max_value)new_len=(size_t)a->sc->max_value;
-            }
+            size_t new_len,old_len,base;int in_window;
+            bulk_need_row(r,a->schema_const,a->shared_copy,a->sc,&new_len,&old_len,&base,&in_window);
             bulk_need_add(a,inputs[g].kf_shard_id,new_len,old_len,base,in_window);
         }
     }
@@ -1876,6 +1822,7 @@ bounded:
 static int typed_bulk_command(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter,const BulkOpts *o){
+    BulkGroupNeed *gneed=NULL;   /* a jump to fail: frees it */
     int if_not_exists=o->if_not_exists,update=o->update,dry=o->dry;
     const char *fail_override=NULL;
     TypedBulkIndexProbe *owned_probe=NULL;
@@ -1908,6 +1855,14 @@ static int typed_bulk_command(const char *root,const char *object,
         .update=(uint8_t)update,.dry=(uint8_t)dry,.if_not_exists=(uint8_t)if_not_exists};
     shared.base_bad=bulk_schema_const(ts,&shared.base_const)!=0;
     for(int i=0;i<ts->nfields;i++)if(!ts->fields[i].removed)shared.want++;
+    /* Checked once for the request; without the flags the per-row checks and
+     * their errors stay as they are. */
+    shared.prep=TYPED_PREP_BORROW|(dry?TYPED_PREP_DRY_DEFAULTS:0)|
+        (typed_schema_ready(ts)?TYPED_PREP_SCHEMA_OK:0);
+    shared.patch_valid=o->patch&&!typed_json_validate_span(o->patch,shared.patch_len);
+    TypedIndexPlan index_plan;
+    typed_index_plan_build(ts,shared.indexes,index_types,nidx,&index_plan);
+    shared.index_plan=&index_plan;
     QueryDeadline dl={now_ms_coarse(),resolve_timeout_ms(),0};
     int rc;
     BulkUpdAgg local={0};BulkUpdAgg *agg=o->agg?o->agg:&local;agg->dry=dry;
@@ -1921,19 +1876,19 @@ static int typed_bulk_command(const char *root,const char *object,
             shared.cas=b.top_cas;
         }
     }
+    uint64_t touched=UINT64_MAX;
     if(o->nm){
-        if(bulk_from_matched(&b,o))goto fail;
+        if(bulk_from_matched(&b,o,&shared,sc->splits))goto fail;
     }else if(format){
         /* The source buffer is charged once, here and on the JSON path below. */
         if(len==SIZE_MAX||bulk_take(&b.memory,len+1))goto fail;
-        rc=bulk_delimited(&b,data,len,sc,delimiter,&dl);
+        rc=bulk_delimited(&b,data,len,sc,delimiter,&shared,&dl);
         if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
     }else{
         /* Parsed in place (no copy): every caller passes a NUL-terminated
          * buffer that outlives the request. */
         if(len==SIZE_MAX||bulk_take(&b.memory,len+1))goto fail;
-        if(memchr(data,0,len)){errno=EINVAL;goto fail;}
-        char *json=(char*)data;
+        const char *json=data;
         if(o->if_by_key){
             /* bulk_json validates the records text before walking it; the map text
              * gets the same check, or json_skip_value would run past a truncated one. */
@@ -1948,7 +1903,7 @@ static int typed_bulk_command(const char *root,const char *object,
                 bulk_free(&b);return 1;
             }
         }
-        rc=bulk_json(&b,json,len,sc,ts,&dl);
+        rc=bulk_json(&b,json,len,sc,ts,&shared,&dl);
         for(size_t i=0;!rc&&i<b.nifm;i++){
             if(b.ifm[i].used)continue;
             char esc[600];int en=json_escape_into(esc,sizeof(esc)-1,b.ifm[i].key,b.ifm[i].kn);
@@ -1963,7 +1918,7 @@ static int typed_bulk_command(const char *root,const char *object,
         }
         if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
     }
-    if(bulk_check_duplicates(&b)||bulk_normalize(&b,sc,root,object,dry))goto fail;
+    if(bulk_normalize(&b,sc,root,object,dry,nidx>0&&!o->probe&&!dry?&touched:NULL))goto fail;
     if(b.count>SIZE_MAX/sizeof(SlotcaskBulkRec)||b.count>SIZE_MAX/sizeof(BulkCell)){
         errno=EOVERFLOW;goto fail;
     }
@@ -1988,7 +1943,7 @@ static int typed_bulk_command(const char *root,const char *object,
         if(!ddb)goto fail;
         size_t would_insert=0,would_update=0,dskipped=0;
         for(size_t i=0;i<b.count;i++){
-            BulkRow *r=&b.rows[i];r->x=&shared;
+            BulkRow *r=&b.rows[i];
             void *ov=NULL;size_t ovl=0;uint8_t oh=0;
             int exists=0;
             if(!bulk_row_generated(r)){
@@ -2034,15 +1989,8 @@ static int typed_bulk_command(const char *root,const char *object,
         int drc=bulk_dry_response(&b,would_insert,would_update,dskipped,b.errors);
         bulk_free(&b);return drc;
     }
-    bulk_sort_rows(&b,sc->splits);
-    /* auto-key inserts: build the ordinal->row index for the keys[] reply now
-     * that the rows sit in their final (shard) order — the budget is still
-     * open, so failure here is the ordinary budget refusal, before the engine
-     * runs. A dry run emits no keys and update replies have none, hence the
-     * gate matching the reply's. */
-    if(!update&&!dry&&sc->auto_key!=AK_NONE&&b.seen&&bulk_pos_build(&b))goto fail;
-    size_t groups=1;
-    for(size_t i=1;i<b.count;i++)if(b.rows[i].shard!=b.rows[i-1].shard)groups++;
+    size_t groups=0;
+    for(int s=0;s<sc->splits;s++)if(b.shard_n[s])groups++;
     size_t metadata=b.count*(sizeof(SlotcaskBulkRec)+sizeof(BulkCell));
     if(groups>SIZE_MAX/sizeof(SlotcaskBulkShardInput)||metadata>SIZE_MAX-groups*sizeof(SlotcaskBulkShardInput)||
        bulk_take(&b.memory,metadata+groups*sizeof(SlotcaskBulkShardInput)))goto fail;
@@ -2060,48 +2008,81 @@ static int typed_bulk_command(const char *root,const char *object,
     for(int i=0;prebuild&&i<ts->nfields;i++)
         if(!ts->fields[i].removed&&(ts->fields[i].default_kind==DK_AUTO_CREATE||ts->fields[i].default_kind==DK_SEQ))prebuild=0;
     shared.prebuild=(uint8_t)prebuild;
-    for(size_t i=0;i<b.count;i++)b.rows[i].x=&shared;
+    size_t failed=0;
     if(prebuild){
-        /* Reserve the bridges' charge (upper bound from the pre-compaction groups) so a bridge budget
-         * failure still surfaces before any per-row W_NOMEM drop, then release it right before the
-         * bridges take their own. */
+        /* Reserve the bridges' charge (upper bound from the groups before failed rows leave) so a
+         * bridge budget failure still surfaces before any per-row W_NOMEM drop, then release it
+         * right before the bridges take their own. */
         size_t reserve=0;
         if(nidx){
             int over=groups>SIZE_MAX/sizeof(void*);
             reserve=over?SIZE_MAX:groups*sizeof(void*);
-            for(size_t i=0,from=0;i<b.count&&!over;i++){
-                if(i+1==b.count||b.rows[i+1].shard!=b.rows[i].shard){
-                    size_t bb=typed_bulk_index_bridge_bytes(i+1-from);
-                    if(bb>SIZE_MAX-reserve){over=1;reserve=SIZE_MAX;}else reserve+=bb;
-                    from=i+1;
-                }
+            for(int sh=0;sh<sc->splits&&!over;sh++){
+                if(!b.shard_n[sh])continue;
+                size_t bb=typed_bulk_index_bridge_bytes(b.shard_n[sh]);
+                if(bb>SIZE_MAX-reserve){over=1;reserve=SIZE_MAX;}else reserve+=bb;
             }
             if(bulk_take(&b.memory,reserve)){free(inputs);free(cells);free(recs);goto fail;}
         }
-        if(bulk_prebuild_rows(b.rows,b.count,delimiter)){
+        size_t unbuilt=0;
+        if(bulk_prebuild_rows(b.rows,b.count,&unbuilt)){
             if(nidx)bulk_release(&b.memory,reserve);
             if(errno==ENOMEM)fail_override="out of memory (query memory budget exceeded: raise QUERY_BUFFER_MB or reduce the request size)";
             free(inputs);free(cells);free(recs);goto fail;
         }
         if(nidx)bulk_release(&b.memory,reserve);
-    }
-    size_t ng=0,nrec=0,failed=0;
-    for(size_t i=0;i<b.count;i++){
-        BulkRow *r=&b.rows[i];
-        if(prebuild&&(r->error||!r->owned)){failed++;continue;}
-        cells[nrec]=(BulkCell){r};
-        recs[nrec]=(SlotcaskBulkRec){.key=r->key,.klen=r->klen,.hdr2=PKR_FLAGS,.user_ctx=&cells[nrec],.status=-1,
-            .if_not_exists=bulk_row_generated(r)};
-        if(prebuild){recs[nrec].value=r->owned;recs[nrec].vlen=r->vlen;}
-        if(!ng||r->shard!=(int)inputs[ng-1].kf_shard_id){
-            inputs[ng++]=(SlotcaskBulkShardInput){.kf_shard_id=r->shard,.recs=recs+nrec,
-                .kind=SLOTCASK_BULK_INPUT_UPSERT,.rc=-1,
-                .opts.upsert={.if_not_exists=if_not_exists,.require_existing=update,
-                    .value_compute=prebuild?NULL:bulk_value,.value_rewrites_payload=prebuild?0:1}};
+        /* After the retries: every row without a value leaves its shard's count. */
+        for(size_t i=0;unbuilt&&i<b.count;i++){
+            const BulkRow *r=&b.rows[i];
+            if(r->error||!r->owned){b.shard_n[r->shard]--;failed++;}
         }
-        inputs[ng-1].nrecs++;nrec++;
     }
-    groups=ng;
+    /* Placement: one pass in input order writes each record into its shard's group and gathers
+     * that group's figures for the estimate. */
+    size_t place_bytes=(size_t)sc->splits*sizeof(uint32_t)+groups*sizeof(BulkGroupNeed);
+    if(bulk_take(&b.memory,place_bytes)){free(inputs);free(cells);free(recs);goto fail;}
+    uint32_t *group_of=malloc((size_t)sc->splits*sizeof(*group_of));
+    gneed=calloc(groups?groups:1,sizeof(*gneed));
+    if(!group_of||!gneed){free(group_of);free(inputs);free(cells);free(recs);errno=ENOMEM;goto fail;}
+    size_t ng=0,nrec=0;
+    for(int sh=0;sh<sc->splits;sh++){
+        if(!b.shard_n[sh])continue;
+        group_of[sh]=(uint32_t)ng;
+        inputs[ng++]=(SlotcaskBulkShardInput){.kf_shard_id=sh,.recs=recs+nrec,
+            .kind=SLOTCASK_BULK_INPUT_UPSERT,.rc=-1,
+            .opts.upsert={.if_not_exists=if_not_exists,.require_existing=update,
+                .value_compute=prebuild?NULL:bulk_value,.value_rewrites_payload=prebuild?0:1}};
+        nrec+=b.shard_n[sh];
+    }
+    groups=ng;   /* a shard whose rows all failed gets no group */
+    size_t shared_copy=shared.patch?need_count_copy(shared.patch,shared.patch_len):0;
+    int request_old_possible=0,misplaced=0;
+    for(size_t i=0;i<b.count&&!misplaced;i++){
+        BulkRow *r=&b.rows[i];
+        if(prebuild&&(r->error||!r->owned))continue;
+        uint32_t g=b.shard_n[r->shard]?group_of[r->shard]:0;
+        if(!b.shard_n[r->shard]||inputs[g].nrecs>=b.shard_n[r->shard]){misplaced=1;break;}
+        size_t at=(size_t)(inputs[g].recs-recs)+inputs[g].nrecs++;
+        cells[at]=(BulkCell){r};
+        recs[at]=(SlotcaskBulkRec){.key=r->key,.klen=r->klen,.hdr2=PKR_FLAGS,.user_ctx=&cells[at],.status=-1,
+            .if_not_exists=bulk_row_generated(r),.has_hash=1};
+        memcpy(recs[at].hash,r->hash,16);
+        if(prebuild){recs[at].value=r->owned;recs[at].vlen=r->vlen;}
+        if(update&&bulk_row_is_json(r))r->copies=need_count_copy(r->json,r->line_len);
+        size_t new_len,old_len,base;int in_window;
+        bulk_need_row(r,shared.base_const,shared_copy,sc,&new_len,&old_len,&base,&in_window);
+        bulk_group_add(&gneed[g],sc,new_len,old_len,base,in_window);
+        if(!request_old_possible&&bulk_row_old_can(r,r->x))request_old_possible=1;
+    }
+    for(size_t g=0;g<groups&&!misplaced;g++)
+        if(inputs[g].nrecs!=b.shard_n[inputs[g].kf_shard_id])misplaced=1;
+    free(group_of);
+    if(misplaced){
+        /* An unfilled record would be an empty key the engine could commit. */
+        LOG_ERROR(LOG_SUB_SLOTCASK,"BULK_GROUPING internal error: shard counts do not match rows for %s/%s",root,object);
+        fail_override="internal error: bulk shard grouping";
+        free(inputs);free(cells);free(recs);errno=EINVAL;goto fail;
+    }
     rc=0;
     SlotcaskDb *db=NULL;void **bridges=NULL;size_t bridge_array_bytes=0;
     if(groups){
@@ -2124,25 +2105,10 @@ static int typed_bulk_command(const char *root,const char *object,
         }
         /* Reserve-upfront estimate (Task 4/5). */
         int matched=shared.matched;
-        int request_old_possible=0;
-        for(size_t g=0;g<groups&&!request_old_possible;g++)
-            for(size_t i=0;i<inputs[g].nrecs;i++){
-                BulkRow *r=bulk_active_row(inputs,g,i,recs,cells);
-                if(bulk_row_old_can(r,r->x)){request_old_possible=1;break;}
-            }
         const TypedBulkIndexProbe *probe=NULL;
         if(nidx>0){
             if(o->probe)probe=o->probe;
             else{
-                uint64_t touched=0;
-                for(size_t i=0;i<b.count;i++){
-                    if(!b.rows[i].key||!b.rows[i].klen){touched=UINT64_MAX;break;}
-                    uint8_t h[16];
-                    compute_hash_raw(b.rows[i].key,b.rows[i].klen,h);
-                    touched=typed_bulk_index_touched_mask_add(sc,touched,h);
-                    if(touched==UINT64_MAX)break;
-                }
-                if(!touched)touched=UINT64_MAX;
                 owned_probe=typed_bulk_index_probe_create(root,object,sc,
                     (const char (*)[256])indexes,index_types,nidx,touched);
                 if(!owned_probe){
@@ -2167,11 +2133,30 @@ static int typed_bulk_command(const char *root,const char *object,
             free(bridges);if(bridge_array_bytes)bulk_release(&b.memory,bridge_array_bytes);
             free(inputs);free(cells);free(recs);goto fail;
         }
-        bulk_need_feed(&acc,inputs,groups,recs,cells);
+        for(size_t g=0;g<groups;g++){
+            acc.cur=gneed[g];acc.cur_valid=1;acc.cur_shard=inputs[g].kf_shard_id;
+            bulk_need_finish_shard(&acc);
+        }
         size_t est_eng=0,est_idx=0,est_total=0;
         bulk_need_total(&acc,&est_eng,&est_idx,&est_total);
+#ifdef TEST_BUILD
+        {
+            BulkNeedAcc check;size_t check_total=0;
+            if(!bulk_need_init(&check,db,sc,ts,(const char (*)[256])indexes,index_types,nidx,
+                               K,db->num_shards,groups,shared.patch,shared.patch_len,merge_peak)){
+                bulk_need_feed(&check,inputs,groups,recs,cells);
+                bulk_need_total(&check,NULL,NULL,&check_total);
+                bulk_need_free(&check);
+                assert(check_total==est_total);
+            }
+        }
+#endif
         bulk_need_record_hooks(est_total,est_eng,est_idx);
         bulk_need_free(&acc);
+        free(gneed);gneed=NULL;
+        bulk_release(&b.memory,place_bytes);
+        bulk_release(&b.memory,(size_t)sc->splits*sizeof(*b.shard_n));
+        free(b.shard_n);b.shard_n=NULL;
         size_t used_now=atomic_load(&b.memory.used);
 #ifdef TEST_BUILD
         atomic_store(&g_shard_test_bulk_used_at_check,used_now);
@@ -2222,11 +2207,18 @@ static int typed_bulk_command(const char *root,const char *object,
         typed_bulk_index_probe_free(owned_probe);owned_probe=NULL;
     }
 
+    free(gneed);
     size_t inserted=0,skipped=b.skipped,errors=b.errors+failed,updated=0,overwritten=0;int pending=0;
     for(size_t g=0;g<groups;g++){
         if(inputs[g].rc==-2)pending=1;
         for(size_t i=0;i<inputs[g].nrecs;i++){
-            SlotcaskBulkRec *r=&inputs[g].recs[i];BulkCell *c=r->user_ctx;
+            SlotcaskBulkRec *r=&inputs[g].recs[i];
+            /* A prebuilt row of a clean shard cannot carry an error of its own. */
+            if(prebuild&&!r->status&&!inputs[g].rc){
+                if(r->was_update)overwritten++;else inserted++;
+                continue;
+            }
+            BulkCell *c=r->user_ctx;
             if(c->row->error){errors++;}
             else if(r->status==-2)skipped++;
             else if(r->status||(!update&&inputs[g].rc)){
@@ -2278,6 +2270,7 @@ static int typed_bulk_command(const char *root,const char *object,
     bulk_free(&b);return response;
 fail:{
     int saved=errno?errno:EINVAL;
+    free(gneed);
     typed_bulk_index_probe_free(owned_probe);owned_probe=NULL;
     bulk_free(&b);errno=saved;
     const char *text=fail_override?fail_override:
@@ -2318,10 +2311,11 @@ int typed_bulk_update_matched(const char *root,const char *object,const Schema *
     const TypedSchema *ts,SlotcaskDb *borrowed,char **keys,const size_t *klens,size_t n,
     const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
     const size_t *mvlens,int dry,BulkUpdAgg *agg,
-    const TypedBulkIndexProbe *probe,size_t request_records,size_t mem_limit){
+    const TypedBulkIndexProbe *probe,size_t request_records,size_t mem_limit,
+    const uint8_t *mhashes){
     BulkOpts o={.update=1,.dry=dry,.mkeys=keys,.mklens=klens,.mvlens=mvlens,.nm=n,.patch=patch,
         .crit=crit,.crit_fs=crit_fs,.cas=cas,.cas_fs=cas_fs,.agg=agg,.probe=probe,
-        .request_records=request_records,.mem_limit=mem_limit};
+        .request_records=request_records,.mem_limit=mem_limit,.mhashes=mhashes};
     return typed_bulk_command(root,object,sc,ts,borrowed,NULL,0,0,0,&o);
 }
 /* File and inline JSON meet here before any legacy parser/default/index access.
@@ -2401,6 +2395,5 @@ int typed_bulk_update_source(const char *root,const char *object,
 }
 #ifdef TEST_BUILD
 size_t shard_test_bulk_row_size(void){return sizeof(BulkRow);}
-size_t shard_test_bulk_span_size(void){return sizeof(BulkSpan);}
 size_t shard_test_bulk_cell_size(void){return sizeof(BulkCell);}
 #endif

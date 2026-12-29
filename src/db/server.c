@@ -1396,30 +1396,12 @@ static void dispatch_release_objlocks(const char *db_root, const char *object,
     else if (took_rdlock) objlock_rdunlock(db_root, object);
 }
 
-void dispatch_json_query(const char *raw_db_root, const char *json, const char *client_ip) {
-    /* Concurrency cap: take a slot up-front; release on any return path
-       via the cleanup attribute. Bounds peak query-buffer RAM at
-       max_concurrent × QUERY_BUFFER_MB regardless of how many TCP
-       threads accept connections at once. Try-acquire is non-blocking
-       — clients get an immediate retry-please response rather than
-       holding the TCP thread under load. */
-    int slot_held __attribute__((cleanup(slot_cleanup))) = 0;
-    if (slot_try_acquire() == 0) {
-        slot_held = 1;
-    } else {
-        OUT("{\"error\":\"server at capacity\",\"max_concurrent_queries\":%d}\n",
-            g_max_concurrent_queries);
-        return;
-    }
-
-    /* Parse the request JSON top-level fields in a single pass. Every
-       json_obj_strdup() below is an O(n) lookup over this ~10-20 entry
-       array instead of an O(|json|) walk from the beginning — the whole
-       request is parsed exactly once regardless of how many fields
-       subsequent code extracts. The JsonObj holds spans into `json`,
-       which lives for the full dispatch. */
-    JsonObj req;
-    json_parse_object(json, strlen(json), &req);
+/* The request body of dispatch_json_query. The caller holds a concurrency slot
+   and has parsed `json`'s top-level fields into `parsed` (spans into `json`,
+   which lives for the full dispatch), so a request is parsed once. */
+static void dispatch_parsed(const char *raw_db_root, const char *json,
+                            const JsonObj *parsed, const char *client_ip) {
+    JsonObj req = *parsed;
 
     char *mode = json_obj_strdup(&req, "mode");
     const char *join_span = NULL; size_t join_span_len = 0;
@@ -3629,6 +3611,34 @@ void handle_shutdown(int sig) {
     }
 }
 
+/* Concurrency cap: take a slot up-front; release on any return path via the
+   cleanup attribute. Bounds peak query-buffer RAM at max_concurrent ×
+   QUERY_BUFFER_MB regardless of how many TCP threads accept connections at
+   once. Try-acquire is non-blocking — clients get an immediate retry-please
+   response rather than holding the TCP thread under load. */
+static int dispatch_slot(void) {
+    if (slot_try_acquire() == 0) return 0;
+    OUT("{\"error\":\"server at capacity\",\"max_concurrent_queries\":%d}\n",
+        g_max_concurrent_queries);
+    return -1;
+}
+static void dispatch_preparsed(const char *db_root, const char *json,
+                               const JsonObj *req, const char *client_ip) {
+    int slot_held __attribute__((cleanup(slot_cleanup))) = 0;
+    if (dispatch_slot() != 0) return;
+    slot_held = 1;
+    dispatch_parsed(db_root, json, req, client_ip);
+}
+void dispatch_json_query(const char *raw_db_root, const char *json, const char *client_ip) {
+    /* Slot first, then parse: an in-process caller does not parse without one. */
+    int slot_held __attribute__((cleanup(slot_cleanup))) = 0;
+    if (dispatch_slot() != 0) return;
+    slot_held = 1;
+    JsonObj req;
+    json_parse_object(json, strlen(json), &req);
+    dispatch_parsed(raw_db_root, json, &req, client_ip);
+}
+
 /* Fast process — stdout already redirected to client by worker thread */
 #define FIELD_SEP "\x1F"
 #define MAX_ARGS 8
@@ -3652,10 +3662,10 @@ void server_process_fast(const char *db_root, const char *line, const char *clie
     /* Detect mode early so we can track writes for graceful-shutdown drain.
        Writes must complete before the server exits; reads are safe to drop. */
     char *mode_for_write = NULL;
+    JsonObj parsed;   /* set when is_json */
     if (is_json) {
-        JsonObj tmp;
-        json_parse_object(trimmed, strlen(trimmed), &tmp);
-        mode_for_write = json_obj_strdup(&tmp, "mode");
+        json_parse_object(trimmed, strlen(trimmed), &parsed);
+        mode_for_write = json_obj_strdup(&parsed, "mode");
     } else {
         /* legacy: first field is the command */
         const char *p = trimmed;
@@ -3688,7 +3698,7 @@ void server_process_fast(const char *db_root, const char *line, const char *clie
     }
 
     if (is_json) {
-        dispatch_json_query(db_root, trimmed, client_ip);
+        dispatch_preparsed(db_root, trimmed, &parsed, client_ip);
         /* Caller (worker loop) does the single fflush after writing the
            \0\n separator — leaving the response body in g_out's stdio
            buffer here lets the body, terminator, and separator coalesce
@@ -3907,11 +3917,9 @@ timing:
         if (dt > (uint64_t)g_slow_query_ms) {
             char *mode = NULL, *dir_s = NULL, *obj_s = NULL;
             if (is_json) {
-                JsonObj tmp;
-                json_parse_object(trimmed, strlen(trimmed), &tmp);
-                mode  = json_obj_strdup(&tmp, "mode");
-                dir_s = json_obj_strdup(&tmp, "dir");
-                obj_s = json_obj_strdup(&tmp, "object");
+                mode  = json_obj_strdup(&parsed, "mode");
+                dir_s = json_obj_strdup(&parsed, "dir");
+                obj_s = json_obj_strdup(&parsed, "object");
             }
             log_slow_query(mode ? mode : (is_json ? "" : "legacy"),
                            dir_s ? dir_s : "",
@@ -4029,7 +4037,7 @@ void *worker_thread(void *arg) {
                     fflush(g_out);
                     continue;
                 }
-                line[strcspn(line, "\n")] = '\0';
+                if (len > 0 && line[len - 1] == '\n') line[len - 1] = '\0';
                 if (line[0] == '\0') continue;
                 if (strcasecmp(line, "QUIT") == 0) break;
 

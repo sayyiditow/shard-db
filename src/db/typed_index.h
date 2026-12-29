@@ -33,4 +33,20 @@ int typed_index_old_record_key(const TypedSchema *, const uint8_t *, size_t,
 int typed_index_text_component_key_into(const TypedSchema *, size_t,
                                         const char *, size_t, int, uint8_t *,
                                         size_t, size_t *);
+/* A request's index admission checks, with each definition parsed once.
+   Fixed-width btree keys that fit, and fixed-width bitmap/trigram payloads,
+   need no per-row check. A definition that does not resolve sends every row to
+   typed_index_validate_new, so the per-row error is unchanged. */
+#define TYPED_INDEX_PLAN_IDS 512
+typedef struct {
+    int fallback, ncheck, nidx;
+    const char (*fields)[256];
+    const enum IndexType *types;
+    struct { uint16_t first, count; uint8_t type; } check[MAX_FIELDS];
+    uint16_t ids[TYPED_INDEX_PLAN_IDS];
+} TypedIndexPlan;
+void typed_index_plan_build(const TypedSchema *, const char[][256],
+                            const enum IndexType *, int, TypedIndexPlan *);
+int typed_index_plan_check(const TypedIndexPlan *, const TypedSchema *,
+                           const uint8_t *, size_t, uint8_t);
 #endif

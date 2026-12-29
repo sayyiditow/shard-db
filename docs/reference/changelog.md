@@ -13,9 +13,17 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 No wire, on-disk, config or CLI change.
 
-## Unreleased (JSON record table counted)
+## Unreleased (less bulk preparation work)
 
-- A JSON bulk insert or keyed bulk update now counts its record-position table (32 bytes per record) against `QUERY_BUFFER_MB`. It was allocated but not counted. A request close to the limit can now be refused; this is most likely with `dry_run` or when every record is rejected, since other requests need far more than this later on. Nothing is written when it is refused.
+- Bulk inserts and updates read the request once: one walk validates the JSON and finds keys and values, each key is hashed once and that hash is used by the storage engine and indexes, rows are no longer sorted, and an inline request is parsed once by the server.
+- Memory: each record needs 32 more bytes while a request runs (the key hash), and the record-position table and generated-key index are gone. A request very close to `QUERY_BUFFER_MB` may now be refused, or accepted, where it was not before. Nothing is written when it is refused.
+- A request refused for two spellings of one auto-generated key (`"0"` and `"-0"`, or a UUID in two cases) no longer uses up sequence numbers. A request that is wrong in two ways may report the other error.
+
+No wire, on-disk, config or CLI change.
+
+## Unreleased (faster bulk staging)
+
+- Plain bulk inserts/upserts (not updates, `if_not_exists`, or objects with `auto_create`/`seq` defaults) reserve segment space for up to 64 records (64 KiB) at once while the stream has no free slots. Bulk writes of new keys also check a 32-bit key tag before comparing keys reserved by earlier commit windows. In a 2M-row in-memory benchmark, single bulk requests were about 10% faster and used about 22% less server CPU; parallel ones about 4% faster. A segment may be left with up to 64 KiB of unused tail when it rotates.
 
 No wire, on-disk, config or CLI change.
 

@@ -858,6 +858,11 @@ typedef struct {
        and for a caller-provided old_value. Zero-init = legacy. */
     uint8_t     hdr2;
     uint8_t     old_hdr2;
+    /* Optional: the key's hash when the caller already computed it (bulk
+     * insert/update). has_hash == 0 means the engine computes it; a set hash
+     * must be that of exactly key/klen. */
+    uint8_t     has_hash;
+    uint8_t     hash[16];
     /* output: callee fills */
     int         status;                /* 0=ok, -2=cond_not_met, -1=error */
     int         was_update;
