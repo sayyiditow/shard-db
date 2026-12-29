@@ -4,6 +4,12 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (JSON record table counted)
+
+- A JSON bulk insert or keyed bulk update now counts its record-position table (32 bytes per record) against `QUERY_BUFFER_MB`. It was allocated but not counted. A request close to the limit can now be refused; this is most likely with `dry_run` or when every record is rejected, since other requests need far more than this later on. Nothing is written when it is refused.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (bulk delete and update memory)
 
 - `bulk-delete` now stays within `QUERY_BUFFER_MB`: the key list is charged and large deletes run in chunks. **Behaviour change:** a key list (or a single record) that does not fit is refused with `query memory buffer exceeded`, nothing deleted.

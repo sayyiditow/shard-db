@@ -685,13 +685,20 @@ static int bulk_json(BulkRows *b,const char *text,size_t len,const Schema *sc,co
     if(!dict&&*p!='[')return bulk_fail(EINVAL);
     char close=dict?'}':']';p=bulk_space(p+1);
     /* Serial span scan: only finds where each record ends. */
-    BulkSpan *spans=NULL;size_t n=0,cap=0;
+    BulkSpan *spans=NULL;size_t n=0,cap=0,charged=0;   /* charged: span-table bytes on the budget */
+#ifdef TEST_BUILD
+    size_t scan_base=atomic_load(&b->memory.used);
+#endif
+    int rc=-1;
     while(p<text_end&&*p!=close){
-        if((n&4095)==0&&bulk_expired(dl)){free(spans);return bulk_fail(ETIMEDOUT);}
+        if((n&4095)==0&&bulk_expired(dl)){errno=ETIMEDOUT;goto done;}
         if(n==cap){
             size_t nc=cap?cap*2:1024;
-            if(nc>SIZE_MAX/sizeof(*spans)){free(spans);return bulk_fail(EOVERFLOW);}
-            BulkSpan *ns=realloc(spans,nc*sizeof(*ns));if(!ns){free(spans);return -1;}
+            if(nc>SIZE_MAX/sizeof(*spans)){errno=EOVERFLOW;goto done;}
+            size_t delta=(nc-cap)*sizeof(*spans);
+            if(bulk_take(&b->memory,delta))goto done;
+            charged+=delta;
+            BulkSpan *ns=realloc(spans,nc*sizeof(*ns));if(!ns)goto done;
             spans=ns;cap=nc;
         }
         BulkSpan *sp=&spans[n++];sp->p=p;sp->v=sp->ve=NULL;
@@ -700,14 +707,20 @@ static int bulk_json(BulkRows *b,const char *text,size_t len,const Schema *sc,co
         else p=sp->end;
         if(p<text_end){p=bulk_space(p);if(p<text_end&&*p==',')p=bulk_space(p+1);}
     }
-    if(!n){free(spans);return 0;}
-    if(cap>n){BulkSpan *shr=realloc(spans,n*sizeof(*spans));if(shr)spans=shr;}
-    if(n>SIZE_MAX/sizeof(BulkRow)){free(spans);return bulk_fail(EOVERFLOW);}
+    if(!n){rc=0;goto done;}
+    if(cap>n){
+        BulkSpan *shr=realloc(spans,n*sizeof(*spans));
+        if(shr){spans=shr;bulk_release(&b->memory,(cap-n)*sizeof(*spans));charged-=(cap-n)*sizeof(*spans);}
+    }
+    if(n>SIZE_MAX/sizeof(BulkRow)){errno=EOVERFLOW;goto done;}
     size_t rowbytes=n*sizeof(BulkRow);
-    if(bulk_take(&b->memory,rowbytes)){free(spans);return -1;}
+    if(bulk_take(&b->memory,rowbytes))goto done;
     BulkRow *rows=calloc(n,sizeof(*rows));
-    if(!rows){bulk_release(&b->memory,rowbytes);free(spans);return -1;}
+    if(!rows){bulk_release(&b->memory,rowbytes);goto done;}
     b->rows=rows;b->cap=n;b->count=0;
+#ifdef TEST_BUILD
+    atomic_store(&g_shard_test_bulk_scan_charge,atomic_load(&b->memory.used)-scan_base);
+#endif
     /* Chunks: bounded task count; below 4096 records everything runs inline as one chunk. */
     size_t chunk=n<4096?n:(n+63)/64;if(chunk<2048&&n>=4096)chunk=2048;
 #ifdef TEST_BUILD
@@ -716,15 +729,21 @@ static int bulk_json(BulkRows *b,const char *text,size_t len,const Schema *sc,co
 #endif
     size_t ntasks=(n+chunk-1)/chunk;
     BulkDecodeTask *tasks=malloc(ntasks*sizeof(*tasks));
-    if(!tasks){bulk_release(&b->memory,rowbytes);free(rows);b->rows=NULL;b->cap=0;free(spans);return -1;}
+    if(!tasks){bulk_release(&b->memory,rowbytes);free(rows);b->rows=NULL;b->cap=0;goto done;}
     for(size_t k=0;k<ntasks;k++){
         tasks[k]=(BulkDecodeTask){b,ts,spans,rows,k*chunk,(k+1)*chunk<n?(k+1)*chunk:n,dict,dl,text_end};
     }
     if(ntasks==1)bulk_decode_worker(&tasks[0]);
     else parallel_for(bulk_decode_worker,tasks,(int)ntasks,sizeof(*tasks));
-    free(tasks);free(spans);
-    int rc=bulk_finalize_decoded(b,sc,n);
+    free(tasks);free(spans);bulk_release(&b->memory,charged);
+#ifdef TEST_BUILD
+    atomic_store(&g_shard_test_bulk_parsed_charge,atomic_load(&b->memory.used)-scan_base);
+#endif
+    rc=bulk_finalize_decoded(b,sc,n);
     if(rc){int e=errno;bulk_decode_cleanup_rows(b,n);errno=e;}
+    return rc;
+done:
+    {int e=errno;free(spans);bulk_release(&b->memory,charged);errno=e;}
     return rc;
 }
 static int bulk_delimited(BulkRows *b,const char *data,size_t len,
@@ -2382,5 +2401,6 @@ int typed_bulk_update_source(const char *root,const char *object,
 }
 #ifdef TEST_BUILD
 size_t shard_test_bulk_row_size(void){return sizeof(BulkRow);}
+size_t shard_test_bulk_span_size(void){return sizeof(BulkSpan);}
 size_t shard_test_bulk_cell_size(void){return sizeof(BulkCell);}
 #endif
