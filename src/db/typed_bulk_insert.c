@@ -137,6 +137,7 @@ typedef struct BulkShared {
     int matched;
     char delimiter;
     uint8_t update,dry,prebuild,if_not_exists;
+    size_t base_const,want;int base_bad;
 } BulkShared;
 enum {
     BULK_INPUT_NONE=0,
@@ -843,8 +844,8 @@ static int bulk_build(const SlotcaskOldRecord *old,const BulkCell *cell,size_t *
     free(r->owned);r->owned=NULL;r->error=0;r->why=0;bulk_clear_errtext(r);
     const char *patch=jtext?jtext:r->x->patch;   /* one effective patch for size and branch */
     size_t source=jtext?r->line_len:patch?r->x->patch_len:(ltext?r->line_len:0);
-    size_t base=0;
-    if(bulk_schema_const(r->x->ts,&base)){r->error=EOVERFLOW;return -1;}
+    if(r->x->base_bad){r->error=EOVERFLOW;return -1;}
+    size_t base=r->x->base_const;
     if(old&&old->vlen>SIZE_MAX-base){r->error=EOVERFLOW;return -1;}
     if(old)base+=old->vlen;
     if(source>SIZE_MAX-base){r->error=EOVERFLOW;return -1;}base+=source;
@@ -873,14 +874,13 @@ static int bulk_build(const SlotcaskOldRecord *old,const BulkCell *cell,size_t *
         else rc=typed_insert_alloc_span_ex(r->x->ts,old,patch,source,r->x->root,r->x->object,prep,&r->owned,&len,eb,sizeof(eb));
     }
     else if(is_update){
-        size_t want=0,cells=1;
-        for(int i=0;i<r->x->ts->nfields;i++)if(!r->x->ts->fields[i].removed)want++;
+        size_t want=r->x->want,cells=1;
         for(size_t k=0;k<r->line_len;k++)if(ltext[k]==r->x->delimiter)cells++;
         if(cells>want){
             r->error=EINVAL;r->why=W_MANY;
             bulk_release(mem,held);return -1;
         }
-        TypedInput inputs[MAX_FIELDS]={0};size_t at=0;
+        TypedInput inputs[MAX_FIELDS];memset(inputs,0,(size_t)r->x->ts->nfields*sizeof(inputs[0]));size_t at=0;
         for(int i=0;i<r->x->ts->nfields;i++){
             if(r->x->ts->fields[i].removed)continue;
             size_t begin=at;while(at<r->line_len&&ltext[at]!=r->x->delimiter)at++;
@@ -890,14 +890,13 @@ static int bulk_build(const SlotcaskOldRecord *old,const BulkCell *cell,size_t *
         rc=typed_update_alloc(r->x->ts,old,inputs,1,&r->owned,&len,eb,sizeof(eb));
     }
     else{
-        size_t want=0,cells=1;
-        for(int i=0;i<r->x->ts->nfields;i++)if(!r->x->ts->fields[i].removed)want++;
+        size_t want=r->x->want,cells=1;
         for(size_t k=0;k<r->line_len;k++)if(ltext[k]==r->x->delimiter)cells++;
         if(cells!=want){
             r->error=EINVAL;r->why=cells<want?W_FEW:W_MANY;
             bulk_release(mem,held);return -1;
         }
-        TypedInput inputs[MAX_FIELDS]={0};size_t at=0;
+        TypedInput inputs[MAX_FIELDS];memset(inputs,0,(size_t)r->x->ts->nfields*sizeof(inputs[0]));size_t at=0;
         for(int i=0;i<r->x->ts->nfields;i++){
             if(r->x->ts->fields[i].removed)continue;
             size_t begin=at;while(at<r->line_len&&ltext[at]!=r->x->delimiter)at++;
@@ -1888,6 +1887,8 @@ static int typed_bulk_command(const char *root,const char *object,
         .crit=o->crit,.crit_fs=o->crit_fs,.cas=o->cas,.cas_fs=o->cas_fs,
         .memory=&b.memory,.mvlens=o->mvlens,.matched=o->nm>0,.delimiter=delimiter,
         .update=(uint8_t)update,.dry=(uint8_t)dry,.if_not_exists=(uint8_t)if_not_exists};
+    shared.base_bad=bulk_schema_const(ts,&shared.base_const)!=0;
+    for(int i=0;i<ts->nfields;i++)if(!ts->fields[i].removed)shared.want++;
     QueryDeadline dl={now_ms_coarse(),resolve_timeout_ms(),0};
     int rc;
     BulkUpdAgg local={0};BulkUpdAgg *agg=o->agg?o->agg:&local;agg->dry=dry;

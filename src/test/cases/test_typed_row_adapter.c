@@ -504,8 +504,25 @@ static void scratch_and_borrowed_buffers(void){
     dec_free(&d);
     ASSERT_TRUE(d.digits==limbs&&d.borrowed&&!d.ndigits,"free keeps the borrowed buffer");
 }
+static void unset_prepared_arrays(void){
+    char err[256];const char *types[]={"varchar","int"};
+    TypedSchema *ts=schema_new(types,2);ASSERT_NOT_NULL(ts,"poison schema");if(!ts)return;
+    TypedPrepared p;
+    memset(&p,0xA5,sizeof(p));typed_prepared_init(&p);typed_prepared_free(&p);   /* no schema: nothing to free */
+    memset(&p,0xA5,sizeof(p));typed_prepared_init(&p);
+    ASSERT_EQ_INT(typed_prepared_zero(ts,&p,err,sizeof(err)),0,"zero over poisoned arrays");
+    ASSERT_TRUE(!p.owned[0]&&!p.owned[1]&&!p.seen[0]&&!p.seen[1],"zero clears the reachable slots");
+    TypedInput in={"abc",3,1,0,0};
+    ASSERT_EQ_INT(typed_prepared_set(&p,0,&in,err,sizeof(err)),0,"set after zero");
+    typed_prepared_free(&p);
+    memset(&p,0xA5,sizeof(p));typed_prepared_init(&p);typed_prepared_bind(&p,ts);
+    ASSERT_TRUE(!p.owned[0]&&!p.owned[1]&&!p.seen[0]&&!p.seen[1],"bind clears the reachable slots");
+    ASSERT_TRUE(!p.cells[1].len&&!p.cells[1].is_null,"bind clears cells");
+    typed_prepared_free(&p);
+    schema_free(ts);
+}
 static int test_typed_row_adapter_run(void){
-    encoding();updates_and_reuse();maximum_and_binary();review_regressions();schema_and_failure_contracts();decimal_limits_and_types();json_contracts();automatic_fields();blind_review_boundaries();enum_membership_regressions();scratch_and_borrowed_buffers();
+    encoding();updates_and_reuse();maximum_and_binary();review_regressions();schema_and_failure_contracts();decimal_limits_and_types();json_contracts();automatic_fields();blind_review_boundaries();enum_membership_regressions();scratch_and_borrowed_buffers();unset_prepared_arrays();
     return t_ctx->failed?1:0;
 }
 TEST_REGISTER("test-typed-row-adapter",test_typed_row_adapter_run)

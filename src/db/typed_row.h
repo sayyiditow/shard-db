@@ -82,7 +82,11 @@ int typed_row_span(const TypedRowView *view, size_t index, TypedRowSpan *out);
 int typed_span_read(const TypedSchema *ts, size_t index,
                       const TypedRowSpan *span, const uint8_t **out);
 
+/* init sets only the scalar fields; the per-field arrays stay unset. Whoever sets p->schema must go
+   through typed_prepared_bind, which clears the slots that schema can reach. */
 void typed_prepared_init(TypedPrepared *p);
+/* p must hold no schema (just initialised, or freed). */
+void typed_prepared_bind(TypedPrepared *p, const TypedSchema *ts);
 void typed_prepared_free(TypedPrepared *p);
 int typed_prepared_zero(const TypedSchema *ts, TypedPrepared *p,
                          char *err, size_t errsz);

@@ -1081,7 +1081,7 @@ static int packed_recompose_record(const PackedRowCtx *ctx, size_t klen,
     }
     TypedPrepared p;
     typed_prepared_init(&p);
-    p.schema = nts;
+    typed_prepared_bind(&p, nts);
     int rc = -1;
     for (int k = 0; k < nts->nfields; k++) {
         const TypedField *nf = &nts->fields[k];
@@ -1242,7 +1242,7 @@ int packed_probe_text(const TypedSchema *nts, int k, const char *text,
                       char *err, size_t errsz) {
     TypedPrepared p;
     typed_prepared_init(&p);
-    p.schema = nts;
+    typed_prepared_bind(&p, nts);
     char e[128] = {0};
     int rc = packed_set_text(&p, k, text, e, sizeof(e));
     typed_prepared_free(&p);
