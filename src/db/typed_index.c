@@ -526,3 +526,85 @@ int typed_index_text_component_key_into(const TypedSchema *ts, size_t field,
   *len = need;
   return 1;
 }
+
+void typed_index_plan_build(const TypedSchema *ts, const char fields[][256],
+                            const enum IndexType *types, int nidx,
+                            TypedIndexPlan *p) {
+  p->fallback = 0;
+  p->ncheck = 0;
+  p->nidx = nidx;
+  p->fields = fields;
+  p->types = types;
+  size_t used = 0;
+  if (nidx < 0 || nidx > MAX_FIELDS || (nidx && !fields))
+    goto fallback;
+  for (int i = 0; i < nidx; i++) {
+    int type = types ? (int)types[i] : IT_BTREE;
+    size_t ids[MAX_FIELDS], count = 0;
+    if (strnlen(fields[i], 256) == 256 || components(ts, fields[i], ids, &count))
+      goto fallback;
+    if (type != IT_BTREE && ((type != IT_BITMAP && type != IT_TRIGRAM) || count != 1))
+      goto fallback;
+    size_t total = 0;
+    int fixed = 1;
+    for (size_t j = 0; j < count; j++) {
+      size_t width = 0;
+      int rc = typed_index_fixed_width(ts, ids[j], &width);
+      if (rc < 0)
+        goto fallback;
+      if (!rc)
+        fixed = 0;
+      total += width + 2; /* tier/terminator bytes, generously */
+    }
+    if (fixed && total <= ORDERED_KEY_CAP)
+      continue;
+    if (used + count > TYPED_INDEX_PLAN_IDS)
+      goto fallback;
+    p->check[p->ncheck].first = (uint16_t)used;
+    p->check[p->ncheck].count = (uint16_t)count;
+    p->check[p->ncheck].type = (uint8_t)type;
+    p->ncheck++;
+    for (size_t j = 0; j < count; j++)
+      p->ids[used++] = (uint16_t)ids[j];
+  }
+  return;
+fallback:
+  p->fallback = 1;
+}
+int typed_index_plan_check(const TypedIndexPlan *p, const TypedSchema *ts,
+                           const uint8_t *v, size_t n, uint8_t flags) {
+  if (p->fallback)
+    return typed_index_validate_new(ts, v, n, flags, p->fields, p->types,
+                                    p->nidx);
+  if (!p->ncheck)
+    return 0;
+  TypedRowView view;
+  if (index_row_open(ts, v, n, flags, &view))
+    return -1;
+  for (int i = 0; i < p->ncheck; i++) {
+    const uint16_t *ids = p->ids + p->check[i].first;
+    size_t count = p->check[i].count, len = 0;
+    if (p->check[i].type == IT_BTREE) {
+      size_t need = 0;
+      for (size_t j = 0; j < count; j++) {
+        size_t part = 0;
+        if (field_view_key(&view, ids[j], j + 1 < count, NULL, 0, &part) < 0)
+          return -1;
+        if (part > ORDERED_KEY_CAP - need)
+          return fail(E2BIG);
+        need += part;
+      }
+    } else {
+      TypedRowSpan span;
+      if (typed_row_span(&view, ids[0], &span))
+        return -1;
+      if (span.is_null)
+        continue;
+      if (span_payload(ts, ids[0], &span, NULL, 0, &len))
+        return -1;
+      if (p->check[i].type == IT_BITMAP && len > UINT16_MAX)
+        return fail(EOVERFLOW);
+    }
+  }
+  return 0;
+}

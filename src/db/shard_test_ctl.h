@@ -224,7 +224,6 @@ extern _Atomic size_t g_shard_test_bulk_res_map_allocs;
 extern _Atomic size_t g_shard_test_bulk_records_copy_bytes;
 #ifdef TEST_BUILD
 size_t shard_test_bulk_row_size(void);
-size_t shard_test_bulk_span_size(void);
 size_t shard_test_bulk_cell_size(void);
 size_t shard_test_slotcask_bulk_state_size(void);
 size_t shard_test_req_slot_res_size(void);
@@ -244,6 +243,12 @@ extern _Atomic size_t g_shard_test_bt_merge_hwm;
 extern _Atomic size_t g_shard_test_bt_merge_probe_opens;
 extern _Atomic size_t g_shard_test_bt_merge_peak_calls;
 extern _Atomic size_t g_shard_test_bulk_used_at_check;
+/* Bulk preparation: key hashes computed on the bulk paths; one-shot first
+ * build failure with ENOMEM for input ordinals < 64; publish failure of kf
+ * shard (value - 1), 0 = off. */
+extern _Atomic size_t g_shard_test_bulk_key_hashes;
+extern _Atomic unsigned long long g_shard_test_bulk_build_enomem_mask;
+extern _Atomic int g_shard_test_bulk_publish_fail_shard;
 /* Budgeted bulk delete / criteria update (query_bulk.c): chunks executed,
  * the largest per-chunk need, the bytes held beside the chunks, value-size
  * lookups, the largest held+used+estimate of any criteria-update chunk, and a
@@ -337,6 +342,9 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bt_merge_probe_opens, 0);
     atomic_store(&g_shard_test_bt_merge_peak_calls, 0);
     atomic_store(&g_shard_test_bulk_used_at_check, 0);
+    atomic_store(&g_shard_test_bulk_key_hashes, 0);
+    atomic_store(&g_shard_test_bulk_build_enomem_mask, 0);
+    atomic_store(&g_shard_test_bulk_publish_fail_shard, 0);
     atomic_store(&g_shard_test_bulk_del_chunks, 0);
     atomic_store(&g_shard_test_bulk_del_need, 0);
     atomic_store(&g_shard_test_bulk_del_held, 0);

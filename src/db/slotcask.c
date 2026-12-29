@@ -213,6 +213,9 @@ _Atomic size_t g_shard_test_bt_merge_hwm;
 _Atomic size_t g_shard_test_bt_merge_probe_opens;
 _Atomic size_t g_shard_test_bt_merge_peak_calls;
 _Atomic size_t g_shard_test_bulk_used_at_check;
+_Atomic size_t g_shard_test_bulk_key_hashes;
+_Atomic unsigned long long g_shard_test_bulk_build_enomem_mask;
+_Atomic int g_shard_test_bulk_publish_fail_shard;
 _Atomic size_t g_shard_test_bulk_del_chunks;
 _Atomic size_t g_shard_test_bulk_del_need;
 _Atomic size_t g_shard_test_bulk_del_held;
@@ -348,6 +351,23 @@ static uint32_t path_hash(const char *s) {
 
 static inline void compute_hash(const void *key, size_t klen, uint8_t out[16]) {
     compute_hash_raw((const char *)key, klen, out);
+}
+
+/* A bulk record's key hash: the caller's when supplied, else computed here. */
+static inline void bulk_rec_hash(const SlotcaskBulkRec *r, uint8_t out[16]) {
+    if (r->has_hash) {
+        memcpy(out, r->hash, 16);
+#ifdef TEST_BUILD
+        uint8_t check[16];
+        compute_hash_raw((const char *)r->key, r->klen, check);
+        assert(!memcmp(check, out, 16));
+#endif
+        return;
+    }
+#ifdef TEST_BUILD
+    atomic_fetch_add(&g_shard_test_bulk_key_hashes, 1);
+#endif
+    compute_hash(r->key, r->klen, out);
 }
 
 /* Delegates to the version-aware compute_record_shard so the byte-order
@@ -8505,7 +8525,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
             r->status = -1;
             continue;               /* staged payload (if any) stays flag=0 */
         }
-        compute_hash(r->key, r->klen, s->hash);
+        bulk_rec_hash(r, s->hash);
         s->target_stream = (uint8_t)((unsigned)s->hash[15] %
                                      (unsigned)txn->db->num_streams);
 
@@ -10419,7 +10439,7 @@ static void *bulk_stage_one_shard(void *raw) {
             r->status = -1;
             continue;
         }
-        compute_hash(r->key, r->klen, s->hash);
+        bulk_rec_hash(r, s->hash);
         s->target_stream = (uint8_t)((unsigned)s->hash[15] %
                                      (unsigned)txn->db->num_streams);
         s->needs_write = 1;
@@ -10948,6 +10968,12 @@ static int slotcask_bulk_publish_shard(SlotcaskBulkRequest *req,
     }
     ReqShard *rs = &req->shards[kf_shard_id];
     if (!rs->has_txn || rs->stage_failed || rs->payload_failed) return 0;
+#ifdef TEST_BUILD
+    if (atomic_load(&g_shard_test_bulk_publish_fail_shard) == kf_shard_id + 1) {
+        errno = EIO;
+        return -1;
+    }
+#endif
     SlotcaskKfHandle kh;
     if (kf_shard_acquire(&kh, req->db, kf_shard_id, 1) != 0) return -1;
     int rc = 0, saved_errno = 0;
@@ -11884,7 +11910,7 @@ static int bulk_chain_keys_conflict(const BulkChainSeenKey *set, size_t cap,
                                     const SlotcaskBulkShardInput *in) {
     for (size_t i = 0; i < in->nrecs; i++) {
         uint8_t hash[16];
-        compute_hash(in->recs[i].key, in->recs[i].klen, hash);
+        bulk_rec_hash(&in->recs[i], hash);
         size_t j = bulk_chain_seen_probe(set, cap, hash);
         if (set[j].used) return 1;
     }
@@ -11895,7 +11921,7 @@ static void bulk_chain_keys_add(BulkChainSeenKey *set, size_t cap,
                                 const SlotcaskBulkShardInput *in) {
     for (size_t i = 0; i < in->nrecs; i++) {
         uint8_t hash[16];
-        compute_hash(in->recs[i].key, in->recs[i].klen, hash);
+        bulk_rec_hash(&in->recs[i], hash);
         size_t j = bulk_chain_seen_probe(set, cap, hash);
         if (!set[j].used) {
             memcpy(set[j].hash, hash, 16);

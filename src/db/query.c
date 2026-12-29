@@ -9738,7 +9738,7 @@ int bulk_criteria_append(BulkCriteriaCtx *bc, const void *key, size_t klen, size
        peak. Spare capacity of the doubled arrays is not counted. */
     size_t key_bytes = sizeof(char *) + 2 * sizeof(size_t) + klen + 1 +
                        sizeof(BulkMatch) + sizeof(char *) + 2 * sizeof(size_t) +
-                       sizeof(int);
+                       sizeof(int) + bc->extra_per_match;
     if (bc->buffer_bytes + key_bytes > g_query_buffer_max_bytes) {
         bc->budget_exceeded = 1;
         pthread_mutex_unlock(&bc->lock);

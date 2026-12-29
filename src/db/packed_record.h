@@ -55,6 +55,14 @@ dec_status pkr_measure(const PkrSchema *schema, const PkrCell *cells, size_t n,
                        size_t *used);
 dec_status pkr_compose(const PkrSchema *schema, const PkrCell *cells, size_t n,
                        uint8_t *out, size_t cap, size_t *used);
+/* For a caller that has already validated the schema and whose numeric cells
+ * were encoded here or read through pkr_view under the same precision and
+ * scale: the same length and bound checks, without the schema walk or the
+ * numeric re-decode. `need` is what pkr_measure_trusted returned. */
+dec_status pkr_measure_trusted(const PkrSchema *schema, const PkrCell *cells,
+                               size_t n, size_t *used);
+dec_status pkr_compose_measured(const PkrSchema *schema, const PkrCell *cells,
+                                size_t n, uint8_t *out, size_t need);
 /* Strict packed-generation view: flags must equal PKR_FLAGS, bitmap width
  * must match schema, offsets are contiguous/in order, no trailing payload,
  * NULL entries are zero, and all numeric payloads satisfy their declaration.

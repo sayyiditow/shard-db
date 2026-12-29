@@ -11,7 +11,11 @@
  * Compare binaries with scripts/bench-ab.py.
  *
  * Env: SHARD_BENCH_COUNT (default 100000 records), SHARD_BENCH_CHUNK
- *      (default 5000), SHARD_BENCH_DIR (default /dev/shm/shard-bench-bulk).
+ *      (default 5000), SHARD_BENCH_DIR (default /dev/shm/shard-bench-bulk),
+ *      SHARD_BENCH_FORMAT (json-dict (default), json-array, csv),
+ *      SHARD_BENCH_SOURCE (inline (default), file),
+ *      SHARD_BENCH_CALLERS (default 1; threads sending requests at once, at
+ *      most the daemon's concurrent-query cap, which is at least 4).
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -20,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include "shard_db.h"
 #include "bench_stats.h"
@@ -41,16 +47,85 @@ static int run_q(ShardDb *db, const char *json) {
     return bad ? -1 : 0;
 }
 
-static int build_chunk(char *buf, size_t cap, const char *obj, int first, int n) {
+enum { FMT_DICT, FMT_ARRAY, FMT_CSV };
+
+/* Writes one request into buf. For a file source the records go to `path` and
+ * the request names it. Returns 0 on success. */
+static int build_chunk(char *buf, size_t cap, const char *obj, int first, int n,
+                       int fmt, const char *path) {
     size_t off = 0;
-    BENCH_SB_APPEND(buf, off, cap,
-        "{\"mode\":\"bulk-insert\",\"dir\":\"default\",\"object\":\"%s\",\"records\":{", obj);
-    for (int i = first; i < first + n; i++)
+    const char *mode = fmt == FMT_CSV ? "bulk-insert-delimited" : "bulk-insert";
+    const char *member = fmt == FMT_CSV ? "data" : "records";
+    if (!path)
         BENCH_SB_APPEND(buf, off, cap,
-            "%s\"k%09d\":{\"name\":\"nm%08d\",\"n\":%d,\"cat\":\"c%d\",\"amount\":%d}",
-            i > first ? "," : "", i, i, i % 1000, i % 7, i * 3);
-    BENCH_SB_APPEND(buf, off, cap, "}}");
+            "{\"mode\":\"%s\",\"dir\":\"default\",\"object\":\"%s\",\"%s\":%s",
+            mode, obj, member, fmt == FMT_CSV ? "\"" : "");
+    if (fmt != FMT_CSV)
+        BENCH_SB_APPEND(buf, off, cap, "%s", fmt == FMT_DICT ? "{" : "[");
+    for (int i = first; i < first + n; i++) {
+        const char *sep = i > first ? "," : "";
+        if (fmt == FMT_CSV)
+            /* inline, the newline is a JSON escape inside the "data" string */
+            BENCH_SB_APPEND(buf, off, cap, "k%09d,nm%08d,%d,c%d,%d%s",
+                            i, i, i % 1000, i % 7, i * 3, path ? "\n" : "\\n");
+        else if (fmt == FMT_DICT)
+            BENCH_SB_APPEND(buf, off, cap,
+                "%s\"k%09d\":{\"name\":\"nm%08d\",\"n\":%d,\"cat\":\"c%d\",\"amount\":%d}",
+                sep, i, i, i % 1000, i % 7, i * 3);
+        else
+            BENCH_SB_APPEND(buf, off, cap,
+                "%s{\"key\":\"k%09d\",\"value\":{\"name\":\"nm%08d\",\"n\":%d,\"cat\":\"c%d\",\"amount\":%d}}",
+                sep, i, i, i % 1000, i % 7, i * 3);
+    }
+    if (fmt != FMT_CSV)
+        BENCH_SB_APPEND(buf, off, cap, "%s", fmt == FMT_DICT ? "}" : "]");
+    if (off + 1 >= cap) return -1;
+    if (!path) {
+        BENCH_SB_APPEND(buf, off, cap, "%s}", fmt == FMT_CSV ? "\"" : "");
+        return off + 1 < cap ? 0 : -1;
+    }
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    int bad = fwrite(buf, 1, off, f) != off;
+    if (fclose(f) != 0 || bad) return -1;
+    off = 0;
+    BENCH_SB_APPEND(buf, off, cap,
+        "{\"mode\":\"%s\",\"dir\":\"default\",\"object\":\"%s\",\"file\":\"%s\"}",
+        mode, obj, path);
     return off + 1 < cap ? 0 : -1;
+}
+
+typedef struct {
+    ShardDb *db;
+    const char *obj, *root;
+    int chunk, nchunks, fmt, from_file;
+    size_t cap;
+    uint64_t *ns;              /* one sample per chunk */
+    atomic_int next, fail;
+} Load;
+
+typedef struct { Load *load; int id; pthread_t th; } Caller;
+
+static void *caller_main(void *arg) {
+    Caller *c = arg;
+    Load *l = c->load;
+    char *body = malloc(l->cap), path[1100];
+    snprintf(path, sizeof path, "%s/request-%d.tmp", l->root, c->id);
+    if (!body) atomic_store(&l->fail, 1);
+    while (!atomic_load(&l->fail)) {
+        int k = atomic_fetch_add(&l->next, 1);
+        if (k >= l->nchunks) break;
+        if (build_chunk(body, l->cap, l->obj, k * l->chunk, l->chunk, l->fmt,
+                        l->from_file ? path : NULL) != 0) {
+            atomic_store(&l->fail, 1);
+            break;
+        }
+        uint64_t t0 = bench_now_ns();
+        if (run_q(l->db, body)) atomic_store(&l->fail, 1);
+        l->ns[k] = bench_now_ns() - t0;
+    }
+    free(body);
+    return NULL;
 }
 
 static void report(const char *label, BenchHist *h, int chunk) {
@@ -69,6 +144,24 @@ static int bench_bulk_insert_run(void) {
     if (total <= 0) total = 100000;
     if (chunk <= 0 || chunk > total) chunk = 5000;
     int nchunks = total / chunk;
+
+    e = getenv("SHARD_BENCH_FORMAT");
+    int fmt = FMT_DICT;
+    if (e && !strcmp(e, "json-array")) fmt = FMT_ARRAY;
+    else if (e && !strcmp(e, "csv")) fmt = FMT_CSV;
+    else if (e && *e && strcmp(e, "json-dict")) {
+        fprintf(stderr, "bench-bulk-insert: unknown SHARD_BENCH_FORMAT %s\n", e);
+        return 1;
+    }
+    e = getenv("SHARD_BENCH_SOURCE");
+    int from_file = e && !strcmp(e, "file");
+    if (e && *e && !from_file && strcmp(e, "inline")) {
+        fprintf(stderr, "bench-bulk-insert: unknown SHARD_BENCH_SOURCE %s\n", e);
+        return 1;
+    }
+    e = getenv("SHARD_BENCH_CALLERS");
+    int callers = e ? atoi(e) : 1;
+    if (callers < 1 || callers > 64) callers = 1;
 
     char root[1024];
     const char *dir = getenv("SHARD_BENCH_DIR");
@@ -97,19 +190,27 @@ static int bench_bulk_insert_run(void) {
     fail |= run_q(db, q);
 
     size_t cap = (size_t)chunk * 140 + 256;
-    char *body = malloc(cap);
+    uint64_t *ns = calloc((size_t)nchunks, sizeof(uint64_t));
     uint64_t *buf = malloc((size_t)nchunks * sizeof(uint64_t));
+    if (!ns || !buf) fail = 1;
     const char *objs[2] = {"flat", "ind"};
     const char *labels[2] = {"binsert_flat", "binsert_ind"};
     for (int o = 0; o < 2 && !fail; o++) {
         BenchHist h;
         bench_hist_init(&h, buf, (size_t)nchunks);
-        for (int c = 0; c < nchunks && !fail; c++) {
-            if (build_chunk(body, cap, objs[o], c * chunk, chunk) != 0) { fail = 1; break; }
-            uint64_t t0 = bench_now_ns();
-            fail |= run_q(db, body);
-            bench_hist_add(&h, bench_now_ns() - t0);
+        Load load = {db, objs[o], root, chunk, nchunks, fmt, from_file, cap, ns, 0, 0};
+        Caller cl[64];
+        int started = 0;
+        for (; started < callers && !fail; started++) {
+            cl[started] = (Caller){&load, started, 0};
+            if (pthread_create(&cl[started].th, NULL, caller_main, &cl[started])) {
+                fail = 1;
+                break;
+            }
         }
+        for (int t = 0; t < started; t++) pthread_join(cl[t].th, NULL);
+        fail |= atomic_load(&load.fail);
+        for (int c = 0; c < nchunks && !fail; c++) bench_hist_add(&h, ns[c]);
         if (!fail) report(labels[o], &h, chunk);
         if (!fail && getenv("SHARD_BENCH_PHASES")) {   /* cumulative commit-phase counters */
             char *st = NULL; size_t sn = 0;
@@ -133,7 +234,7 @@ static int bench_bulk_insert_run(void) {
             if (out) shard_db_free_result(out);
         }
     }
-    free(body); free(buf);
+    free(ns); free(buf);
     shard_db_close(db);
     { char *argv[] = {"rm", "-rf", root, NULL}; bench_safe_exec(argv); }
     return fail ? 1 : 0;

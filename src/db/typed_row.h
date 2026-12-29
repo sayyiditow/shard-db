@@ -63,6 +63,8 @@ typedef struct {
      * the schema is const for the life of a prepared row, so per-field calls
      * need not re-validate it (that made a row build O(nfields^2)). */
     uint8_t checked;
+    /* TYPED_PREP_SCHEMA_OK: measure and compose without re-validating. */
+    uint8_t trusted;
     /* Scratch for small cell payloads; cells point into it, never owned[].
      * A TypedPrepared must therefore not be copied by value. */
     size_t inl_used;
@@ -110,6 +112,11 @@ int typed_encode_alloc(const TypedSchema *ts, const char *json, int defaults,
 /* Validates one complete JSON value, including unknown nested fields. */
 int typed_json_validate(const char *json);
 int typed_json_validate_span(const char *json, size_t len);
+/* Bounded walks for the bulk record parser, same grammar and 64-level limit as
+ * typed_json_validate_span: advance *cursor past one string (`*escaped` reports a
+ * backslash) or one value nested at `depth` (the document root is 0). */
+int typed_json_walk_string(const char **cursor, const char *end, int *escaped);
+int typed_json_walk_value(const char **cursor, unsigned depth, const char *end);
 /* Positional full replacement: no JSON defaults; preserve/stamp AUTO_CREATE
    under the same locked OLD contract as typed_insert_alloc. inputs has nfields
    entries. Unprovided cells are present zero/empty (removed cells stay NULL). */
@@ -128,6 +135,18 @@ int typed_insert_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
 /* DRY_DEFAULTS: a default=seq(...) field gets the placeholder "1" instead of
  * consuming a sequence value (insert dry run must not advance sequences). */
 #define TYPED_PREP_DRY_DEFAULTS 0x2u
+/* VALIDATED: the record text already passed the JSON grammar walk. */
+#define TYPED_PREP_VALIDATED 0x4u
+/* SCHEMA_OK: typed_schema_ready() passed for this schema. */
+#define TYPED_PREP_SCHEMA_OK 0x8u
+/* BORROW: unescaped varchar cells may point into the record text / CSV line,
+ * which the caller keeps alive for the whole call. */
+#define TYPED_PREP_BORROW 0x10u
+/* Schema checks a caller runs once before setting TYPED_PREP_SCHEMA_OK. */
+int typed_schema_ready(const TypedSchema *ts);
+int typed_update_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
+    const TypedInput *inputs,int stamp,unsigned flags,uint8_t **out,size_t *len,
+    char *err,size_t cap);
 int typed_insert_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
     const char *json,const char *root,const char *object,unsigned flags,
     uint8_t **out,size_t *len,char *err,size_t cap);

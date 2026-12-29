@@ -4,9 +4,11 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
-## Unreleased (JSON record table counted)
+## Unreleased (less bulk preparation work)
 
-- A JSON bulk insert or keyed bulk update now counts its record-position table (32 bytes per record) against `QUERY_BUFFER_MB`. It was allocated but not counted. A request close to the limit can now be refused; this is most likely with `dry_run` or when every record is rejected, since other requests need far more than this later on. Nothing is written when it is refused.
+- Bulk inserts and updates read the request once: one walk validates the JSON and finds keys and values, each key is hashed once and that hash is used by the storage engine and indexes, rows are no longer sorted, and an inline request is parsed once by the server.
+- Memory: each record needs 32 more bytes while a request runs (the key hash), and the record-position table and generated-key index are gone. A request very close to `QUERY_BUFFER_MB` may now be refused, or accepted, where it was not before. Nothing is written when it is refused.
+- A request refused for two spellings of one auto-generated key (`"0"` and `"-0"`, or a UUID in two cases) no longer uses up sequence numbers. A request that is wrong in two ways may report the other error.
 
 No wire, on-disk, config or CLI change.
 

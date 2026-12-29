@@ -1356,7 +1356,13 @@ void *typed_bulk_index_bridge_create(const char *root,const char *object,
         .shard_id=input->kf_shard_id,.nidx=nidx,.idx_fields=fields,.idx_types=types,
         .index_memory=memory,.original_compute=input->opts.upsert.value_compute};
     for(size_t i=0;i<b->count;i++){
-        compute_hash_raw(input->recs[i].key,input->recs[i].klen,b->records[i].hash);
+        if(input->recs[i].has_hash)memcpy(b->records[i].hash,input->recs[i].hash,16);
+        else{
+#ifdef TEST_BUILD
+            atomic_fetch_add(&g_shard_test_bulk_key_hashes,1);
+#endif
+            compute_hash_raw(input->recs[i].key,input->recs[i].klen,b->records[i].hash);
+        }
         b->records[i].sw=&b->sw;
         b->records[i].original_user=input->recs[i].user_ctx;
         input->recs[i].user_ctx=&b->records[i];
@@ -2291,12 +2297,13 @@ static int bulk_criteria_prepare(const char *db_root, const char *object,
 static int bulk_criteria_run(const char *db_root, const char *object,
                              const Schema *sch, CriteriaNode *tree, FieldSchema *fs,
                              int limit, const char *what, QueryDeadline *dl,
-                             BulkCriteriaCtx *ctx) {
+                             size_t extra_per_match, BulkCriteriaCtx *ctx) {
     char data_dir[PATH_MAX];
     snprintf(data_dir, sizeof(data_dir), "%s/%s/data", db_root, object);
     *dl = (QueryDeadline){ now_ms_coarse(), resolve_timeout_ms(), 0 };
     *ctx = (BulkCriteriaCtx){ .tree = tree, .fs = fs, .limit = limit, .deadline = dl,
-                              .lock = PTHREAD_MUTEX_INITIALIZER };
+                              .lock = PTHREAD_MUTEX_INITIALIZER,
+                              .extra_per_match = extra_per_match };
     int scan_failed = 0, scan_errno = 0;
     if (!bulk_delete_phase1_indexed(db_root, object, sch, fs, tree, limit, dl, ctx) &&
         scan_dispatch(db_root, object, sch, data_dir, bulk_criteria_scan_cb, ctx) != 0) {
@@ -2357,7 +2364,7 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
             return 1;
         }
     }
-    if (bulk_criteria_run(db_root, object, &sch, tree, &fs, limit, "bulk-delete", &dl, &ctx)) {
+    if (bulk_criteria_run(db_root, object, &sch, tree, &fs, limit, "bulk-delete", &dl, 0, &ctx)) {
         free_criteria_tree(cas_tree);
         return 1;
     }
@@ -2493,7 +2500,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
     }
     QueryDeadline dl;
     BulkCriteriaCtx ctx;
-    if (bulk_criteria_run(db_root, object, &sch, tree, &fs, limit, "bulk-update", &dl, &ctx)) {
+    if (bulk_criteria_run(db_root, object, &sch, tree, &fs, limit, "bulk-update", &dl, sizeof(BulkUpdMatch) - sizeof(BulkMatch) + 16, &ctx)) {
         free_criteria_tree(cas);
         return 1;
     }
@@ -2501,7 +2508,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
 
     /* One sort by (shard, key) over the whole matched set: chunks then touch a
        contiguous run of shards, and any duplicate is dropped before chunking. */
-    BulkMatch *m = n ? malloc(n * sizeof(*m)) : NULL;
+    BulkUpdMatch *m = n ? malloc(n * sizeof(*m)) : NULL;
     BulkUpdAgg agg;
     memset(&agg, 0, sizeof(agg));
     agg.dry = dry_run;
@@ -2512,9 +2519,12 @@ int cmd_bulk_update(const char *db_root, const char *object,
         return 1;
     }
     for (size_t i = 0; i < n; i++) {
-        uint8_t h[16];
-        compute_hash_raw(ctx.keys[i], ctx.klens[i], h);
-        m[i] = (BulkMatch){ ctx.keys[i], ctx.klens[i], ctx.vlens[i], compute_record_shard(h, sch.splits) };
+        compute_hash_raw(ctx.keys[i], ctx.klens[i], m[i].hash);
+#ifdef TEST_BUILD
+        atomic_fetch_add(&g_shard_test_bulk_key_hashes, 1);
+#endif
+        m[i].m = (BulkMatch){ ctx.keys[i], ctx.klens[i], ctx.vlens[i],
+                              compute_record_shard(m[i].hash, sch.splits) };
     }
     if (n > 1) {
         qsort(m, n, sizeof(*m), bulk_match_cmp);
@@ -2529,13 +2539,19 @@ int cmd_bulk_update(const char *db_root, const char *object,
     size_t *klens = n ? malloc(n * sizeof(size_t)) : NULL;
     size_t *mvlens = n ? malloc(n * sizeof(size_t)) : NULL;
     int *mshards = n ? malloc(n * sizeof(int)) : NULL;
-    if (n && (!keys || !klens || !mvlens || !mshards)) {
+    uint8_t *mhashes = n ? malloc(n * 16) : NULL;
+    if (n && (!keys || !klens || !mvlens || !mshards || !mhashes)) {
+        free(mhashes);
         free(keys); free(klens); free(mvlens); free(mshards); free(m);
         OUT("{\"error\":\"out of memory\"}\n");
         bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
         return 1;
     }
-    for (size_t i = 0; i < n; i++) { mvlens[i] = m[i].vlen; mshards[i] = m[i].shard; }
+    for (size_t i = 0; i < n; i++) {
+        mvlens[i] = m[i].m.vlen;
+        mshards[i] = m[i].m.shard;
+        memcpy(mhashes + 16 * i, m[i].hash, 16);
+    }
     char idx_fields[MAX_FIELDS][256];
     enum IndexType idx_types[MAX_FIELDS];
     int nidx = load_index_specs(db_root, object, idx_fields, idx_types, MAX_FIELDS);
@@ -2543,17 +2559,15 @@ int cmd_bulk_update(const char *db_root, const char *object,
         /* D16: fail before any mutation rather than skip index upkeep. */
         int e = errno ? errno : EIO;
         OUT("{\"error\":\"cannot read index.conf: %s\"}\n", strerror(e));
-        free(keys); free(klens); free(mvlens); free(mshards); free(m);
+        free(mhashes); free(keys); free(klens); free(mvlens); free(mshards); free(m);
         bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
         return 1;
     }
     uint64_t touched_mask = 0;
     if (nidx > 0 && n > 0) {
         for (size_t i = 0; i < n; i++) {
-            uint8_t h[16];
-            compute_hash_raw(m[i].key, m[i].klen, h);
             touched_mask = typed_bulk_index_touched_mask_add(
-                &sch, touched_mask, h);
+                &sch, touched_mask, mhashes + 16 * i);
             if (touched_mask == UINT64_MAX) break;
         }
         if (!touched_mask) touched_mask = UINT64_MAX;
@@ -2564,7 +2578,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
         : NULL;
     if (nidx > 0 && n > 0 && !dry_run && !probe) {
         OUT("{\"error\":\"out of memory\"}\n");
-        free(keys); free(klens); free(mvlens); free(mshards); free(m);
+        free(mhashes); free(keys); free(klens); free(mvlens); free(mshards); free(m);
         bulk_upd_agg_free(&agg);
         bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
         return 1;
@@ -2585,7 +2599,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
                     &vend, &vneed, verr, sizeof(verr), probe, n, 0)) {
                 OUT("{\"error\":\"%s\"}\n", verr[0] ? verr : "out of memory");
                 typed_bulk_index_probe_free(probe);
-                free(keys); free(klens); free(mvlens); free(mshards); free(m);
+                free(mhashes); free(keys); free(klens); free(mvlens); free(mshards); free(m);
                 bulk_upd_agg_free(&agg);
                 bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
                 return 1;
@@ -2607,7 +2621,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
             else {
                 OUT("{\"error\":\"%s\"}\n", berr[0] ? berr : "out of memory");
                 typed_bulk_index_probe_free(probe);
-                free(keys); free(klens); free(mvlens); free(mshards); free(m);
+                free(mhashes); free(keys); free(klens); free(mvlens); free(mshards); free(m);
                 bulk_upd_agg_free(&agg);
                 bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
                 return 1;
@@ -2616,11 +2630,12 @@ int cmd_bulk_update(const char *db_root, const char *object,
         if (!end) end = 1;
         size_t start = pos;
         start_of_last = start;
-        for (size_t i = pos; i < pos + end; i++) { keys[i] = m[i].key; klens[i] = m[i].klen; }
+        for (size_t i = pos; i < pos + end; i++) { keys[i] = m[i].m.key; klens[i] = m[i].m.klen; }
         rc = typed_bulk_update_matched(db_root, object, &sch, ts, NULL, keys + pos, klens + pos,
                                        end, value_json, tree, &fs, cas, &cas_fs,
                                        mvlens + pos, dry_run, &agg, probe, n,
-                                       br || dry_run ? 0 : qlimit - ctx.buffer_bytes);
+                                       br || dry_run ? 0 : qlimit - ctx.buffer_bytes,
+                                       mhashes + 16 * pos);
 #ifdef TEST_BUILD
         {
             size_t peak = ctx.buffer_bytes +
@@ -2643,7 +2658,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
        never sent to the engine, so they are safe to resend. A pending chunk's own
        rows are unknown (counted in pending_rows) and must not be resent blindly. */
     for (size_t i = pos; i < n; i++)
-        bulk_upd_agg_not_attempted(&agg, &sch, m[i].key, m[i].klen);
+        bulk_upd_agg_not_attempted(&agg, &sch, m[i].m.key, m[i].m.klen);
     if (agg.pending) agg.pending_rows = pos - start_of_last;
     else agg.matched = n;
     int exit_rc = bulk_upd_agg_print(&agg);
@@ -2651,7 +2666,7 @@ int cmd_bulk_update(const char *db_root, const char *object,
              object, agg.matched, agg.updated, agg.skipped, agg.errors);
     typed_bulk_index_probe_free(probe);
     bulk_upd_agg_free(&agg);
-    free(keys); free(klens); free(mvlens); free(mshards); free(m);
+    free(mhashes); free(keys); free(klens); free(mvlens); free(mshards); free(m);
     bulk_criteria_free(&ctx); free_criteria_tree(tree); free_criteria_tree(cas);
     return exit_rc;
 }
