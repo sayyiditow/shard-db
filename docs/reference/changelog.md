@@ -4,6 +4,15 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (multi-key get and exists)
+
+- `get` with `keys` no longer does work that grows with the square of the keys in a shard: each key is probed in the keyfile once instead of twice, and the shard's keyfile reader is held from the probe through the last record copy.
+- Multi-key `exists` / `not-exists` order their records with a sort that no longer grows with the square of the keys in a shard.
+- A key updated by a concurrent writer while a multi-key `get` was running is no longer answered `null`; the current record is returned.
+- The per-request memory charge of these reads no longer grows with `splits`. **Behaviour change:** large multi-key reads on high-split objects that were refused with `query memory buffer exceeded` now run.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (JSON record table counted)
 
 - A JSON bulk insert or keyed bulk update now counts its record-position table (32 bytes per record) against `QUERY_BUFFER_MB`. It was allocated but not counted. A request close to the limit can now be refused; this is most likely with `dry_run` or when every record is rejected, since other requests need far more than this later on. Nothing is written when it is refused.

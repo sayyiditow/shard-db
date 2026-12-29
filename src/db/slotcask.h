@@ -1401,6 +1401,23 @@ typedef int (*SlotcaskScanCb)(const uint8_t hash16[16],
                                const void *value, size_t vlen,
                                uint8_t hdr2, void *ctx);
 
+/* Like SlotcaskScanCb, plus the caller's input position. Runs under the
+   shard's kf reader: it must not re-enter slotcask or btree APIs.
+   Nonzero stops the whole call. */
+typedef int (*SlotcaskIndexedScanCb)(size_t idx, const uint8_t hash16[16],
+    const void *key, size_t klen, const void *value, size_t vlen,
+    uint8_t hdr2, void *ctx);
+/* Probe each hash (all must route to kf_shard) once and deliver every live
+   record under ONE kf reader, ordered by segment location. 0 = done or
+   stopped by cb; -1 with errno: EINVAL, ENOMEM, EUCLEAN, EILSEQ, or the
+   kf/segment acquire errno. Absent hashes get no callback. Keys are not
+   compared: the caller checks them. */
+int slotcask_kf_shard_fetch_checked(SlotcaskDb *db, int kf_shard,
+    const uint8_t (*hashes)[16], size_t n, SlotcaskIndexedScanCb cb, void *ctx);
+size_t slotcask_kf_shard_fetch_bytes_per_hash(void);
+/* Bytes per record the exists/not-exists lookup allocates beyond SlotcaskBulkRec. */
+size_t slotcask_bulk_lookup_bytes_per_rec(void);
+
 /* Strictly validate every flag=1 kf entry against its backing segment.
    Caller must hold objlock_wrlock, so a failed check cannot be a concurrent
    repoint race. Returns 0 when all entries are valid, 1 when one or more
