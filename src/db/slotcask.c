@@ -4039,9 +4039,13 @@ typedef struct {
    as the committed table would on the legacy per-window path. Keyed by
    target slot, open-addressed, sized 2x the shard's record count. */
 typedef struct {
-    size_t        slot;
+    uint32_t      slot;            /* kf slot, <= 2^31 */
+    uint32_t      tag;             /* hash bytes 8..11 of the reserved key */
     const SlotcaskBulkRec *rec;
 } ReqSlotRes;
+static inline uint32_t req_res_tag(const uint8_t hash[16]) {
+    uint32_t t; memcpy(&t, hash + 8, 4); return t;
+}
 
 static size_t req_res_pow2(size_t n) {
     size_t c = 16;
@@ -4061,11 +4065,13 @@ static size_t req_res_probe(const ReqSlotRes *map, size_t cap, size_t kf_slot) {
 }
 
 static int req_res_insert(ReqSlotRes *map, size_t cap, size_t slot,
+                          const uint8_t hash[16],
                           const SlotcaskBulkRec *rec) {
     if (!map || cap == 0) return 0;
     size_t i = req_res_probe(map, cap, slot);
     if (map[i].rec) return 0;   /* double-insert: caller's bug; ignore */
-    map[i].slot = slot;
+    map[i].slot = (uint32_t)slot;
+    map[i].tag = req_res_tag(hash);
     map[i].rec = rec;
     return 1;
 }
@@ -4233,7 +4239,7 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
             if (res_map[ri].rec && res_map[ri].slot == slot) {
                 reserved_here = 1;
                 const SlotcaskBulkRec *priv = res_map[ri].rec;
-                if (priv->klen == klen &&
+                if (res_map[ri].tag == req_res_tag(hash) && priv->klen == klen &&
                     memcmp(priv->key, key, klen) == 0) {
                     return 1; /* duplicate key within this request */
                 }
@@ -6149,6 +6155,17 @@ static int pool_try_pop_batch_for_size(SlotcaskStream *p, uint32_t needed_size,
     return got;
 }
 
+/* Whether the pool holds any slot at all. A blocking lock, unlike the batch
+   pop: a contested trylock must not read as "empty" when the answer decides
+   whether to append a whole block. */
+static int pool_has_free(SlotcaskStream *p) {
+    size_t n = 0;
+    pthread_mutex_lock(&p->pool_lock);
+    for (int b = 0; b < SLOTCASK_POOL_BUCKETS; b++) n |= p->free_count[b];
+    pthread_mutex_unlock(&p->pool_lock);
+    return n != 0;
+}
+
 /* A free-pool slot popped by pool_try_pop_batch_for_size() may be larger
    than the record about to be written into it (coarse bucket matching, see
    the comment above) — never let the excess be silently folded into that
@@ -8062,22 +8079,27 @@ static void bulk_phase3_stage_pending(SlotcaskDb *db,
            entries return to the pool when the stream's pass ends. */
         SlotcaskFreeSlot cache[32];
         int ncache = 0;
-        /* Empty-pool streak: a fresh object's pools are empty, and the
+        /* Empty-pool streak (outside a block): a fresh object's pools are empty, and the
            per-record batch pop would still pay the trylock just to learn
            that every time. After 64 consecutive empty results, stop
-           probing until the next record would need a refill anyway;
-           slots pushed concurrently are picked up within 64 records, so
-           capacity is delayed, never stranded. */
+           probing for the rest of this stream's pass; slots pushed
+           meanwhile stay pooled for later requests. */
         int empty_streak = 0;
+        /* One contiguous reservation carved into the next `blk` records, taken
+           only while the pool is empty. Each of them consumes exactly its own
+           rec_size, failed ones included, so a block is always used up. A
+           non-empty pool defers the next attempt by 64 appends. */
+        int blk = 0, blk_wait = 0;
+        uint32_t blk_fid = 0, blk_off = 0;
         for (int k = 0; k < cnt; k++) {
             int i = stream_idx[s][k];
             SlotcaskBulkRec *r = &recs[i];
             size_t needed = 24 + r->klen + r->vlen;
             size_t rec_size = slotcask_record_size_varlen(r->klen, r->vlen);
             int pick = -1;
-            for (int c = 0; c < ncache; c++)
+            for (int c = 0; blk == 0 && c < ncache; c++)
                 if (cache[c].capacity >= needed) { pick = c; break; }
-            if (pick < 0 && empty_streak < 64) {
+            if (blk == 0 && pick < 0 && empty_streak < 64) {
                 int base = ncache;
                 int got = pool_try_pop_batch_for_size(pool, (uint32_t)needed,
                                                       db->slot_size,
@@ -8105,10 +8127,32 @@ static void bulk_phase3_stage_pending(SlotcaskDb *db,
                                         fs.offset + (uint32_t)rec_size,
                                         fs.capacity - (uint32_t)rec_size);
             } else {
-                uint32_t fid, off;
+                uint32_t fid = 0, off = 0;
                 r->stage_errno = 0;
-                if (append_reserve_single_varlen(db, pool, rec_size,
-                                                 &fid, &off) != 0) {
+                if (blk_wait > 0) {
+                    blk_wait--;
+                } else if (blk == 0 && ncache == 0 && empty_streak > 0 &&
+                           pool_has_free(pool)) {
+                    blk_wait = 64;
+                } else if (blk == 0 && ncache == 0 && empty_streak > 0) {
+                    size_t total = 0, seg_max = slotcask_seg_max_bytes();
+                    size_t lim = seg_max < 65536 ? seg_max : 65536;
+                    int m = 0;
+                    while (m < 64 && k + m < cnt) {
+                        const SlotcaskBulkRec *q = &recs[stream_idx[s][k + m]];
+                        size_t sz = slotcask_record_size_varlen(q->klen, q->vlen);
+                        if (sz > lim - total) break;
+                        total += sz; m++;
+                    }
+                    if (m > 1 && append_reserve_single_varlen(db, pool, total,
+                                                              &blk_fid, &blk_off) == 0)
+                        blk = m;
+                }
+                if (blk > 0) {
+                    fid = blk_fid; off = blk_off;
+                    blk_off += (uint32_t)rec_size; blk--;
+                } else if (append_reserve_single_varlen(db, pool, rec_size,
+                                                        &fid, &off) != 0) {
                     r->stage_errno = errno ? errno : EIO;
                     r->status = -1;
                     continue;
@@ -8682,7 +8726,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
                 if (txn->req) {
                     ReqShard *rs = &txn->req->shards[shard->kf_shard_id];
                     if (req_res_insert(rs->res_map, rs->res_cap,
-                                       s->plan.target_slot, r))
+                                       s->plan.target_slot, s->hash, r))
                         rs->res_count++;
                 }
             }

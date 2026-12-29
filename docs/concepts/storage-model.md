@@ -151,7 +151,7 @@ Growth is capped at **2^31 slots per shard** (ENG-13, 2026-12-02: about 1.6 bill
 
 ## Snake-game free-slot pool
 
-Per stream, an in-memory free list holds `(file_id, offset)` of tombstoned slots ready for reuse. On insert, the writer first tries `pool_pop()` (try-lock; only one consumer at a time); if it gets a free slot, the new record overwrites the tombstoned bytes in place — no segment growth. If the pool is empty (or the try-lock fails), the writer falls through to the tail-append path.
+Per stream, an in-memory free list holds `(file_id, offset)` of tombstoned slots ready for reuse. On insert, the writer first tries `pool_pop()` (try-lock; only one consumer at a time); if it gets a free slot, the new record overwrites the tombstoned bytes in place — no segment growth. If the pool is empty (or the try-lock fails), the writer falls through to the tail-append path. Plain bulk-insert staging that finds no free slot at all reserves the tail for up to 64 records (64 KiB) in one step instead of one record at a time.
 
 This makes steady-state delete-then-insert workloads (e.g. a queue) free of fragmentation on the active seg. The pool is rebuilt on `slotcask_open` by scanning each segment's records for `flag=2` entries — done in parallel via `parallel_for_io`, one worker per stream.
 
