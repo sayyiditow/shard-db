@@ -131,17 +131,21 @@ int typed_span_read(const TypedSchema *ts,size_t index,const TypedRowSpan *s,
     *out=s->data;
     return 0;
 }
-void typed_prepared_init(TypedPrepared *p){if(p)memset(p,0,sizeof(*p));}
+void typed_prepared_init(TypedPrepared *p){if(p){p->schema=NULL;p->bytes=0;p->heap=0;p->checked=0;p->inl_used=0;}}
+void typed_prepared_bind(TypedPrepared *p,const TypedSchema *ts){
+    p->schema=ts;
+    memset(p->cells,0,(size_t)ts->nfields*sizeof(p->cells[0]));
+    memset(p->owned,0,(size_t)ts->nfields*sizeof(p->owned[0]));
+    memset(p->seen,0,(size_t)ts->nfields*sizeof(p->seen[0]));
+}
 void typed_prepared_free(TypedPrepared *p){
-    if(!p)return;
-    /* owned[i] is only ever set for i < schema->nfields (replace_cell). */
-    size_t n=p->schema?(size_t)p->schema->nfields:(size_t)MAX_FIELDS;
+    /* Nothing is written before a schema is bound, and only indexes below its field count are ever
+     * written, so freeing and clearing that prefix releases everything. The unused tail of the
+     * arrays is never initialised; see typed_prepared_bind. */
+    if(!p||!p->schema)return;
+    size_t n=(size_t)p->schema->nfields;
     if(n>MAX_FIELDS)n=MAX_FIELDS;
     for(size_t i=0;i<n;i++)free(p->owned[i]);
-    /* Only indexes below the schema's field count are ever written, so clearing that prefix (and the
-     * scalars) restores the all-zero state without touching the ~8 KB of untouched array tail. A
-     * prepared row with no schema bound has had nothing written through the schema: clear it whole. */
-    if(!p->schema){memset(p,0,sizeof(*p));return;}
     memset(p->cells,0,n*sizeof(p->cells[0]));
     memset(p->owned,0,n*sizeof(p->owned[0]));
     memset(p->seen,0,n*sizeof(p->seen[0]));
@@ -259,8 +263,8 @@ done:if(!rc)p->seen[i]=1;
 }
 int typed_prepared_zero(const TypedSchema *ts,TypedPrepared *p,char *err,size_t cap){
     if(!p||!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
-    if(p->schema)typed_prepared_free(p);   /* a freshly initialised row is already zero */
-    p->schema=ts;p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
+    if(p->schema)typed_prepared_free(p);
+    typed_prepared_bind(p,ts);p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
     for(int i=0;i<ts->nfields;i++)p->cells[i]=(PkrCell){NULL,0,1};
     /* Zero cells that need no allocation point at shared read-only zero bytes
      * (cells are const views; only owned[] is ever freed). */
@@ -292,7 +296,7 @@ int typed_prepared_old(const TypedSchema *ts,const SlotcaskOldRecord *old,
         return row_error(err,cap,errno,"OLD validation exceeds query memory or has invalid structure");
     TypedRowView v;if(typed_row_open(ts,old->value,old->vlen,old->hdr2,&v))
         return row_error(err,cap,errno,"invalid OLD record");
-    typed_prepared_free(p);p->schema=ts;p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
+    typed_prepared_free(p);typed_prepared_bind(p,ts);p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
     for(int i=0;i<ts->nfields;i++){
         TypedRowSpan sp;if(typed_row_span(&v,(size_t)i,&sp))goto fail;
         int null=sp.is_null||ts->fields[i].removed;
@@ -670,7 +674,8 @@ static int prepare_json_n(const TypedSchema *ts,const char *json,size_t len,int 
     if(row_json_value_n(&valid,0,end)||row_json_space_n(valid,end)!=end)
         return row_error(err,cap,EINVAL,"invalid record JSON");
     if(old?typed_prepared_old(ts,old,out,err,cap):typed_prepared_zero(ts,out,err,cap))return -1;
-    RowCompute computes[MAX_FIELDS]={0};
+    RowCompute computes[MAX_FIELDS];
+    if(computed)memset(computes,0,(size_t)ts->nfields*sizeof(computes[0]));
     const char *p=row_json_space_n(json,end);if(p>=end||*p++!='{')goto bad;
     int first=1;
     while(1){
