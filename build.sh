@@ -549,6 +549,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_bulk_memory_diet.c \
     src/test/cases/test_bulk_merge_budget.c \
     src/test/cases/test_seg_preextend.c \
+    src/test/cases/test_slotcask_block_reserve.c \
     src/test/cases/test_typed_bulk_update.c \
     src/test/cases/test_whole_record_readers.c \
     src/test/cases/test_packed_json_projection.c \

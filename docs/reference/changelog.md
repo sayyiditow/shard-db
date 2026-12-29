@@ -10,6 +10,12 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 No wire, on-disk, config or CLI change.
 
+## Unreleased (faster bulk staging)
+
+- Plain bulk inserts/upserts (not updates, `if_not_exists`, or objects with `auto_create`/`seq` defaults) reserve segment space for up to 64 records (64 KiB) at once while the stream has no free slots. Bulk writes of new keys also check a 32-bit key tag before comparing keys reserved by earlier commit windows. In a 2M-row in-memory benchmark, single bulk requests were about 10% faster and used about 22% less server CPU; parallel ones about 4% faster. A segment may be left with up to 64 KiB of unused tail when it rotates.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (bulk delete and update memory)
 
 - `bulk-delete` now stays within `QUERY_BUFFER_MB`: the key list is charged and large deletes run in chunks. **Behaviour change:** a key list (or a single record) that does not fit is refused with `query memory buffer exceeded`, nothing deleted.
