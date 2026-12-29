@@ -250,6 +250,7 @@ typedef struct {
     int predicate_error;
     size_t *klens;   /* key lengths, parallel to keys[] (keys may hold 0x00) */
     size_t *vlens;   /* stored value length of each match (chunk sizing) */
+    size_t extra_per_match;   /* bytes the caller will add per match, charged with it */
 } BulkCriteriaCtx;
 
 /* ========== Joins ========== */
@@ -371,6 +372,9 @@ int read_record_ref_try(const char *db_root, const char *object,
  * (kf shard, key) so chunks cover contiguous shard runs. vlen is the value
  * length seen when the key was matched or sized. */
 typedef struct { char *key; size_t klen, vlen; int shard; } BulkMatch;
+/* A criteria update's match: the key's hash moves with it through the sort.
+ * BulkMatch comes first so both sort with bulk_match_cmp. */
+typedef struct { BulkMatch m; uint8_t hash[16]; } BulkUpdMatch;
 
 int bulk_criteria_append(BulkCriteriaCtx *bc, const void *key, size_t klen, size_t vlen);
 int bulk_delete_phase1_indexed(const char *db_root, const char *object,

@@ -351,8 +351,9 @@ static void s7_bulk_update(void) {
     budget_end();
     TAP_DIAG("S7 used_at_check=%llu base=%llu\n", used, BASE_UPD_USED);
     /* the duplicate-check keys (20000 copies + the doubled array, ~850 KB)
-     * are released before the budget check */
-    ASSERT_TRUE(used > 0 && used + 700000ull <= BASE_UPD_USED,
+     * are released before the budget check. Rows and engine records each
+     * carry the key hash, 32 bytes per row more than when the base was taken. */
+    ASSERT_TRUE(used > 0 && used + 700000ull <= BASE_UPD_USED + 32ull * N,
                 "keyed update releases duplicate-check keys before the budget check");
     TAP_DIAG("S7 hwm=%llu base=%llu\n", pre, BASE_UPD);
     ASSERT_TRUE(pre > 0, "S7 hwm recorded");
