@@ -216,10 +216,15 @@ void shard_db_test_set_find_flush_gate_hook(shard_db_test_gate_fn fn, void *ctx)
 extern _Atomic size_t g_shard_test_bulk_mem_hwm;
 extern _Atomic size_t g_shard_test_bulk_mem_resident;
 extern _Atomic size_t g_shard_test_bulk_mem_released_json;
+/* Budget used by a JSON bulk parse: from before the record scan to just after the row table charge. */
+extern _Atomic size_t g_shard_test_bulk_scan_charge;
+/* The same difference once the parse has released its scan table. */
+extern _Atomic size_t g_shard_test_bulk_parsed_charge;
 extern _Atomic size_t g_shard_test_bulk_res_map_allocs;
 extern _Atomic size_t g_shard_test_bulk_records_copy_bytes;
 #ifdef TEST_BUILD
 size_t shard_test_bulk_row_size(void);
+size_t shard_test_bulk_span_size(void);
 size_t shard_test_bulk_cell_size(void);
 size_t shard_test_slotcask_bulk_state_size(void);
 size_t shard_test_req_slot_res_size(void);
@@ -318,6 +323,8 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bulk_mem_hwm, 0);
     atomic_store(&g_shard_test_bulk_mem_resident, 0);
     atomic_store(&g_shard_test_bulk_mem_released_json, 0);
+    atomic_store(&g_shard_test_bulk_scan_charge, 0);
+    atomic_store(&g_shard_test_bulk_parsed_charge, 0);
     atomic_store(&g_shard_test_bulk_res_map_allocs, 0);
     atomic_store(&g_shard_test_bulk_records_copy_bytes, 0);
     atomic_store(&g_shard_test_bulk_samples, 0);

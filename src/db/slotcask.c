@@ -200,6 +200,8 @@ _Atomic int g_shard_test_count_gap_hit;
 _Atomic size_t g_shard_test_bulk_mem_hwm;
 _Atomic size_t g_shard_test_bulk_mem_resident;
 _Atomic size_t g_shard_test_bulk_mem_released_json;
+_Atomic size_t g_shard_test_bulk_scan_charge;
+_Atomic size_t g_shard_test_bulk_parsed_charge;
 _Atomic size_t g_shard_test_bulk_res_map_allocs;
 _Atomic size_t g_shard_test_bulk_samples;
 _Atomic size_t g_shard_test_bulk_need;

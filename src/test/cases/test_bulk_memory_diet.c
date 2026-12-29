@@ -177,6 +177,55 @@ static int test_bulk_inline_records_nocopy(void) {
     return t_ctx->failed > 0 ? 1 : 0;
 }
 
+/* The record-span table of a JSON bulk request (32 B per record) is held while the row table is
+ * built, so both must be on the request's budget at once. */
+static int test_bulk_json_span_table_charged(void) {
+    ShardDb *db = test_get_process_db();
+    size_t saved = db->query_buffer_max_bytes;
+    db->query_buffer_max_bytes = 256ull * 1024 * 1024;
+    char req[512];
+    snprintf(req, sizeof req, "{\"mode\":\"add-dir\",\"dir\":\"%s\"}", DIR);
+    bmd_req(db, req);
+    snprintf(req, sizeof req,
+        "{\"mode\":\"create-object\",\"dir\":\"%s\",\"object\":\"sp\","
+        "\"splits\":4,\"max_key\":16,\"fields\":[\"a:int\"]}", DIR);
+    bmd_req(db, req);
+    shard_test_ctl_reset();
+    const size_t N = 20000;
+    size_t cap = N * 48 + 256, off = 0;
+    char *body = malloc(cap);
+    ASSERT_NOT_NULL(body, "request buffer");
+    if (!body) { db->query_buffer_max_bytes = saved; return t_ctx->failed > 0 ? 1 : 0; }
+    off = tappendf(body, cap, off,
+        "{\"mode\":\"bulk-insert\",\"dir\":\"%s\",\"object\":\"sp\",\"records\":[", DIR);
+    for (size_t i = 0; i < N; i++)
+        off = tappendf(body, cap, off, "%s{\"key\":\"k%05zu\",\"value\":{\"a\":1}}", i ? "," : "", i);
+    tappendf(body, cap, off, "]}");
+    ASSERT_EQ_INT(bmd_req(db, body), 0, "JSON bulk insert succeeds");
+    size_t got = atomic_load(&g_shard_test_bulk_scan_charge);
+    size_t parsed = atomic_load(&g_shard_test_bulk_parsed_charge);
+    size_t want = N * (shard_test_bulk_row_size() + shard_test_bulk_span_size());
+    size_t records = strlen(strchr(body, '[')) - 1;   /* the source span the request charges */
+    TAP_DIAG("scan_charge=%zu want>=%zu parsed=%zu records=%zu\n", got, want, parsed, records);
+    ASSERT_TRUE(got >= want, "span table and row table are both charged");
+    ASSERT_TRUE(parsed >= N * shard_test_bulk_row_size() && parsed < want,
+                "span table charge is released after the parse");
+    /* Room for the source and part of the span table: refused from inside the record scan. */
+    shard_test_ctl_reset();
+    db->query_buffer_max_bytes = records + 1 + 96 * 1024;
+    char *out = NULL;
+    int rc = tu_pdb_request(db, body, &out);
+    ASSERT_TRUE(rc != 0 || (out && strstr(out, "\"error\"")), "over-budget span table is an error reply");
+    shard_db_free_result(out);
+    ASSERT_TRUE(atomic_load(&g_shard_test_bulk_mem_hwm) >= records + 1 + 64 * 1024,
+                "the refusal happens while the span table grows");
+    free(body);
+    tu_pdb_drop_object(db, DIR, "sp");
+    db->query_buffer_max_bytes = saved;
+    shard_test_ctl_reset();
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
 static int test_bulk_struct_slim(void) {
     size_t row = shard_test_bulk_row_size();
     size_t cell = shard_test_bulk_cell_size();
@@ -196,6 +245,7 @@ static int test_bulk_slotcask_diet(void) {
     ASSERT_TRUE(res <= 16, "ReqSlotRes <= 16 bytes");
     return t_ctx->failed > 0 ? 1 : 0;
 }
+TEST_REGISTER("test-bulk-json-span-table-charged", test_bulk_json_span_table_charged)
 TEST_REGISTER("test-bulk-json-value-alias", test_bulk_json_value_alias)
 TEST_REGISTER("test-bulk-json-span-api", test_bulk_json_span_api)
 TEST_REGISTER("test-bulk-struct-slim", test_bulk_struct_slim)
