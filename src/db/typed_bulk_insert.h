@@ -69,7 +69,8 @@ int typed_bulk_update_matched(const char *root,const char *object,const Schema *
     const TypedSchema *ts,SlotcaskDb *borrowed,char **keys,const size_t *klens,size_t n,
     const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
     const size_t *mvlens,int dry,BulkUpdAgg *agg,
-    const TypedBulkIndexProbe *probe,size_t request_records,size_t mem_limit);
+    const TypedBulkIndexProbe *probe,size_t request_records,size_t mem_limit,
+    const uint8_t *mhashes);
 int typed_bulk_insert_command_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter,int if_not_exists,int dry);

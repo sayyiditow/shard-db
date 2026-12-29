@@ -166,30 +166,41 @@ static dec_status numeric_payload(const PkrField *f, const uint8_t *p, size_t n)
     if (st == DEC_OK || st == DEC_ERR_NOMEM) return st;
     return DEC_ERR_PAYLOAD;
 }
-static dec_status cell_ok(const PkrField *f, const PkrCell *c) {
+static dec_status cell_ok(const PkrField *f, const PkrCell *c, int trusted) {
     if (c->is_null > 1) return DEC_ERR_INVALID;
     if (c->is_null) return (!c->data && !c->len) ? DEC_OK : DEC_ERR_INVALID;
     if (f->kind == PKR_FIXED)
         return (c->data && c->len == f->width) ? DEC_OK : DEC_ERR_PAYLOAD;
     if (c->len > f->payload_max) return DEC_ERR_RANGE;
     if (c->len && !c->data) return DEC_ERR_INVALID;
-    if (f->kind == PKR_NUMERIC) return numeric_payload(f, c->data, c->len);
+    if (f->kind == PKR_NUMERIC && !trusted) return numeric_payload(f, c->data, c->len);
     return DEC_OK;
 }
-dec_status pkr_measure(const PkrSchema *s, const PkrCell *cells, size_t n,
-                       size_t *used) {
-    if (!used) return DEC_ERR_INVALID;
-    *used = 0;
-    if (!schema_ok(s) || !cells || n != s->nfields) return DEC_ERR_INVALID;
+static dec_status measure(const PkrSchema *s, const PkrCell *cells, size_t n,
+                          size_t *used, int trusted) {
     size_t total = s->prefix + s->directory;
     for (size_t i = 0; i < n; i++) {
-        dec_status st = cell_ok(&s->fields[i], &cells[i]);
+        dec_status st = cell_ok(&s->fields[i], &cells[i], trusted);
         if (st != DEC_OK) return st;
         if (!cells[i].is_null && s->fields[i].kind != PKR_FIXED)
             total += cells[i].len;
     }
     if (total > s->maximum) return DEC_ERR_RANGE;
     *used = total; return DEC_OK;
+}
+dec_status pkr_measure(const PkrSchema *s, const PkrCell *cells, size_t n,
+                       size_t *used) {
+    if (!used) return DEC_ERR_INVALID;
+    *used = 0;
+    if (!schema_ok(s) || !cells || n != s->nfields) return DEC_ERR_INVALID;
+    return measure(s, cells, n, used, 0);
+}
+dec_status pkr_measure_trusted(const PkrSchema *s, const PkrCell *cells,
+                               size_t n, size_t *used) {
+    if (!used) return DEC_ERR_INVALID;
+    *used = 0;
+    if (!s || !cells || n != s->nfields) return DEC_ERR_INVALID;
+    return measure(s, cells, n, used, 1);
 }
 static int overlap(const void *a, size_t an, const void *b, size_t bn) {
     if (!an || !bn) return 0;
@@ -205,6 +216,13 @@ dec_status pkr_compose(const PkrSchema *s, const PkrCell *cells, size_t n,
     size_t need = 0; dec_status st = pkr_measure(s, cells, n, &need);
     if (st != DEC_OK) return st;
     if (cap < need) return DEC_ERR_TRUNCATED;
+    st = pkr_compose_measured(s, cells, n, out, need);
+    if (st == DEC_OK) *used = need;
+    return st;
+}
+dec_status pkr_compose_measured(const PkrSchema *s, const PkrCell *cells,
+                                size_t n, uint8_t *out, size_t need) {
+    if (!s || !cells || !out || n != s->nfields) return DEC_ERR_INVALID;
     for (size_t i = 0; i < n; i++)
         if (overlap(out, need, cells[i].data, cells[i].len)) return DEC_ERR_INVALID;
     /* No operations after this point allocate or can fail. */
@@ -222,7 +240,7 @@ dec_status pkr_compose(const PkrSchema *s, const PkrCell *cells, size_t n,
             memcpy(dir + cursor, c->data, c->len); cursor += c->len;
         }
     }
-    *used = need; return DEC_OK;
+    return DEC_OK;
 }
 
 dec_status pkr_view(const PkrSchema *s, const uint8_t *v, size_t n,

@@ -1,3 +1,4 @@
+#include <assert.h>
 #include "typed_row.h"
 #include <errno.h>
 #include <limits.h>
@@ -131,7 +132,7 @@ int typed_span_read(const TypedSchema *ts,size_t index,const TypedRowSpan *s,
     *out=s->data;
     return 0;
 }
-void typed_prepared_init(TypedPrepared *p){if(p){p->schema=NULL;p->bytes=0;p->heap=0;p->checked=0;p->inl_used=0;}}
+void typed_prepared_init(TypedPrepared *p){if(p){p->schema=NULL;p->bytes=0;p->heap=0;p->checked=0;p->trusted=0;p->inl_used=0;}}
 void typed_prepared_bind(TypedPrepared *p,const TypedSchema *ts){
     p->schema=ts;
     memset(p->cells,0,(size_t)ts->nfields*sizeof(p->cells[0]));
@@ -146,10 +147,8 @@ void typed_prepared_free(TypedPrepared *p){
     size_t n=(size_t)p->schema->nfields;
     if(n>MAX_FIELDS)n=MAX_FIELDS;
     for(size_t i=0;i<n;i++)free(p->owned[i]);
-    memset(p->cells,0,n*sizeof(p->cells[0]));
-    memset(p->owned,0,n*sizeof(p->owned[0]));
-    memset(p->seen,0,n*sizeof(p->seen[0]));
-    p->schema=NULL;p->bytes=0;p->heap=0;p->checked=0;p->inl_used=0;
+    /* The next bind clears the arrays; with no schema nothing here reads them. */
+    p->schema=NULL;p->bytes=0;p->heap=0;p->checked=0;p->trusted=0;p->inl_used=0;
 }
 static int prepared_check(const TypedPrepared *p,char *err,size_t cap){
     if(!p||(!(p->checked&&p->schema)&&!packed_schema_ok(p->schema)))
@@ -193,7 +192,9 @@ static uint8_t *cell_buf(TypedPrepared *p,size_t n,uint8_t **own){
     }
     return *own=malloc(n);
 }
-int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
+/* borrow: an unescaped varchar may point at in->data until composition. no_escape: the
+ * caller's string walk already saw no backslash. */
+static int prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,int borrow,int no_escape,
                         char *err,size_t cap){
     if(prepared_check(p,err,cap)||!in||i>=(size_t)p->schema->nfields)
         return row_error(err,cap,EINVAL,"invalid field input");
@@ -217,7 +218,7 @@ int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
         f->type==FT_DATETIMEMS||f->type==FT_TIME||f->type==FT_UUID||
         f->type==FT_IPV4||f->type==FT_IPV6;
     int was_quoted=in->quoted;
-    if(was_quoted&&string_type&&!memchr(text,'\\',n)&&(f->type==FT_VARCHAR||!memchr(text,0,n)))was_quoted=0;
+    if(was_quoted&&string_type&&(no_escape||(!memchr(text,'\\',n)&&(f->type==FT_VARCHAR||!memchr(text,0,n)))))was_quoted=0;
     if(was_quoted&&string_type){
         errno=0;
         int rc=f->type==FT_VARCHAR?json_unescape_string(text,n,&decoded,&n):
@@ -228,8 +229,11 @@ int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,
     uint8_t *bytes=NULL,*own=NULL;size_t used=0;int rc=-1;
     if(pf->kind==PKR_VARCHAR){
         if(n>pf->payload_max){row_error(err,cap,ERANGE,"varchar content exceeds declaration");goto done;}
-        bytes=cell_buf(p,n,&own);if(!bytes){row_error(err,cap,ENOMEM,"oom");goto done;}
-        if(n)memcpy(bytes,text,n);
+        if(borrow&&!decoded)bytes=(uint8_t*)text;   /* a const view; never freed */
+        else{
+            bytes=cell_buf(p,n,&own);if(!bytes){row_error(err,cap,ENOMEM,"oom");goto done;}
+            if(n)memcpy(bytes,text,n);
+        }
         used=n;
     }else if(pf->kind==PKR_NUMERIC){
         dec_t a,b;uint16_t ab[DEC_INLINE_LIMBS],bb[DEC_INLINE_LIMBS];
@@ -261,11 +265,22 @@ done:if(!rc)p->seen[i]=1;
     if(rc)errno=saved_errno;
     return rc;
 }
-int typed_prepared_zero(const TypedSchema *ts,TypedPrepared *p,char *err,size_t cap){
-    if(!p||!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
+int typed_prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,char *err,size_t cap){
+    return prepared_set(p,i,in,0,0,err,cap);
+}
+int typed_schema_ready(const TypedSchema *ts){
+    return packed_schema_ok(ts)&&pkr_schema_validate(&ts->packed)==DEC_OK;
+}
+/* Bind with every cell NULL. Enough for an insert: each live cell is then supplied,
+ * defaulted, stamped or set NULL before composition. */
+static void prepared_blank(const TypedSchema *ts,TypedPrepared *p){
     if(p->schema)typed_prepared_free(p);
     typed_prepared_bind(p,ts);p->checked=1;p->bytes=ts->packed.prefix+ts->packed.directory;
     for(int i=0;i<ts->nfields;i++)p->cells[i]=(PkrCell){NULL,0,1};
+}
+int typed_prepared_zero(const TypedSchema *ts,TypedPrepared *p,char *err,size_t cap){
+    if(!p||!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
+    prepared_blank(ts,p);
     /* Zero cells that need no allocation point at shared read-only zero bytes
      * (cells are const views; only owned[] is ever freed). */
     static const uint8_t zero_bytes[64]={0};
@@ -287,9 +302,9 @@ int typed_prepared_zero(const TypedSchema *ts,TypedPrepared *p,char *err,size_t 
     memset(p->seen,0,(size_t)ts->nfields*sizeof(p->seen[0]));return 0;
 fail:typed_prepared_free(p);return -1;
 }
-int typed_prepared_old(const TypedSchema *ts,const SlotcaskOldRecord *old,
-                        TypedPrepared *p,char *err,size_t cap){
-    if(!p||!old||!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid OLD");
+static int prepared_old(const TypedSchema *ts,const SlotcaskOldRecord *old,
+                        TypedPrepared *p,int schema_ok,char *err,size_t cap){
+    if(!p||!old||(!schema_ok&&!packed_schema_ok(ts)))return row_error(err,cap,EINVAL,"invalid OLD");
     size_t retained=p->schema?prepared_heap_used(p):0;
     size_t available=retained<g_query_buffer_max_bytes?g_query_buffer_max_bytes-retained:0;
     if(!typed_packed_render_allowance(ts,old->value,old->vlen,old->hdr2,NULL,available))
@@ -309,6 +324,10 @@ int typed_prepared_old(const TypedSchema *ts,const SlotcaskOldRecord *old,
     }
     return 0;
 fail:typed_prepared_free(p);return row_error(err,cap,EILSEQ,"invalid OLD field");
+}
+int typed_prepared_old(const TypedSchema *ts,const SlotcaskOldRecord *old,
+                        TypedPrepared *p,char *err,size_t cap){
+    return prepared_old(ts,old,p,0,err,cap);
 }
 static int prepared_defaults_mode(TypedPrepared *p,const char *root,const char *object,
     int defer_ac,unsigned flags,char *err,size_t cap){
@@ -369,11 +388,27 @@ int typed_prepared_alloc(const TypedPrepared *p,uint8_t **out,size_t *len,
                           char *err,size_t cap){
     if(!out||!len)return row_error(err,cap,EINVAL,"invalid output");
     *out=NULL;*len=0;if(prepared_valid(p,err,cap))return -1;
-    size_t need=0;dec_status st=pkr_measure(&p->schema->packed,p->cells,(size_t)p->schema->nfields,&need);
+    const PkrSchema *ps=&p->schema->packed;size_t nf=(size_t)p->schema->nfields;
+    size_t need=0;dec_status st=p->trusted?pkr_measure_trusted(ps,p->cells,nf,&need):pkr_measure(ps,p->cells,nf,&need);
     if(st!=DEC_OK)return row_error(err,cap,st==DEC_ERR_NOMEM?ENOMEM:EINVAL,"record sizing failed");
     if(prepared_heap_used(p)>g_query_buffer_max_bytes||need>g_query_buffer_max_bytes-prepared_heap_used(p))return row_error(err,cap,ENOMEM,"query memory buffer exceeded");
     uint8_t *buf=malloc(need);if(!buf)return row_error(err,cap,ENOMEM,"oom");
-    size_t used=0;if(typed_prepared_compose(p,buf,need,&used,err,cap)){free(buf);return -1;}
+    size_t used=0;
+    if(!p->trusted){
+        if(typed_prepared_compose(p,buf,need,&used,err,cap)){free(buf);return -1;}
+    }else{
+        if(pkr_compose_measured(ps,p->cells,nf,buf,need)!=DEC_OK){
+            free(buf);return row_error(err,cap,EINVAL,"record composition failed");}
+        used=need;
+#ifdef TEST_BUILD
+        {
+            uint8_t *strict=malloc(need);size_t su=0;
+            if(strict&&!typed_prepared_compose(p,strict,need,&su,NULL,0))
+                assert(su==used&&!memcmp(strict,buf,used));
+            free(strict);
+        }
+#endif
+    }
     *out=buf;*len=used;return 0;
 }
 
@@ -447,12 +482,13 @@ static const char *row_json_space_n(const char *p,const char *end){
     while(p<end&&(*p==' '||*p=='\t'||*p=='\r'||*p=='\n'))p++;
     return p;
 }
-static int row_json_string_n(const char **cursor,const char *end){
+static int row_json_string_esc(const char **cursor,const char *end,int *escaped){
     const unsigned char *p=(const unsigned char*)*cursor;
     if(p>=end||*p++!='"')return -1;
     while(p<end&&*p!='"'){
         if(*p<0x20)return -1;
         if(*p++!='\\')continue;
+        if(escaped)*escaped=1;
         if(p>=end)return -1;
         unsigned char c=*p++;
         if(c=='u'){
@@ -465,6 +501,9 @@ static int row_json_string_n(const char **cursor,const char *end){
     }
     if(p>=end||*p!='"')return -1;
     *cursor=(const char*)p+1;return 0;
+}
+static int row_json_string_n(const char **cursor,const char *end){
+    return row_json_string_esc(cursor,end,NULL);
 }
 static int row_json_value_n(const char **cursor,unsigned depth,const char *end){
     const char *p=row_json_space_n(*cursor,end);
@@ -662,18 +701,27 @@ static int row_compute_apply(TypedPrepared *p,const SlotcaskOldRecord *old,
     return 0;
 }
 
+/* Insert only: start from NULL cells, because the caller supplies, defaults,
+ * stamps or sets NULL every live cell before composing. Not a public flag. */
+#define PREP_BLANK 0x80000000u
 static int prepare_json_n(const TypedSchema *ts,const char *json,size_t len,int defaults,
                           const char *root,const char *object,TypedPrepared *out,const SlotcaskOldRecord *old,int computed,
                           unsigned flags,char *err,size_t cap){
     if(!json||len==0||len==SIZE_MAX||(uintptr_t)json>UINTPTR_MAX-len)
         return row_error(err,cap,EINVAL,"invalid record JSON");
     if(len>=g_query_buffer_max_bytes/8)return row_error(err,cap,ENOMEM,"query memory buffer exceeded");
-    if(memchr(json,0,len))return row_error(err,cap,EINVAL,"invalid record JSON");
     const char *end=json+len;
-    const char *valid=json;
-    if(row_json_value_n(&valid,0,end)||row_json_space_n(valid,end)!=end)
-        return row_error(err,cap,EINVAL,"invalid record JSON");
-    if(old?typed_prepared_old(ts,old,out,err,cap):typed_prepared_zero(ts,out,err,cap))return -1;
+    if(!(flags&TYPED_PREP_VALIDATED)){
+        if(memchr(json,0,len))return row_error(err,cap,EINVAL,"invalid record JSON");
+        const char *valid=json;
+        if(row_json_value_n(&valid,0,end)||row_json_space_n(valid,end)!=end)
+            return row_error(err,cap,EINVAL,"invalid record JSON");
+    }
+    if(old){if(prepared_old(ts,old,out,(flags&TYPED_PREP_SCHEMA_OK)!=0,err,cap))return -1;}
+    else if(flags&PREP_BLANK)prepared_blank(ts,out);   /* the insert caller checked the schema */
+    else if(typed_prepared_zero(ts,out,err,cap))return -1;   /* omitted fields keep zero values */
+    out->trusted=(flags&TYPED_PREP_SCHEMA_OK)!=0;
+    int next_field=0;   /* the name search starts after the last match */
     RowCompute computes[MAX_FIELDS];
     if(computed)memset(computes,0,(size_t)ts->nfields*sizeof(computes[0]));
     const char *p=row_json_space_n(json,end);if(p>=end||*p++!='{')goto bad;
@@ -683,17 +731,18 @@ static int prepare_json_n(const TypedSchema *ts,const char *json,size_t len,int 
         if(*p=='}'){p++;break;}
         if(!first){if(*p++!=',')goto bad;p=row_json_space_n(p,end);if(p>=end)goto bad;}
         if(*p!='"')goto bad;
-        const char *key=p+1,*after=p;
-        if(row_json_string_n(&after,end))goto bad;
+        const char *key=p+1,*after=p;int key_escaped=0;
+        if(row_json_string_esc(&after,end,&key_escaped))goto bad;
         size_t kn=(size_t)(after-key-1);p=row_json_space_n(after,end);
         if(p>=end||*p++!=':')goto bad;
         p=row_json_space_n(p,end);
-        const char *v=p;
-        if(row_json_value_n(&p,0,end))goto bad;
+        const char *v=p;int escaped=0;
+        if(p<end&&*p=='"'){if(row_json_string_esc(&p,end,&escaped))goto bad;}
+        else if(row_json_value_n(&p,0,end))goto bad;
         size_t n=(size_t)(p-v);char *owned_name=NULL;const char *name=NULL;size_t name_len=0;
         /* Longer encoded keys cannot equal a <=255-byte schema name. */
         if(kn<=6*(sizeof(ts->fields[0].name)-1)){
-            if(!memchr(key,'\\',kn)){name=key;name_len=kn;}
+            if(!key_escaped){name=key;name_len=kn;}
             else{
                 errno=0;
                 if(json_unescape_string(key,kn,&owned_name,&name_len)){
@@ -703,10 +752,10 @@ static int prepare_json_n(const TypedSchema *ts,const char *json,size_t len,int 
             }
         }
         int hit=0;
-        for(int i=0;name&&i<ts->nfields;i++){
+        for(int k=0,i=next_field;name&&k<ts->nfields;k++,i=i+1<ts->nfields?i+1:0){
             const TypedField *f=&ts->fields[i];
             if(f->removed||name_len!=(size_t)f->name_len||memcmp(f->name,name,name_len))continue;
-            hit=1;
+            hit=1;next_field=i+1<ts->nfields?i+1:0;
             int quoted=n>=2&&v[0]=='"'&&v[n-1]=='"';
             if(!quoted&&(v[0]=='{'||v[0]=='[')){
                 if(!computed||!old||v[0]!='{'){free(owned_name);goto bad;}
@@ -718,7 +767,7 @@ static int prepare_json_n(const TypedSchema *ts,const char *json,size_t len,int 
             computes[i]=(RowCompute){0};
             TypedInput in={quoted?v+1:v,quoted?n-2:n,1,
                 (uint8_t)(!quoted&&json_span_is_null(v,n)),(uint8_t)quoted};
-            if(typed_prepared_set(out,(size_t)i,&in,err,cap)){free(owned_name);goto fail;}
+            if(prepared_set(out,(size_t)i,&in,(flags&TYPED_PREP_BORROW)!=0,quoted&&!escaped,err,cap)){free(owned_name);goto fail;}
             break;
         }
         if(!hit&&(flags&TYPED_PREP_STRICT)){
@@ -767,6 +816,13 @@ int typed_json_validate(const char *json){
         return row_error(NULL,0,EINVAL,"invalid JSON");
     return 0;
 }
+int typed_json_walk_string(const char **cursor,const char *end,int *escaped){
+    *escaped=0;
+    return row_json_string_esc(cursor,end,escaped);
+}
+int typed_json_walk_value(const char **cursor,unsigned depth,const char *end){
+    return row_json_value_n(cursor,depth,end);
+}
 int typed_json_validate_span(const char *json,size_t len){
     if(!json||len==0||len==SIZE_MAX||(uintptr_t)json>UINTPTR_MAX-len||memchr(json,0,len))
         return row_error(NULL,0,EINVAL,"invalid JSON");
@@ -790,6 +846,10 @@ static int prepared_insert_finish(TypedPrepared *p,const SlotcaskOldRecord *old,
             rc=replace_cell(p,(size_t)i,NULL,span.data,span.len,span.is_null,err,cap);
         }
     }else rc=typed_prepared_stamp(p,DK_AUTO_CREATE,err,cap);
+#ifdef TEST_BUILD
+    for(int i=0;!rc&&i<ts->nfields;i++)
+        assert(ts->fields[i].removed||p->seen[i]||ts->fields[i].default_kind==DK_AUTO_CREATE);
+#endif
     if(!rc)rc=typed_prepared_alloc(p,out,len,err,cap);
     return rc;
 }
@@ -803,7 +863,7 @@ int typed_insert_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
     *out=NULL;*len=0;
     if(!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
     TypedPrepared p;typed_prepared_init(&p);
-    int rc=prepare_json(ts,json,0,root,object,&p,NULL,0,flags,err,cap);
+    int rc=prepare_json(ts,json,0,root,object,&p,NULL,0,flags|PREP_BLANK,err,cap);
     if(!rc)rc=prepared_defaults_mode(&p,root,object,1,flags,err,cap);
     if(!rc)rc=prepared_insert_finish(&p,old,out,len,err,cap);
     typed_prepared_free(&p);return rc;
@@ -813,9 +873,9 @@ int typed_insert_alloc_span_ex(const TypedSchema *ts,const SlotcaskOldRecord *ol
     uint8_t **out,size_t *out_len,char *err,size_t cap){
     if(!out||!out_len)return row_error(err,cap,EINVAL,"invalid output");
     *out=NULL;*out_len=0;
-    if(!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
+    if(!(flags&TYPED_PREP_SCHEMA_OK)&&!packed_schema_ok(ts))return row_error(err,cap,EINVAL,"invalid packed schema");
     TypedPrepared p;typed_prepared_init(&p);
-    int rc=prepare_json_n(ts,json,len,0,root,object,&p,NULL,0,flags,err,cap);
+    int rc=prepare_json_n(ts,json,len,0,root,object,&p,NULL,0,flags|PREP_BLANK,err,cap);
     if(!rc)rc=prepared_defaults_mode(&p,root,object,1,flags,err,cap);
     if(!rc)rc=prepared_insert_finish(&p,old,out,out_len,err,cap);
     typed_prepared_free(&p);return rc;
@@ -835,13 +895,15 @@ int typed_insert_inputs_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *
     uint8_t **out,size_t *len,char *err,size_t cap){
     if(!out||!len)return row_error(err,cap,EINVAL,"invalid output");
     *out=NULL;*len=0;
-    if(!packed_schema_ok(ts)||!inputs)return row_error(err,cap,EINVAL,"invalid packed inputs");
+    if((!(flags&TYPED_PREP_SCHEMA_OK)&&!packed_schema_ok(ts))||!inputs)return row_error(err,cap,EINVAL,"invalid packed inputs");
     TypedPrepared p;typed_prepared_init(&p);
-    int rc=typed_prepared_zero(ts,&p,err,cap);
+    prepared_blank(ts,&p);p.trusted=(flags&TYPED_PREP_SCHEMA_OK)!=0;
+    int borrow=(flags&TYPED_PREP_BORROW)!=0;
+    int rc=0;
     for(int i=0;!rc&&i<ts->nfields;i++){
         const TypedField *f=&ts->fields[i];
         if(f->removed)continue;
-        if(inputs[i].supplied)rc=typed_prepared_set(&p,(size_t)i,&inputs[i],err,cap);
+        if(inputs[i].supplied)rc=prepared_set(&p,(size_t)i,&inputs[i],borrow,0,err,cap);
         else if(f->type==FT_VARCHAR&&f->not_null&&f->default_kind==DK_NONE){
             TypedInput empty={"",0,1,0,0};
             rc=typed_prepared_set(&p,(size_t)i,&empty,err,cap);
@@ -868,7 +930,7 @@ int typed_update_computed_alloc_span_ex(const TypedSchema *ts,const SlotcaskOldR
     const char *json,size_t len,unsigned flags,uint8_t **out,size_t *out_len,char *err,size_t cap){
     if(!out||!out_len)return row_error(err,cap,EINVAL,"invalid output");
     *out=NULL;*out_len=0;
-    if(!packed_schema_ok(ts)||!old)return row_error(err,cap,EINVAL,"invalid update");
+    if((!(flags&TYPED_PREP_SCHEMA_OK)&&!packed_schema_ok(ts))||!old)return row_error(err,cap,EINVAL,"invalid update");
     TypedPrepared p;typed_prepared_init(&p);
     int rc=prepare_json_n(ts,json,len,0,NULL,NULL,&p,old,1,flags,err,cap);
     if(!rc)rc=typed_prepared_stamp(&p,DK_AUTO_UPDATE,err,cap);
@@ -880,18 +942,24 @@ int typed_update_computed_alloc(const TypedSchema *ts,const SlotcaskOldRecord *o
     return typed_update_computed_alloc_ex(ts,old,json,0,out,len,err,cap);
 }
 
-int typed_update_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
-                         const TypedInput *inputs,int stamp,uint8_t **out,
+int typed_update_alloc_ex(const TypedSchema *ts,const SlotcaskOldRecord *old,
+                         const TypedInput *inputs,int stamp,unsigned flags,uint8_t **out,
                          size_t *len,char *err,size_t cap){
     if(!out||!len)return row_error(err,cap,EINVAL,"invalid output");
     *out=NULL;*len=0;if(!ts||!old)return row_error(err,cap,EINVAL,"invalid update");
     TypedPrepared p;typed_prepared_init(&p);
-    int rc=typed_prepared_old(ts,old,&p,err,cap);
+    int rc=prepared_old(ts,old,&p,(flags&TYPED_PREP_SCHEMA_OK)!=0,err,cap);
+    if(!rc)p.trusted=(flags&TYPED_PREP_SCHEMA_OK)!=0;
     if(!rc&&inputs)for(int i=0;i<ts->nfields;i++){
-        if(typed_prepared_set(&p,(size_t)i,&inputs[i],err,cap)){rc=-1;break;}}
+        if(prepared_set(&p,(size_t)i,&inputs[i],(flags&TYPED_PREP_BORROW)!=0,0,err,cap)){rc=-1;break;}}
     if(!rc&&stamp)rc=typed_prepared_stamp(&p,DK_AUTO_UPDATE,err,cap);
     if(!rc)rc=typed_prepared_alloc(&p,out,len,err,cap);
     typed_prepared_free(&p);return rc;
+}
+int typed_update_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
+                         const TypedInput *inputs,int stamp,uint8_t **out,
+                         size_t *len,char *err,size_t cap){
+    return typed_update_alloc_ex(ts,old,inputs,stamp,0,out,len,err,cap);
 }
 int typed_transfer_ac_alloc(const TypedSchema *ts,const SlotcaskOldRecord *old,
                              const uint8_t *value,size_t vlen,uint8_t **out,
