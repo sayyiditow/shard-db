@@ -1321,15 +1321,37 @@ static int bulk_delim_parse(const JsonObj *req, char *out) {
     if (bad) { OUT("{\"error\":\"delimiter must be a single character\"}\n"); return 1; }
     return 0;
 }
+/* Set around a request whose text belongs to this thread and is not read again
+   as sent: inline `data` is then decoded over itself. */
+static __thread int t_request_writable;
+#ifdef TEST_BUILD
+static long g_test_inline_data_in_place;
+long inline_data_in_place_for_test(void) {
+    return __atomic_load_n(&g_test_inline_data_in_place, __ATOMIC_RELAXED);
+}
+#endif
 /* Inline `data` must be a JSON string. 0 = ok (*data NULL when the member is absent),
-   1 = reply printed. */
-static int bulk_data_parse(const JsonObj *req, char **data, size_t *len) {
-    *data = NULL; *len = 0;
+   1 = reply printed. *owned is what the caller frees: NULL when *data lies in the
+   request buffer. */
+static int bulk_data_parse(const JsonObj *req, const char **data, size_t *len,
+                           char **owned) {
+    *data = NULL; *len = 0; *owned = NULL;
     const char *dv; size_t dl;
     if (!json_obj_get(req, "data", &dv, &dl)) return 0;
     if (dl < 2 || dv[0] != '"') { OUT("{\"error\":\"invalid data\"}\n"); return 1; }
-    *data = json_obj_strdup_unescaped(req, "data", len);
-    if (!*data) { OUT("{\"error\":\"invalid data\"}\n"); return 1; }
+    if (t_request_writable) {
+        const char *v; size_t vl;
+        if (json_obj_unquoted(req, "data", &v, &vl) &&
+            json_unescape_into(v, vl, (char *)v, len, 0) == 0) {
+            *data = v;
+#ifdef TEST_BUILD
+            __atomic_add_fetch(&g_test_inline_data_in_place, 1, __ATOMIC_RELAXED);
+#endif
+        }
+    } else {
+        *data = *owned = json_obj_strdup_unescaped(req, "data", len);
+    }
+    if (!*data) { *len = 0; OUT("{\"error\":\"invalid data\"}\n"); return 1; }
     return 0;
 }
 
@@ -3145,15 +3167,16 @@ btheal_regate:
            real newlines; a non-string or undecodable `data` is `invalid data`
            (never a silent fall-through to `file`). */
         size_t data_len = 0;
-        char *data = NULL;
+        const char *data = NULL;
+        char *data_owned = NULL;
         int ifne = json_obj_is_true(&req, "if_not_exists");
         int dry = json_obj_is_true(&req, "dry_run");
         char d = ',';
-        if (bulk_data_parse(&req, &data, &data_len) || bulk_delim_parse(&req, &d)) {
-            free(data);
+        if (bulk_data_parse(&req, &data, &data_len, &data_owned) || bulk_delim_parse(&req, &d)) {
+            free(data_owned);
         } else if (data) {
             cmd_bulk_insert_delimited_string_ex(db_root, object, data, data_len, d, ifne, dry);
-            free(data);
+            free(data_owned);
         } else if (file && !server_paths_allowed(client_ip, &req)) {
             OUT("{\"error\":\"server-local file paths require a trusted address or a global admin token; send the data inline\"}\n");
         } else if (file) {
@@ -3225,10 +3248,11 @@ btheal_regate:
         int crit = 0, lim = 0, dry = 0;
         char *file = json_obj_strdup(&req, "file");
         size_t data_len = 0;
-        char *data = NULL;
+        const char *data = NULL;
+        char *data_owned = NULL;
         char d = ',';
         if (bulk_req_check(&req, BK_UPD_DELIM, &crit, &lim, &dry) ||
-            bulk_data_parse(&req, &data, &data_len) || bulk_delim_parse(&req, &d)) {
+            bulk_data_parse(&req, &data, &data_len, &data_owned) || bulk_delim_parse(&req, &d)) {
             /* reply printed */
         } else if (data) {
             cmd_bulk_update_delimited_string_ex(db_root, object, data, data_len, d, dry);
@@ -3239,7 +3263,7 @@ btheal_regate:
         } else {
             OUT("{\"error\":\"Missing file or data\"}\n");
         }
-        free(data); free(file);
+        free(data_owned); free(file);
     } else if (strcmp(mode, "vacuum") == 0) {
         /* Optional flags: "compact":true and "splits":N route to rebuild_object;
            no flags means fast in-place tombstone reclaim. */
@@ -3652,6 +3676,9 @@ void server_process_fast(const char *db_root, const char *line, const char *clie
     while (*trimmed == ' ') trimmed++;
     uint64_t t0 = (g_slow_query_ms > 0) ? now_ms() : 0;
     int is_json = (*trimmed == '{');
+    /* The slow log prints the request as sent; `data` may be decoded in place. */
+    char sent[sizeof(((SlowQueryEntry *)0)->query)] = {0};
+    if (t0 && is_json) memcpy(sent, trimmed, strnlen(trimmed, sizeof(sent) - 1));
 
     /* Reset any stale per-request timeout from a previous request on this
        worker thread. dispatch_json_query will overwrite it for JSON requests
@@ -3924,7 +3951,7 @@ timing:
             log_slow_query(mode ? mode : (is_json ? "" : "legacy"),
                            dir_s ? dir_s : "",
                            obj_s ? obj_s : "",
-                           trimmed,
+                           is_json ? sent : trimmed,
                            (uint32_t)dt);
             free(mode); free(dir_s); free(obj_s);
         }
@@ -4051,7 +4078,9 @@ void *worker_thread(void *arg) {
 
                 t_response_abort = 0;
                 t_find_timeout_after_rows = 0;
+                t_request_writable = 1;   /* `line` is overwritten by the next fgets */
                 server_process_fast(wa->db_root, line, client_ip);
+                t_request_writable = 0;
                 if (t_response_abort) {
                     /* CSV find timed out after at least one row: no frame
                        separator, close the connection so the client sees
