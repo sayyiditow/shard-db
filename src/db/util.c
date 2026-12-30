@@ -582,18 +582,15 @@ char *json_obj_strdup_unescaped(const JsonObj *o, const char *key, size_t *out_l
     return buf;
 }
 
-/* Key decoder (slice 2). Decodes JSON escapes into exact key bytes. A valid
-   surrogate-pair escape becomes one 4-byte UTF-8 sequence (so the escaped and
-   raw spellings of one character are one key); a lone surrogate is invalid.
-   validate: 0 = none, 1 = reject NUL and bytes < 0x20, 2 = reject NUL only.
-   Returns 0 ok, -1 invalid input, -2 out of memory (errno ENOMEM). *out is NULL
-   on failure. */
-int json_unescape_key(const char *in, size_t in_len, char **out, size_t *out_len,
-                      int validate) {
-    if (!out || !out_len) return -1;
-    *out = NULL; *out_len = 0;
-    char *buf = malloc(in_len + 1);
-    if (!buf) { errno = ENOMEM; return -2; }
+/* Decode into `buf`, which holds at least in_len + 1 bytes and may be `in`
+   itself: every escape decodes to fewer bytes than it occupies, so the write
+   position never passes the read position. A valid surrogate-pair escape
+   becomes one 4-byte UTF-8 sequence (so the escaped and raw spellings of one
+   character are one key); a lone surrogate is invalid. validate: 0 = none,
+   1 = reject NUL and bytes < 0x20, 2 = reject NUL only. Returns 0, or -1 on
+   invalid input (`buf` is then unspecified). */
+int json_unescape_into(const char *in, size_t in_len, char *buf, size_t *out_len,
+                       int validate) {
     size_t op = 0;
     for (size_t i = 0; i < in_len; i++) {
         unsigned char c = (unsigned char)in[i];
@@ -662,11 +659,27 @@ int json_unescape_key(const char *in, size_t in_len, char **out, size_t *out_len
         }
     }
     buf[op] = '\0';
-    *out = buf; *out_len = op;
+    *out_len = op;
     return 0;
 bad:
-    free(buf);
     return -1;
+}
+
+/* Key decoder (slice 2): json_unescape_into with its own buffer. Returns 0 ok,
+   -1 invalid input, -2 out of memory (errno ENOMEM). *out is NULL on failure. */
+int json_unescape_key(const char *in, size_t in_len, char **out, size_t *out_len,
+                      int validate) {
+    if (!out || !out_len) return -1;
+    *out = NULL; *out_len = 0;
+    char *buf = malloc(in_len + 1);
+    if (!buf) { errno = ENOMEM; return -2; }
+    size_t op = 0;
+    if (json_unescape_into(in, in_len, buf, &op, validate) != 0) {
+        free(buf);
+        return -1;
+    }
+    *out = buf; *out_len = op;
+    return 0;
 }
 
 /* Request-key accessor: 1 present and valid, 0 absent, -1 invalid, -2 OOM. */

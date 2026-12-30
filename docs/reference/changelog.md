@@ -4,6 +4,12 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (inline CSV decoded in place)
+
+- `bulk-insert-delimited` and `bulk-update-delimited` with inline `data` no longer make a second copy of the payload on the server, which lowers the peak memory of each such request by about the payload size.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (parallel bulk preparation)
 
 - Bulk inserts and updates with at least 2 MiB of records, starting while no other request of that size is preparing, now prepare them on the compute pool (3 or more threads): JSON and CSV parsing, duplicate checks, shard placement and index staging. Replies, stored data and generated keys are the same as before. Smaller requests, and large ones that start while another is preparing, run as they did. On a busy pool the chunks wait their turn and that counts against the request's timeout.

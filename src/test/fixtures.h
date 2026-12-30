@@ -171,6 +171,7 @@ long test_env_ctl_get_cursor_prefilter_skips(TestEnv *env);
    control channel). */
 int test_env_ctl_reset_pass1_parallel(TestEnv *env);
 int test_env_ctl_get_pass1_parallel(TestEnv *env);
+int test_env_ctl_get_inline_in_place(TestEnv *env);
 unsigned long long test_env_ctl_btheal(TestEnv *env, int op, unsigned long long b,
                                        const char *text);
 /* Growth back-off seam (F7d): override the daemon's bitmap-remap retry
