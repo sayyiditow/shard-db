@@ -466,7 +466,8 @@ static int test_bulk_par_concurrent(void) {
     atomic_store(&g_shard_test_bulk_hold, 1);
     BpqCall first = {db, body, NULL};
     pthread_t thread;
-    int started = !pthread_create(&thread, NULL, bpq_first, &first);
+    /* A request needs the server's 8 MB stack; macOS threads default to 512 KB. */
+    int started = !db_thread_create(&thread, bpq_first, &first);
     ASSERT_TRUE(started, "first caller started");
     for (int i = 0; i < 30000 && atomic_load(&g_shard_test_bulk_hold) != 2; i++) usleep(1000);
     ASSERT_EQ_INT(atomic_load(&g_shard_test_bulk_hold), 2, "the first request holds its turn");
