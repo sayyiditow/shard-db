@@ -520,6 +520,10 @@ If the process dies between steps 2 and 4, the segment bytes are orphaned (no kf
 
 Tombstone (`delete`) is the same sequence with `flag=2` and no segment write. Update is read-old-then-write-new (the old segment bytes become orphaned + reclaimable by vacuum or the snake-game pool).
 
+## Parallel bulk preparation
+
+A bulk insert or update with at least 2 MiB of records, on a compute pool of at least 3 threads, is prepared on that pool before the storage engine starts (`typed_bulk_insert.c`), provided no other request of that size was preparing when it started; otherwise it is prepared on its own thread, as smaller requests are. The records text is cut at record boundaries (JSON) or line ends (CSV) into at most about 64 chunks. Workers share only a lock-free duplicate table and atomic budget counters; each writes its own rows. Sequence numbers are still drawn once, on the request thread, and assigned in input order. The request holds the object's read lock, as all of a bulk write does, but no kf-shard or index lock during this phase. The chunks queue behind other work on the pool and that wait counts against the request's timeout, so on a busy pool a short timeout can report `query_timeout` before anything is written.
+
 ## Parallel scan workers
 
 For any `find` / `count` / `aggregate` without an index, the scan path spawns `THREADS` parallel workers (default `4 × nproc`). Each worker:

@@ -126,6 +126,8 @@ enum {
 #define TEST_HOOK_GET_BTHEAL_CTL 16
 /* GET_GLOBALS: how many cursor finds skipped their prefilter KeySet build. */
 #define TEST_HOOK_GET_CURSOR_PREFILTER_SKIPS 17
+#define TEST_HOOK_GET_INLINE_IN_PLACE 18
+long inline_data_in_place_for_test(void);
 /* Restore park sites (INSTALL .phase): SWAPPED = after the renames, before
    the commit fsyncs; COMMITTED = after the commit, before the stage delete. */
 #define TEST_HOOK_KIND_RESTORE_PARK_SWAPPED 5
@@ -537,6 +539,8 @@ static void *test_control_thread_main(void *arg) {
                     val = index_sync_test_log_hash((int)(int64_t)msg.a);
                 else if (msg.phase == TEST_HOOK_GET_CURSOR_PREFILTER_SKIPS)
                     val = (uint64_t)cursor_prefilter_skips_for_test();
+                else if (msg.phase == TEST_HOOK_GET_INLINE_IN_PLACE)
+                    val = (uint64_t)inline_data_in_place_for_test();
                 else if (msg.phase == TEST_HOOK_GET_BTHEAL_CTL) {
                     msg.text[sizeof msg.text - 1] = '\0';
                     val = btheal_test_ctl((int)msg.a, msg.b, msg.text);

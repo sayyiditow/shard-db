@@ -262,6 +262,14 @@ extern _Atomic size_t g_shard_test_bulk_used_at_check;
 extern _Atomic size_t g_shard_test_bulk_key_hashes;
 extern _Atomic unsigned long long g_shard_test_bulk_build_enomem_mask;
 extern _Atomic int g_shard_test_bulk_publish_fail_shard;
+/* Non-zero: prepare on the pool with chunks of this many bytes, whatever the input size. */
+extern size_t g_typed_bulk_chunk_bytes;
+extern _Atomic size_t g_shard_test_bulk_par_parses;
+extern _Atomic int g_typed_bulk_preparing;
+/* Requests counted in g_typed_bulk_preparing; non-zero expire = chunk tasks see a passed deadline. */
+extern _Atomic size_t g_shard_test_bulk_turns;
+extern _Atomic int g_shard_test_bulk_worker_expire;
+extern _Atomic int g_shard_test_bulk_hold;
 /* Budgeted bulk delete / criteria update (query_bulk.c): chunks executed,
  * the largest per-chunk need, the bytes held beside the chunks, value-size
  * lookups, the largest held+used+estimate of any criteria-update chunk, and a
@@ -366,6 +374,11 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bulk_key_hashes, 0);
     atomic_store(&g_shard_test_bulk_build_enomem_mask, 0);
     atomic_store(&g_shard_test_bulk_publish_fail_shard, 0);
+    g_typed_bulk_chunk_bytes = 0;
+    atomic_store(&g_shard_test_bulk_par_parses, 0);
+    atomic_store(&g_shard_test_bulk_turns, 0);
+    atomic_store(&g_shard_test_bulk_worker_expire, 0);
+    atomic_store(&g_shard_test_bulk_hold, 0);
     atomic_store(&g_shard_test_bulk_del_chunks, 0);
     atomic_store(&g_shard_test_bulk_del_need, 0);
     atomic_store(&g_shard_test_bulk_del_held, 0);

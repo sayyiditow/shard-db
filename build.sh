@@ -548,6 +548,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_bulk_reserve.c \
     src/test/cases/test_bulk_memory_diet.c \
     src/test/cases/test_bulk_prep_passes.c \
+    src/test/cases/test_bulk_prep_parallel.c \
     src/test/cases/test_bulk_merge_budget.c \
     src/test/cases/test_seg_preextend.c \
     src/test/cases/test_slotcask_block_reserve.c \
@@ -560,6 +561,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_r1_routes.c src/test/cases/test_r2_predicate_verification.c \
     src/test/cases/test_get_multi_matching.c \
     src/test/cases/test_read_buffer.c \
+    src/test/cases/test_inline_csv_in_place.c \
     src/test/cases/test_version_gate.c \
     src/test/cases/test_version_gate_2026_11.c \
     src/test/cases/test_datetime_evening.c \

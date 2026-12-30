@@ -944,6 +944,9 @@ int  json_unescape_key(const char *in, size_t in_len, char **out, size_t *out_le
 int  json_obj_key_unescaped(const JsonObj *o, const char *name, char **out, size_t *out_len, int validate);
 int  json_unescape_string(const char *in, size_t in_len,
                           char **out_buf, size_t *out_len);
+/* As json_unescape_key, into the caller's `buf` (in_len + 1 bytes; may be `in`).
+   0 or -1. */
+int  json_unescape_into(const char *in, size_t in_len, char *buf, size_t *out_len, int validate);
 int json_unescape_cstring(const char *in, size_t in_len,
                           char **out_buf, size_t *out_len);
 /* Convenience wrapper for the common dispatcher pattern:

@@ -1466,6 +1466,19 @@ int test_env_ctl_get_pass1_parallel(TestEnv *env) {
     return rep.kind == 4 /* TEST_HOOK_ACK */ ? (int)rep.a : -1;
 }
 
+int test_env_ctl_get_inline_in_place(TestEnv *env) {
+    /* GET_GLOBALS selector 18: inline `data` decoded in the request buffer. */
+    if (!env || env->test_control_fd < 0) return -1;
+    TestHookMessage msg = { .kind = 7 /* TEST_HOOK_GET_GLOBALS */,
+                            .phase = 18, .a = 0, .b = 0 };
+    if (test_hook_write_full(env->test_control_fd, &msg, sizeof(msg)) != 0)
+        return -1;
+    TestHookMessage rep = {0};
+    if (test_hook_read_full(env->test_control_fd, &rep, sizeof(rep)) != 0)
+        return -1;
+    return rep.kind == 4 /* TEST_HOOK_ACK */ ? (int)rep.a : -1;
+}
+
 int test_env_ctl_set_keyset_leaf_fail_alloc(TestEnv *env, int fail_n) {
     /* phase 10 = TEST_HOOK_SET_GLOBALS_KEYSET_LEAF_FAIL_ALLOC
        (test_control.c). a = countdown of per-leaf KeySet-build
