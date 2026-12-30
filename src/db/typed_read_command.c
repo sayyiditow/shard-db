@@ -1,6 +1,7 @@
 #include "typed_read_command.h"
 #include "query_internal.h"
 #include "packed_csv_command.h"
+#include "shard_test_ctl.h"
 #include <errno.h>
 #include <stdatomic.h>
 #include <limits.h>
@@ -340,6 +341,10 @@ static int read_open(ReadCommand *c,const FieldSchema *fs,const Schema *sc,const
 /* Retain the existing one-worker-per-touched-shard dispatch and batched
  * lookup/resolve-fetch paths. Only ownership, bounds and error status change. */
 typedef struct {size_t limit;_Atomic size_t used;} ReadMemory;
+#ifdef TEST_BUILD
+_Atomic size_t g_shard_test_get_multi_match_steps;
+_Atomic size_t g_shard_test_read_core_charge;
+#endif
 static int batch_take(ReadMemory *m,size_t n){
     size_t used=atomic_load(&m->used);
     do{if(used>m->limit||n>m->limit-used){errno=ENOBUFS;return -1;}}
@@ -353,7 +358,7 @@ typedef struct {
 } ReadEntry;
 typedef struct {
     SlotcaskDb *db;ReadCommand *parent;ReadMemory *memory;
-    ReadEntry **entries;size_t count;int error;
+    ReadEntry **entries;size_t count;int error;int schema_checked;
 } ReadShard;
 static const void *batch_key(const ReadEntry *e,const Schema *sc){return sc->auto_key==AK_NONE?(const void*)e->wire:(const void*)e->binary;}
 static void batch_parts_free(ReadEntry *e){
@@ -361,12 +366,12 @@ static void batch_parts_free(ReadEntry *e){
     e->tail=NULL;e->retained=0;
 }
 static uint32_t batch_u32(const uint8_t *p){return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3];}
+static int batch_schema_ok(const TypedSchema *ts){return pkr_schema_validate(&ts->packed)==DEC_OK&&ts->packed.nfields==(uint32_t)ts->nfields;}
 /* No allocation: reserve output plus actual numeric/display workspace before
  * any validator/renderer allocates. This scan is never a validity substitute. */
 static int batch_render_cost(const ReadCommand *c,const uint8_t *value,size_t len,size_t *cost){
     const TypedSchema *ts=c->fs->ts;size_t text=64,workspace=0;
     {
-        if(pkr_schema_validate(&ts->packed)!=DEC_OK||ts->packed.nfields!=(uint32_t)ts->nfields)return -1;
         if(!value||len<(size_t)ts->packed.prefix+ts->packed.directory)return -1;
         for(int i=0;i<ts->nfields;i++){
             const TypedField *f=&ts->fields[i];const PkrField *pf=&ts->packed.fields[i];
@@ -404,27 +409,31 @@ static int batch_render_cost(const ReadCommand *c,const uint8_t *value,size_t le
     if(text>(SIZE_MAX-workspace)/2||extra>SIZE_MAX-workspace-2*text)return -1;
     *cost=2*text+workspace+extra;return 0;
 }
-static int batch_fetch(const uint8_t hash[16],const void *key,size_t klen,const void *value,size_t len,uint8_t flags,void *ptr){
+static int batch_fetch_indexed(size_t idx,const uint8_t hash[16],const void *key,size_t klen,
+    const void *value,size_t len,uint8_t flags,void *ptr){
     ReadShard *w=ptr;
-    for(size_t i=0;i<w->count&&!w->error;i++){
-        ReadEntry *e=w->entries[i];
-        if(e->found||memcmp(e->hash,hash,16)||e->klen!=klen||memcmp(batch_key(e,w->parent->schema),key,klen))continue;
-        TypedReadOptions options=*w->parent->options;
-        ReadCommand row={.fs=w->parent->fs,.schema=w->parent->schema,.options=&options,
-            .began=w->parent->began,.key=key,.keylen=klen,.wire=e->wire,.wirelen=e->wirelen,.csv=w->parent->csv};
-        size_t reserve=0;
-        if(batch_render_cost(&row,value,len,&reserve)){w->error=EILSEQ;break;}
-        if(batch_take(w->memory,reserve)){w->error=errno;break;}
-        options.budget=reserve;
-        if(read_selection(&row)||read_deadline(&row)){}
-        else read_lookup(hash,key,klen,value,len,flags,&row);
-        size_t selection=row.selection?strlen(options.fields)+1:0;
-        free(row.selection);row.selection=NULL;row.retained-=selection;
-        if(row.error){w->error=row.error;read_free(&row);batch_release(w->memory,reserve);break;}
-        e->found=row.found;e->head=row.head;e->tail=row.tail;e->retained=row.retained;
-        batch_release(w->memory,reserve-row.retained);
+#ifdef TEST_BUILD
+    atomic_fetch_add(&g_shard_test_get_multi_match_steps,1);
+#endif
+    if(idx>=w->count){w->error=EINVAL;return 1;}
+    ReadEntry *e=w->entries[idx];
+    if(e->found||e->klen!=klen||memcmp(batch_key(e,w->parent->schema),key,klen))return 0;
+    if(!w->schema_checked){
+        if(!batch_schema_ok(w->parent->fs->ts)){w->error=EILSEQ;return 1;}
+        w->schema_checked=1;
     }
-    return w->error?1:0;
+    TypedReadOptions options=*w->parent->options;
+    ReadCommand row={.fs=w->parent->fs,.schema=w->parent->schema,.options=&options,
+        .began=w->parent->began,.key=key,.keylen=klen,.wire=e->wire,.wirelen=e->wirelen,.csv=w->parent->csv};
+    size_t reserve=0;
+    if(batch_render_cost(&row,value,len,&reserve)){w->error=EILSEQ;return 1;}
+    if(batch_take(w->memory,reserve)){w->error=errno;return 1;}
+    options.budget=reserve;
+    if(!read_deadline(&row))read_lookup(hash,key,klen,value,len,flags,&row);
+    if(row.error){w->error=row.error;read_free(&row);batch_release(w->memory,reserve);return 1;}
+    e->found=row.found;e->head=row.head;e->tail=row.tail;e->retained=row.retained;
+    batch_release(w->memory,reserve-row.retained);
+    return 0;
 }
 static void *batch_shard_worker(void *ptr){
     ReadShard *w=ptr;if(!w->count)return NULL;
@@ -432,7 +441,7 @@ static void *batch_shard_worker(void *ptr){
         uint8_t (*hashes)[16]=malloc(w->count*sizeof(*hashes));
         if(!hashes){w->error=ENOMEM;return NULL;}
         for(size_t i=0;i<w->count;i++)memcpy(hashes[i],w->entries[i]->hash,16);
-        if(slotcask_bulk_resolve_and_fetch_checked(w->db,hashes,w->count,w,batch_fetch)<0&&!w->error)w->error=errno?errno:EIO;
+        if(slotcask_kf_shard_fetch_checked(w->db,w->entries[0]->shard,(const uint8_t (*)[16])hashes,w->count,batch_fetch_indexed,w)<0&&!w->error)w->error=errno?errno:EIO;
         free(hashes);
     }else{
         SlotcaskBulkRec *records=calloc(w->count,sizeof(*records));
@@ -526,16 +535,19 @@ static int read_keys_json(ReadCommand *c,SlotcaskDb *db){
     for(size_t i=0;i<count;i++)counts[entries[i].shard]++;
     size_t total=0;
     for(int i=0;i<sc->splits;i++){starts[i]=total;total+=counts[i];if(counts[i])nworkers++;}
-    /* Admission covers the existing bulk readers' per-shard metadata while
-     * every worker runs with its original dispatch/handle lifetime. */
-    size_t per=(size_t)sc->splits*5*sizeof(size_t)+512;
-    if(nworkers>SIZE_MAX/per||count>SIZE_MAX/(3*sizeof(SlotcaskResolvedRec)+sizeof(SlotcaskBulkRec)+32)){c->error=ENOBUFS;goto done;}
-    size_t core=nworkers*per+count*(3*sizeof(SlotcaskResolvedRec)+sizeof(SlotcaskBulkRec)+32);
+    /* Admission covers what the get-multi shard fetch and the exists lookup
+     * allocate: a fixed per-worker allowance plus a per-key record. */
+    size_t per_key=c->options->kind==TYPED_READ_GET_MULTI?16+slotcask_kf_shard_fetch_bytes_per_hash():sizeof(SlotcaskBulkRec)+slotcask_bulk_lookup_bytes_per_rec();
+    if(nworkers>SIZE_MAX/512||count>SIZE_MAX/per_key||count*per_key>SIZE_MAX-nworkers*512){c->error=ENOBUFS;goto done;}
+    size_t core=nworkers*512+count*per_key;
+#ifdef TEST_BUILD
+    atomic_store(&g_shard_test_read_core_charge,core);
+#endif
     if(batch_take(&memory,core)||batch_take(&memory,nworkers*sizeof(*workers))){c->error=errno;goto done;}
     workers=calloc(nworkers,sizeof(*workers));if(!workers){c->error=ENOMEM;goto done;}
     for(size_t i=0;i<count;i++)ordered[starts[entries[i].shard]+fill[entries[i].shard]++]=&entries[i];
     size_t wi=0;
-    for(int i=0;i<sc->splits;i++)if(counts[i])workers[wi++]=(ReadShard){db,c,&memory,ordered+starts[i],counts[i],0};
+    for(int i=0;i<sc->splits;i++)if(counts[i])workers[wi++]=(ReadShard){db,c,&memory,ordered+starts[i],counts[i],0,0};
     parallel_for_io(batch_shard_worker,workers,(int)nworkers,sizeof(*workers));
     for(size_t i=0;i<nworkers;i++)if(workers[i].error&&!c->error)c->error=workers[i].error;
     free(workers);workers=NULL;free(ordered);ordered=NULL;free(counts);counts=NULL;free(starts);starts=NULL;free(fill);fill=NULL;
