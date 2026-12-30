@@ -295,6 +295,161 @@ static void run_large_value(void){
     free(text);free(want);free(one);rb_close(&f);
 }
 
+/* ---- charging: held buffer capacity is charged, capped at the old charge ---- */
+static void rb_seed_big(RbFixture *f,int count,size_t vlen){
+    char *value=malloc(vlen+1),*json=malloc(vlen+96);
+    ASSERT_TRUE(value&&json,"big value buffers");if(!value||!json){free(value);free(json);return;}
+    memset(value,'b',vlen);value[vlen]=0;
+    for(int i=0;i<count;i++){
+        char key[16];snprintf(key,sizeof(key),"k%05d",i);
+        snprintf(json,vlen+96,"{\"f0\":%d,\"f1\":\"%s\",\"f2\":\"%d.25\"}",i,value,i);
+        rb_seed_raw(f,key,6,json);
+    }
+    free(value);free(json);
+}
+static void run_uncharged(void){
+    shard_test_ctl_reset();
+    RbFixture f;if(rb_open(&f,4,1,"varchar:4096")){rb_close(&f);return;}
+    rb_seed_big(&f,200,2000);
+    char *keys=rb_keys_json(50);ASSERT_NOT_NULL(keys,"keys array");
+    int rc=0;
+    char *text=rb_read(&f,TYPED_READ_FETCH,NULL,NULL,NULL,200,64u<<20,&rc);
+    ASSERT_EQ_INT(rc,0,"uncharged fetch succeeds");free(text);
+    text=rb_read(&f,TYPED_READ_KEYS,NULL,NULL,NULL,200,64u<<20,&rc);
+    ASSERT_EQ_INT(rc,0,"uncharged keys succeeds");free(text);
+    text=rb_read(&f,TYPED_READ_GET_MULTI,NULL,NULL,keys,200,64u<<20,&rc);
+    ASSERT_EQ_INT(rc,0,"uncharged get-multi succeeds");free(text);
+    size_t un=atomic_load(&g_shard_test_read_uncharged_max);
+    TAP_DIAG("# uncharged buffer bytes (max): %zu\n",un);
+    ASSERT_TRUE(un==0,"no held buffer capacity is left uncharged");
+    free(keys);rb_close(&f);
+}
+
+/* smallest budget answered on perf/get-multi-matching @ a81e502, byte-precise */
+#define RB_BASE_MIN_F 120728
+#define RB_BASE_MIN_G 488235
+#define RB_BASE_MIN_C 9085
+static char *rb_emit_csv(RbFixture *f,const uint8_t *raw,size_t len,size_t budget,int *rc){
+    char *text=NULL;size_t size=0;FILE *out=open_memstream(&text,&size);
+    ASSERT_NOT_NULL(out,"csv emit stream");if(!out){*rc=-99;return NULL;}
+    *rc=typed_query_emit_row(out,"k00000",6,raw,len,PKR_FLAGS,&f->fs,(const char*[]){"f1"},1,
+        0,0,',',0,NULL,0,NULL,budget);
+    ASSERT_EQ_INT(fclose(out),0,"close csv emit stream");return text;
+}
+static void rb_check_shape(const char *label,char *full,int frc,char *text,int rc){
+    ASSERT_EQ_INT(frc,0,label);
+    ASSERT_EQ_INT(rc,0,label);
+    ASSERT_TRUE(text&&full&&!strcmp(text,full),label);
+    free(text);free(full);
+}
+static void run_base_shapes(void){
+    shard_test_ctl_reset();
+    int rc=0,frc=0;char *full,*text;
+    RbFixture f;if(rb_open(&f,1,1,"varchar:65536")){rb_close(&f);return;}
+    rb_seed_big(&f,2,40000);
+    full=rb_read(&f,TYPED_READ_FETCH,NULL,NULL,NULL,2,64u<<20,&frc);
+    text=rb_read(&f,TYPED_READ_FETCH,NULL,NULL,NULL,2,RB_BASE_MIN_F,&rc);
+    rb_check_shape("shape F (fetch) answered at the base minimum",full,frc,text,rc);
+    rb_close(&f);
+    RbFixture g;if(rb_open(&g,1,1,"varchar:65536")){rb_close(&g);return;}
+    rb_seed_big(&g,1,40000);
+    char *keys=rb_keys_json(1);ASSERT_NOT_NULL(keys,"keys array");
+    full=rb_read(&g,TYPED_READ_GET_MULTI,NULL,NULL,keys,1,64u<<20,&frc);
+    text=rb_read(&g,TYPED_READ_GET_MULTI,NULL,NULL,keys,1,RB_BASE_MIN_G,&rc);
+    rb_check_shape("shape G (get-multi) answered at the base minimum",full,frc,text,rc);
+    free(keys);rb_close(&g);
+    RbFixture c;if(rb_open(&c,1,1,"varchar:8192")){rb_close(&c);return;}
+    char json[6096];size_t pos=tappendf(json,sizeof(json),0,"{\"f0\":1,\"f1\":\"");
+    for(int i=0;i<3000;i++)pos=tappendf(json,sizeof(json),pos,"\\\"");
+    tappendf(json,sizeof(json),pos,"\",\"f2\":\"1.25\"}");
+    uint8_t *raw=NULL;size_t len=0;
+    if(rb_seed_raw(&c,"k00000",6,json)||typed_encode_alloc(c.ts,json,1,NULL,NULL,&raw,&len,NULL,0)){
+        ASSERT_TRUE(0,"encode shape C");rb_close(&c);return;
+    }
+    full=rb_emit_csv(&c,raw,len,64u<<20,&frc);
+    text=rb_emit_csv(&c,raw,len,RB_BASE_MIN_C,&rc);
+    rb_check_shape("shape C (csv cell) answered at the base minimum",full,frc,text,rc);
+    free(raw);rb_close(&c);
+}
+
+/* ---- large emit_row / columns_into guards ---- */
+#define RB_EMIT_LARGE_LEN 6051
+#define RB_EMIT_LARGE_FNV 16030346908186453864ULL
+#define RB_COLS_LARGE_LEN 6003
+#define RB_COLS_LARGE_FNV 11363847310007443229ULL
+static unsigned long long rb_fnv(const char *p,size_t n){
+    unsigned long long h=1469598103934665603ULL;
+    for(size_t i=0;i<n;i++){h^=(unsigned char)p[i];h*=1099511628211ULL;}
+    return h;
+}
+static void run_emit_large(void){
+    shard_test_ctl_reset();
+    RbFixture f;if(rb_open(&f,1,1,"varchar:8192")){rb_close(&f);return;}
+    rb_seed_big(&f,1,6000);
+    char *value=malloc(6001),*json=malloc(6096);
+    ASSERT_TRUE(value&&json,"emit large buffers");if(!value||!json){free(value);free(json);rb_close(&f);return;}
+    memset(value,'b',6000);value[6000]=0;
+    snprintf(json,6096,"{\"f0\":0,\"f1\":\"%s\",\"f2\":\"0.25\"}",value);
+    uint8_t *raw=NULL;size_t len=0;
+    int enc=typed_encode_alloc(f.ts,json,1,NULL,NULL,&raw,&len,NULL,0);
+    free(value);free(json);
+    ASSERT_EQ_INT(enc,0,"encode emit large value");if(enc){rb_close(&f);return;}
+    char *text=NULL;size_t size=0;FILE *out=open_memstream(&text,&size);
+    ASSERT_NOT_NULL(out,"emit large stream");if(!out){free(raw);rb_close(&f);return;}
+    int rc=typed_query_emit_row(out,"k00000",6,raw,len,PKR_FLAGS,&f.fs,NULL,0,0,0,0,0,NULL,0,NULL,1u<<20);
+    ASSERT_EQ_INT(rc,0,"large emit_row succeeds");
+    ASSERT_EQ_INT(fclose(out),0,"close emit large stream");
+    ASSERT_EQ_INT((int)size,RB_EMIT_LARGE_LEN,"large emit_row length");
+    ASSERT_TRUE(text&&rb_fnv(text,size)==RB_EMIT_LARGE_FNV,"large emit_row bytes");
+    free(text);
+    const char *names[1]={"f1"};char cols[16384];
+    int n=typed_query_columns_into(raw,len,PKR_FLAGS,&f.fs,names,1,cols,16384);
+    ASSERT_EQ_INT(n,RB_COLS_LARGE_LEN,"large columns_into length");
+    ASSERT_TRUE(n>=0&&rb_fnv(cols,(size_t)n)==RB_COLS_LARGE_FNV,"large columns_into bytes");
+    errno=0;n=typed_query_columns_into(raw,len,PKR_FLAGS,&f.fs,names,1,cols,1024);
+    int err=errno;
+    ASSERT_EQ_INT(n,-1,"columns_into over a 1 KiB cap fails");
+    ASSERT_EQ_INT(err,ENOBUFS,"columns_into over a 1 KiB cap reports ENOBUFS");
+    free(raw);rb_close(&f);
+}
+
+/* Failure points at every admission step, including after rows were spliced. */
+static void run_budget_sweep(void){
+    shard_test_ctl_reset();
+    RbFixture f;if(rb_open(&f,1,1,"varchar:512")){rb_close(&f);return;}
+    rb_seed_big(&f,40,300);
+    char keys[1024];size_t pos=tappendf(keys,sizeof(keys),0,"[");
+    for(int i=0;i<40;i++)pos=tappendf(keys,sizeof(keys),pos,"%s\"k%05d\"",i?",":"",i);
+    for(int i=0;i<5;i++)pos=tappendf(keys,sizeof(keys),pos,",\"missing%d\"",i);
+    tappendf(keys,sizeof(keys),pos,"]");
+    int rc=0;char *full=rb_read(&f,TYPED_READ_GET_MULTI,NULL,NULL,keys,100,64u<<20,&rc);
+    ASSERT_EQ_INT(rc,0,"sweep read at 64 MiB succeeds");
+    if(!full||rc){free(full);rb_close(&f);return;}
+    size_t lo=0,hi=64u<<20;
+    while(lo<hi){
+        size_t mid=lo+(hi-lo)/2;
+        char *t=rb_read(&f,TYPED_READ_GET_MULTI,NULL,NULL,keys,100,mid,&rc);
+        if(t&&!strcmp(t,full))hi=mid;else lo=mid+1;
+        free(t);
+    }
+    size_t m=lo,errors=0,bad=0;
+    char *t=rb_read(&f,TYPED_READ_GET_MULTI,NULL,NULL,keys,100,m-1,&rc);
+    ASSERT_TRUE(t&&strcmp(t,full),"m-1 does not answer in full");free(t);
+    for(size_t b=0;b<=m;){
+        t=rb_read(&f,TYPED_READ_GET_MULTI,NULL,NULL,keys,100,b,&rc);
+        if(t&&!strcmp(t,RB_BUDGET_ERROR))errors++;
+        else if(!t||strcmp(t,full))bad++;
+        free(t);
+        size_t next=b+1;
+        if(next<m-64){next=(b/64+1)*64;if(next>m-64)next=m-64;}
+        b=next;
+    }
+    TAP_DIAG("# budget sweep: m=%zu errors=%zu\n",m,errors);
+    ASSERT_EQ_INT((int)bad,0,"every sweep answer is the full output or the budget error");
+    ASSERT_TRUE(errors>=1,"sweep sampled at least one failure");
+    free(full);rb_close(&f);
+}
+
 static int test_read_buffer_run(void){
     run_alloc_keys();
     run_alloc_exists();
@@ -304,6 +459,10 @@ static int test_read_buffer_run(void){
     run_golden();
     run_error_clean();
     run_large_value();
+    run_uncharged();
+    run_base_shapes();
+    run_emit_large();
+    run_budget_sweep();
     return t_ctx->failed?1:0;
 }
 TEST_REGISTER("test-read-buffer",test_read_buffer_run)

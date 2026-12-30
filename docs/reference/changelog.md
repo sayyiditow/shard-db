@@ -11,7 +11,7 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 - A key updated by a concurrent writer while a multi-key `get` was running is no longer answered `null`; the current record is returned.
 - The per-request memory charge of these reads no longer grows with `splits`. **Behaviour change:** large multi-key reads on high-split objects that were refused with `query memory buffer exceeded` now run.
 - Typed read responses (`get` with keys, `exists`/`not-exists` with keys, `keys`, `fetch` in JSON formats, and every row `find` streams) are built in one buffer instead of two allocations per output fragment; a streamed `find` row of up to 4 KiB makes no allocation for the response itself.
-- **Behaviour change:** `QUERY_BUFFER_MB` now charges these responses their output bytes instead of adding a per-fragment overhead, so key-heavy responses near the limit that were refused are now answered. Nothing that was answered is refused.
+- **Behaviour change:** `QUERY_BUFFER_MB` now charges these responses the memory their buffer actually holds, which is never more than the old per-fragment charge for the same output, so key-heavy responses near the limit that were refused are now answered. Nothing that was answered is refused.
 
 No wire, on-disk, config or CLI change.
 

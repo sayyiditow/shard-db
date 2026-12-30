@@ -22,6 +22,8 @@ typedef struct {size_t at;char *data;size_t len;} ReadSplice;
 typedef struct {
     const FieldSchema *fs;const Schema *schema;const TypedReadOptions *options;
     char *buf;size_t len,cap;int borrowed;ReadSplice *splices;size_t nsplices;
+    size_t charged; /* bytes of `retained` that pay for `buf` */
+    size_t basis;   /* removed ReadPart design's charge for the output so far */
     size_t retained,count;int error,rows,dict,csv,found;
     int64_t skip;uint64_t began;const void *key;size_t keylen;
     const char *wire;size_t wirelen;
@@ -30,6 +32,16 @@ typedef struct {
     SlotcaskCursorPos after,last;int has_after;
     char msg[128];
 } ReadCommand;
+static void read_note_uncharged(const ReadCommand *c,size_t bufcharge){
+#ifdef TEST_BUILD
+    size_t held=c->borrowed?0:c->cap;
+    size_t un=held>bufcharge?held-bufcharge:0;
+    size_t cur=atomic_load(&g_shard_test_read_uncharged_max);
+    while(un>cur&&!atomic_compare_exchange_weak(&g_shard_test_read_uncharged_max,&cur,un)){}
+#else
+    (void)c;(void)bufcharge;
+#endif
+}
 static int read_error(FILE *out,int code,const char *msg){
     if(!out){errno=code;return -1;}
     if(msg&&msg[0]){
@@ -60,28 +72,45 @@ static void read_free(ReadCommand *c){
     for(size_t i=0;i<c->nsplices;i++)free(c->splices[i].data);
     free(c->splices);free(c->selection);c->selection=NULL;
     c->buf=NULL;c->len=c->cap=0;c->borrowed=0;c->splices=NULL;c->nsplices=0;c->retained=0;
+    c->charged=c->basis=0;
 }
 static size_t read_available(ReadCommand *c){
     size_t max=c->options->budget;
     return max>c->retained?max-c->retained:(c->error=ENOBUFS,0);
 }
-/* Charging invariant: `retained` is the single charge counter (also used through
- * &c.retained by slotcask_walk_live_after_checked, and as the seed of
- * get-multi's ReadMemory).  It includes the response bytes `len` and the spliced
- * rows' bytes, never `cap`.  Unused capacity is never written; read_reserve
- * keeps cap <= len + (budget - retained) at the time of growth, so it is bounded
- * by the budget.  Admission: for the same response state this `retained` is at
- * least sizeof(node)+1 per fragment below the old per-fragment charge, so every
- * check against it is at least as permissive as before. */
+/* removed design on 64-bit: sizeof(ReadPart)=24 + NUL per fragment (on 32-bit
+ * builds this overstates base's per-fragment charge by 12 bytes) */
+#define READ_FRAGMENT_CHARGE 25
+static size_t read_basis_add(size_t b,size_t n){if(b>SIZE_MAX-READ_FRAGMENT_CHARGE||n>SIZE_MAX-READ_FRAGMENT_CHARGE-b)return SIZE_MAX;return b+n+READ_FRAGMENT_CHARGE;}
+static size_t read_room(const ReadCommand *c){
+    return c->options->budget>c->retained?c->options->budget-c->retained:0;
+}
+/* Charging invariant: `retained` (also charged by slotcask_walk_live_after_checked
+ * through &c.retained, and the seed of get-multi's ReadMemory) includes `charged`,
+ * the cost of `buf`: a heap buffer is charged its full capacity (charged == cap),
+ * the borrowed stack buffer only the bytes reserved in it. Spare capacity is
+ * capped so that charged <= basis, the removed per-fragment design's charge for
+ * the same output: memory held is always charged, and no later admission check
+ * sees less room than it did before this buffer existed. */
 static int read_reserve(ReadCommand *c,size_t n){
     if(n>SIZE_MAX-c->len){c->error=EOVERFLOW;return -1;}
-    size_t room=c->options->budget>c->retained?c->options->budget-c->retained:0;
-    if(n>room){c->error=ENOBUFS;return -1;}
-    size_t need=c->len+n;
-    if(need<=c->cap)return 0;
-    size_t grow=c->cap?(c->cap>SIZE_MAX/2?SIZE_MAX:c->cap*2):256;
-    size_t newcap=need>grow?need:grow;
-    if(room<=SIZE_MAX-c->len&&newcap>c->len+room)newcap=c->len+room;
+    size_t need=c->len+n,room=read_room(c);
+    if(c->borrowed&&need<=c->cap){
+        if(need>c->charged){
+            size_t add=need-c->charged;
+            if(add>room){c->error=ENOBUFS;return -1;}
+            c->retained+=add;c->charged=need;
+        }
+        return 0;
+    }
+    if(need<=c->cap)return 0;                 /* heap capacity is already charged */
+    size_t min_extra=need-c->charged;         /* need > cap >= charged */
+    if(min_extra>room){c->error=ENOBUFS;return -1;}
+    size_t newcap=c->cap?(c->cap>SIZE_MAX/2?SIZE_MAX:c->cap*2):256;
+    size_t basis=read_basis_add(c->basis,n);  /* basis once this fragment lands */
+    if(newcap>basis)newcap=basis;
+    if(newcap>c->charged+room)newcap=c->charged+room;   /* charged+room <= budget */
+    if(newcap<need)newcap=need;
     char *p;
     if(c->borrowed){
         p=malloc(newcap);
@@ -89,21 +118,36 @@ static int read_reserve(ReadCommand *c,size_t n){
     }else p=realloc(c->buf,newcap);
     if(!p){c->error=ENOMEM;return -1;}
     READ_BUF_ALLOC_NOTE();
-    c->buf=p;c->cap=newcap;return 0;
+    c->retained+=newcap-c->charged;c->charged=newcap;
+    c->buf=p;c->cap=newcap;
+    read_note_uncharged(c,c->charged);
+    return 0;
 }
 static int read_append(ReadCommand *c,const void *p,size_t n){
     if(!n)return 0;
     if(read_reserve(c,n))return -1;
-    memcpy(c->buf+c->len,p,n);c->len+=n;c->retained+=n;return 0;
+    memcpy(c->buf+c->len,p,n);c->len+=n;c->basis=read_basis_add(c->basis,n);return 0;
 }
 static int read_owned_size(ReadCommand *c,char *data,size_t n,size_t allocation){
     if(!data){c->error=errno?errno:EIO;return -1;}
     if(n==SIZE_MAX||n+1>allocation){free(data);c->error=ENOBUFS;return -1;}
     if(!c->buf&&!c->cap&&!c->len&&!c->borrowed&&!c->nsplices){
-        if(n>(c->options->budget>c->retained?c->options->budget-c->retained:0)){free(data);c->error=ENOBUFS;return -1;}
-        c->buf=data;c->len=n;c->cap=allocation;c->retained+=n;return 0;
+        if(allocation>read_room(c)){free(data);c->error=ENOBUFS;return -1;}
+        c->buf=data;c->len=n;c->cap=allocation;c->charged=allocation;c->retained+=allocation;
+        c->basis=read_basis_add(c->basis,n);read_note_uncharged(c,c->charged);return 0;
     }
-    int rc=read_append(c,data,n);free(data);return rc;
+    /* The rendered string is held while it is copied: charge it for that window,
+     * but never more than base still had left, so the window cannot refuse what
+     * base answered. */
+    if(allocation>read_room(c)){free(data);c->error=ENOBUFS;return -1;}   /* base's own check */
+    size_t need=c->len+n,w=0;
+    if(need>c->cap){                       /* growth needed: charge the window, capped */
+        size_t lim=c->basis>SIZE_MAX-READ_FRAGMENT_CHARGE-allocation?SIZE_MAX:
+                   c->basis+READ_FRAGMENT_CHARGE-1+allocation;   /* base's charge after this fragment */
+        w=allocation;
+        if(lim>=need&&lim-need<w)w=lim-need;
+    }
+    c->retained+=w;int rc=read_append(c,data,n);c->retained-=w;free(data);return rc;
 }
 static int read_owned(ReadCommand *c,char *data,size_t n){
     if(n==SIZE_MAX){free(data);c->error=EOVERFLOW;return -1;}
@@ -123,7 +167,7 @@ static int read_quote(ReadCommand *c,const char *s,size_t n){
     c->buf[c->len]='"';
     int written=json_escape_into(c->buf+c->len+1,need-2,s,n);
     if(written<0||(size_t)written!=need-2){c->error=EILSEQ;return -1;}
-    c->buf[c->len+need-1]='"';c->len+=need;c->retained+=need;return 0;
+    c->buf[c->len+need-1]='"';c->len+=need;c->basis=read_basis_add(c->basis,need);return 0;
 }
 static int read_deadline(ReadCommand *c){
     if(c->options->timeout_ms&&now_ms_coarse()-c->began>=c->options->timeout_ms){c->error=ETIMEDOUT;return -1;}return 0;
@@ -391,6 +435,7 @@ typedef struct {size_t limit;_Atomic size_t used;} ReadMemory;
 _Atomic size_t g_shard_test_get_multi_match_steps;
 _Atomic size_t g_shard_test_read_core_charge;
 _Atomic size_t g_shard_test_read_buf_allocs;
+_Atomic size_t g_shard_test_read_uncharged_max;
 #endif
 static int batch_take(ReadMemory *m,size_t n){
     size_t used=atomic_load(&m->used);
@@ -606,7 +651,7 @@ static int read_keys_json(ReadCommand *c,SlotcaskDb *db){
         for(size_t i=0;i<count;i++)if(entries[i].found&&entries[i].textlen)nfound++;
         if(nfound){
             if(nfound>SIZE_MAX/sizeof(ReadSplice)||
-               nfound*sizeof(ReadSplice)>(c->options->budget>c->retained?c->options->budget-c->retained:0)){c->error=ENOBUFS;goto done;}
+               nfound*sizeof(ReadSplice)>read_room(c)){c->error=ENOBUFS;goto done;}
             c->splices=calloc(nfound,sizeof(ReadSplice));
             if(!c->splices){c->error=ENOMEM;goto done;}
             READ_BUF_ALLOC_NOTE();

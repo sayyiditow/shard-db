@@ -98,6 +98,7 @@ extern _Atomic int g_shard_test_bulk_lookup_gap_release;
    probe and its record copy. */
 extern _Atomic size_t g_shard_test_get_multi_match_steps;
 extern _Atomic size_t g_shard_test_read_buf_allocs;
+extern _Atomic size_t g_shard_test_read_uncharged_max;
 extern _Atomic size_t g_shard_test_lookup_sort_cmps;
 extern _Atomic size_t g_shard_test_read_core_charge;
 extern _Atomic int g_shard_test_get_multi_gap;
@@ -311,6 +312,7 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bulk_lookup_gap_release, 0);
     atomic_store(&g_shard_test_get_multi_match_steps, 0);
     atomic_store(&g_shard_test_read_buf_allocs, 0);
+    atomic_store(&g_shard_test_read_uncharged_max, 0);
     atomic_store(&g_shard_test_lookup_sort_cmps, 0);
     atomic_store(&g_shard_test_read_core_charge, 0);
     atomic_store(&g_shard_test_get_multi_gap, 0);
