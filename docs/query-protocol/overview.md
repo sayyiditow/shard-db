@@ -81,7 +81,8 @@ Set `TLS_ENABLE=1` (plus `TLS_CERT` / `TLS_KEY`) in db.env to require TLS 1.3 on
 
 ## Per-request timeout
 
-Any query can override the global `TIMEOUT` (db.env) for itself:
+Any query can override the global `TIMEOUT` (db.env) for itself. Bulk writes check it for the
+last time just before writing ([bulk timeouts](bulk.md#timeouts)):
 
 ```json
 {"mode":"find", ..., "timeout_ms": 200}

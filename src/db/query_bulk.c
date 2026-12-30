@@ -1771,7 +1771,7 @@ static int bulk_del_run_chunk(const BulkDelPlan *p, const BulkMatch *m, size_t n
     return 0;
 }
 
-enum { BULK_DEL_OK = 0, BULK_DEL_BUDGET = -1, BULK_DEL_OOM = -2 };
+enum { BULK_DEL_OK = 0, BULK_DEL_BUDGET = -1, BULK_DEL_OOM = -2, BULK_DEL_TIMEOUT = -3 };
 
 /* Delete m[0..n) (sorted by shard, key). `held` is what the command already
  * retains. `sized` = vlen already holds the value lengths (criteria match);
@@ -1780,7 +1780,7 @@ enum { BULK_DEL_OK = 0, BULK_DEL_BUDGET = -1, BULK_DEL_OOM = -2 };
  * failure with nothing mutated. */
 static int bulk_delete_chunks(const BulkDelPlan *p, const BulkMatch *m, size_t n,
                               size_t held, int sized, const char *db_root,
-                              BulkDelResult *res) {
+                              BulkDelResult *res, const QueryDeadline *gate) {
     size_t budget = g_query_buffer_max_bytes;
     size_t per_array = n * (sizeof(int) + sizeof(size_t));
     /* criteria delete's per-match charge already covers these two arrays */
@@ -1851,6 +1851,8 @@ static int bulk_delete_chunks(const BulkDelPlan *p, const BulkMatch *m, size_t n
 #ifdef TEST_BUILD
     atomic_store(&g_shard_test_bulk_del_held, held + fixed);
 #endif
+    /* Last chance to time out: every chunk below runs. */
+    if (bulk_write_gate_expired(gate)) { rc = BULK_DEL_TIMEOUT; goto done; }
     for (size_t pos = 0, end = 0; pos < n; pos = end) {
         size_t need = 0;
         /* Same inputs as the validating walk, so it cannot fail here. */
@@ -1905,6 +1907,7 @@ static void bulk_delete_dry_reply(size_t matched, size_t skipped) {
 static int bulk_delete_run(const char *db_root, const char *object,
                             char *raw, size_t len, int source, int dry) {
     if (!raw) { OUT("{\"error\":\"cannot read file\"}\n"); return 1; }
+    QueryDeadline dl = { now_ms_coarse(), resolve_timeout_ms(), 0 };
 
     BulkMatch *dk = NULL;
     size_t key_count = 0, key_cap = 0;
@@ -2050,9 +2053,10 @@ static int bulk_delete_run(const char *db_root, const char *object,
             .ts = load_typed_schema(db_root, object),
             .idx_fields = idx_fields, .idx_types = idx_types, .nidx = nidx,
         };
-        int brc = bulk_delete_chunks(&plan, dk, key_count, held, 0, db_root, &res);
+        int brc = bulk_delete_chunks(&plan, dk, key_count, held, 0, db_root, &res, &dl);
         if (brc != BULK_DEL_OK) {
-            if (brc == BULK_DEL_BUDGET) OUT(BULK_DEL_KEYS_ERR);
+            if (brc == BULK_DEL_TIMEOUT) OUT("{\"error\":\"query_timeout\"}\n");
+            else if (brc == BULK_DEL_BUDGET) OUT(BULK_DEL_KEYS_ERR);
             else OUT("{\"error\":\"out of memory\"}\n");
             ret = 1;
             goto done;
@@ -2427,11 +2431,12 @@ int cmd_bulk_delete_criteria(const char *db_root, const char *object,
         /* No dedupe: a repeated match is found once and then skipped. */
         qsort(m, (size_t)matched, sizeof(*m), bulk_match_cmp);
         brc = bulk_delete_chunks(&plan, m, (size_t)matched, ctx.buffer_bytes, 1,
-                                 db_root, &res);
+                                 db_root, &res, &dl);
     }
     free(m);
     if (brc != BULK_DEL_OK) {
-        if (brc == BULK_DEL_BUDGET) OUT(QUERY_BUFFER_ERR);
+        if (brc == BULK_DEL_TIMEOUT) OUT("{\"error\":\"query_timeout\"}\n");
+        else if (brc == BULK_DEL_BUDGET) OUT(QUERY_BUFFER_ERR);
         else OUT("{\"error\":\"out of memory\"}\n");
         free_criteria_tree(cas_tree);
         bulk_criteria_free(&ctx); free_criteria_tree(tree);
@@ -2635,7 +2640,8 @@ int cmd_bulk_update(const char *db_root, const char *object,
                                        end, value_json, tree, &fs, cas, &cas_fs,
                                        mvlens + pos, dry_run, &agg, probe, n,
                                        br || dry_run ? 0 : qlimit - ctx.buffer_bytes,
-                                       mhashes + 16 * pos);
+                                       mhashes + 16 * pos,
+                                       start ? NULL : &dl);
 #ifdef TEST_BUILD
         {
             size_t peak = ctx.buffer_bytes +
@@ -2654,6 +2660,13 @@ int cmd_bulk_update(const char *db_root, const char *object,
             break;
         }
     }
+    int exit_rc;
+    /* Only the first chunk is gated: nothing was written. */
+    if (!pos && agg.fatal && !strcmp(agg.fatal, "query_timeout")) {
+        OUT("{\"error\":\"query_timeout\"}\n");
+        exit_rc = 1;
+        goto update_done;
+    }
     /* Unreached keys are reported on every outcome, pending included: they were
        never sent to the engine, so they are safe to resend. A pending chunk's own
        rows are unknown (counted in pending_rows) and must not be resent blindly. */
@@ -2661,9 +2674,10 @@ int cmd_bulk_update(const char *db_root, const char *object,
         bulk_upd_agg_not_attempted(&agg, &sch, m[i].m.key, m[i].m.klen);
     if (agg.pending) agg.pending_rows = pos - start_of_last;
     else agg.matched = n;
-    int exit_rc = bulk_upd_agg_print(&agg);
+    exit_rc = bulk_upd_agg_print(&agg);
     LOG_INFO(LOG_SUB_QUERY, "BULK-UPDATE %s matched=%zu updated=%zu skipped=%zu errors=%zu",
              object, agg.matched, agg.updated, agg.skipped, agg.errors);
+update_done:
     typed_bulk_index_probe_free(probe);
     bulk_upd_agg_free(&agg);
     free(mhashes); free(keys); free(klens); free(mvlens); free(mshards); free(m);

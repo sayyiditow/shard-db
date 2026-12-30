@@ -109,8 +109,9 @@ Seconds before a long-running query is cancelled cooperatively. Checked every 10
 
 - **Default 0** = disabled.
 - Recommended: set to a protective upper bound (e.g., 30 seconds) to prevent stuck queries blocking worker threads.
-- Per-request `"timeout_ms":N` overrides for `find` / `count` / `aggregate` / `bulk-delete` / `bulk-update`. Use a tight `timeout_ms` for interactive callers without lowering the global default.
-- Applies to scans + bulk-update/delete; does not apply to single-record writes.
+- Bulk inserts, updates and deletes are refused if the time is up before their first write, and never stopped after it ([bulk timeouts](../query-protocol/bulk.md#timeouts)).
+- Per-request `"timeout_ms":N` overrides for `find` / `count` / `aggregate` / `bulk-insert` / `bulk-delete` / `bulk-update`. Use a tight `timeout_ms` for interactive callers without lowering the global default.
+- Applies to scans and all bulk writes; does not apply to single-record writes.
 
 Response on timeout: `{"error":"query_timeout"}`.
 

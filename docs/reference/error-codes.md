@@ -19,7 +19,7 @@ Clients should match on the `error` string, not on the full message.
 | `Cannot connect to port N` | Server not running or wrong port. | Check `./shard-db status`, verify `PORT` in `db.env`. |
 | `Server shutting down` | Sent during graceful stop while draining. | Retry against the new instance or wait for restart. |
 | `Request too large (max N bytes)` | JSON request exceeded `MAX_REQUEST_SIZE`. | Split into smaller requests, or raise `MAX_REQUEST_SIZE`. |
-| `query_timeout` | Query exceeded `TIMEOUT` (db.env) or per-request `timeout_ms`. | Add filters, add an index, raise the timeout. |
+| `query_timeout` | Query exceeded `TIMEOUT` (db.env) or per-request `timeout_ms`. A bulk write that returns it wrote no records. | Add filters, add an index, raise the timeout; split a bulk write. |
 | `query memory buffer exceeded; narrow criteria, add limit/offset, or stream via fetch+cursor` | Query intermediate buffers crossed `QUERY_BUFFER_MB`. | Narrow `criteria`, add `limit`, or stream via `fetch` + cursor. |
 | `query memory buffer exceeded; narrow the query or raise QUERY_BUFFER_MB` | The indexed-path reply (`count failed: ` / `indexed find failed: ` prefix) when an index walk or candidate build was refused by the `QUERY_BUFFER_MB` budget. | Narrow `criteria`, add `limit`, or raise `QUERY_BUFFER_MB`. |
 | `count failed: index storage error: <strerror>` / `indexed find failed: index storage error: <strerror>` | An index shard could not be opened or read (the OS error text follows the colon). | Check disk/permissions; `reindex` if the shard is damaged. |
@@ -448,7 +448,7 @@ Complements the table above for bulk modes.
 | `excludedKeys must be a string or array of strings` | `excludedKeys` is a number/boolean/null/object, or an array with a non-string element. | Send a key string or an array of key strings. |
 | `order_by must not contain duplicate or empty fields` | `order_by` is empty, has an empty part, or repeats a field (ignoring per-part `:asc`/`:desc`). | Remove the empty/duplicate field. |
 | `invalid cursor value for order_by field '<name>'` | A cursor component is not parseable as that order_by field's type. | Use the cursor exactly as returned. |
-| `query_timeout` | Statement deadline expired. Before the first find row it is the only response document; after rows envelope formats stay unterminated and CSV closes. | Raise `TIMEOUT`/`timeout_ms` or narrow the query. |
+| `query_timeout` | Statement deadline expired. Before the first find row it is the only response document; after rows envelope formats stay unterminated and CSV closes. For a bulk write: time ran out before the first write; nothing was written. | Raise `TIMEOUT`/`timeout_ms` or narrow the query. |
 | `internal error` | A find failure with no specific error document before the first row. | Retry; report if persistent. |
 | `cursor requires order_by` | `cursor` set without `order_by`. | Add an indexed `order_by`. |
 | `cursor requires order_by field to be indexed` | `order_by` is not an indexed field. | Add the index. |

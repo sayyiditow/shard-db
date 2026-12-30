@@ -302,7 +302,8 @@ Response (actual):
   before the first chunk is written, so an over-budget request is refused with one `{"error":...}` and
   nothing written (including a row that cannot fit beside the match set). Dry run skips the
   refusal check. Chunks use the same estimate as bulk insert, described above; the reply is one aggregate.
-  The query timeout applies to matching and to each chunk separately. A match set close to the budget
+  The query timeout covers matching and the work before the first write (see
+  [Timeouts](#timeouts)); later chunks always run. A match set close to the budget
   runs in many small chunks and is slower.
 - `dry_run:true` runs matching, the constructors and the re-checks without writing:
   `{"dry_run":true,"matched":2450,"would_update":2450,"skipped":0}`.
@@ -435,6 +436,23 @@ live fields is a row error (`row has too many cells`). `dry_run:true` replies li
 File contents are the same shape (dict or array). Same semantics as the inline form.
 
 > **Breaking change in 2026.05.1**: the array form's record fields renamed from `"id"` / `"data"` to `"key"` / `"value"`. Match the single-`insert` and dict-shape conventions.
+
+## Timeouts
+
+One rule for every bulk write (`TIMEOUT` in db.env, or `timeout_ms` on the request): the time is
+checked for the last time just before the first write.
+
+- Time up: `{"error":"query_timeout"}` and no record or index entry is written. `auto_key:
+  seq(...)` numbers drawn for a refused insert are skipped.
+- Time left: the request runs to completion and returns its normal reply, however long it takes.
+
+A request cannot opt out: `timeout_ms: 0` means "use `TIMEOUT`". JSON callers can send a larger
+`timeout_ms`; text-protocol callers can only raise `TIMEOUT` or split the load. Reading a source
+file is not counted.
+
+The clock starts when the command does, so waiting for an object lock is not counted; after the
+check, a request can still wait for other writers. Dry runs skip the last check, but can still
+answer `query_timeout` while reading the request or matching.
 
 ## Dry-run workflow
 

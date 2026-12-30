@@ -4,6 +4,13 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (bulk writes honour the timeout)
+
+- Bulk inserts, updates and deletes check the request timeout (`TIMEOUT` or `timeout_ms`) once more just before their first write. If the time is up they answer `query_timeout` and write nothing; otherwise they run to completion. Before, most of them wrote everything regardless.
+- **Behaviour change:** with a timeout set, a large bulk write that used to succeed can now be refused. There is no per-request opt-out: JSON callers can raise `timeout_ms`, text-protocol callers can only raise `TIMEOUT` or split the load.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (inline CSV decoded in place)
 
 - `bulk-insert-delimited` and `bulk-update-delimited` with inline `data` no longer make a second copy of the payload on the server, which lowers the peak memory of each such request by about the payload size.
