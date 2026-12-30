@@ -10,7 +10,7 @@ Placed in the working directory where you run shard-db (usually `build/bin/db.en
 |---|---|---|
 | `DB_ROOT` | `./db` | Root directory for all data, indexes, metadata, and per-tenant subdirectories. |
 | `PORT` | `9199` | TCP listen port. |
-| `TIMEOUT` | `0` | Query timeout in **seconds**. `0` = disabled. Enforced via cooperative cancellation in scan loops. |
+| `TIMEOUT` | `0` | Query timeout in **seconds**. `0` = disabled. Enforced via cooperative cancellation in scan loops; bulk writes are refused only before their first write. |
 | `LOG_DIR` | `./logs` | Directory for async logs (`info-YYYY-MM-DD.log`, `error-YYYY-MM-DD.log`, `slow-YYYY-MM-DD.log`). |
 | `LOG_LEVEL` | `3` | `0`=off · `1`=errors · `2`=warnings · `3`=info · `4`=debug. |
 | `LOG_RETAIN_DAYS` | `7` | Auto-prune logs older than N days. `0` = keep forever. |

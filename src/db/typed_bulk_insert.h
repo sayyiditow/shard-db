@@ -56,6 +56,9 @@ void bulk_upd_agg_free(BulkUpdAgg *g);
 void bulk_upd_agg_not_attempted(BulkUpdAgg *g,const Schema *sc,const char *key,size_t klen);
 int bulk_upd_agg_print(const BulkUpdAgg *g);   /* prints the reply, returns the exit code */
 typedef struct TypedBulkIndexProbe TypedBulkIndexProbe;
+/* The last timeout check of a bulk write, made just before its first write:
+ * non-zero when the request's time is up. 0 for NULL or no timeout. */
+int bulk_write_gate_expired(const QueryDeadline *d);
 /* Read a whole bulk source (path, or stdin when NULL) within
  * QUERY_BUFFER_MB; NUL-terminated. -1 with errno (ENOMEM: over budget). */
 int typed_bulk_read_source(const char *path,char **out,size_t *length);
@@ -73,7 +76,7 @@ int typed_bulk_update_matched(const char *root,const char *object,const Schema *
     const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
     const size_t *mvlens,int dry,BulkUpdAgg *agg,
     const TypedBulkIndexProbe *probe,size_t request_records,size_t mem_limit,
-    const uint8_t *mhashes);
+    const uint8_t *mhashes,const QueryDeadline *gate);
 int typed_bulk_insert_command_ex(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,SlotcaskDb *borrowed,
     const char *data,size_t len,int format,char delimiter,int if_not_exists,int dry);

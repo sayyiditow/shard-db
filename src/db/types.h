@@ -700,6 +700,10 @@ typedef struct {
     _Atomic int timed_out;
 } QueryDeadline;
 
+static inline int query_deadline_passed(const QueryDeadline *d) {
+    return d->timeout_ms && now_ms_coarse() - d->t0_ms > (uint64_t)d->timeout_ms;
+}
+
 /* Inline check used in scan loops. The counter may be a per-worker local
    OR a shared CountCtx field (multiple parallel workers all hit it via
    their shared cb ctx). Use atomic-fetch-add so the shared case is safe;

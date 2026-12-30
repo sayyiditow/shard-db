@@ -387,9 +387,6 @@ static int bulk_key(BulkRows *b,const char *p,const char *end,char **key,size_t 
     if(validate&&!*len){bulk_release(b->mem,(size_t)(end-p-1));free(*key);*key=NULL;*len=0;if(invalid)*invalid=1;}
     return 0;
 }
-static int bulk_expired(const QueryDeadline *d){
-    return d->timeout_ms&&now_ms_coarse()-d->t0_ms>(uint64_t)d->timeout_ms;
-}
 static int bulk_ifent_order(const void *a,const void *b){
     const BulkIfEnt *x=a,*y=b;size_t n=x->kn<y->kn?x->kn:y->kn;
     int c=memcmp(x->key,y->key,n);return c?c:x->kn<y->kn?-1:x->kn>y->kn;
@@ -615,7 +612,7 @@ static int bulk_json_records(BulkRows *b,const char *text,size_t len,const Schem
     int dict=*p=='{';char close=dict?'}':']';
     p=bulk_ws(p+1,end);
     while(p>=end||*p!=close){
-        if((b->count&1023)==0&&bulk_expired(dl))return bulk_fail(ETIMEDOUT);
+        if((b->count&1023)==0&&query_deadline_passed(dl))return bulk_fail(ETIMEDOUT);
         if(bulk_json_record(b,&p,end,dict,sc,x))return -1;
 
         p=bulk_ws(p,end);
@@ -640,7 +637,7 @@ static int bulk_if_range(BulkRows *b,const TypedSchema *ts,size_t from,size_t to
     for(size_t i=from;i<to;i++){
         BulkRowExtra *e=b->rows[i].extra;
         if(!e||!e->ifs)continue;
-        if(bulk_expired(dl))return ETIMEDOUT;
+        if(query_deadline_passed(dl))return ETIMEDOUT;
         size_t il=(size_t)(e->ife-e->ifs);
         char *ibuf=bulk_copy_b(b,e->ifs,il);
         if(!ibuf)return errno?errno:ENOMEM;
@@ -729,9 +726,17 @@ size_t g_typed_bulk_chunk_bytes=0;
 _Atomic size_t g_shard_test_bulk_par_parses;
 _Atomic size_t g_shard_test_bulk_turns;
 _Atomic int g_shard_test_bulk_worker_expire;
+_Atomic int g_shard_test_bulk_gate_expire;
 _Atomic int g_shard_test_bulk_hold;
 static const QueryDeadline bulk_test_gone={0,1,0};
 #endif
+int bulk_write_gate_expired(const QueryDeadline *d){
+    if(!d||!d->timeout_ms)return 0;
+#ifdef TEST_BUILD
+    if(atomic_load(&g_shard_test_bulk_gate_expire))return 1;
+#endif
+    return query_deadline_passed(d);
+}
 /* Whether an input of `len` bytes is big enough to take a turn on the pool. */
 static int bulk_large(size_t len){
 #ifdef TEST_BUILD
@@ -809,7 +814,7 @@ static void *bulk_json_worker(void *raw){
     for(size_t i=0;i<t->nrec&&!t->error;i++){
         if((i&1023)==0){
             if(atomic_load_explicit(t->halt,memory_order_relaxed))break;
-            if(bulk_expired(t->dl)){t->error=ETIMEDOUT;break;}
+            if(query_deadline_passed(t->dl)){t->error=ETIMEDOUT;break;}
         }
         p=bulk_ws(p,t->end);
         errno=0;
@@ -898,7 +903,7 @@ static int bulk_lines(BulkRows *b,const char *data,size_t from,size_t len,
     const Schema *sc,char delimiter,const BulkShared *x,const QueryDeadline *dl){
     size_t at=from,lines=0;
     while(at<len){
-        if((lines++&1023)==0&&bulk_expired(dl))return bulk_fail(ETIMEDOUT);
+        if((lines++&1023)==0&&query_deadline_passed(dl))return bulk_fail(ETIMEDOUT);
         size_t start=at;int control=0;
         while(at<len){
             unsigned char c=(unsigned char)data[at];
@@ -1863,6 +1868,8 @@ typedef struct {
      * passes what its match set leaves, which is never 0 here: the chunk
      * boundary check refuses first. */
     size_t mem_limit;
+    /* Matched mode: the request's deadline for its first chunk, NULL afterwards. */
+    const QueryDeadline *gate;
 } BulkOpts;
 
 static int bulk_from_matched(BulkRows *b,const BulkOpts *o,const BulkShared *x,int splits){
@@ -2368,7 +2375,7 @@ static int typed_bulk_command(const char *root,const char *object,
         /* The source buffer is charged once, here and on the JSON path below. */
         if(len==SIZE_MAX||bulk_take(&b.memory,len+1))goto fail;
         rc=bulk_delimited(&b,data,len,sc,delimiter,&shared,&dl);
-        if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
+        if(rc||query_deadline_passed(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
     }else{
         /* Parsed in place (no copy): every caller passes a NUL-terminated
          * buffer that outlives the request. */
@@ -2401,7 +2408,7 @@ static int typed_bulk_command(const char *root,const char *object,
             OUT("{\"error\":\"if_by_key key not in records: %s\"}\n",esc);
             bulk_free(&b);return 1;
         }
-        if(rc||bulk_expired(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
+        if(rc||query_deadline_passed(&dl)){if(!rc)errno=ETIMEDOUT;goto fail;}
     }
     if(bulk_normalize(&b,sc,root,object,dry,nidx>0&&!o->probe&&!dry?&touched:NULL))goto fail;
     if(b.count>SIZE_MAX/sizeof(SlotcaskBulkRec)||b.count>SIZE_MAX/sizeof(BulkCell)){
@@ -2690,6 +2697,12 @@ static int typed_bulk_command(const char *root,const char *object,
 #ifdef TEST_BUILD
         shard_db_test_bulk_check_gate();
 #endif
+        /* Last chance to time out: past here the request runs to the end. */
+        if(bulk_write_gate_expired(o->nm?o->gate:&dl)){
+            if(nidx)for(size_t g=0;g<groups;g++)typed_bulk_index_bridge_free(bridges[g]);
+            free(bridges);if(bridge_array_bytes)bulk_release(&b.memory,bridge_array_bytes);
+            free(inputs);free(cells);free(recs);errno=ETIMEDOUT;goto fail;
+        }
         b.memory.committing=1;
         rc=slotcask_bulk_request_execute(db,inputs,groups);
         b.memory.committing=0;
@@ -2803,10 +2816,10 @@ int typed_bulk_update_matched(const char *root,const char *object,const Schema *
     const char *patch,CriteriaNode *crit,FieldSchema *crit_fs,CriteriaNode *cas,FieldSchema *cas_fs,
     const size_t *mvlens,int dry,BulkUpdAgg *agg,
     const TypedBulkIndexProbe *probe,size_t request_records,size_t mem_limit,
-    const uint8_t *mhashes){
+    const uint8_t *mhashes,const QueryDeadline *gate){
     BulkOpts o={.update=1,.dry=dry,.mkeys=keys,.mklens=klens,.mvlens=mvlens,.nm=n,.patch=patch,
         .crit=crit,.crit_fs=crit_fs,.cas=cas,.cas_fs=cas_fs,.agg=agg,.probe=probe,
-        .request_records=request_records,.mem_limit=mem_limit,.mhashes=mhashes};
+        .request_records=request_records,.mem_limit=mem_limit,.mhashes=mhashes,.gate=gate};
     return typed_bulk_command(root,object,sc,ts,borrowed,NULL,0,0,0,&o);
 }
 /* File and inline JSON meet here before any legacy parser/default/index access.

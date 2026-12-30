@@ -267,6 +267,8 @@ extern _Atomic int g_typed_bulk_preparing;
 /* Requests counted in g_typed_bulk_preparing; non-zero expire = chunk tasks see a passed deadline. */
 extern _Atomic size_t g_shard_test_bulk_turns;
 extern _Atomic int g_shard_test_bulk_worker_expire;
+/* Bulk write gates see an expired deadline (only for requests with a timeout). */
+extern _Atomic int g_shard_test_bulk_gate_expire;
 extern _Atomic int g_shard_test_bulk_hold;
 /* Budgeted bulk delete / criteria update (query_bulk.c): chunks executed,
  * the largest per-chunk need, the bytes held beside the chunks, value-size
@@ -374,6 +376,7 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bulk_par_parses, 0);
     atomic_store(&g_shard_test_bulk_turns, 0);
     atomic_store(&g_shard_test_bulk_worker_expire, 0);
+    atomic_store(&g_shard_test_bulk_gate_expire, 0);
     atomic_store(&g_shard_test_bulk_hold, 0);
     atomic_store(&g_shard_test_bulk_del_chunks, 0);
     atomic_store(&g_shard_test_bulk_del_need, 0);
