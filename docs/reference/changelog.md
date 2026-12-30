@@ -4,6 +4,13 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (parallel bulk preparation)
+
+- Bulk inserts and updates with at least 2 MiB of records, starting while no other request of that size is preparing, now prepare them on the compute pool (3 or more threads): JSON and CSV parsing, duplicate checks, shard placement and index staging. Replies, stored data and generated keys are the same as before. Smaller requests, and large ones that start while another is preparing, run as they did. On a busy pool the chunks wait their turn and that counts against the request's timeout.
+- Preparing in parallel needs some extra working memory against `QUERY_BUFFER_MB`; a request very close to the limit may be refused where it was not before. Nothing is written when it is refused.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (multi-key get and exists)
 
 - `get` with `keys` no longer does work that grows with the square of the keys in a shard: each key is probed in the keyfile once instead of twice, and the shard's keyfile reader is held from the probe through the last record copy.

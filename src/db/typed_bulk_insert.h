@@ -4,6 +4,9 @@
 #include <stdatomic.h>
 /* Compile-time availability for internal bridge-specific regression fixtures. */
 #define TYPED_BULK_INDEX_BRIDGE_API 1
+/* Inputs of at least this size are prepared on the compute pool (SIZE_MAX = off).
+ * Not a db.env setting: tests and benches switch the path with it. */
+extern size_t g_typed_bulk_parallel_min_bytes;
 typedef struct {size_t limit;_Atomic size_t used;int committing;} TypedBulkMemory;
 /* Internal, synchronous command adapter. Never binds or publishes schemas.
  * borrows schema/input/optional database through return. Production passes NULL

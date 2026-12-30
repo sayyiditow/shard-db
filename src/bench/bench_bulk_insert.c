@@ -15,7 +15,11 @@
  *      SHARD_BENCH_FORMAT (json-dict (default), json-array, csv),
  *      SHARD_BENCH_SOURCE (inline (default), file),
  *      SHARD_BENCH_CALLERS (default 1; threads sending requests at once, at
- *      most the daemon's concurrent-query cap, which is at least 4).
+ *      most the daemon's concurrent-query cap, which is at least 4),
+ *      SHARD_BENCH_PARALLEL=off (prepare every request on one thread) or the
+ *      input size in bytes from which to use the pool (default 2 MiB).
+ * The *_cpu lines are process CPU per request: one mean over the run, printed
+ * in both the median and p90 columns so scripts/bench-ab.py can read it.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -27,6 +31,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include "shard_db.h"
 #include "bench_stats.h"
 #include "test_runner.h"
@@ -128,6 +133,15 @@ static void *caller_main(void *arg) {
     return NULL;
 }
 
+extern size_t g_typed_bulk_parallel_min_bytes;   /* typed_bulk_insert.h */
+
+static double cpu_us(void) {
+    struct rusage u;
+    getrusage(RUSAGE_SELF, &u);
+    return (double)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e6 +
+           (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec);
+}
+
 static void report(const char *label, BenchHist *h, int chunk) {
     uint64_t p50 = bench_hist_p50_ns(h);
     uint64_t p90 = h->count ? h->samples_ns[(h->count * 9) / 10] : 0;
@@ -162,6 +176,10 @@ static int bench_bulk_insert_run(void) {
     e = getenv("SHARD_BENCH_CALLERS");
     int callers = e ? atoi(e) : 1;
     if (callers < 1 || callers > 64) callers = 1;
+
+    e = getenv("SHARD_BENCH_PARALLEL");
+    if (e && !strcmp(e, "off")) g_typed_bulk_parallel_min_bytes = (size_t)-1;
+    else if (e && atol(e) > 0) g_typed_bulk_parallel_min_bytes = (size_t)atol(e);   /* bytes */
 
     char root[1024];
     const char *dir = getenv("SHARD_BENCH_DIR");
@@ -201,6 +219,7 @@ static int bench_bulk_insert_run(void) {
         Load load = {db, objs[o], root, chunk, nchunks, fmt, from_file, cap, ns, 0, 0};
         Caller cl[64];
         int started = 0;
+        double cpu0 = cpu_us();
         for (; started < callers && !fail; started++) {
             cl[started] = (Caller){&load, started, 0};
             if (pthread_create(&cl[started].th, NULL, caller_main, &cl[started])) {
@@ -210,8 +229,11 @@ static int bench_bulk_insert_run(void) {
         }
         for (int t = 0; t < started; t++) pthread_join(cl[t].th, NULL);
         fail |= atomic_load(&load.fail);
+        double cpu = (cpu_us() - cpu0) / nchunks;   /* includes building the request */
         for (int c = 0; c < nchunks && !fail; c++) bench_hist_add(&h, ns[c]);
         if (!fail) report(labels[o], &h, chunk);
+        if (!fail) printf("  %s_cpu   N=%d  median=%8.1f us   p90=%8.1f us\n",
+                          labels[o], nchunks, cpu, cpu);
         if (!fail && getenv("SHARD_BENCH_PHASES")) {   /* cumulative commit-phase counters */
             char *st = NULL; size_t sn = 0;
             if (shard_db_query(db, "{\"mode\":\"stats\"}", &st, &sn) == 0 && st) {

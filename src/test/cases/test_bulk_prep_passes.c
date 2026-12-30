@@ -635,3 +635,9 @@ TEST_REGISTER("test-bulk-prep-update-dups", test_bulk_prep_update_dups)
 TEST_REGISTER("test-bulk-prep-malformed-request", test_bulk_prep_malformed_request)
 TEST_REGISTER("test-bulk-prep-refused-indexed", test_bulk_prep_refused_indexed)
 TEST_REGISTER("test-bulk-prep-encode-omitted", test_bulk_prep_encode_omitted)
+
+/* test_bulk_prep_parallel.c runs these two again with forced chunks. */
+void bulk_prep_replies_and_syntax(void) {
+    test_bulk_prep_replies();
+    test_bulk_prep_syntax();
+}
