@@ -91,6 +91,17 @@ extern _Atomic int g_shard_test_pause_release;
 extern _Atomic int g_shard_test_bulk_lookup_gap;
 extern _Atomic int g_shard_test_bulk_lookup_gap_hit;
 extern _Atomic int g_shard_test_bulk_lookup_gap_release;
+/* Multi-key get / exists regression instrumentation (docs/plans/2026-12-29-
+   get-multi-matching.md): entry-matching steps in the get-multi callback,
+   comparator calls in the exists ordering sort, the admission charge
+   `core` of read_keys_json, and a park between a get-multi shard's key
+   probe and its record copy. */
+extern _Atomic size_t g_shard_test_get_multi_match_steps;
+extern _Atomic size_t g_shard_test_lookup_sort_cmps;
+extern _Atomic size_t g_shard_test_read_core_charge;
+extern _Atomic int g_shard_test_get_multi_gap;
+extern _Atomic int g_shard_test_get_multi_gap_hit;
+extern _Atomic int g_shard_test_get_multi_gap_release;
 /* B1 G1 instrumentation: running max, per thread, of simultaneously
  * held writer gates. writer_gate_lock/unlock (slotcask.c) maintain a
  * TLS count under TEST_BUILD and fold it into this atomic; a thread
@@ -305,6 +316,12 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_bulk_lookup_gap, 0);
     atomic_store(&g_shard_test_bulk_lookup_gap_hit, 0);
     atomic_store(&g_shard_test_bulk_lookup_gap_release, 0);
+    atomic_store(&g_shard_test_get_multi_match_steps, 0);
+    atomic_store(&g_shard_test_lookup_sort_cmps, 0);
+    atomic_store(&g_shard_test_read_core_charge, 0);
+    atomic_store(&g_shard_test_get_multi_gap, 0);
+    atomic_store(&g_shard_test_get_multi_gap_hit, 0);
+    atomic_store(&g_shard_test_get_multi_gap_release, 0);
     atomic_store(&g_shard_test_count_gap, 0);
     atomic_store(&g_shard_test_count_gap_hit, 0);
     atomic_store(&g_shard_test_kf_initial_slots, 0);

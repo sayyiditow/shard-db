@@ -559,6 +559,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_packed_csv.c \
     src/test/cases/test_packed_csv_commands.c \
     src/test/cases/test_r1_routes.c src/test/cases/test_r2_predicate_verification.c \
+    src/test/cases/test_get_multi_matching.c \
     src/test/cases/test_version_gate.c \
     src/test/cases/test_version_gate_2026_11.c \
     src/test/cases/test_datetime_evening.c \

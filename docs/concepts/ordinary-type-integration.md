@@ -5,9 +5,9 @@ layout and its creation/loading paths). This page documents the ordinary
 write, read and schema-transfer routes on packed objects.
 
 Ordinary readers retain the existing per-shard KF/segment read-handle lifetime.
-Multi-key reads keep shard buckets, one I/O-pool job per touched shard and the
-existing batched lookup/resolve-fetch pattern. They add no writer gate, writer
-reservation, lock, lock-order change or object
+Multi-key reads keep shard buckets and one I/O-pool job per touched shard; each
+job probes its keys and copies the records under one held kf reader. They add
+no writer gate, writer reservation, lock, lock-order change or object
 snapshot guarantee. A fetch or multi-get can observe different committed times
 across rows, exactly as ordinary readers already can. Responses are collected
 before client I/O; cache handles are released before publication. An invalid live

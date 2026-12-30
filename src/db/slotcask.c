@@ -194,6 +194,18 @@ _Atomic int g_shard_test_pause_release;
 _Atomic int g_shard_test_bulk_lookup_gap;
 _Atomic int g_shard_test_bulk_lookup_gap_hit;
 _Atomic int g_shard_test_bulk_lookup_gap_release;
+_Atomic size_t g_shard_test_lookup_sort_cmps;
+_Atomic int g_shard_test_get_multi_gap;
+_Atomic int g_shard_test_get_multi_gap_hit;
+_Atomic int g_shard_test_get_multi_gap_release;
+/* Park the first caller until the test releases it (see shard_test_ctl.h). */
+static void get_multi_gap_park(void) {
+    if (atomic_load(&g_shard_test_get_multi_gap) &&
+        atomic_fetch_add(&g_shard_test_get_multi_gap_hit, 1) == 0) {
+        while (!atomic_load(&g_shard_test_get_multi_gap_release))
+            nanosleep(&(struct timespec){0, 1000000L}, NULL);
+    }
+}
 _Atomic int g_shard_test_count_gap;
 _Atomic int g_shard_test_count_gap_hit;
 /* Bulk write budget accounting (see shard_test_ctl.h for semantics). */
@@ -12910,6 +12922,23 @@ typedef struct {
     uint8_t  verified;          /* 1 = batched verify confirmed */
 } SlotcaskBulkLookupState;
 
+typedef struct { uint8_t sid; uint16_t fid; size_t i; } LookupOrder;
+
+static int lookup_order_cmp(const void *a, const void *b) {
+    const LookupOrder *x = a, *y = b;
+#ifdef TEST_BUILD
+    atomic_fetch_add(&g_shard_test_lookup_sort_cmps, 1);
+#endif
+    if (x->sid != y->sid) return x->sid < y->sid ? -1 : 1;
+    if (x->fid != y->fid) return x->fid < y->fid ? -1 : 1;
+    if (x->i != y->i) return x->i < y->i ? -1 : 1;
+    return 0;
+}
+
+size_t slotcask_bulk_lookup_bytes_per_rec(void) {
+    return sizeof(SlotcaskBulkLookupState) + sizeof(LookupOrder);
+}
+
 /* For each rec: sets rec->status = 0 if found+verified, -2 if not found,
    -1 on hard error. Reads no value bytes. */
 static inline __attribute__((always_inline)) int
@@ -12973,38 +13002,29 @@ bulk_lookup_in_kfshard_impl(SlotcaskDb *db, int kf_shard_id,
        take segcache rdlock once per unique file, verify each record
        under the held handle. Records that fail verify (hash collision
        on a different stored key) get status=-2. */
-    int *vidx = malloc(n * sizeof(int));
-    if (vidx) {
+    LookupOrder *ord = n > SIZE_MAX / sizeof(*ord) ? NULL : malloc(n * sizeof(*ord));
+    if (ord) {
         int vcount = 0;
         for (size_t i = 0; i < n; i++) {
-            if (recs[i].status == 0 && st[i].kf_found) vidx[vcount++] = (int)i;
-        }
-        for (int a = 1; a < vcount; a++) {
-            int tmp = vidx[a];
-            uint8_t  ta_sid = st[tmp].sid; uint16_t ta_fid = st[tmp].fid;
-            int b = a - 1;
-            while (b >= 0) {
-                int bi = vidx[b];
-                if (st[bi].sid < ta_sid ||
-                    (st[bi].sid == ta_sid && st[bi].fid <= ta_fid)) break;
-                vidx[b + 1] = vidx[b];
-                b--;
+            if (recs[i].status == 0 && st[i].kf_found) {
+                ord[vcount].sid = st[i].sid; ord[vcount].fid = st[i].fid;
+                ord[vcount].i = i; vcount++;
             }
-            vidx[b + 1] = tmp;
         }
+        qsort(ord, (size_t)vcount, sizeof(*ord), lookup_order_cmp);
         int k = 0;
         while (k < vcount) {
             int run_end = k + 1;
-            uint8_t  sid = st[vidx[k]].sid;
-            uint16_t fid = st[vidx[k]].fid;
+            uint8_t  sid = ord[k].sid;
+            uint16_t fid = ord[k].fid;
             while (run_end < vcount &&
-                   st[vidx[run_end]].sid == sid &&
-                   st[vidx[run_end]].fid == fid)
+                   ord[run_end].sid == sid &&
+                   ord[run_end].fid == fid)
                 run_end++;
             char path[PATH_MAX];
             if (checked && sid >= db->num_streams) {
                 failed = EILSEQ;
-                for (int j = k; j < run_end; j++) recs[vidx[j]].status = -1;
+                for (int j = k; j < run_end; j++) recs[ord[j].i].status = -1;
                 k = run_end;
                 continue;
             }
@@ -13013,12 +13033,12 @@ bulk_lookup_in_kfshard_impl(SlotcaskDb *db, int kf_shard_id,
             SlotRef *seg_ref = seg_ref_for(db, (int)sid, (uint32_t)fid);
             if (segcache_acquire_direct(&h, seg_ref, path) != 0) {
                 if (checked) failed = errno ? errno : EIO;
-                for (int j = k; j < run_end; j++) recs[vidx[j]].status = -1;
+                for (int j = k; j < run_end; j++) recs[ord[j].i].status = -1;
                 k = run_end;
                 continue;
             }
             for (int j = k; j < run_end; j++) {
-                int i = vidx[j];
+                size_t i = ord[j].i;
                 SlotcaskBulkRec *r = &recs[i];
                 if (checked && (st[i].sid >= db->num_streams ||
                                 st[i].off > h.map_size ||
@@ -13044,7 +13064,7 @@ bulk_lookup_in_kfshard_impl(SlotcaskDb *db, int kf_shard_id,
             segcache_release(&h);
             k = run_end;
         }
-        free(vidx);
+        free(ord);
     } else if (checked) {
         failed = ENOMEM;
     } else {
@@ -15992,6 +16012,98 @@ int slotcask_bulk_resolve_and_fetch_checked(SlotcaskDb *db,const uint8_t (*hashe
     if(!resolved){int error=errno;return error?-1:0;}
     int rc=slotcask_bulk_fetch_resolved_checked(db,resolved,count,ctx,cb);int error=errno;
     free(resolved);errno=error;return rc;
+}
+
+typedef struct { uint8_t hash[16]; size_t idx; uint32_t off; uint16_t fid; uint8_t sid; } KfShardFetchRec;
+
+static int kf_shard_fetch_cmp(const void *a, const void *b) {
+    const KfShardFetchRec *x = a, *y = b;
+    if (x->sid != y->sid) return x->sid < y->sid ? -1 : 1;
+    if (x->fid != y->fid) return x->fid < y->fid ? -1 : 1;
+    if (x->off != y->off) return x->off < y->off ? -1 : 1;
+    if (x->idx != y->idx) return x->idx < y->idx ? -1 : 1;
+    return 0;
+}
+
+size_t slotcask_kf_shard_fetch_bytes_per_hash(void) { return sizeof(KfShardFetchRec); }
+
+int slotcask_kf_shard_fetch_checked(SlotcaskDb *db, int kf_shard,
+        const uint8_t (*hashes)[16], size_t n, SlotcaskIndexedScanCb cb, void *ctx) {
+    if (!db || !cb || kf_shard < 0 || kf_shard >= db->num_shards) { errno = EINVAL; return -1; }
+    if (n == 0) return 0;
+    if (!hashes) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < n; i++)
+        if (shard_for_hash(hashes[i], db->num_shards) != kf_shard) { errno = EINVAL; return -1; }
+    if (n > SIZE_MAX / sizeof(KfShardFetchRec)) { errno = ENOMEM; return -1; }
+    KfShardFetchRec *hits = malloc(n * sizeof(KfShardFetchRec));
+    if (!hits) { errno = ENOMEM; return -1; }
+
+    char kf_path[PATH_MAX];
+    kf_path_for(kf_path, db->data_dir, kf_shard);
+    SlotcaskKfHandle kh;
+    if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 0) != 0) {
+        int e = errno ? errno : EIO;
+        free(hits);
+        errno = e;
+        return -1;
+    }
+
+    size_t nhits = 0;
+    int error = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t flag = 0, sid = 0;
+        uint16_t fid = 0;
+        uint32_t off = 0;
+        size_t slot = 0;
+        int rc = kf_lookup_no_verify_impl(&kh, hashes[i], &flag, &sid, &fid, &off, &slot, 1);
+        if (rc == -2) { error = EUCLEAN; break; }
+        if (rc != 0) continue;
+        KfShardFetchRec *h = &hits[nhits++];
+        memcpy(h->hash, hashes[i], 16);
+        h->idx = i; h->off = off; h->fid = fid; h->sid = sid;
+    }
+#ifdef TEST_BUILD
+    if (!error && nhits) get_multi_gap_park();
+#endif
+    if (!error && nhits) {
+        qsort(hits, nhits, sizeof(KfShardFetchRec), kf_shard_fetch_cmp);
+        size_t i = 0;
+        int stopped = 0;
+        while (i < nhits && !error && !stopped) {
+            size_t run_end = i + 1;
+            while (run_end < nhits && hits[run_end].sid == hits[i].sid &&
+                   hits[run_end].fid == hits[i].fid)
+                run_end++;
+            if (hits[i].sid >= db->num_streams) { error = EILSEQ; break; }
+            char seg_path[PATH_MAX];
+            SlotcaskSegHandle h;
+            seg_path_for(seg_path, db->data_dir, hits[i].sid, hits[i].fid);
+            if (segcache_acquire(&h, seg_path, 0, 0, 0) != 0) {
+                error = errno ? errno : EIO;
+                break;
+            }
+            for (size_t j = i; j < run_end; j++) {
+                const KfShardFetchRec *r = &hits[j];
+                if (r->off > h.map_size || h.map_size - r->off < 24) { error = EILSEQ; break; }
+                const uint8_t *rec = h.map + r->off;
+                size_t physical = slotcask_record_size_varlen(seg_rec_klen(rec), seg_rec_vlen(rec));
+                if (physical > (size_t)db->slot_size || physical > h.map_size - r->off ||
+                    !seg_rec_live_with_hash(rec, r->hash)) { error = EILSEQ; break; }
+                uint16_t klen = seg_rec_klen(rec);
+                uint32_t vlen = seg_rec_vlen(rec);
+                if (cb(r->idx, r->hash, rec + 24, klen, rec + 24 + klen, vlen, rec[19], ctx) != 0) {
+                    stopped = 1;
+                    break;
+                }
+            }
+            segcache_release(&h);
+            i = run_end;
+        }
+    }
+    kfcache_release(&kh);
+    free(hits);
+    if (error) { errno = error; return -1; }
+    return 0;
 }
 
 #ifdef TEST_BUILD

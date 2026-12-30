@@ -11,6 +11,15 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 
 No wire, on-disk, config or CLI change.
 
+## Unreleased (multi-key get and exists)
+
+- `get` with `keys` no longer does work that grows with the square of the keys in a shard: each key is probed in the keyfile once instead of twice, and the shard's keyfile reader is held from the probe through the last record copy.
+- Multi-key `exists` / `not-exists` order their records with a sort that no longer grows with the square of the keys in a shard.
+- A key updated by a concurrent writer while a multi-key `get` was running is no longer answered `null`; the current record is returned.
+- The per-request memory charge of these reads no longer grows with `splits`. **Behaviour change:** large multi-key reads on high-split objects that were refused with `query memory buffer exceeded` now run.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (less bulk preparation work)
 
 - Bulk inserts and updates read the request once: one walk validates the JSON and finds keys and values, each key is hashed once and that hash is used by the storage engine and indexes, rows are no longer sorted, and an inline request is parsed once by the server.
