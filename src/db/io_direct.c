@@ -1121,15 +1121,20 @@ scan_top:
 
             int need = (int)rec_size - carry_len;
             if (need > 0) {
-                if ((ssize_t)need > chunk_len) {
-                    size_t need_cap = (size_t)(carry_len + chunk_len);
+                /* Stage 1 may already have consumed part of this chunk for
+                   the split header; the record remainder starts at pos. */
+                ssize_t avail = chunk_len - (ssize_t)pos;
+                if (avail < 0) avail = 0;
+                if ((ssize_t)need > avail) {
+                    size_t need_cap = (size_t)carry_len + (size_t)avail;
                     if (need_cap > carry_cap) {
                         uint8_t *nc = realloc(carry, need_cap);
                         if (!nc) { ret = -ENOMEM; goto done; }
                         carry = nc; carry_cap = need_cap;
                     }
-                    memcpy(carry + carry_len, chunk, (size_t)chunk_len);
-                    carry_len += (int)chunk_len;
+                    memcpy(carry + carry_len, chunk + pos, (size_t)avail);
+                    carry_len += (int)avail;
+                    pos = (size_t)chunk_len;
                     goto next_chunk;
                 }
                 if (rec_size > carry_cap) {
@@ -1137,7 +1142,7 @@ scan_top:
                     if (!nc) { ret = -ENOMEM; goto done; }
                     carry = nc; carry_cap = rec_size;
                 }
-                memcpy(carry + carry_len, chunk, (size_t)need);
+                memcpy(carry + carry_len, chunk + pos, (size_t)need);
                 pos   += (size_t)need;
             }
 
