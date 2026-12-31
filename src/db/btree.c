@@ -332,52 +332,59 @@ static void leaf_iter_init(LeafIter *it, uint8_t *page) {
     it->hash = NULL;
 }
 
+/* Advance to the next physical slot, tombstoned or not. Returns 0 at the end
+   or on damage. */
+static int leaf_iter_next_slot(LeafIter *it) {
+    int next = it->slot_idx + 1;
+    if (next >= it->count) return 0;
+    /* Trust nothing in the page: the slot offset, the entry length and the
+       prefix/suffix split all come from the file. */
+    size_t off = page_slots(it->page)[next];
+    if (off < sizeof(BtPageHeader) || off + 3 + BT_HASH_SIZE > (size_t)bt_page_size) {
+        bt_note_damage();
+        it->slot_idx = it->count;
+        return 0;
+    }
+    uint8_t *e = it->page + off;
+    size_t dlen = entry_data_len(e);
+    if (dlen < 1 + BT_HASH_SIZE || off + 2 + dlen > (size_t)bt_page_size) {
+        bt_note_damage();
+        it->slot_idx = it->count;
+        return 0;
+    }
+    uint8_t prefix_len = leaf_entry_prefix_len(e);
+    size_t suffix_len = leaf_entry_suffix_len(e);
+    if ((next & (BT_LEAF_RESTART_K - 1)) == 0) {
+        if (suffix_len > BT_MAX_VAL_LEN) {
+            bt_note_damage();
+            it->slot_idx = it->count;
+            return 0;
+        }
+        it->key_len = suffix_len;
+        memcpy(it->key_buf, leaf_entry_suffix(e), it->key_len);
+    } else {
+        size_t klen = (size_t)prefix_len + suffix_len;
+        if ((size_t)prefix_len > it->key_len || klen > BT_MAX_VAL_LEN) {
+            bt_note_damage();
+            it->slot_idx = it->count;
+            return 0;
+        }
+        memcpy(it->key_buf + prefix_len, leaf_entry_suffix(e), suffix_len);
+        it->key_len = klen;
+    }
+    it->hash = leaf_entry_hash(e);
+    it->slot_idx = next;
+    return 1;
+}
+
 /* Advance to next non-tombstoned slot. Tombstones are still decoded into key_buf
    (so the prefix chain stays valid for following entries) but not returned. */
 static int leaf_iter_next(LeafIter *it) {
-    while (1) {
-        int next = it->slot_idx + 1;
-        if (next >= it->count) return 0;
-        /* Trust nothing in the page: the slot offset, the entry length and the
-           prefix/suffix split all come from the file. */
-        size_t off = page_slots(it->page)[next];
-        if (off < sizeof(BtPageHeader) || off + 3 + BT_HASH_SIZE > (size_t)bt_page_size) {
-            bt_note_damage();
-            it->slot_idx = it->count;
-            return 0;
-        }
-        uint8_t *e = it->page + off;
-        size_t dlen = entry_data_len(e);
-        if (dlen < 1 + BT_HASH_SIZE || off + 2 + dlen > (size_t)bt_page_size) {
-            bt_note_damage();
-            it->slot_idx = it->count;
-            return 0;
-        }
-        uint8_t prefix_len = leaf_entry_prefix_len(e);
-        size_t suffix_len = leaf_entry_suffix_len(e);
-        if ((next & (BT_LEAF_RESTART_K - 1)) == 0) {
-            if (suffix_len > BT_MAX_VAL_LEN) {
-                bt_note_damage();
-                it->slot_idx = it->count;
-                return 0;
-            }
-            it->key_len = suffix_len;
-            memcpy(it->key_buf, leaf_entry_suffix(e), it->key_len);
-        } else {
-            size_t klen = (size_t)prefix_len + suffix_len;
-            if ((size_t)prefix_len > it->key_len || klen > BT_MAX_VAL_LEN) {
-                bt_note_damage();
-                it->slot_idx = it->count;
-                return 0;
-            }
-            memcpy(it->key_buf + prefix_len, leaf_entry_suffix(e), suffix_len);
-            it->key_len = klen;
-        }
-        it->hash = leaf_entry_hash(e);
-        it->slot_idx = next;
-        if (!leaf_entry_is_tomb(e)) return 1;
-        /* Tombstoned — key_buf updated for chain; loop to next slot. */
+    while (leaf_iter_next_slot(it)) {
+        if (!leaf_entry_is_tomb(it->page + page_slots(it->page)[it->slot_idx]))
+            return 1;
     }
+    return 0;
 }
 
 /* Seek to (or past) a physical slot; decodes from nearest anchor forward.
@@ -436,11 +443,13 @@ static int page_bsearch_leaf(uint8_t *page, const char *target, size_t tlen) {
     int end = lo * K;
     if (end > n) end = n;
 
-    /* Stage 2: linear decode within group [start, end), find first slot >= target. */
+    /* Stage 2: linear decode within group [start, end), find the first physical
+       slot >= target. Tombstones count: skipping one with a larger key would
+       place an insert after it and break slot order. */
     LeafIter it;
     leaf_iter_init(&it, page);
     it.slot_idx = start - 1;
-    while (leaf_iter_next(&it) && it.slot_idx < end) {
+    while (leaf_iter_next_slot(&it) && it.slot_idx < end) {
         if (val_cmp(it.key_buf, it.key_len, target, tlen) >= 0) return it.slot_idx;
     }
     return end;
@@ -485,7 +494,7 @@ static int page_bsearch_leaf_vh(uint8_t *page, const char *target, size_t tlen,
     LeafIter it;
     leaf_iter_init(&it, page);
     it.slot_idx = start - 1;
-    while (leaf_iter_next(&it) && it.slot_idx < end) {
+    while (leaf_iter_next_slot(&it) && it.slot_idx < end) {
         if (val_hash_cmp(it.key_buf, it.key_len, it.hash,
                           target, tlen, target_hash) >= 0)
             return it.slot_idx;
@@ -582,7 +591,8 @@ static _Thread_local bt_publish_result g_bt_last_bulk_merge_publish =
    process at the named point of an in-place btree edit, after <skip> earlier
    arrivals, leaving the mmap stores made so far in the page cache exactly as
    a SIGKILL would (it is one). Points: 1 after a leaf split (parent not yet updated),
-   2 after an internal split, 3 before the header entry counter update. */
+   2 after an internal split, 3 before the header entry counter update,
+   4 half way through rewriting a leaf during compaction. */
 static _Atomic int g_bt_test_exit_at;
 static _Atomic int g_bt_test_exit_skip;
 void btree_test_exit_at(int point, int skip) {
@@ -596,6 +606,7 @@ static void bt_test_exit_point(int point) {
     kill(getpid(), SIGKILL);
     _exit(137);
 }
+static _Thread_local int g_bt_compacting;
 #define BT_EXIT_POINT(n) bt_test_exit_point(n)
 #else
 #define BT_EXIT_POINT(n) ((void)0)
@@ -1782,6 +1793,9 @@ static int leaf_rebuild(uint8_t *page, LeafRec *recs, int count) {
 
     uint16_t *slots = page_slots(page);
     for (int i = 0; i < count; i++) {
+#ifdef TEST_BUILD
+        if (g_bt_compacting && i > 0 && i == count / 2) BT_EXIT_POINT(4);
+#endif
         uint8_t prefix_len = 0;
         const char *suffix = recs[i].value;
         size_t suffix_len = recs[i].vlen;
@@ -1920,7 +1934,13 @@ static int page_leaf_compact(uint8_t *page) {
         recs[dst].value = p; recs[dst].vlen = it.key_len; recs[dst].hash = h;
         p += it.key_len; h += BT_HASH_SIZE; dst++;
     }
+#ifdef TEST_BUILD
+    g_bt_compacting = 1;
+#endif
     int rc = overflow ? -1 : leaf_rebuild(page, recs, dst);
+#ifdef TEST_BUILD
+    g_bt_compacting = 0;
+#endif
     if (rc == 0) ph->dead_bytes = 0;
     BT_MM_SUB(mm_bytes);
     free(recs); free(buf); free(hashbuf);

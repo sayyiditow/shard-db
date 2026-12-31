@@ -213,6 +213,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_criteria_empty_value.c \
     src/test/cases/test_find_param_validation.c \
     src/test/cases/test_btree_all_tombstone_leaf.c \
+    src/test/cases/test_btree_tombstone_order.c \
     src/test/cases/test_btree_page_size.c \
     src/test/cases/test_btree_oversize_batch.c \
     src/test/cases/test_btree_subtree_min_key.c \
