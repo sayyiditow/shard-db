@@ -324,6 +324,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_csv_export.c \
     src/test/cases/test_cursor_sparse_prefetch.c \
     src/test/cases/test_vacuum_addfield.c \
+    src/test/cases/test_vacuum_rebuild_batch.c \
     src/test/cases/test_vacuum_streams_mismatch.c \
     src/test/cases/test_rebuild_recovery.c \
     src/test/cases/test_rebuild_validation.c \

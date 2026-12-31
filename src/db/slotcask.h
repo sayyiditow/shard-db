@@ -431,6 +431,9 @@ int slotcask_test_seg_flag_durable_count(void);
 long slotcask_test_kf_pwrites(void);
 /* kf shards msync'd by segment compaction since the last reset. */
 void slotcask_test_compact_kf_syncs_reset(void);
+/* Make light vacuum's consumed-range allocation fail once `from` - 1 slots
+   have been consumed; 0 = off. */
+void slotcask_test_fail_compact_range_alloc(int from);
 uint64_t slotcask_test_compact_kf_syncs(void);
 /* Fail the next n deferred finalize attempts after the kf apply succeeded. */
 void slotcask_test_finalize_fail_after_kf(int n);
@@ -1490,6 +1493,9 @@ int slotcask_walk_one_shard_slots_locked(SlotcaskDb *db, int kf_shard_id,
    triggering inline resplits mid-insert. Bulk-insert dispatchers should
    call this once per request, before workers start writing segments. */
 int slotcask_pregrow_kf(SlotcaskDb *db, size_t total_new);
+/* Pre-grow one specific kf shard for `add_records` upcoming inserts. */
+int slotcask_pregrow_kf_shard(SlotcaskDb *db, int kf_shard_id,
+                              size_t add_records);
 
 /* Per-shard walker, used by the engine to parallelise scans across kf
    shards while keeping engine-side state (thread-local output streams,

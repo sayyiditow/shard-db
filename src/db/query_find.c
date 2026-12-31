@@ -702,6 +702,8 @@ typedef struct {
     int random_bytes;
 } BackfillSpec;
 
+typedef struct RebuildBatch RebuildBatch;
+
 typedef struct {
     SlotcaskDb        *new_db;
     const TypedSchema *old_ts;
@@ -716,6 +718,7 @@ typedef struct {
     const char        *db_root;       /* for seq_next_val_batch (DK_SEQ pre-reserve) */
     const char        *object;
     char               why[192];      /* packed recompose: first failure, JSON-safe */
+    RebuildBatch      *batch;         /* bounded per-kf-shard insert batches */
 } V2RebuildCtx;
 
 /* Re-encode one field's bytes from old size/scale to new. Same-type only;
@@ -1150,6 +1153,243 @@ static void rebuild_insert_fail_text(V2RebuildCtx *ctx, int e) {
     packed_json_safe(ctx->why);
 }
 
+/* Bounded rebuild insert queue. A full rebuild used to call the single-record
+   insert path once per live row: one durable KFM2 marker + segment/kf sync per
+   record. The staged new tree is private to the rebuild transaction, but
+   grouping records into per-kf-shard bulk windows cuts marker/sync calls by
+   the batch size while keeping the existing bulk commit path unchanged. Keys
+   and values are copied into per-shard arenas because the legacy walk's span
+   lifetimes end when the callback returns. */
+#define REBUILD_BATCH_TOTAL_RECORDS ((size_t)32768)
+#define REBUILD_BATCH_TOTAL_BYTES   ((size_t)32 << 20)
+#define REBUILD_BATCH_MAX_RECORDS   ((size_t)4096)
+#define REBUILD_BATCH_MIN_RECORDS   ((size_t)32)
+
+typedef struct {
+    size_t   key_off, val_off;
+    uint16_t klen;
+    uint32_t vlen;
+    uint8_t  hdr2;
+    uint8_t  hash[16];
+} RebuildQueued;
+
+typedef struct {
+    RebuildQueued    *q;
+    size_t            n, qcap;
+    uint8_t          *data;
+    size_t            dlen, dcap;
+    SlotcaskBulkRec  *view;
+    size_t            vcap;
+} RebuildShardBatch;
+
+struct RebuildBatch {
+    SlotcaskDb       *db;
+    RebuildShardBatch *shards;
+    size_t            nshards;
+    size_t            per_shard_cap;
+    size_t            total_bytes;
+    int               failed;
+    uint64_t          inserted;
+};
+
+static size_t rebuild_batch_cap_for(size_t nshards) {
+    if (nshards == 0) return REBUILD_BATCH_MAX_RECORDS;
+    size_t cap = REBUILD_BATCH_TOTAL_RECORDS / nshards;
+    if (cap < REBUILD_BATCH_MIN_RECORDS) cap = REBUILD_BATCH_MIN_RECORDS;
+    if (cap > REBUILD_BATCH_MAX_RECORDS) cap = REBUILD_BATCH_MAX_RECORDS;
+    return cap;
+}
+
+static int rebuild_batch_init(RebuildBatch *b, SlotcaskDb *db) {
+    memset(b, 0, sizeof(*b));
+    b->db = db;
+    b->nshards = (size_t)db->num_shards;
+    b->per_shard_cap = rebuild_batch_cap_for(b->nshards);
+    b->shards = calloc(b->nshards, sizeof(*b->shards));
+    if (!b->shards) { b->nshards = 0; return -1; }
+    return 0;
+}
+
+static void rebuild_batch_free(RebuildBatch *b) {
+    if (!b) return;
+    if (b->shards) {
+        for (size_t s = 0; s < b->nshards; s++) {
+            free(b->shards[s].q);
+            free(b->shards[s].data);
+            free(b->shards[s].view);
+        }
+        free(b->shards);
+    }
+    memset(b, 0, sizeof(*b));
+}
+
+static int rebuild_batch_flush_shard(V2RebuildCtx *ctx, size_t shard) {
+    RebuildBatch *b = ctx->batch;
+    if (!b || !b->shards || shard >= b->nshards) return -1;
+    RebuildShardBatch *sb = &b->shards[shard];
+    if (sb->n == 0) return 0;
+    size_t n = sb->n;
+    if (n > sb->vcap) {
+        size_t ncap = sb->vcap ? sb->vcap * 2 : 16;
+        while (ncap < n) ncap *= 2;
+        SlotcaskBulkRec *nv = realloc(sb->view, ncap * sizeof(*nv));
+        if (!nv) {
+            rebuild_insert_fail_text(ctx, ENOMEM);
+            ctx->error = 1;
+            b->failed = 1;
+            return -1;
+        }
+        sb->view = nv;
+        sb->vcap = ncap;
+    }
+    for (size_t i = 0; i < n; i++) {
+        RebuildQueued *q = &sb->q[i];
+        SlotcaskBulkRec *r = &sb->view[i];
+        memset(r, 0, sizeof(*r));
+        r->key = sb->data + q->key_off;
+        r->klen = q->klen;
+        r->value = sb->data + q->val_off;
+        r->vlen = q->vlen;
+        r->hdr2 = q->hdr2;
+        r->has_hash = 1;
+        memcpy(r->hash, q->hash, sizeof(r->hash));
+    }
+    /* Pre-grow this shard for the whole batch; legacy bulk windows plan
+       all inserts before committing, so an under-sized table (especially
+       under the test tier seams or after a reshard) would otherwise fail
+       mid-window even though growth is allowed. Best-effort: if growth
+       is refused the planner below reports KF_ECAP per record. */
+    (void)slotcask_pregrow_kf_shard(b->db, (int)shard, n);
+    SlotcaskBulkOpts o;
+    memset(&o, 0, sizeof(o));
+    o.if_not_exists = 1;
+    errno = 0;
+    int rc = slotcask_bulk_upsert_in_kfshard(b->db, (int)shard,
+                                             sb->view, n, &o);
+    int err = (rc != 0) ? (errno ? errno : EIO) : 0;
+    for (size_t i = 0; i < n && err == 0; i++) {
+        SlotcaskBulkRec *r = &sb->view[i];
+        if (r->status == 0) continue;
+        if (r->cap_reached) err = KF_ECAP;
+        else if (r->stage_errno) err = r->stage_errno;
+        else if (r->status == -2) err = EEXIST;
+        else err = EIO;
+    }
+    size_t used = sb->dlen;
+    sb->n = 0;
+    sb->dlen = 0;
+    if (b->total_bytes >= used) b->total_bytes -= used;
+    else b->total_bytes = 0;
+    /* Keep a shard's arena only up to its share of the pending budget, so
+       retained arenas stay within that budget across all shards. */
+    if (sb->dcap > REBUILD_BATCH_TOTAL_BYTES / b->nshards) {
+        free(sb->data);
+        sb->data = NULL;
+        sb->dcap = 0;
+    }
+    if (err != 0) {
+        LOG_ERROR(LOG_SUB_CONFIG,
+                  "rebuild: batch insert failed on kf shard %zu (%zu records, errno=%d)",
+                  shard, n, err);
+        rebuild_insert_fail_text(ctx, err);
+        ctx->error = 1;
+        b->failed = 1;
+        return -1;
+    }
+    b->inserted += (uint64_t)n;
+    return 0;
+}
+
+static int rebuild_batch_flush_all(V2RebuildCtx *ctx) {
+    RebuildBatch *b = ctx->batch;
+    if (!b || !b->shards) return 0;
+    for (size_t s = 0; s < b->nshards; s++) {
+        if (b->shards[s].n == 0) continue;
+        if (rebuild_batch_flush_shard(ctx, s) != 0) return -1;
+    }
+    return 0;
+}
+
+static int rebuild_batch_add(V2RebuildCtx *ctx, const void *key, size_t klen,
+                             const void *value, size_t vlen, uint8_t hdr2) {
+    RebuildBatch *b = ctx->batch;
+    if (!b || !b->db || !b->shards) {
+        rebuild_insert_fail_text(ctx, ENOMEM);
+        ctx->error = 1;
+        return -1;
+    }
+    if ((klen != 0 && !key) || (vlen != 0 && !value) ||
+        klen > UINT16_MAX || vlen > UINT32_MAX ||
+        (size_t)24 + klen + (size_t)vlen > (size_t)b->db->slot_size) {
+        rebuild_insert_fail_text(ctx, EINVAL);
+        ctx->error = 1;
+        b->failed = 1;
+        return -1;
+    }
+    uint8_t hash[16];
+    compute_hash_raw((const char *)key, klen, hash);
+    int shard = compute_record_shard(hash, b->db->num_shards);
+    size_t need = klen + (size_t)vlen;
+    if (b->total_bytes > 0 &&
+        b->total_bytes + need > REBUILD_BATCH_TOTAL_BYTES) {
+        if (rebuild_batch_flush_all(ctx) != 0) return -1;
+    }
+    RebuildShardBatch *sb = &b->shards[shard];
+    if (sb->n >= sb->qcap) {
+        size_t ncap = sb->qcap ? sb->qcap * 2 : 16;
+        if (ncap > b->per_shard_cap) ncap = b->per_shard_cap;
+        if (ncap <= sb->qcap) ncap = sb->qcap + 1;
+        RebuildQueued *nq = realloc(sb->q, ncap * sizeof(*nq));
+        if (!nq) {
+            rebuild_insert_fail_text(ctx, ENOMEM);
+            ctx->error = 1;
+            b->failed = 1;
+            return -1;
+        }
+        sb->q = nq;
+        sb->qcap = ncap;
+    }
+    if (need > SIZE_MAX - sb->dlen) {
+        rebuild_insert_fail_text(ctx, EOVERFLOW);
+        ctx->error = 1;
+        b->failed = 1;
+        return -1;
+    }
+    if (sb->dlen + need > sb->dcap) {
+        size_t ncap = sb->dcap ? sb->dcap : 4096;
+        while (ncap < sb->dlen + need) {
+            if (ncap > SIZE_MAX / 2) { ncap = sb->dlen + need; break; }
+            ncap *= 2;
+        }
+        uint8_t *nd = realloc(sb->data, ncap);
+        if (!nd) {
+            rebuild_insert_fail_text(ctx, ENOMEM);
+            ctx->error = 1;
+            b->failed = 1;
+            return -1;
+        }
+        sb->data = nd;
+        sb->dcap = ncap;
+    }
+    RebuildQueued *q = &sb->q[sb->n];
+    q->key_off = sb->dlen;
+    q->val_off = sb->dlen + klen;
+    q->klen = (uint16_t)klen;
+    q->vlen = (uint32_t)vlen;
+    q->hdr2 = hdr2;
+    memcpy(q->hash, hash, sizeof(q->hash));
+    if (klen) memcpy(sb->data + q->key_off, key, klen);
+    if (vlen) memcpy(sb->data + q->val_off, value, (size_t)vlen);
+    sb->n++;
+    sb->dlen += need;
+    b->total_bytes += need;
+    if (sb->n >= b->per_shard_cap ||
+        b->total_bytes >= REBUILD_BATCH_TOTAL_BYTES) {
+        if (rebuild_batch_flush_shard(ctx, (size_t)shard) != 0) return -1;
+    }
+    return 0;
+}
+
 /* v2_rebuild_walk_cb's slot_changed branch for packed objects. */
 static int packed_rebuild_walk(V2RebuildCtx *ctx, const void *key, size_t klen,
                                const void *value, size_t vlen, uint8_t hdr2) {
@@ -1165,16 +1405,10 @@ static int packed_rebuild_walk(V2RebuildCtx *ctx, const void *key, size_t klen,
         ctx->error = 1;
         return 1;
     }
-    SlotcaskUpsertOpts o = {0};
-    o.record_hdr2 = typed_schema_hdr2(ctx->new_ts);
-    if (slotcask_insert_with_hooks(ctx->new_db, -1, key, klen, out, outlen, &o, NULL) != 0) {
-        int e = errno;
-        free(out);
-        rebuild_insert_fail_text(ctx, e);
-        ctx->error = 1;
-        return 1;
-    }
+    uint8_t new_hdr2 = typed_schema_hdr2(ctx->new_ts);
+    int qrc = rebuild_batch_add(ctx, key, klen, out, outlen, new_hdr2);
     free(out);
+    if (qrc != 0) return 1;
     ctx->live_count++;
     return 0;
 }
@@ -1296,22 +1530,10 @@ int v2_rebuild_walk_cb(const uint8_t hash16[16],
     if (ctx->error) return 1;
 
     if (!ctx->slot_changed) {
-        /* Layout unchanged (e.g., splits-only resplit). Re-insert the
-           record bytes verbatim — §2.10: the generation flag travels
-           with the record, and it lives in segment byte 19, so it must
-           be re-stamped via opts, not carried by the value bytes. */
-        SlotcaskUpsertOpts vopts = {0};
-        vopts.record_hdr2 = hdr2;
-        if (slotcask_insert_with_hooks(ctx->new_db, -1, key, klen, value, vlen,
-                                        &vopts, NULL) != 0) {
-            int e = errno;
-            rebuild_insert_fail_text(ctx, e);
-            LOG_ERROR(LOG_SUB_CONFIG,
-                      "rebuild_v2: insert failed at copied record %llu (klen=%zu)",
-                      (unsigned long long)(ctx->live_count + 1u), klen);
-            ctx->error = 1;
-            return 1;
-        }
+        /* Layout unchanged (e.g., splits-only resplit/compact with no
+           tombstoned fields). Re-insert the record bytes verbatim — the
+           generation flag travels with the record in byte 19. */
+        if (rebuild_batch_add(ctx, key, klen, value, vlen, hdr2) != 0) return 1;
         ctx->live_count++;
         return 0;
     }
@@ -1522,6 +1744,8 @@ int rebuild_object_v2(const char *db_root, const char *object,
 
     SlotcaskDb legacy_db, new_db;
     V2RebuildCtx walk_ctx = {0};
+    RebuildBatch rebuild_batch = {0};
+    walk_ctx.batch = &rebuild_batch;
     int legacy_open = 0, new_open = 0;
     char *failure = "Rebuild transaction failed";
     char failure_buf[320];
@@ -1616,11 +1840,25 @@ int rebuild_object_v2(const char *db_root, const char *object,
         }
     }
 
+    if (rebuild_batch_init(&rebuild_batch, &new_db) != 0) {
+        failure = "Failed to allocate rebuild batch state";
+        goto txn_fail;
+    }
     slotcask_walk_live(&legacy_db, v2_rebuild_walk_cb, &walk_ctx);
+    if (!walk_ctx.error && rebuild_batch_flush_all(&walk_ctx) != 0)
+        walk_ctx.error = 1;
+    if (!walk_ctx.error && rebuild_batch.inserted != walk_ctx.live_count) {
+        LOG_ERROR(LOG_SUB_CONFIG, "rebuild: %llu records queued, %llu committed",
+                  (unsigned long long)walk_ctx.live_count,
+                  (unsigned long long)rebuild_batch.inserted);
+        rebuild_insert_fail_text(&walk_ctx, EIO);
+        walk_ctx.error = 1;
+    }
     uint64_t live_count = walk_ctx.live_count;
     int walk_err   = walk_ctx.error;
     free(walk_ctx.backfill);
     walk_ctx.backfill = NULL;
+    rebuild_batch_free(&rebuild_batch);
 
     slotcask_close(&legacy_db);
     legacy_open = 0;
@@ -1807,6 +2045,7 @@ int rebuild_object_v2(const char *db_root, const char *object,
 txn_fail:
     if (legacy_open) slotcask_close(&legacy_db);
     if (new_open) slotcask_close(&new_db);
+    rebuild_batch_free(&rebuild_batch);
     free(walk_ctx.backfill);
     slotcask_registry_invalidate(db_root, object);
     /* D18: returns only when the rollback completed; otherwise the process
@@ -1917,8 +2156,20 @@ static int rebuild_object_packed(const char *db_root, const char *object,
     new_sch.streams = new_streams;
     new_sch.max_value = new_ts.total_size;
     new_sch.slot_size = (int)bound;
+    int recompose = 1;
+    if (n_added == 0 && new_ts.nfields == old_ts->nfields &&
+        packed_schema_same(&new_ts.packed, &old_ts->packed)) {
+        recompose = 0;
+        for (int i = 0; i < new_ts.nfields; i++) {
+            if (old_ts->fields[i].removed || new_to_old[i] != i ||
+                strcmp(new_ts.fields[i].name, old_ts->fields[i].name) != 0) {
+                recompose = 1;
+                break;
+            }
+        }
+    }
     rc = rebuild_object_v2(db_root, object, old_sch, old_ts, &new_sch, &new_ts,
-                           new_to_old, 1 /* always recompose */, splits_changed,
+                           new_to_old, recompose, splits_changed,
                            drop_tombstoned, added_lines, n_added, NULL);
 out:
     if (built) typed_schema_release(&new_ts);

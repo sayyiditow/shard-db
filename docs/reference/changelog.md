@@ -4,6 +4,18 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (faster vacuum and rebuild maintenance)
+
+- **Fix (data loss):** plain `vacuum` could write a migrated record into a free slot too small for it, overwriting the live records after it, when record sizes differed. Such a record now stays in its file; the other records still move, each into the tightest free slot that holds it. Old copies of records left in a kept file are tombstoned. With widely mixed record sizes, plain `vacuum` can leave many sparse files; `vacuum --compact` reclaims them. Affected releases cannot repair overwritten records; restore them from a backup.
+- Plain `vacuum` removes the slots consumed by a donor merge from a stream's free pool in one pass, instead of scanning the whole pool for every migrated record.
+- Plain `vacuum` syncs migrated records and repoints the keyfile in batches of 1024 instead of one at a time, reads each recipient file's free slots once, and copies the record the keyfile names (a stale copy left by an interrupted compaction can no longer replace it).
+- `vacuum` rebuilds keyfile shards in parallel for objects without bitmap indexes (several temporary keyfiles can exist at once).
+- Heavy rebuilds (`vacuum --compact`, `vacuum --splits`, add-field and edit-field) batch live-record inserts into per-kf-shard bulk windows, skip record recomposition when the packed schema is unchanged, and validate live references grouped per segment file.
+- Keyfile slot probing avoids integer division for power-of-two capacities.
+- Every bulk insert, not only rebuilds, now counts planned but uncommitted slots against the 75% growth ceiling.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (faster numeric handling; a reindex and vacuum scan fix)
 
 - Writing, incrementing, rendering and indexing `numeric` values does less work per row. Stored bytes and results are unchanged.
