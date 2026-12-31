@@ -62,7 +62,7 @@ Writes go to a unique exclusive temp in the destination directory named `.upload
 
 Inherited from `MAX_REQUEST_SIZE` (default 32 MB). Base64 inflates by 4/3, so the effective file-size cap is **~24 MB** at default config. Raise `MAX_REQUEST_SIZE` in `db.env` to lift it.
 
-Every connection allocates a read buffer of `MAX_REQUEST_SIZE` — see [Operations → Tuning](../operations/tuning.md) before setting very high values.
+Every connection being served by a worker reserves a read buffer of `MAX_REQUEST_SIZE`, filled as requests arrive — see [Operations → Tuning](../operations/tuning.md) before setting very high values.
 
 ### CLI
 

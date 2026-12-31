@@ -574,7 +574,7 @@ If you need to update two records atomically, your options are:
 
 Each connection runs on a worker thread (bounded by `WORKERS`, default = `max(nproc, 4)`). The accept loop in `src/db/server.c` uses `poll(2)` on both Linux and macOS — the listen socket is a single fd, so `epoll`'s selectivity has nothing to gain over the POSIX baseline `poll`, and one accept path runs everywhere. Ready connections are handed off to the worker queue. Single connection is not a bottleneck — pipelining multiple JSON requests over one socket gets close to per-connection line rate.
 
-Cache pressure: every active connection allocates a `MAX_REQUEST_SIZE`-byte read buffer. At the default 32 MB, 100 concurrent connections = 3.2 GB. Raise `MAX_REQUEST_SIZE` deliberately.
+Memory: every connection a worker is serving (at most `WORKERS`) reserves a `MAX_REQUEST_SIZE`-byte read buffer, which uses memory only as a request fills it; after a request of 1 MiB or more it is returned to the OS once the next request under 1 MiB is answered, or when the connection closes. At the default 32 MB, 100 concurrent maximum-size requests = 3.2 GB. Raise `MAX_REQUEST_SIZE` deliberately.
 
 ## Sanitizer-clean as of 2026.05.4
 
