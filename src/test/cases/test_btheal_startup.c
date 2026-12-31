@@ -1,8 +1,9 @@
 /* Btree self-heal, stage 1: crash in the middle of an in-place btree edit,
-   then restart. Startup must detect a torn index shard that a pending marker
-   routes to, rebuild the object before serving, and answer exactly; a
-   counter-only lag is fixed in place; a heal flag on disk is honoured; a
-   failed flag write or rebuild refuses startup and keeps the evidence.
+   then restart. An object with pending markers and a btree index is rebuilt
+   before serving and answers exactly; a clean stop, an idle kill and a
+   bitmap-only object are not rebuilt; a heal flag on disk is honoured; a
+   failed flag write refuses startup; a failed rebuild serves the object
+   degraded with the flag kept.
    Each case runs in its own daemon and tmpdir. */
 #include "test_runner.h"
 #include "test_assert.h"
@@ -246,7 +247,7 @@ static void hs_check_exact(Hs *h, const char *when) {
     ASSERT_EQ_INT(missed, 0, msg);
 }
 
-static int hs_run_crash(const char *knob, int max_inserts, int expect_rebuild) {
+static int hs_run_crash(const char *knob, int max_inserts) {
     Hs *h = calloc(1, sizeof(*h));
     ASSERT_NOT_NULL(h, "alloc");
     if (!h) return 1;
@@ -255,16 +256,10 @@ static int hs_run_crash(const char *knob, int max_inserts, int expect_rebuild) {
     int started = hs_restart(h) == 0;
     ASSERT_TRUE(started, "restart after the crash");
     if (!started) { test_env_stop(&h->env); free(h); return 1; }
-    if (expect_rebuild) {
-        ASSERT_TRUE(hs_log_has(h, "daemon-restart.log", "BTHEAL"), "damage logged");
-        ASSERT_TRUE(hs_log_has(h, "daemon-restart.log", "indexes rebuilt, heal flag cleared"),
-                    "rebuild logged");
-    } else {
-        ASSERT_TRUE(hs_log_has(h, "daemon-restart.log", "counters fixed in place"),
-                    "counter drift fixed in place");
-        ASSERT_TRUE(!hs_log_has(h, "daemon-restart.log", "BTHEAL-REBUILD"),
-                    "no rebuild for counter drift");
-    }
+    ASSERT_TRUE(hs_log_has(h, "daemon-restart.log", "pending commit markers"),
+                "flag reason logged");
+    ASSERT_TRUE(hs_log_has(h, "daemon-restart.log", "indexes rebuilt, heal flag cleared"),
+                "rebuild logged");
     ASSERT_TRUE(!hs_flag_exists(h), "no heal flag left");
     hs_check_exact(h, "after restart");
     ASSERT_EQ_INT(hs_insert(h, 100000), 0, "writes work after recovery");
@@ -274,15 +269,15 @@ static int hs_run_crash(const char *knob, int max_inserts, int expect_rebuild) {
 }
 
 static int test_btheal_crash_leaf_split(void) {
-    return hs_run_crash("export BT_TEST_EXIT_AT=1", 200, 1);
+    return hs_run_crash("export BT_TEST_EXIT_AT=1", 200);
 }
 
 static int test_btheal_crash_internal_split(void) {
-    return hs_run_crash("export BT_TEST_EXIT_AT=2", 2500, 1);
+    return hs_run_crash("export BT_TEST_EXIT_AT=2", 2500);
 }
 
 static int test_btheal_crash_counter_lag(void) {
-    return hs_run_crash("export BT_TEST_EXIT_AT=3:5", 200, 0);
+    return hs_run_crash("export BT_TEST_EXIT_AT=3:5", 200);
 }
 
 /* A flag found on disk is honoured on a clean start too. */
@@ -376,9 +371,261 @@ static int test_btheal_rebuild_failure(void) {
     return t_ctx->failed > 0 ? 1 : 0;
 }
 
+#define HS_CHURN_KEYS 200
+
+static void hs_churn_val(char *val, size_t cap, int key, int gen) {
+    int n = snprintf(val, cap, "v%05d-g%05d-", key, gen);
+    for (; n < 180; n++) val[n] = (char)('a' + (key + gen + n) % 26);
+    val[n] = '\0';
+}
+
+/* Update and delete random keys until the daemon dies inside a leaf
+   compaction. The operation in flight has a durable marker, so the model
+   applies it too. gen[k] < 0 = deleted. */
+static int hs_churn_until_crash(Hs *h, int *gen) {
+    char val[200];
+    unsigned int seed = 7u;
+    for (int k = 0; k < HS_CHURN_KEYS; k++) gen[k] = -1;
+    for (int op = 0; op < 20000; op++) {
+        int k = op < HS_CHURN_KEYS ? op : rand_r(&seed) % HS_CHURN_KEYS;
+        int del = gen[k] >= 0 && rand_r(&seed) % 5 == 0;
+        char *r;
+        if (del) {
+            gen[k] = -1;
+            r = hs_q(h, "{\"mode\":\"delete\",\"dir\":\"hs\",\"object\":\"t\","
+                        "\"key\":\"k%05d\"}", k);
+        } else {
+            gen[k] = op;
+            hs_churn_val(val, sizeof(val), k, op);
+            r = hs_q(h, "{\"mode\":\"insert\",\"dir\":\"hs\",\"object\":\"t\","
+                        "\"key\":\"k%05d\",\"value\":{\"s\":\"%s\"}}", k, val);
+        }
+        int ok = r && !strstr(r, "\"error\"");
+        free(r);
+        if (!ok) return 1;
+    }
+    return 0;
+}
+
+static int test_btheal_crash_compaction(void) {
+    Hs *h = calloc(1, sizeof(*h));
+    ASSERT_NOT_NULL(h, "alloc");
+    if (!h) return 1;
+    if (hs_open(h) != 0) { free(h); return 1; }
+    char root[256];
+    int port = h->env.port;
+    hs_root(h, root, sizeof(root));
+    tc_close(h->tc);
+    h->tc = NULL;
+    test_env_stop_keep(&h->env);
+    hs_env_append(root, "export BT_TEST_EXIT_AT=4");
+    ASSERT_EQ_INT(test_env_start_at(&h->env, root, port), 0, "start armed");
+    ASSERT_EQ_INT(hs_connect(h), 0, "connect");
+    static int gen[HS_CHURN_KEYS];
+    ASSERT_TRUE(hs_churn_until_crash(h, gen), "the seam killed the daemon in a compaction");
+    tc_close(h->tc);
+    h->tc = NULL;
+    test_env_kill(&h->env);
+    hs_env_remove(root, "BT_TEST_EXIT_AT");
+    int started = hs_restart(h) == 0;
+    ASSERT_TRUE(started, "restart after the crash");
+    if (!started) { test_env_stop(&h->env); free(h); return 1; }
+
+    int live = 0, missed = 0;
+    for (int k = 0; k < HS_CHURN_KEYS; k++) {
+        if (gen[k] < 0) continue;
+        live++;
+        char val[200];
+        hs_churn_val(val, sizeof(val), k, gen[k]);
+        char *r = hs_q(h, "{\"mode\":\"count\",\"dir\":\"hs\",\"object\":\"t\","
+                          "\"criteria\":[{\"field\":\"s\",\"op\":\"eq\",\"value\":\"%s\"}]}", val);
+        if (!r || atoi(r) != 1) missed++;
+        free(r);
+    }
+    ASSERT_EQ_INT(hs_count_all(h), live, "record count");
+    ASSERT_EQ_INT(hs_count_indexed(h), live, "indexed count equals record count");
+    ASSERT_EQ_INT(missed, 0, "every live value found by eq");
+    ASSERT_TRUE(hs_log_has(h, "daemon-restart.log", "indexes rebuilt, heal flag cleared"),
+                "rebuild logged");
+    ASSERT_EQ_INT(tu_run_cmd("grep -rFq 'BTHEAL hs/t: indexes rebuilt at startup' "
+                             "\"$(dirname '%s')/logs\"", root),
+                  0, "rebuild reaches the log files");
+    hs_close(h);
+    free(h);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
+/* Neither a clean stop nor a kill of an idle daemon leaves markers. */
+static int test_btheal_no_marker_no_rebuild(void) {
+    Hs *h = calloc(1, sizeof(*h));
+    ASSERT_NOT_NULL(h, "alloc");
+    if (!h) return 1;
+    if (hs_open(h) != 0) { free(h); return 1; }
+    for (int i = 0; i < 100; i++) ASSERT_EQ_INT(hs_insert(h, i), 0, "insert");
+    for (int idle_kill = 0; idle_kill < 2; idle_kill++) {
+        tc_close(h->tc);
+        h->tc = NULL;
+        if (idle_kill) test_env_kill(&h->env);
+        else test_env_stop_keep(&h->env);
+        int started = hs_restart(h) == 0;
+        ASSERT_TRUE(started, "restart");
+        if (!started) { test_env_stop(&h->env); free(h); return 1; }
+        ASSERT_TRUE(!hs_log_has(h, "daemon-restart.log", "BTHEAL"), "no rebuild");
+        ASSERT_EQ_INT(hs_count_indexed(h), 100, "index intact");
+    }
+    hs_close(h);
+    free(h);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
+/* Pending markers on a bitmap-only object do not flag it. */
+static int test_btheal_bitmap_only_not_flagged(void) {
+    Hs *h = calloc(1, sizeof(*h));
+    ASSERT_NOT_NULL(h, "alloc");
+    if (!h) return 1;
+    if (hs_open(h) != 0) { free(h); return 1; }
+    char *r = hs_q(h, "{\"mode\":\"create-object\",\"dir\":\"hs\",\"object\":\"b\","
+                      "\"splits\":8,\"max_key\":16,\"fields\":[\"c:varchar:10\"],"
+                      "\"indexes\":[\"c:bitmap\"]}");
+    ASSERT_CONTAINS(r, "\"status\":\"created\"", "create bitmap object");
+    free(r);
+    char root[256];
+    int port = h->env.port;
+    hs_root(h, root, sizeof(root));
+    tc_close(h->tc);
+    h->tc = NULL;
+    test_env_stop_keep(&h->env);
+    hs_env_append(root, "export DURABILITY_TEST_PAUSE_PHASE=win-A");
+    hs_env_append(root, "export DURABILITY_TEST_PAUSE_MS=60000");
+    ASSERT_EQ_INT(test_env_start_at(&h->env, root, port), 0, "start paused");
+    TestClientCfg cfg = { .port = port, .io_timeout_ms = 2000 };
+    h->tc = tc_connect(&cfg);
+    ASSERT_NOT_NULL(h->tc, "connect");
+    r = hs_q(h, "{\"mode\":\"insert\",\"dir\":\"hs\",\"object\":\"b\","
+                "\"key\":\"k1\",\"value\":{\"c\":\"red\"}}");
+    ASSERT_TRUE(r == NULL, "insert still paused");
+    free(r);
+    tc_close(h->tc);
+    h->tc = NULL;
+    test_env_kill(&h->env);
+    ASSERT_EQ_INT(tu_run_cmd("ls '%s/hs/b/data/kf' | grep -qv '[.]kf$'", root), 0,
+                  "a commit marker is pending");
+    hs_env_remove(root, "DURABILITY_TEST_PAUSE");
+    int started = hs_restart(h) == 0;
+    ASSERT_TRUE(started, "restart");
+    if (!started) { test_env_stop(&h->env); free(h); return 1; }
+    ASSERT_TRUE(!hs_log_has(h, "daemon-restart.log", "BTHEAL"), "not flagged");
+    r = hs_q(h, "{\"mode\":\"count\",\"dir\":\"hs\",\"object\":\"b\","
+                "\"criteria\":[{\"field\":\"c\",\"op\":\"eq\",\"value\":\"red\"}]}");
+    ASSERT_EQ_INT(r ? atoi(r) : -1, 1, "replayed record in the bitmap");
+    free(r);
+    hs_close(h);
+    free(h);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
+/* Stop, plant an old version stamp and drop one index shard (a silently
+   short index, like one damaged before this release). */
+static int hs_prepare_upgrade(Hs *h, char *root, size_t cap) {
+    char *r = hs_q(h, "{\"mode\":\"create-object\",\"dir\":\"hs\",\"object\":\"plain\","
+                      "\"splits\":8,\"max_key\":16,\"fields\":[\"c:varchar:10\"]}");
+    ASSERT_CONTAINS(r, "\"status\":\"created\"", "create unindexed object");
+    free(r);
+    for (int i = 0; i < 100; i++) ASSERT_EQ_INT(hs_insert(h, i), 0, "insert");
+    hs_root(h, root, cap);
+    tc_close(h->tc);
+    h->tc = NULL;
+    test_env_stop_keep(&h->env);
+    ASSERT_EQ_INT(tu_run_cmd("echo 2026.12.2 > '%s/.version'", root), 0, "old stamp");
+    ASSERT_EQ_INT(tu_run_cmd("rm '%s'/hs/t/indexes/s/000.idx", root), 0, "drop a shard");
+    return 0;
+}
+
+static void hs_check_upgraded(Hs *h, const char *root) {
+    ASSERT_TRUE(!hs_flag_exists(h), "no heal flag left");
+    ASSERT_EQ_INT(hs_count_indexed(h), 100, "index complete again");
+    ASSERT_EQ_INT(tu_run_cmd("grep -qv '^2026' '%s/.version'", root), 0, "new stamp");
+}
+
+static int test_btheal_upgrade_reindex(void) {
+    Hs *h = calloc(1, sizeof(*h));
+    ASSERT_NOT_NULL(h, "alloc");
+    if (!h) return 1;
+    if (hs_open(h) != 0) { free(h); return 1; }
+    char root[256];
+    hs_prepare_upgrade(h, root, sizeof(root));
+    int started = hs_restart(h) == 0;
+    ASSERT_TRUE(started, "upgrade start");
+    if (!started) { test_env_stop(&h->env); free(h); return 1; }
+    ASSERT_TRUE(hs_log_has(h, "daemon-restart.log", "upgrading"), "reason logged");
+    ASSERT_TRUE(!hs_log_has(h, "daemon-restart.log", "hs/plain"),
+                "unindexed object left alone");
+    hs_check_upgraded(h, root);
+    tc_close(h->tc);
+    h->tc = NULL;
+    test_env_stop_keep(&h->env);
+    started = hs_restart(h) == 0;
+    ASSERT_TRUE(started, "second start");
+    if (!started) { test_env_stop(&h->env); free(h); return 1; }
+    ASSERT_TRUE(!hs_log_has(h, "daemon-restart.log", "BTHEAL"), "rebuilt once only");
+    hs_close(h);
+    free(h);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
+/* A rebuild that fails during the upgrade keeps its flag, so the next start
+   repairs it even though the version is already stamped. */
+static int hs_upgrade_failure(const char *knob) {
+    Hs *h = calloc(1, sizeof(*h));
+    ASSERT_NOT_NULL(h, "alloc");
+    if (!h) return 1;
+    if (hs_open(h) != 0) { free(h); return 1; }
+    char root[256];
+    hs_prepare_upgrade(h, root, sizeof(root));
+    char line[128];
+    snprintf(line, sizeof(line), "export %s", knob);
+    hs_env_append(root, line);
+    int started = hs_restart(h) == 0;
+    ASSERT_TRUE(started, "starts degraded");
+    if (!started) { test_env_stop(&h->env); free(h); return 1; }
+    ASSERT_TRUE(hs_flag_exists(h), "heal flag kept");
+    ASSERT_EQ_INT(hs_count_indexed(h), 100, "reads scan, not the short index");
+    hs_env_remove(root, "_TEST_FAIL_");
+    tc_close(h->tc);
+    h->tc = NULL;
+    test_env_stop_keep(&h->env);
+    started = hs_restart(h) == 0;
+    ASSERT_TRUE(started, "restart after the fault clears");
+    if (!started) { test_env_stop(&h->env); free(h); return 1; }
+    hs_check_upgraded(h, root);
+    hs_close(h);
+    free(h);
+    return t_ctx->failed > 0 ? 1 : 0;
+}
+
+static int test_btheal_upgrade_rebuild_failure(void) {
+    return hs_upgrade_failure("BTHEAL_TEST_FAIL_HEAL=5");
+}
+static int test_btheal_upgrade_spill_create_failure(void) {
+    return hs_upgrade_failure("INDEX_TEST_FAIL_SPILL=1");
+}
+static int test_btheal_upgrade_spill_write_failure(void) {
+    return hs_upgrade_failure("INDEX_TEST_FAIL_SPILL=2");
+}
+
 TEST_REGISTER("test-btheal-crash-leaf-split", test_btheal_crash_leaf_split)
 TEST_REGISTER("test-btheal-crash-internal-split", test_btheal_crash_internal_split)
 TEST_REGISTER("test-btheal-crash-counter-lag", test_btheal_crash_counter_lag)
 TEST_REGISTER("test-btheal-flag-honoured", test_btheal_flag_honoured)
 TEST_REGISTER("test-btheal-flag-write-failure", test_btheal_flag_write_failure)
 TEST_REGISTER("test-btheal-rebuild-failure", test_btheal_rebuild_failure)
+TEST_REGISTER("test-btheal-upgrade-reindex", test_btheal_upgrade_reindex)
+TEST_REGISTER("test-btheal-upgrade-rebuild-failure",
+              test_btheal_upgrade_rebuild_failure)
+TEST_REGISTER("test-btheal-upgrade-spill-create-failure",
+              test_btheal_upgrade_spill_create_failure)
+TEST_REGISTER("test-btheal-upgrade-spill-write-failure",
+              test_btheal_upgrade_spill_write_failure)
+TEST_REGISTER("test-btheal-crash-compaction", test_btheal_crash_compaction)
+TEST_REGISTER("test-btheal-no-marker-no-rebuild", test_btheal_no_marker_no_rebuild)
+TEST_REGISTER("test-btheal-bitmap-only-not-flagged", test_btheal_bitmap_only_not_flagged)

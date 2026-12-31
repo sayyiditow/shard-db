@@ -617,30 +617,38 @@ static int test_bmheal_shutdown_flush_fails_run(void) { return shutdown_flush_fa
    runs after the bitmap flush, still records it. */
 static int test_bmheal_shutdown_flush_marker_retry_run(void) { return shutdown_flush_fails(1); }
 
-/* Startup verify: a crash leaves a kept commit marker; every bitmap of the
-   object is then damaged. The check before the replay writes heal markers,
-   bmfix_recover_all rebuilds the shards, and the replay then succeeds. */
+/* Startup verify on a bitmap-only object (one with a btree would be rebuilt
+   whole): a kill leaves a commit marker; every bitmap is then damaged. The
+   check before the replay writes heal markers, bmfix_recover_all rebuilds the
+   shards, and the replay then succeeds. */
 static int test_bmheal_startup_verify_run(void) {
     Rt *r = calloc(1, sizeof *r);
     if (rt_open(r) != 0) { free(r); return 1; }
+    const char *drop[] = { "s", "n" };
+    for (int i = 0; i < 2; i++) {
+        char *x = rt_q(r, "{\"mode\":\"remove-index\",\"dir\":\"hs\",\"object\":\"t\",\"field\":\"%s\"}", drop[i]);
+        ASSERT_TRUE(x && !strstr(x, "\"error\""), "remove btree index");
+        free(x);
+    }
     char root[256];
     int port = r->env.port;
     snprintf(root, sizeof root, "%s", r->env.db_root);
     tc_close(r->tc); r->tc = NULL;
     test_env_stop_keep(&r->env);
-    ASSERT_EQ_INT(tu_run_cmd("echo 'export BT_TEST_EXIT_AT=3:5' >> \"$(dirname '%s')/db.env\"", root), 0, "arm the crash seam");
-    if (rt_start_again(r, root, port) != 0) { free(r); return 1; }
-    int acked = NREC, crashed = 0;
-    for (int i = NREC; i < NREC + 3000 && !crashed; i++) {
-        char *x = rt_q(r, "{\"mode\":\"insert\",\"dir\":\"hs\",\"object\":\"t\",\"key\":\"k%05d\","
-                          "\"value\":{\"s\":\"v%05d\",\"n\":%d,\"c\":\"%s\"}}", i, i, i, COLORS[i % 6]);
-        if (x && !strstr(x, "\"error\"")) acked++; else crashed = 1;
-        free(x);
-    }
-    ASSERT_TRUE(crashed, "the seam killed the daemon mid-edit");
+    ASSERT_EQ_INT(tu_run_cmd("printf 'export DURABILITY_TEST_PAUSE_PHASE=win-A\\nexport DURABILITY_TEST_PAUSE_MS=60000\\n' >> \"$(dirname '%s')/db.env\"", root), 0, "arm the pause seam");
+    ASSERT_EQ_INT(test_env_start_at(&r->env, root, port), 0, "start paused");
+    TestClientCfg cfg = { .port = port, .io_timeout_ms = 2000 };
+    r->tc = tc_connect(&cfg);
+    ASSERT_NOT_NULL(r->tc, "connect");
+    int acked = NREC;
+    char *x = rt_q(r, "{\"mode\":\"insert\",\"dir\":\"hs\",\"object\":\"t\",\"key\":\"k%05d\","
+                      "\"value\":{\"s\":\"v%05d\",\"n\":%d,\"c\":\"%s\"}}",
+                   NREC, NREC, NREC, COLORS[NREC % 6]);
+    ASSERT_TRUE(x == NULL, "insert still paused");
+    free(x);
     tc_close(r->tc); r->tc = NULL;
     test_env_kill(&r->env);
-    ASSERT_EQ_INT(tu_run_cmd("grep -v 'BT_TEST_EXIT_AT' \"$(dirname '%s')/db.env\" > \"$(dirname '%s')/db.env.tmp\" && mv \"$(dirname '%s')/db.env.tmp\" \"$(dirname '%s')/db.env\"",
+    ASSERT_EQ_INT(tu_run_cmd("grep -v 'DURABILITY_TEST_PAUSE' \"$(dirname '%s')/db.env\" > \"$(dirname '%s')/db.env.tmp\" && mv \"$(dirname '%s')/db.env.tmp\" \"$(dirname '%s')/db.env\"",
                              root, root, root, root), 0, "disarm");
     int damaged = 0;
     for (int sh = 0; sh < 8; sh++) {

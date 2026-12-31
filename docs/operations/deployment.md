@@ -260,6 +260,8 @@ systemctl stop shard-db
 systemctl start shard-db
 ```
 
+**2027.01.1** reindexes every indexed object on its first start against an older database, before it accepts connections, to repair btree indexes that earlier releases could leave unreadable to the current search. Plan for a slower first start, in proportion to the size of the database, and keep the usual free space for a reindex. The port stays closed until it finishes, and an interrupted upgrade starts over, so remove any startup deadline your supervisor applies. An object whose rebuild fails is served by scan with writes refused until it succeeds. The minimum supported source release is unchanged (**2026.11.1**).
+
 **2026.12.1** removes the legacy object layout and both startup migrations. The minimum supported source release is **2026.11.1**; the runbook is: backup → stop writes → cleanly stop the current instance → install 2026.11.1 → start it once to completion (it converts legacy objects to the packed layout) → cleanly stop → replace with this version → start and verify. Startup refuses a root holding a non-packed object, a token-less `schema.conf` line, or an unusable rebuild-txn meta, naming the offending entry; stale `.layout-migrated` / `.btri-migrated` files are ignored. A pre-2026.11.1 root is refused with an upgrade hint.
 
 **2026.11.1** required a cleanly stopped 2026.10.2 root. The runbook was: backup → stop writes → cleanly stop 2026.10.2 → replace with 2026.11.1 → start and verify; the first start migrated every object to the packed record layout (crash-safe) before serving.

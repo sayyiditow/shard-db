@@ -4,6 +4,17 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (2027.01.1: index lookup and crash fixes)
+
+- **Fix:** after deletes and inserts, a btree lookup could miss records that exist (and an update or delete could leave their index entry behind).
+- **Fix:** a crash or kill during writes could leave a btree or trigram index silently missing entries. A start after an unclean stop now rebuilds every object with pending commit markers and such an index before serving, so that start takes longer.
+- The first start of 2027.01.1 on an older database reindexes every indexed object before serving, which repairs indexes already damaged. That start takes longer, in proportion to the size of the database. After restoring a backup taken before this release, or copying objects out of an old filesystem snapshot, run `reindex <dir> <obj>`.
+
+No wire, on-disk, config or CLI change.
+- Fixed: an index rebuild could report success with a short index when a disk write failed, or when a segment read returned only part of the data; both now fail the rebuild.
+- Fixed: a `contains`, `ends_with` or similar index scan running during a bulk write could silently miss rows.
+- Fixed: a failed file check during a write could replace a live bitmap index file with an empty one.
+
 ## Unreleased (faster vacuum and rebuild maintenance)
 
 - **Fix (data loss):** plain `vacuum` could write a migrated record into a free slot too small for it, overwriting the live records after it, when record sizes differed. Such a record now stays in its file; the other records still move, each into the tightest free slot that holds it. Old copies of records left in a kept file are tombstoned. With widely mixed record sizes, plain `vacuum` can leave many sparse files; `vacuum --compact` reclaims them. Affected releases cannot repair overwritten records; restore them from a backup.
@@ -140,7 +151,7 @@ No wire or on-disk format change.
 
 ## Unreleased (index fan-out curve)
 
-**Breaking / required action: the index fan-out curve changed.** `index_splits_for(splits)` — the number of btree and trigram index shard files each indexed field gets — is now `4→1, 8→2, 16→2, 32→4, 64→4, 128→8, 256→8, 512→16, 1024→16, 2048→32, 4096→64` (was `4→1, 8→2, 16→4, 32→4, 64→8, 128→16, 256→16, 512→32, 1024→64, 2048→64, 4096→128`). **After upgrading, run `./shard-db reindex` on the entire database** (no arguments reindexes every tenant); objects with `splits` 16, 64, 128, 256, 512, 1024, 2048 or 4096 return incomplete or stale index results until reindexed (stale or missing hits, duplicate rows, wrong counts). Objects at `splits` 4, 8 or 32 are unaffected. `reindex` rewrites the files at the new count and removes the now-unused higher-numbered shard files. It must be a full reindex (a composites-only run does not fix plain fields) and must complete: rerun it if it errors or is interrupted. **Also run `reindex <dir> <obj>` after restoring any backup taken before this version** (restore swaps in the backed-up `indexes/` tree without reindexing, bringing back the old layout even after a whole-db reindex). Run `reindex` before `remove-index`/`remove-field` on affected objects, otherwise stale high-numbered files stay in an orphan directory (unread, but counted by `size`). **Do not restore a backup taken by this version into an older binary's root** (objects at `splits` 16 and 64 and above would route index reads and writes by the old table); if done, run `reindex` there.
+**Breaking / required action: the index fan-out curve changed.** `index_splits_for(splits)` — the number of btree and trigram index shard files each indexed field gets — is now `4→1, 8→2, 16→2, 32→4, 64→4, 128→8, 256→8, 512→16, 1024→16, 2048→32, 4096→64` (was `4→1, 8→2, 16→4, 32→4, 64→8, 128→16, 256→16, 512→32, 1024→64, 2048→64, 4096→128`). **The 2027.01.1 upgrade start reindexes every indexed object, so no manual step is needed.** Without it, objects with `splits` 16, 64, 128, 256, 512, 1024, 2048 or 4096 return incomplete or stale index results until reindexed (stale or missing hits, duplicate rows, wrong counts). Objects at `splits` 4, 8 or 32 are unaffected. `reindex` rewrites the files at the new count and removes the now-unused higher-numbered shard files. It must be a full reindex (a composites-only run does not fix plain fields) and must complete: rerun it if it errors or is interrupted. **Also run `reindex <dir> <obj>` after restoring any backup taken before this version** (restore swaps in the backed-up `indexes/` tree without reindexing, bringing back the old layout even after a whole-db reindex). Run `reindex` before `remove-index`/`remove-field` on affected objects, otherwise stale high-numbered files stay in an orphan directory (unread, but counted by `size`). **Do not restore a backup taken by this version into an older binary's root** (objects at `splits` 16 and 64 and above would route index reads and writes by the old table); if done, run `reindex` there.
 
 Performance side effect: non-equality reads open fewer idx files (half at `splits` 16 and 64+). The parallel group-by pass-1 route needs at least 4 idx shards, so objects at `splits` 16 (now 2 files) no longer take it.
 
@@ -216,9 +227,9 @@ Performance side effect: non-equality reads open fewer idx files (half at `split
 
 ## Unreleased (btree self-heal, stage 1)
 
-**A crash in the middle of a btree edit no longer leaves a silently torn index.** At startup after an unclean stop, each object with pending commit markers has the index shards those markers route to verified; counter-only drift is fixed in place, and damage is rebuilt (strict reindex) before the server accepts connections, behind a durable `<obj>/indexes/.btheal-pending` flag. A rebuild that fails refuses startup and keeps the flag. Index iterators now fail with `EUCLEAN` when their seek position is damaged instead of returning an empty result.
+**A crash in the middle of a btree edit no longer leaves a silently torn index.** At startup after an unclean stop, affected objects are rebuilt (strict reindex) before the server accepts connections, behind a durable `<obj>/indexes/.btheal-pending` flag (which objects, and what a failed rebuild does, are described under 2027.01.1 and stage 2 above). Index iterators now fail with `EUCLEAN` when their seek position is damaged instead of returning an empty result.
 - **Marker durability on replay.** Replaying a retained commit marker (gate, startup sweep, single-window replay) first fsyncs the marker slot and its directory; if that fails, the replay is refused and the marker kept. The normal write path adds no sync.
-- **Upgrade note.** Damage left by a crash under an older release is not detected retroactively: run `./shard-db reindex` once after upgrading. New on-disk file `.btheal-pending` (older binaries ignore it, so do not downgrade while `.btheal-pending` exists: the markers of a flagged object are replayed without their btree edits). Runtime quarantine of damage found while serving is stage 2 (above).
+- **Upgrade note.** Damage left by a crash under an older release is repaired by the 2027.01.1 upgrade reindex. New on-disk file `.btheal-pending` (older binaries ignore it, so do not downgrade while `.btheal-pending` exists: the markers of a flagged object are replayed without their btree edits). Runtime quarantine of damage found while serving is stage 2 (above).
 
 ## Unreleased (write-path speed audit)
 

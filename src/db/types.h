@@ -841,6 +841,7 @@ void durability_test_msync_counts(int *succeeded, int *failed);
 void durability_test_fsync_reset(void);
 void durability_test_fsync_fail_on_call(int call_number, int err);
 void index_test_spill_open_fail_errno(int err);
+void index_test_spill_write_fail(int mode);
 void index_test_conf_publish_fail_stage(int stage);
 /* One-shot: the next checked reindex build fails with this errno before
    touching any index file (checked-reindex failure cases). */
