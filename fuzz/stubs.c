@@ -46,3 +46,10 @@ int startup_find_schema(const StartupSchemaEntry *entries, size_t count,
     (void)entries; (void)count; (void)dir; (void)object;
     return 0;
 }
+
+/* btheal.c's upgrade check reads the root's .version through embedded.c; the
+   parser harnesses never run startup. */
+int shard_db_version_file_read(const char *db_root, char *out, size_t out_sz) {
+    (void)db_root; (void)out; (void)out_sz;
+    return SHARD_DB_VERSION_FILE_ERROR;
+}
