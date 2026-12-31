@@ -2,6 +2,11 @@
 #include "test_assert.h"
 #include "packed_record.h"
 #include "types.h"
+#include "typed_row.h"
+#include "typed_index.h"
+#include "decimal_order.h"
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
@@ -443,9 +448,161 @@ static void numeric_text_and_increment_guards(void) {
     }
 }
 
+static void numeric_direct_compare(void) {
+    static const char *vals[] = {
+        "0", "-0", "0.00", "1", "1.0", "1.00", "1.0001", "-1", "10", "1000",
+        "0.1", "0.0001", "0.00001", "-0.00001",
+        "123456789012345678901234567890.1234567890",
+        "99999999999999999999999999999999999999",
+        "-99999999999999999999999999999999999999",
+        "1e-4", "1.0e2", "0.00000000000000000000000000000000000001"
+    };
+    enum { NV = (int)(sizeof(vals)/sizeof(vals[0])) };
+    uint8_t pay[NV][64]; size_t pn[NV];
+    dec_t dec[NV];
+    PkrField f; memset(&f, 0, sizeof(f));
+    ASSERT_EQ_INT(pkr_field_parse("numeric", &f), DEC_OK, "compare field");
+    for (int i = 0; i < NV; i++) {
+        pn[i] = 0;
+        ASSERT_EQ_INT(pkr_numeric_encode(&f, vals[i], strlen(vals[i]),
+                                         pay[i], sizeof pay[i], &pn[i],
+                                         NULL, 0), DEC_OK, "compare payload");
+        dec_init(&dec[i]);
+        ASSERT_EQ_INT(dec_parse(vals[i], strlen(vals[i]), &dec[i], NULL, 0),
+                      DEC_OK, "compare dec parse");
+    }
+    for (int i = 0; i < NV; i++) {
+        for (int j = 0; j < NV; j++) {
+            int want = dec_cmp(&dec[i], &dec[j]);
+            int cmp = 99;
+            ASSERT_EQ_INT(dec_cmp_packed_packed(pay[i], pn[i], pay[j], pn[j], &cmp),
+                          DEC_OK, "packed/packed compare status");
+            ASSERT_EQ_INT(cmp, want, "packed/packed compare order");
+            cmp = 99;
+            ASSERT_EQ_INT(dec_cmp_packed_dec(pay[i], pn[i], &dec[j], &cmp),
+                          DEC_OK, "packed/dec compare status");
+            ASSERT_EQ_INT(cmp, want, "packed/dec compare order");
+        }
+    }
+    for (int i = 0; i < NV; i++) dec_free(&dec[i]);
+    int cmp = 99;
+    uint8_t bad[64]; memcpy(bad, pay[3], pn[3]); bad[0] = 99; bad[1] = 0;
+    uint8_t badp[64]; memcpy(badp, pay[3], pn[3]);
+    ASSERT_TRUE(dec_cmp_packed_packed(bad, pn[3], pay[0], pn[0], &cmp) != DEC_OK,
+                "packed/packed rejects malformed payload");
+    ASSERT_EQ_INT(cmp, 0, "packed/packed failure resets cmp");
+    cmp = 99;
+    ASSERT_TRUE(dec_cmp_packed_packed(badp, pn[3] - 1, pay[0], pn[0], &cmp) != DEC_OK,
+                "packed/packed rejects truncated payload");
+    ASSERT_EQ_INT(cmp, 0, "packed/packed truncation resets cmp");
+    dec_t zero; dec_init(&zero);
+    ASSERT_EQ_INT(dec_cmp_packed_dec(bad, pn[3], &zero, &cmp), DEC_ERR_PAYLOAD,
+                  "packed/dec rejects malformed payload");
+    ASSERT_EQ_INT(cmp, 0, "packed/dec failure resets cmp");
+    dec_free(&zero);
+}
+
+/* Long coefficients, a corrupt right operand, and a key past 20 limbs. */
+static void numeric_direct_compare_long(void) {
+    static const char *a = "1234567890123456789012345678901234567890123456781";
+    static const char *b = "1234567890123456789012345678901234567890123456782";
+    PkrField f; memset(&f, 0, sizeof(f));
+    ASSERT_EQ_INT(pkr_field_parse("numeric", &f), DEC_OK, "long compare field");
+    uint8_t pa[128], pb[128]; size_t an = 0, bn = 0;
+    ASSERT_EQ_INT(pkr_numeric_encode(&f, a, strlen(a), pa, sizeof pa, &an, NULL, 0),
+                  DEC_OK, "long a");
+    ASSERT_EQ_INT(pkr_numeric_encode(&f, b, strlen(b), pb, sizeof pb, &bn, NULL, 0),
+                  DEC_OK, "long b");
+    int cmp = 0;
+    ASSERT_EQ_INT(dec_cmp_packed_packed(pa, an, pb, bn, &cmp), DEC_OK, "long status");
+    ASSERT_EQ_INT(cmp, -1, "differ only in the last digit");
+    dec_t d; dec_init(&d);
+    ASSERT_EQ_INT(dec_parse(b, strlen(b), &d, NULL, 0), DEC_OK, "long parse");
+    ASSERT_EQ_INT(dec_cmp_packed_dec(pa, an, &d, &cmp), DEC_OK, "long dec status");
+    ASSERT_EQ_INT(cmp, -1, "differ only in the last digit (dec)");
+    dec_free(&d);
+    pb[0] = 99;
+    ASSERT_EQ_INT(dec_cmp_packed_packed(pa, an, pb, bn, &cmp), DEC_ERR_PAYLOAD,
+                  "corrupt right operand rejected");
+
+    char big[201]; memset(big, '7', 200); big[200] = 0;
+    uint8_t pay[256], want[256], got[256]; size_t pn = 0, wn = 0, gn = 0;
+    ASSERT_EQ_INT(pkr_numeric_encode(&f, big, 200, pay, sizeof pay, &pn, NULL, 0),
+                  DEC_OK, "200 digit payload");
+    dec_t u; dec_init(&u);
+    ASSERT_EQ_INT(dec_unpack(pay, pn, &u), DEC_OK, "200 digit unpack");
+    ASSERT_EQ_INT(decimal_order_into(&u, want, sizeof want, &wn), 0, "reference key");
+    ASSERT_EQ_INT(decimal_order_packed_into(pay, pn, got, sizeof got, &gn), 0,
+                  "200 digit order key");
+    ASSERT_TRUE(wn == gn && memcmp(want, got, wn) == 0, "200 digit key matches");
+    dec_free(&u);
+}
+
+/* The bulk single-pass key writer against the string-spec encoders, on both
+   sides of the 544-byte key limit. */
+static void view_key_matches_record_key(void) {
+    const char *types[2] = { "varchar:2000", "int" };
+    TypedSchema *ts = calloc(1, sizeof *ts);
+    ASSERT_NOT_NULL(ts, "view key schema");
+    if (!ts) return;
+    ts->typed = 1; ts->nfields = 2;
+    parse_field_type(types[0], &ts->fields[0]);
+    parse_field_type(types[1], &ts->fields[1]);
+    for (int i = 0; i < 2; i++) {
+        snprintf(ts->fields[i].name, 256, "f%d", i); ts->fields[i].name_len = 2;
+    }
+    ASSERT_EQ_INT(typed_schema_bind_packed(ts, types, 2, NULL, 0), 0, "view key bind");
+    static const int lens[] = { 1, 100, 538, 539, 540, 541, 542, 543, 544, 545, 700 };
+    static const char *specs[] = { "f0", "f0+f1", "f1+f0" };
+    for (size_t l = 0; l < sizeof lens / sizeof *lens; l++) {
+        char text[800], json[900];
+        memset(text, 'x', (size_t)lens[l]); text[lens[l]] = 0;
+        snprintf(json, sizeof json, "{\"f0\":\"%s\",\"f1\":7}", text);
+        uint8_t *value = NULL; size_t n = 0;
+        ASSERT_EQ_INT(typed_encode_alloc(ts, json, 0, NULL, NULL, &value, &n, NULL, 0),
+                      0, "view key encode");
+        TypedRowView view;
+        ASSERT_EQ_INT(typed_row_open(ts, value, n, PKR_FLAGS, &view), 0, "view key open");
+        for (size_t s = 0; s < 3; s++) {
+            TypedIndexSpec spec;
+            typed_index_spec_resolve(ts, specs[s], &spec);
+            ASSERT_TRUE(spec.ok, "spec resolves");
+            for (int old_rule = 0; old_rule < 2; old_rule++) {
+                uint8_t ref[544], got[544]; size_t rn = 0, gn = 0, mn = 0;
+                errno = 0;
+                int want = (old_rule ? typed_index_old_record_key_into
+                                     : typed_index_record_key_into)(
+                    ts, value, n, PKR_FLAGS, specs[s], ref, sizeof ref, &rn);
+                int want_errno = errno;
+                errno = 0;
+                int rc = typed_index_view_key_into(ts, &view, &spec, old_rule,
+                                                   got, sizeof got, &gn);
+                int got_errno = errno;
+                /* bulk maps a full NEW-key buffer to E2BIG */
+                if (want < 0 && want_errno == ENOBUFS && !old_rule) want_errno = E2BIG;
+                ASSERT_EQ_INT(rc, want, "view key result");
+                if (rc < 0) ASSERT_EQ_INT(got_errno, want_errno, "view key errno");
+                if (rc == 1)
+                    ASSERT_TRUE(gn == rn && memcmp(got, ref, rn) == 0,
+                                "view key bytes");
+                errno = 0;
+                int m = typed_index_view_key_into(ts, &view, &spec, old_rule,
+                                                  NULL, 0, &mn);
+                ASSERT_EQ_INT(m, want, "view key measure result");
+                if (m == 1) ASSERT_EQ_INT(mn, rn, "view key measured length");
+            }
+        }
+        free(value);
+    }
+    free(ts);
+}
+
 static int test_packed_record_codec_run(void) {
     declarations();mixed_and_capacity();validation();numeric_cells();largest_numeric();maxima();
     numeric_fast_reference();numeric_text_and_increment_guards();
+    numeric_direct_compare();
+    numeric_direct_compare_long();
+    view_key_matches_record_key();
     return t_ctx->failed ? 1 : 0;
 }
 TEST_REGISTER("test-packed-record-codec",test_packed_record_codec_run)

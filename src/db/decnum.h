@@ -127,6 +127,12 @@ dec_status dec_to_text(const dec_t *d, char *buf, size_t bufsz,
 
 /* Full mathematical order; display scale is ignored (1.0 == 1.00). */
 int dec_cmp(const dec_t *a, const dec_t *b);
+/* Compare packed payloads without building dec_t limbs. Both operands are
+   validated; returns DEC_OK with *cmp = -1/0/1, or a payload error status. */
+dec_status dec_cmp_packed_packed(const uint8_t *a, size_t alen,
+                                 const uint8_t *b, size_t blen, int *cmp);
+dec_status dec_cmp_packed_dec(const uint8_t *a, size_t alen,
+                              const dec_t *b, int *cmp);
 
 /* FNV-1a 64 over the canonical mathematical form only (sign, weight,
    limbs) — equal values hash equally regardless of display scale. */
@@ -210,6 +216,18 @@ dec_status dec_unpack(const uint8_t *buf, size_t len, dec_t *out);
    dec_payload_text_len/dec_payload_to_text format a valid payload directly
    at its header display scale, matching dec_text_len/dec_to_text. Malformed
    payloads return -1; dec_payload_to_text writes only when cap fits. */
+/* Validated header fields of a packed numeric payload. */
+typedef struct {
+    dec_sign sign;
+    uint32_t ndigits;   /* significant coefficient digits (0 for zero) */
+    int32_t  m;         /* power of ten of the least-significant digit */
+    uint32_t dscale;    /* display scale */
+} dec_packed_info;
+dec_status dec_payload_info(const uint8_t *buf, size_t len, dec_packed_info *out);
+/* -1/0/1 for a payload already accepted by dec_payload_info (which filled
+   *pa). Lets one payload be compared with many values without rescanning. */
+int dec_cmp_info_dec(const uint8_t *a, const dec_packed_info *pa,
+                     const dec_t *b);
 dec_status dec_pack_coeff(dec_sign sign, const char *digits, size_t ndigits,
                           int32_t m, int32_t dscale, uint8_t *out,
                           size_t cap, size_t *out_len);

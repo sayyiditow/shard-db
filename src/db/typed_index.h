@@ -46,7 +46,9 @@ int typed_index_spec_resolve(const TypedSchema *, const char *spec,
                              TypedIndexSpec *out);
 /* Encode a key/payload from an already-opened, validated row view.
    key_into: old_rule=1 returns 0 (absent) for an over-cap old key, matching
-   typed_index_old_record_key_into; old_rule=0 returns -1/E2BIG. */
+   typed_index_old_record_key_into; old_rule=0 returns -1/E2BIG. With out
+   set, cap must be at least 544 for those results, and out is undefined
+   unless 1 is returned; out=NULL only measures. */
 int typed_index_view_key_into(const TypedSchema *, const TypedRowView *,
                               const TypedIndexSpec *, int old_rule,
                               uint8_t *, size_t, size_t *);
