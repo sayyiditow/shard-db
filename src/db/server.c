@@ -3973,6 +3973,23 @@ static void set_conn_timeouts(int fd, int sec) {
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+/* A request this long leaves its pages resident. The connection's buffer is
+   replaced after the next shorter request, so back-to-back long requests do not
+   fault it in again each time. */
+#define CONN_BUF_RELEASE_LEN (1 << 20)
+
+/* mmap, not malloc: glibc may keep a freed malloc block resident. Huge pages
+   are off for the head so a small request costs 4 KiB, not 2 MiB. */
+static char *conn_buf_map(size_t cap) {
+    char *p = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+#ifdef MADV_NOHUGEPAGE
+    size_t head = cap < ((size_t)2 << 20) ? cap : ((size_t)2 << 20);
+    (void)madvise(p, head, MADV_NOHUGEPAGE);
+#endif
+    return p;
+}
+
 void *worker_thread(void *arg) {
     WorkerArg *wa = (WorkerArg *)arg;
 
@@ -4045,14 +4062,30 @@ void *worker_thread(void *arg) {
         if (cf && out) {
             g_out = out;  /* thread-local: all OUT()/fprintf(g_out,...) goes to this client */
             int buf_size = g_max_request_size > 0 ? g_max_request_size : MAX_LINE;
-            char *line = malloc(buf_size);
-            while (line && fgets(line, buf_size, cf)) {
+            char *line = conn_buf_map((size_t)buf_size);
+            int big = 0, dirty = 0;
+            if (!line)
+                LOG_WARN(LOG_SUB_SERVER, "request buffer map failed; closing connection");
+            for (;;) {
+                if (dirty && !big) {
+                    /* Nothing points into the buffer between requests. */
+                    munmap(line, (size_t)buf_size);
+                    line = conn_buf_map((size_t)buf_size);
+                    dirty = 0;
+                    if (line)
+                        LOG_DEBUG(LOG_SUB_SERVER, "request buffer released");
+                    else
+                        LOG_WARN(LOG_SUB_SERVER, "request buffer remap failed; closing connection");
+                }
+                if (!line || !fgets(line, buf_size, cf)) break;
                 /* A read timeout (idle or slow peer) or socket error leaves the
                    FILE in the error state with at most a partial line: drop the
                    connection without executing the fragment. */
                 if (ferror(cf)) break;
                 /* Check for oversized request: fgets filled buffer without finding newline */
                 int len = strlen(line);
+                big = len >= CONN_BUF_RELEASE_LEN;
+                dirty |= big;
                 if (len > 0 && line[len - 1] != '\n' && len >= buf_size - 1) {
                     /* Drain the rest of this oversized line */
                     int c;
@@ -4098,7 +4131,7 @@ void *worker_thread(void *arg) {
                 fputc('\n', g_out);
                 fflush(g_out);
             }
-            free(line);
+            if (line) munmap(line, (size_t)buf_size);
             g_out = stdout;  /* restore for safety */
             /* Clear the registered fd BEFORE fclose so handle_shutdown can't
                race a kernel-reused fd number. */

@@ -80,7 +80,7 @@ Changing these requires recompiling. Most don't need to change.
 | `FCACHE_MAX` (`kfcache` and `segcache`, entries per cache) | 4096 | Strict allow-list `{4096, 8192, 12288, 16384}`. |
 | `BT_CACHE_MAX` (btree mmap cache) | derived | `FCACHE_MAX / 4` since 2026.05.1; not separately configurable. |
 | In-flight writes drain timeout | 30 s | `./shard-db stop` gives writes this long to finish. |
-| Per-connection read buffer | `MAX_REQUEST_SIZE` | Allocated on first request, persists for connection lifetime. |
+| Per-connection read buffer | `MAX_REQUEST_SIZE` | Reserved when a worker starts serving the connection (at most `WORKERS` buffers); only the pages a request touches use memory. After a request of 1 MiB or more, it is returned to the OS once the next request under 1 MiB is answered, or when the connection closes. |
 | Single-instance guard | flock on `$DB_ROOT/.shard-db.lock` | Two daemons cannot share a `DB_ROOT`, even with different ports. |
 
 ## Storage limits

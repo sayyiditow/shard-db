@@ -4,6 +4,10 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (request buffers are released)
+
+- A connection that served a request of 1 MiB or more now returns that memory to the OS after its next request under 1 MiB, instead of keeping it until the connection closes.
+
 ## Unreleased (bulk writes honour the timeout)
 
 - Bulk inserts, updates and deletes check the request timeout (`TIMEOUT` or `timeout_ms`) once more just before their first write. If the time is up they answer `query_timeout` and write nothing; otherwise they run to completion. Before, most of them wrote everything regardless.

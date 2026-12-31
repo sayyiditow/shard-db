@@ -10,7 +10,7 @@ export THREADS=0            # auto = 4 × nproc, min 4
 export WORKERS=0            # auto = max(CPU count, 4)
 export FCACHE_MAX=4096      # raise if shard-mmap cache hit rate < 90%; allow-list {4096, 8192, 12288, 16384}
 # BT_CACHE_MAX is no longer configurable — derived as FCACHE_MAX/4 (2026.05.1+)
-export MAX_REQUEST_SIZE=33554432   # 32 MB; per-connection read buffer (memory planning!)
+export MAX_REQUEST_SIZE=33554432   # 32 MB; per-connection read buffer ceiling (memory planning)
 export MAX_CONCURRENT_QUERIES=0    # 0 = auto: max(4, min(nproc, 32))
 export QUERY_BUFFER_MB=256         # per-query intermediate buffer cap (collect-hash, KeySet, etc.)
 export INDEX_BUILD_BUDGET_MB=1024   # reindex/add-indexes peak memory per pass (default 1 GiB)
@@ -45,7 +45,7 @@ Number of threads in the TCP request pool. Each in-flight client request is disp
 
 - **Default 0** = `max(online CPUs, 4)`.
 - The default is conservative and *not* connection-aware — at high connection concurrency you should bump this. Rule of thumb: `WORKERS ≥ p99 concurrent in-flight requests`. If clients pipeline requests on a single connection, the server still serializes them per-connection (one read at a time), so concurrent connections, not pipelined depth, drive sizing.
-- Bumping WORKERS does NOT add per-worker memory unless the workers are actively servicing requests — the `MAX_REQUEST_SIZE` buffer is allocated per active connection, not per idle worker.
+- Bumping WORKERS does NOT add per-worker memory unless the workers are actively servicing requests — the `MAX_REQUEST_SIZE` buffer is reserved per connection a worker is serving. A large request's memory is returned after the next request under 1 MiB, or when the connection closes; up to about 1 MiB of smaller requests' pages can stay until the connection closes.
 
 When to care: `stats` shows `active_threads` consistently at WORKERS cap → bump it. Usually not the bottleneck; the limits are typically memory (large requests) or disk (cold scans).
 
@@ -71,7 +71,7 @@ When to care:
 Maximum bytes in one JSON request line. Oversized requests are drained and rejected with `{"error":"Request too large (max N bytes)"}`.
 
 - **Default 32 MB** (`33554432`).
-- Every **active connection** allocates a read buffer this size. 100 connections × 32 MB = 3.2 GB resident.
+- Every **connection a worker is serving** (at most `WORKERS`) reserves a read buffer this size. Memory is used only as a request fills it, and after a request of 1 MiB or more it is returned once the next request under 1 MiB is answered, or when the connection closes. 100 connections each sending 32 MB at once = 3.2 GB.
 - Raise for:
   - Large bulk-inserts (`MAX_REQUEST_SIZE / avg_record_size` = max records per request).
   - Large [file uploads](../query-protocol/files.md) (base64 inflates 4/3, so 32 MB ≈ 24 MB effective file).
@@ -80,7 +80,7 @@ Maximum bytes in one JSON request line. Oversized requests are drained and rejec
 ### Sizing rule of thumb
 
 ```
-planned peak connections × MAX_REQUEST_SIZE < 50% of total RAM
+planned connections sending large requests (at most WORKERS) × MAX_REQUEST_SIZE < 50% of total RAM
 ```
 
 Leave room for the kf/segment caches, `bt_cache`, page cache, and working memory.
