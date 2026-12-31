@@ -129,8 +129,8 @@ Vacuum (`vacuum`, no flags) sweeps each stream and pair-merges sparse non-active
 
 1. Stat the seg's live count (segs cache the live count in-memory; recomputed on open if unknown).
 2. Pick the two sparsest non-active segs as a (donor, recipient) pair.
-3. For every live record in the donor: migrate its bytes into a tombstoned hole in the recipient via `kf_repoint_at_slot`, atomically updating the keyfile slot to point at the new location.
-4. When the donor is fully drained, make the repointed keyfile shards durable (only the shards that received a repoint are `msync`ed), then unlink the file (`munmap` first, then `close + unlink + fsync` on the parent dir).
+3. Migrate the donor's live records into tombstoned holes in the recipient, in batches: write the copies, sync the recipient, then repoint the keyfile entries (`kf_repoint_at_slot`). Each record takes the tightest hole that holds it. A record with no such hole stays, and so does the donor; after the keyfile sync every old copy in that donor is tombstoned. A donor is tried against one recipient per run, so widely mixed record sizes can leave many sparse files; `vacuum --compact` reclaims them.
+4. Sync the repointed keyfile shards and unlink the drained donor.
 
 The active seg of each stream is never touched, so concurrent appends after vacuum returns are unaffected. This is the primary disk-reclaim path for delete-heavy workloads — the snake-game free pool reuses tombstone holes *within* the active seg, but only Direction-C compacts across segs.
 

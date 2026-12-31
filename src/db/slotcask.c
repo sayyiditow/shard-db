@@ -391,6 +391,7 @@ static int shard_for_hash(const uint8_t hash[16], int num_shards) {
 size_t kf_slot_for(const uint8_t hash[16], size_t cap) {
     uint64_t v;
     memcpy(&v, hash, 8);
+    if ((cap & (cap - 1)) == 0) return (size_t)v & (cap - 1);
     return (size_t)(v % cap);
 }
 
@@ -3254,11 +3255,12 @@ static uint32_t kf_remap_slot(uint32_t old_slot, void *vctx) {
     if ((size_t)old_slot >= c->old_cap) return UINT32_MAX;
     const SlotcaskKfEntry *src = &c->old_map[old_slot];
     if (src->flag != 1) return UINT32_MAX;
-    size_t start = kf_slot_for(src->hash, c->new_cap);
+    size_t s = kf_slot_for(src->hash, c->new_cap);
     for (size_t j = 0; j < c->new_cap; j++) {
-        size_t s = (start + j) % c->new_cap;
         if (c->new_map[s].flag == 0) break;
         if (memcmp(c->new_map[s].hash, src->hash, 16) == 0) return (uint32_t)s;
+        s++;
+        if (s == c->new_cap) s = 0;
     }
     return UINT32_MAX;
 }
@@ -3586,14 +3588,15 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
     for (size_t i = 0; i < old_cap; i++) {
         SlotcaskKfEntry *src = &kh->map[i];
         if (src->flag != 1) continue;
-        size_t start = kf_slot_for(src->hash, new_cap);
+        size_t s = kf_slot_for(src->hash, new_cap);
         for (size_t j = 0; j < new_cap; j++) {
-            size_t s = (start + j) % new_cap;
             if (new_entries[s].flag == 0) {
                 new_entries[s] = *src;
                 live_copied++;
                 break;
             }
+            s++;
+            if (s == new_cap) s = 0;
         }
     }
     new_hdr->total = live_copied;
@@ -3855,35 +3858,38 @@ static void reshard_hint_check(SlotcaskDb *db) {
              db->num_shards, target, target);
 }
 
-static void *slotcask_pregrow_worker(void *raw) {
-    SlotcaskPregrowArg *a = (SlotcaskPregrowArg *)raw;
+int slotcask_pregrow_kf_shard(SlotcaskDb *db, int kf_shard_id,
+                               size_t add_records) {
+    if (!db || add_records == 0 || kf_shard_id < 0 ||
+        kf_shard_id >= db->num_shards)
+        return 0;
     /* Pre-grow mutates kf shard capacity outside the bulk transaction
        shape, so it owns the same per-shard writer gate the bulk paths
-       use. Bulk call sites must invoke slotcask_pregrow_kf BEFORE
-       slotcask_bulk_request_execute, never after gates are acquired. */
-    writer_gate_lock(a->db, a->kf_shard_id);
+       use. Bulk call sites must invoke this BEFORE the transaction/gates,
+       never while a gate is held. */
+    writer_gate_lock(db, kf_shard_id);
     char kf_path[PATH_MAX];
-    kf_path_for(kf_path, a->db->data_dir, a->kf_shard_id);
+    kf_path_for(kf_path, db->data_dir, kf_shard_id);
     SlotcaskKfHandle kh;
-    if (kfcache_acquire(&kh, kf_path, a->db->slots_per_shard, 1) != 0) {
-        writer_gate_unlock(a->db, a->kf_shard_id);
-        return NULL;
+    int rc = 0;
+    if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 1) != 0) {
+        rc = -1;
+        goto out_gate;
     }
     /* ENG-12: the pregrow resplit is a kf-shard writer, so it owns the same
        retained-marker gate as every other writer. A retained KFM2 marker
        names kf slots of the current table layout; resplitting underneath it
        would make the later replay repoint the wrong slot. On failure, skip
-       the resplit (the gate logs only when it starts a replay; replay stays available to the next
-       writer). Handle is writer-acquired and this thread holds the shard's
-       writer gate, matching the bulk stage/publish call sites. */
-    if (kf_shard_marker_gate(a->kf_shard_id, &kh, a->db->data_dir) != 0) {
+       the resplit (the gate logs only when it starts a replay; replay stays
+       available to the next writer). */
+    if (kf_shard_marker_gate(kf_shard_id, &kh, db->data_dir) != 0) {
         kfcache_release(&kh);
-        writer_gate_unlock(a->db, a->kf_shard_id);
-        return NULL;
+        rc = -1;
+        goto out_gate;
     }
     if (kh.hdr) {
         uint64_t cur_total = kh.hdr->total;
-        uint64_t projected = cur_total + (uint64_t)a->add_records;
+        uint64_t projected = cur_total + (uint64_t)add_records;
         /* 75% load trigger matches kf_put_new's inline check. Resplit in
            a loop in case projected load exceeds even the doubled cap. */
         while (kh.capacity < kf_max_slots() &&
@@ -3892,7 +3898,14 @@ static void *slotcask_pregrow_worker(void *raw) {
         }
     }
     kfcache_release(&kh);
-    writer_gate_unlock(a->db, a->kf_shard_id);
+out_gate:
+    writer_gate_unlock(db, kf_shard_id);
+    return rc;
+}
+
+static void *slotcask_pregrow_worker(void *raw) {
+    SlotcaskPregrowArg *a = (SlotcaskPregrowArg *)raw;
+    (void)slotcask_pregrow_kf_shard(a->db, a->kf_shard_id, a->add_records);
     reshard_hint_check(a->db);
     return NULL;
 }
@@ -4310,10 +4323,19 @@ static int kf_plan_window_insert_slot(SlotcaskDb *db, SlotcaskKfHandle *kh,
                existing keys (this call site only runs for !old_found, and
                the same-key tombstone exit below is an update) and replay
                (kf_plan_insert_slot) are exempt. */
-            if (kh->hdr &&
-                kh->hdr->total * 4 >= (uint64_t)kh->capacity * 3 &&
-                (uint64_t)kh->capacity * 2 > kf_max_slots())
-                return KF_PLAN_CAP_REACHED;
+            /* Account for planned-but-uncommitted new slots too: a bulk
+               window can plan many fresh inserts before its header total is
+               committed. Without this, a capped shard would accept a window
+               that fills past the 75% trigger (or even to 100%). */
+            if (kh->hdr) {
+                /* With a res_map every planned slot is in it (and may also
+                   be in `reserved`), so count one or the other. */
+                uint64_t planned_total = kh->hdr->total +
+                    (res_map ? (uint64_t)res_count : (uint64_t)nreserved);
+                if (planned_total * 4 >= (uint64_t)kh->capacity * 3 &&
+                    (uint64_t)kh->capacity * 2 > kf_max_slots())
+                    return KF_PLAN_CAP_REACHED;
+            }
             out_plan->target_slot = (first_tomb != (size_t)-1) ? first_tomb : slot;
             out_plan->reused_tomb = (first_tomb != (size_t)-1);
             return 0;
@@ -9989,10 +10011,12 @@ join:
  * (the resplit guard here ignores earlier update records of the same
  * window, and abandoned window reservations are not durably
  * tombstoned) are reachable only through the window>1 entry points
- * slotcask_bulk_upsert_in_kfshard / slotcask_bulk_delete_in_kfshard,
- * which are test-only callers (D3, docs/plans/2026-12-02-engine-
- * hardening.md): production deletes and upserts always arrive one
- * record per window.
+ * slotcask_bulk_upsert_in_kfshard / slotcask_bulk_delete_in_kfshard
+ * (D3, docs/plans/2026-12-02-engine-hardening.md). The one production
+ * caller of the upsert is the rebuild batch, which reaches neither gap:
+ * it only inserts new keys (if_not_exists) into a private tree, and any
+ * rejected record aborts the whole rebuild. Keep it that way. Other
+ * production deletes and upserts arrive one record per window.
  *
  * Terminal routes (out: block below) consume the window hooks' staged
  * state exactly once, sourced from the shard: upsert options from
@@ -13996,6 +14020,39 @@ int slotcask_walk_live_strict(SlotcaskDb *db, SlotcaskScanCb cb, void *ctx) {
     return 0;
 }
 
+typedef struct {
+    uint32_t kf_idx;
+    uint8_t  sid;
+    uint16_t fid;
+    uint32_t off;
+} ValidateRef;
+
+static int validate_ref_cmp(const void *ap, const void *bp) {
+    const ValidateRef *a = ap, *b = bp;
+    if (a->sid != b->sid) return (int)a->sid - (int)b->sid;
+    if (a->fid != b->fid) return (int)a->fid - (int)b->fid;
+    if (a->off < b->off) return -1;
+    if (a->off > b->off) return 1;
+    return 0;
+}
+
+static int validate_live_ref_at(SlotcaskDb *db, SlotcaskSegHandle *sh,
+                                const SlotcaskKfEntry *entry) {
+    if (!sh || sh->map == NULL || entry->offset > sh->map_size ||
+        sh->map_size - entry->offset < 24)
+        return 0;
+    const uint8_t *record = sh->map + entry->offset;
+    uint16_t klen = seg_rec_klen(record);
+    uint32_t vlen = seg_rec_vlen(record);
+    size_t record_size = slotcask_record_size_varlen((size_t)klen, (size_t)vlen);
+    size_t encoded_size = 24u + (size_t)klen + (size_t)vlen;
+    if (record_size > (size_t)db->slot_size ||
+        encoded_size > (size_t)db->slot_size ||
+        record_size > sh->map_size - entry->offset)
+        return 0;
+    return seg_rec_live_with_hash(record, entry->hash);
+}
+
 int slotcask_validate_live_refs(SlotcaskDb *db, uint64_t *out_invalid) {
     if (!db || !out_invalid) return -1;
     *out_invalid = 0;
@@ -14007,41 +14064,84 @@ int slotcask_validate_live_refs(SlotcaskDb *db, uint64_t *out_invalid) {
         if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 0) != 0)
             return -1;
 
+        /* Batch by (segment file, offset) like the live walker so each
+           segment cache handle is acquired once per run rather than once
+           per record (heavy rebuilds validate every live record first). */
+        ValidateRef *refs = NULL;
+        size_t nrefs = 0, rcap = 0;
+        uint64_t invalid = 0;
+        int oom = 0;
         for (size_t slot = 0; slot < kh.capacity; slot++) {
             SlotcaskKfEntry *entry = &kh.map[slot];
             if (__atomic_load_n(&entry->flag, __ATOMIC_ACQUIRE) != 1)
                 continue;
-
-            int invalid = entry->stream_id >= db->num_streams;
-            SlotcaskSegHandle sh = { .slot = -1, .fd = -1 };
-            if (!invalid) {
-                char seg_path[PATH_MAX];
-                seg_path_for(seg_path, db->data_dir, entry->stream_id,
-                             entry->file_id);
-                if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) {
-                    invalid = 1;
-                } else if (entry->offset > sh.map_size ||
-                           sh.map_size - entry->offset < 24) {
-                    invalid = 1;
-                } else {
-                    const uint8_t *record = sh.map + entry->offset;
-                    uint16_t klen = seg_rec_klen(record);
-                    uint32_t vlen = seg_rec_vlen(record);
-                    size_t record_size = slotcask_record_size_varlen(
-                        (size_t)klen, (size_t)vlen);
-                    size_t encoded_size = 24u + (size_t)klen + (size_t)vlen;
-
-                    if (record_size > (size_t)db->slot_size ||
-                        encoded_size > (size_t)db->slot_size ||
-                        record_size > sh.map_size - entry->offset ||
-                        !seg_rec_live_with_hash(record, entry->hash))
-                        invalid = 1;
-                }
+            if (entry->stream_id >= db->num_streams) {
+                invalid++;
+                continue;
             }
-            if (sh.slot >= 0 || sh.fd >= 0) segcache_release(&sh);
-            if (invalid) (*out_invalid)++;
+            if (nrefs == rcap) {
+                size_t nc = rcap ? rcap * 2 : 256;
+                ValidateRef *nr = realloc(refs, nc * sizeof(*nr));
+                if (!nr) { oom = 1; break; }
+                refs = nr;
+                rcap = nc;
+            }
+            refs[nrefs++] = (ValidateRef){
+                .kf_idx = (uint32_t)slot,
+                .sid = entry->stream_id,
+                .fid = entry->file_id,
+                .off = entry->offset,
+            };
         }
+        if (oom) {
+            free(refs);
+            /* Fallback to the old per-record path on allocation failure. */
+            invalid = 0;
+            for (size_t slot = 0; slot < kh.capacity; slot++) {
+                SlotcaskKfEntry *entry = &kh.map[slot];
+                if (__atomic_load_n(&entry->flag, __ATOMIC_ACQUIRE) != 1)
+                    continue;
+                int bad = entry->stream_id >= db->num_streams;
+                SlotcaskSegHandle sh = { .slot = -1, .fd = -1 };
+                if (!bad) {
+                    char seg_path[PATH_MAX];
+                    seg_path_for(seg_path, db->data_dir, entry->stream_id,
+                                 entry->file_id);
+                    if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0)
+                        bad = 1;
+                    else if (!validate_live_ref_at(db, &sh, entry))
+                        bad = 1;
+                }
+                if (sh.slot >= 0 || sh.fd >= 0) segcache_release(&sh);
+                if (bad) invalid++;
+            }
+            kfcache_release(&kh);
+            *out_invalid += invalid;
+            continue;
+        }
+        if (nrefs > 1)
+            qsort(refs, nrefs, sizeof(*refs), validate_ref_cmp);
+        SlotcaskSegHandle sh = { .slot = -1, .fd = -1 };
+        int held_sid = -1, held_fid = -1, seg_ok = 0;
+        for (size_t i = 0; i < nrefs; i++) {
+            ValidateRef *r = &refs[i];
+            if ((int)r->sid != held_sid || (int)r->fid != held_fid) {
+                if (sh.slot >= 0 || sh.fd >= 0) segcache_release(&sh);
+                sh.slot = -1; sh.fd = -1; sh.map = NULL; sh.map_size = 0;
+                char seg_path[PATH_MAX];
+                seg_path_for(seg_path, db->data_dir, r->sid, r->fid);
+                seg_ok = (segcache_acquire(&sh, seg_path, 0, 0, 0) == 0);
+                held_sid = (int)r->sid;
+                held_fid = (int)r->fid;
+            }
+            if (!seg_ok || !validate_live_ref_at(db, &sh,
+                                                 &kh.map[r->kf_idx]))
+                invalid++;
+        }
+        if (sh.slot >= 0 || sh.fd >= 0) segcache_release(&sh);
+        free(refs);
         kfcache_release(&kh);
+        *out_invalid += invalid;
     }
     return *out_invalid == 0 ? 0 : 1;
 }
@@ -14697,24 +14797,18 @@ int slotcask_lookup_by_hash_try(SlotcaskDb *db, const uint8_t hash16[16],
  * commit boundary, and the donor file is unlinked. The active seg of each
  * stream is never touched.
  *
- * Per-record migration protocol (one record at a time):
- *   1. write recipient slot (header bytes, payload, fence, flag=1 last).
- *      Crash here = orphan flag=1 in recipient with no kf reference; cleaned
- *      by the next compaction or rebuild.
- *   2. kf wrlock + kf_lookup_with_slot to find the kf entry.
- *   3. Verify kf still points at (donor_fid, donor_off). If repointed by
- *      an interleaved op (shouldn't happen under objlock_wrlock but harmless
- *      to check), skip. The recipient slot becomes another orphan.
- *   4. kf_repoint_at_slot(recipient_fid, target_off) — 8B store (pwrite), the
- *      commit point for this record.
- *   5. release kf wrlock. Donor slot stays flag=1; the file is unlinked
- *      wholesale at the end. Stale readers reading donor pre-unlink see
- *      correct bytes; segcache_invalidate_prefix at the unlink step
- *      drains them via the per-entry rwlock.
- *
- * Caller invariants:
- *   - objlock_wrlock held for this object (no concurrent writes).
- *   - The light path of cmd_vacuum already runs under that lock. */
+ * Migration protocol, per batch of COMPACT_BATCH_RECORDS donor records
+ * (the caller holds the object lock exclusively):
+ *   1. kf lookup: keep the keys the keyfile still places in the donor, and
+ *      the donor offset it names.
+ *   2. copy those records into recipient holes large enough for them, then
+ *      sync the recipient once. Crash here = flag=1 copies in the recipient
+ *      that no kf entry names.
+ *   3. kf_repoint_at_slot for each — 8B store (pwrite), the commit point.
+ * After the last batch the touched kf shards are synced, then the donor is
+ * unlinked. Each record takes the tightest hole that holds it; if one has
+ * none, the donor is kept and its old copies are tombstoned instead.
+ */
 
 typedef struct {
     int      stream_id;
@@ -14817,27 +14911,48 @@ static void pool_drop_for_file(SlotcaskStream *p, uint16_t fid) {
     pthread_mutex_unlock(&p->pool_lock);
 }
 
-/* Drop any pool entry overlapping the consumed [off, off+len) slot of
-   `fid`. Called by varlen_compact_cb before it writes a migrated record
-   into a recipient tombstone/grave slot: at open the pool was rebuilt
-   from the recipient's kf tombstones, so the slot the migration consumes
-   may still sit in the pool — the next insert would pop it and overwrite
-   the migrated record (Task 9 / M3,
-   docs/plans/2026-11-17-kf-grave-frontier-fix.md; regression case
-   test-slotcask-compact-pool-consumed). Vacuum holds the exclusive
-   object lock, so there is no concurrent popper. A reopen cannot
-   resurrect the slot (the rebuild checks the record hash). */
-static void pool_drop_range(SlotcaskStream *p, uint16_t fid, uint32_t off,
-                             uint32_t len) {
+
+/* Drop every pool entry for `fid` that overlaps one of the consumed
+   ranges. Vacuum holds the exclusive object lock, so the pool is quiescent
+   and can be cleaned once after a donor: a per-record scan of the full pool
+   made delete-heavy compaction O(live * pool_size). Consumed ranges are
+   disjoint; `rg` is sorted in place. This must not fail: the records are
+   already migrated, and a range left in the pool would be handed to the
+   next insert, overwriting a live record. */
+typedef struct { uint32_t off, len; } PoolDropRange;   /* consumed recipient range */
+
+static int pool_drop_range_cmp(const void *ap, const void *bp) {
+    const PoolDropRange *a = ap, *b = bp;
+    return (a->off > b->off) - (a->off < b->off);
+}
+
+static void pool_drop_ranges(SlotcaskStream *p, uint16_t fid,
+                             PoolDropRange *rg, size_t n) {
+    if (n == 0) return;
+    qsort(rg, n, sizeof(*rg), pool_drop_range_cmp);
     pthread_mutex_lock(&p->pool_lock);
     for (int b = 0; b < SLOTCASK_POOL_BUCKETS; b++) {
         size_t w = 0;
         for (size_t r = 0; r < p->free_count[b]; r++) {
             SlotcaskFreeSlot *s = &p->free_slots[b][r];
-            if (s->file_id == fid &&
-                s->offset < off + len &&
-                off < s->offset + s->capacity)
-                continue;   /* overlaps the consumed range: drop */
+            int drop = 0;
+            if (s->file_id == fid) {
+                size_t lo = 0, hi = n;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (rg[mid].off < s->offset) lo = mid + 1;
+                    else hi = mid;
+                }
+                size_t k = lo;
+                if (k < n && rg[k].off < s->offset + s->capacity &&
+                    s->offset < rg[k].off + rg[k].len)
+                    drop = 1;
+                if (!drop && k > 0 &&
+                    rg[k - 1].off < s->offset + s->capacity &&
+                    s->offset < rg[k - 1].off + rg[k - 1].len)
+                    drop = 1;
+            }
+            if (drop) continue;
             p->free_slots[b][w++] = *s;
         }
         p->free_count[b] = w;
@@ -14845,10 +14960,74 @@ static void pool_drop_range(SlotcaskStream *p, uint16_t fid, uint32_t off,
     pthread_mutex_unlock(&p->pool_lock);
 }
 
-/* Migrate every flag==1 record from donor → recipient (both non-active).
-   Caller pre-verified `recipient_free >= donor_live` so all donor records
-   fit. After return, donor still holds (now stale) flag=1 records bytewise;
-   caller invokes compact_drop_seg_file to evict + unlink it. */
+#ifdef TEST_BUILD
+static _Atomic int g_test_fail_compact_range_alloc;
+void slotcask_test_fail_compact_range_alloc(int from) {
+    atomic_store(&g_test_fail_compact_range_alloc, from);
+}
+#endif
+
+/* Free slots of the recipient currently being filled. Collected once and
+   reused for every donor merged into it. Sorted by capacity so each record
+   takes the tightest slot that holds it; `next` skips slots already taken
+   (union-find with path halving). */
+typedef struct { uint32_t cap, off; } CompactSlot;
+
+typedef struct {
+    uint32_t     fid;
+    int          valid;
+    CompactSlot *slots;
+    uint32_t    *next;   /* count + 1 entries */
+    size_t       count;
+} CompactRecipient;
+
+static int compact_slot_cmp(const void *ap, const void *bp) {
+    const CompactSlot *a = ap, *b = bp;
+    if (a->cap != b->cap) return a->cap < b->cap ? -1 : 1;
+    return (a->off > b->off) - (a->off < b->off);
+}
+
+/* Index of the tightest free slot of at least `need` bytes, or r->count. */
+static size_t compact_recipient_take(CompactRecipient *r, size_t need) {
+    size_t lo = 0, hi = r->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if ((size_t)r->slots[mid].cap < need) lo = mid + 1;
+        else hi = mid;
+    }
+    while (r->next[lo] != lo) {
+        r->next[lo] = r->next[r->next[lo]];
+        lo = r->next[lo];
+    }
+    if (lo < r->count) r->next[lo] = (uint32_t)lo + 1;
+    return lo;
+}
+
+static void compact_recipient_reset(CompactRecipient *r) {
+    free(r->slots);
+    free(r->next);
+    memset(r, 0, sizeof(*r));
+}
+
+/* Records migrated per recipient sync. The order stays: record durable in
+   the recipient, then keyfile repoint, then keyfile sync, then donor drop. */
+#define COMPACT_BATCH_RECORDS 1024u
+
+typedef struct {
+    uint8_t  hash[16];
+    size_t   key_off;     /* into VarlenCompactCtx.keys */
+    size_t   kf_slot;
+    uint32_t src_off;     /* donor offset the keyfile names */
+    uint32_t target_off;
+    uint32_t tail_len;
+    uint32_t rec_size;
+    uint8_t  emitted;     /* a copy is in the recipient */
+    uint8_t  attempted;   /* its keyfile repoint was issued */
+    uint16_t klen;
+    uint16_t kfshard;
+    uint8_t  live;
+} CompactItem;
+
 /* Context for varlen compact_cb. */
 typedef struct {
     SlotcaskDb *db;
@@ -14856,311 +15035,546 @@ typedef struct {
     uint32_t    donor_fid;
     uint32_t    recipient_fid;
     char        recipient_path[PATH_MAX];
-    uint32_t   *free_offs;   /* free slot byte-offsets in recipient */
-    uint32_t   *free_caps;   /* capacity of each free slot (0 = unbounded) */
-    size_t      free_count;
-    size_t      free_next;   /* next index to try (cached linear scan position) */
+    const uint8_t *donor_map;
+    size_t      donor_size;
+    CompactRecipient *rcp;
     int         rc;
+    int         err;         /* errno of the first failure */
+    int         nofit;       /* some record is larger than every free slot */
     uint32_t    kf_lookup_failed; /* live records where kf lookup returned -1 */
     uint8_t    *touched_shards; /* per-kf-shard flag: a repoint landed there */
+    PoolDropRange *used;     /* recipient slots consumed by this migration */
+    size_t      used_count, used_cap;
+    CompactItem *items;
+    uint32_t   *order;       /* item indexes sorted by (kf shard, hash) */
+    size_t      nitems;
+    uint8_t    *keys;
+    size_t      keys_len, keys_cap;
 } VarlenCompactCtx;
 
-/* Callback for varlen compaction: find a free recipient slot with capacity
-   >= donor record size, emit the record, repoint kf entry. */
+static void varlen_compact_fail(VarlenCompactCtx *c, int e) {
+    if (c->rc == 0) { c->rc = -1; c->err = e ? e : EIO; }
+}
+
+static _Thread_local const CompactItem *tls_compact_sort_items;
+
+static int compact_order_cmp(const void *ap, const void *bp) {
+    uint32_t ia = *(const uint32_t *)ap, ib = *(const uint32_t *)bp;
+    const CompactItem *a = &tls_compact_sort_items[ia];
+    const CompactItem *b = &tls_compact_sort_items[ib];
+    if (a->kfshard != b->kfshard) return a->kfshard < b->kfshard ? -1 : 1;
+    int r = memcmp(a->hash, b->hash, 16);
+    if (r) return r;
+    return (ia > ib) - (ia < ib);
+}
+
+/* Which batched records does the keyfile still place in the donor, and
+   where? The scanned record is only the discovery key: a donor can hold a
+   stale flag=1 copy of a key (an orphan of an interrupted compaction), so
+   the bytes to migrate are the ones the keyfile names. */
+static void varlen_compact_lookup(VarlenCompactCtx *c) {
+    size_t i = 0;
+    while (i < c->nitems && c->rc == 0) {
+        int kfshard = c->items[c->order[i]].kfshard;
+        char kfp[PATH_MAX];
+        kf_path_for(kfp, c->db->data_dir, kfshard);
+        SlotcaskKfHandle kh;
+        if (kfcache_acquire(&kh, kfp, c->db->slots_per_shard, 1) != 0) {
+            varlen_compact_fail(c, errno);
+            return;
+        }
+        const CompactItem *prev = NULL;
+        for (; i < c->nitems && c->items[c->order[i]].kfshard == kfshard; i++) {
+            CompactItem *it = &c->items[c->order[i]];
+            const uint8_t *key = c->keys + it->key_off;
+            uint8_t cur_flag, cur_sid;
+            uint16_t cur_fid;
+            uint32_t cur_off;
+            size_t kf_slot_idx;
+            it->live = 0;
+            int lr = kf_lookup_with_slot(&kh, it->hash, key, it->klen,
+                                         c->db->data_dir, &cur_flag, &cur_sid,
+                                         &cur_fid, &cur_off, &kf_slot_idx);
+            if (lr != 0) {
+                /* Lookup failed: check whether a live kf entry exists for this
+                   hash. If yes, the entry's stored segment location is
+                   inaccessible (file missing or corrupt) — count this as a
+                   failed update so the donor is not deleted. If the hash has
+                   no live entry (deleted or unknown), it is a legitimate
+                   orphan and we skip silently. */
+                size_t cap = kh.capacity;
+                size_t kslot = kf_slot_for(it->hash, cap);
+                for (size_t ki = 0; ki < cap; ki++) {
+                    SlotcaskKfEntry *ke = &kh.map[kslot];
+                    if (ke->flag == 0) break;
+                    if (memcmp(ke->hash, it->hash, 16) == 0) {
+                        if (ke->flag == 1) c->kf_lookup_failed++;
+                        break;
+                    }
+                    kslot++;
+                    if (kslot == cap) kslot = 0;
+                }
+                continue;
+            }
+            if ((int)cur_sid != c->stream_id || (uint32_t)cur_fid != c->donor_fid) {
+                /* Already repointed elsewhere (legitimate orphan). That
+                   repoint may be a page-cache-only one left by an earlier
+                   migration of this donor that failed before its kf sync:
+                   mark the shard so this run syncs it before the donor file
+                   is dropped. */
+                if (c->touched_shards) c->touched_shards[kfshard] = 1;
+                continue;
+            }
+            if (prev && prev->kf_slot == kf_slot_idx) continue;  /* second copy */
+            it->kf_slot = kf_slot_idx;
+            it->src_off = cur_off;
+            it->live = 1;
+            prev = it;
+        }
+        kfcache_release(&kh);
+    }
+}
+
+/* Copy each live item into a recipient slot, then sync the recipient once. */
+static void varlen_compact_copy(VarlenCompactCtx *c) {
+    CompactRecipient *r = c->rcp;
+    SlotcaskSegHandle rh;
+    if (segcache_acquire(&rh, c->recipient_path, 0, 0, 0) != 0) {
+        varlen_compact_fail(c, errno);
+        return;
+    }
+    size_t lo = SIZE_MAX, hi = 0;
+    for (size_t i = 0; i < c->nitems; i++) {
+        CompactItem *it = &c->items[i];
+        if (!it->live) continue;
+
+        size_t off = it->src_off;
+        const uint8_t *src = c->donor_map + off;
+        if (off > c->donor_size || c->donor_size - off < 24) {
+            it->live = 0; c->kf_lookup_failed++; continue;
+        }
+        uint16_t klen = seg_rec_klen(src);
+        uint32_t vlen = seg_rec_vlen(src);
+        size_t rec_size = slotcask_record_size_varlen(klen, vlen);
+        if (rec_size > (size_t)c->db->slot_size ||
+            rec_size > c->donor_size - off || klen != it->klen ||
+            !seg_rec_live_with_hash(src, it->hash) ||
+            memcmp(src + 24, c->keys + it->key_off, klen) != 0) {
+            it->live = 0; c->kf_lookup_failed++; continue;
+        }
+
+        size_t slot_idx = compact_recipient_take(r, rec_size);
+        if (slot_idx == r->count) {
+            /* Slot counts matched but sizes do not: this record stays in
+               the donor. */
+            c->nofit = 1;
+            it->live = 0;
+            continue;
+        }
+        uint32_t target_off = r->slots[slot_idx].off;
+        uint32_t slot_cap = r->slots[slot_idx].cap;
+
+        /* Record the consumed range before writing into it, so the pool
+           cleanup cannot miss a slot that holds a record. */
+        if (c->used_count == c->used_cap) {
+            size_t nc = c->used_cap ? c->used_cap * 2 : 64;
+            PoolDropRange *nu = NULL;
+#ifdef TEST_BUILD
+            int from = atomic_load(&g_test_fail_compact_range_alloc);
+            if (!from || c->used_count + 1 < (size_t)from)
+#endif
+                nu = realloc(c->used, nc * sizeof(*nu));
+            if (!nu) { varlen_compact_fail(c, ENOMEM); break; }
+            c->used = nu;
+            c->used_cap = nc;
+        }
+        c->used[c->used_count].off = target_off;
+        c->used[c->used_count].len = (uint32_t)rec_size;
+        c->used_count++;
+
+        seg_record_emit(rh.map + target_off, (int)rec_size, it->hash,
+                        src + 24, (size_t)klen, src + 24 + klen, vlen,
+                        src[19]); /* preserve the donor record's generation */
+        /* M-1: the consumed slot can be larger than the migrated record. Zero
+           its tail (the same invariant the insert reuse path keeps: no stale
+           bytes of the old tombstone past the record header) and return the
+           remainder to the stream's free pool later, or that space would leak
+           until a rebuild. The tail is synced with the record. */
+        size_t end = (size_t)target_off + rec_size;
+        it->target_off = target_off;
+        it->rec_size = (uint32_t)rec_size;
+        it->emitted = 1;
+        it->tail_len = 0;
+        if (slot_cap > (uint32_t)rec_size) {
+            it->tail_len = slot_cap - (uint32_t)rec_size;
+            memset(rh.map + end, 0, it->tail_len);
+            end = (size_t)target_off + slot_cap;
+        }
+        if (target_off < lo) lo = target_off;
+        if (end > hi) hi = end;
+    }
+    if (c->rc == 0 && hi > 0 &&
+        (durability_msync_range(rh.map, lo, hi - lo) != 0
+#ifndef __linux__
+         || shard_fdatasync(rh.fd) != 0  /* msync alone does not reach the drive on macOS */
+#endif
+         ))
+        varlen_compact_fail(c, errno);
+    segcache_release(&rh);
+}
+
+/* Point the keyfile at the (now durable) recipient copies. */
+static void varlen_compact_repoint(VarlenCompactCtx *c) {
+    size_t i = 0;
+    while (i < c->nitems && c->rc == 0) {
+        int kfshard = c->items[c->order[i]].kfshard;
+        size_t end = i;
+        int any = 0;
+        for (; end < c->nitems && c->items[c->order[end]].kfshard == kfshard; end++)
+            any |= c->items[c->order[end]].live;
+        if (!any) { i = end; continue; }
+        char kfp[PATH_MAX];
+        kf_path_for(kfp, c->db->data_dir, kfshard);
+        SlotcaskKfHandle kh;
+        if (kfcache_acquire(&kh, kfp, c->db->slots_per_shard, 1) != 0) {
+            varlen_compact_fail(c, errno);
+            return;
+        }
+        for (; i < end; i++) {
+            CompactItem *it = &c->items[c->order[i]];
+            if (!it->live) continue;
+            it->attempted = 1;
+            kf_repoint_at_slot(&kh, it->kf_slot, (uint8_t)c->stream_id,
+                               (uint16_t)c->recipient_fid, it->target_off);
+            /* A failed pwrite left the slot naming the donor: abort before
+               the donor file can be dropped. */
+            int pw_err = kf_pwrite_take_err();
+            if (pw_err) { varlen_compact_fail(c, pw_err); break; }
+            if (c->touched_shards) c->touched_shards[kfshard] = 1;
+            if (it->tail_len > 0)
+                (void)pool_push_free_cap(&c->db->streams[c->stream_id],
+                                         (uint16_t)c->recipient_fid,
+                                         it->target_off + it->rec_size,
+                                         it->tail_len, c->db->slot_size);
+        }
+        kfcache_release(&kh);
+    }
+}
+
+/* After a failure, tombstone the recipient copies the keyfile was never
+   pointed at, so they are not left looking live. Best effort: the donor is
+   kept and the vacuum fails either way. */
+static void varlen_compact_retire_copies(VarlenCompactCtx *c) {
+    SlotcaskSegHandle rh;
+    if (segcache_acquire(&rh, c->recipient_path, 0, 0, 0) != 0) return;
+    for (size_t i = 0; i < c->nitems; i++) {
+        const CompactItem *it = &c->items[i];
+        if (!it->emitted || it->attempted) continue;
+        rh.map[it->target_off + 18] = 2;
+        (void)durability_msync_range(rh.map, it->target_off, 24);
+    }
+    segcache_release(&rh);
+}
+
+static void varlen_compact_flush(VarlenCompactCtx *c) {
+    if (c->rc != 0 || c->nitems == 0) return;
+    for (size_t i = 0; i < c->nitems; i++) c->order[i] = (uint32_t)i;
+    tls_compact_sort_items = c->items;
+    qsort(c->order, c->nitems, sizeof(*c->order), compact_order_cmp);
+
+    /* The cache lock order is kfcache then segcache: never hold the
+       recipient handle across a kf acquire. */
+    varlen_compact_lookup(c);
+    if (c->rc == 0) varlen_compact_copy(c);
+    if (c->rc == 0) {
+        durability_test_pause(c->db->data_dir, "compact-after-recipient-sync");
+        varlen_compact_repoint(c);
+        if (c->rc == 0)
+            durability_test_pause(c->db->data_dir, "compact-after-kf-repoint");
+    }
+    if (c->rc != 0) varlen_compact_retire_copies(c);
+    c->nitems = 0;
+    c->keys_len = 0;
+}
+
+/* Callback for varlen compaction: queue the donor record's key. */
 static int varlen_compact_cb(const uint8_t *rec, size_t vlen,
                               const uint8_t hash16[16], void *raw) {
+    (void)vlen;
     VarlenCompactCtx *c = (VarlenCompactCtx *)raw;
     if (c->rc != 0) return 1;
 
     uint16_t klen;
     memcpy(&klen, rec + 16, 2);
-    size_t donor_rec_size = slotcask_record_size_varlen((size_t)klen, vlen);
+    if (c->keys_len + klen > c->keys_cap) {
+        size_t nc = c->keys_cap ? c->keys_cap * 2 : 16384;
+        while (nc < c->keys_len + klen) nc *= 2;
+        uint8_t *nk = realloc(c->keys, nc);
+        if (!nk) { varlen_compact_fail(c, ENOMEM); return 1; }
+        c->keys = nk;
+        c->keys_cap = nc;
+    }
+    CompactItem *it = &c->items[c->nitems++];
+    memset(it, 0, sizeof(*it));
+    memcpy(it->hash, hash16, 16);
+    it->klen = klen;
+    it->key_off = c->keys_len;
+    it->kfshard = (uint16_t)shard_for_hash(hash16, c->db->num_shards);
+    memcpy(c->keys + c->keys_len, rec + 24, klen);
+    c->keys_len += klen;
 
-    /* Find a free slot with enough capacity.  Linear scan from cached
-       position (free bip — tombstones at the front are reused first). */
-    size_t slot_idx = c->free_next;
-    while (slot_idx < c->free_count) {
-        uint32_t cap = c->free_caps[slot_idx];
-        if (cap == 0 || (size_t)cap >= donor_rec_size) break;
-        slot_idx++;
-    }
-    if (slot_idx >= c->free_count) {
-        /* Check from the beginning in case we passed some. */
-        slot_idx = 0;
-        while (slot_idx < c->free_next) {
-            uint32_t cap = c->free_caps[slot_idx];
-            if (cap == 0 || (size_t)cap >= donor_rec_size) break;
-            slot_idx++;
-        }
-    }
-    if (slot_idx >= c->free_count) { c->rc = -1; return 1; }
-
-    uint32_t target_off = c->free_offs[slot_idx];
-    uint32_t slot_cap = c->free_caps[slot_idx];   /* 0 = unbounded */
-    c->free_next = slot_idx + 1;
-
-    /* The slot we are about to consume may still sit in the stream's
-       free pool (rebuilt at open from the recipient's kf tombstones).
-       Drop any overlapping pool entry BEFORE the migrated record lands,
-       or the next insert pops the slot and overwrites the record (Task
-       9 / M3). Vacuum holds the exclusive object lock. */
-    pool_drop_range(&c->db->streams[c->stream_id],
-                    (uint16_t)c->recipient_fid, target_off,
-                    (uint32_t)donor_rec_size);
-
-    /* Remove this slot from the free list by swapping with the last used
-       position and shrinking free_count.  This avoids O(n²) compaction. */
-    if (slot_idx < c->free_count - 1) {
-        c->free_offs[slot_idx] = c->free_offs[c->free_count - 1];
-        c->free_caps[slot_idx] = c->free_caps[c->free_count - 1];
-    }
-    c->free_count--;
-
-    const uint8_t *key   = rec + 24;
-    const uint8_t *value = rec + 24 + (size_t)klen;
-
-    /* The cache lock order is kfcache then segcache.  Do not retain the
-       recipient segcache handle across this kf acquire: ordinary lookup and
-       walk paths hold a kf handle while verifying a segment record. */
-    int kfshard = shard_for_hash(hash16, c->db->num_shards);
-    char kfp[PATH_MAX];
-    kf_path_for(kfp, c->db->data_dir, kfshard);
-    SlotcaskKfHandle kh;
-    if (kfcache_acquire(&kh, kfp, c->db->slots_per_shard, 1) != 0) {
-        c->rc = -1; return 1;
-    }
-
-    uint8_t cur_flag, cur_sid;
-    uint16_t cur_fid;
-    uint32_t cur_off;
-    size_t kf_slot_idx;
-    int lr = kf_lookup_with_slot(&kh, hash16, key, klen, c->db->data_dir,
-                                  &cur_flag, &cur_sid, &cur_fid,
-                                  &cur_off, &kf_slot_idx);
-    if (lr != 0) {
-        /* Lookup failed: check whether a live kf entry exists for this hash.
-           If yes, the entry's stored segment location is inaccessible (file
-           missing or corrupt) — count this as a failed update so the donor
-           is not deleted.  If the hash has no live entry (deleted or unknown),
-           it is a legitimate orphan and we skip silently. */
-        size_t cap = kh.capacity;
-        size_t kstart = kf_slot_for(hash16, cap);
-        for (size_t ki = 0; ki < cap; ki++) {
-            size_t kslot = (kstart + ki) % cap;
-            SlotcaskKfEntry *ke = &kh.map[kslot];
-            if (ke->flag == 0) break;
-            if (memcmp(ke->hash, hash16, 16) == 0) {
-                if (ke->flag == 1) c->kf_lookup_failed++;
-                break;
-            }
-        }
-        kfcache_release(&kh);
-        return 0;
-    }
-    if ((int)cur_sid != c->stream_id || (uint32_t)cur_fid != c->donor_fid) {
-        /* Already repointed elsewhere (legitimate orphan). That repoint may be
-           a page-cache-only one left by an earlier migration of this donor that
-           failed before its kf sync: mark the shard so this run syncs it
-           before the donor file is dropped. */
-        if (c->touched_shards) c->touched_shards[kfshard] = 1;
-        kfcache_release(&kh);
-        return 0;
-    }
-
-    SlotcaskSegHandle rh;
-    if (segcache_acquire(&rh, c->recipient_path, 0, 0, 0) != 0) {
-        kfcache_release(&kh);
-        c->rc = -1;
-        return 1;
-    }
-    seg_record_emit(rh.map + target_off, (int)donor_rec_size,
-                    hash16, key, (size_t)klen, value, vlen,
-                    rec[19]); /* preserve the donor record's generation */
-    /* M-1: the consumed slot can be larger than the migrated record. Zero
-       its tail (the same invariant the insert reuse path keeps: no stale
-       bytes of the old tombstone past the record header) and return the
-       remainder to the stream's free pool below, or that space would leak
-       until a rebuild. The tail is synced with the record. */
-    size_t sync_len = donor_rec_size;
-    uint32_t tail_len = 0;
-    if (slot_cap > (uint32_t)donor_rec_size) {
-        tail_len = slot_cap - (uint32_t)donor_rec_size;
-        memset(rh.map + target_off + donor_rec_size, 0, tail_len);
-        sync_len = slot_cap;
-    }
-    if (durability_msync_range(rh.map, target_off, sync_len) != 0
-#ifndef __linux__
-        || shard_fdatasync(rh.fd) != 0     /* msync alone does not reach the drive on macOS */
-#endif
-        ) {
-        segcache_release(&rh);
-        kfcache_release(&kh);
-        c->rc = -1;
-        return 1;
-    }
-    durability_test_pause(c->db->data_dir, "compact-after-recipient-sync");
-
-    kf_repoint_at_slot(&kh, kf_slot_idx, (uint8_t)c->stream_id,
-                        (uint16_t)c->recipient_fid, target_off);
-    {
-        /* A failed pwrite left the slot naming the donor: abort before the
-           donor file can be dropped. */
-        int pw_err = kf_pwrite_take_err();
-        if (pw_err) {
-            segcache_release(&rh);
-            kfcache_release(&kh);
-            errno = pw_err;
-            c->rc = -1;
-            return 1;
-        }
-    }
-    if (c->touched_shards) c->touched_shards[kfshard] = 1;
-    segcache_release(&rh);
-    kfcache_release(&kh);
-    if (tail_len > 0)
-        (void)pool_push_free_cap(&c->db->streams[c->stream_id],
-                                 (uint16_t)c->recipient_fid,
-                                 target_off + (uint32_t)donor_rec_size,
-                                 tail_len, c->db->slot_size);
-    durability_test_pause(c->db->data_dir, "compact-after-kf-repoint");
-    return 0;
+    if (c->nitems == COMPACT_BATCH_RECORDS) varlen_compact_flush(c);
+    return c->rc != 0;
 }
 
-/* Migrate donor → recipient for varlen streams.  Recipient is mmap'd
-   for read/write; donor is O_DIRECT-scanned (or mmap'd) through the
-   fixed-size O_DIRECT helper using slot_size as the max record stride,
-   with each live record forwarded to varlen_compact_cb. */
-static int compact_migrate_records_varlen(SlotcaskDb *db, int stream_id,
-                                           uint32_t donor_fid,
-                                           uint32_t recipient_fid,
-                                           uint32_t *out_kf_failed,
-                                           uint8_t *touched_shards) {
-    char donor_path[PATH_MAX], recipient_path[PATH_MAX];
-    seg_path_for(donor_path, db->data_dir, stream_id, donor_fid);
-    seg_path_for(recipient_path, db->data_dir, stream_id, recipient_fid);
+/* Walk every hash-verified record of a mapped segment: flag 1 live, 2
+   tombstone, 0 abandoned staged payload. Stops at the sparse tail. Returns
+   0, or -1 with errno set on damage or when `visit` fails. */
+typedef int (*CompactVisit)(size_t off, size_t rec_size, uint8_t flag,
+                            uint16_t klen, void *ctx);
 
-    /* Recipient: mmap for writes and for building the free-slot list. */
-    SlotcaskSegHandle rh;
-    if (segcache_acquire(&rh, recipient_path, 0, 0, 0) != 0) return -1;
-
-    size_t rmap_size = rh.map_size;
-
-    /* Walk recipient records to collect free slots with capacity: flag==2
-       tombstones, and (2026.11.2) hash-verified content graves —
-       abandoned staged payloads, stepped over/harvested at their exact
-       declared extent (no later record can start inside a grave, so the
-       capacity cannot double-book with a tombstone harvested later in
-       the same walk; every grave is hash-verified before its capacity is
-       harvested — an unverified forged extent could overlap migrated
-       records and corrupt the recipient). Zeros-only flag==0 padding and
-       sparse tail bytes are still never added to the free list: those
-       bytes are not records. Resync is bounded first, then hole-aware
-       over the whole remainder
-       (docs/plans/2026-11-17-kf-grave-frontier-fix.md, Task 3). */
-    uint32_t *free_offs = NULL;
-    uint32_t *free_caps = NULL;
-    size_t free_count = 0, free_cap = 0;
+static int compact_walk_records(SlotcaskDb *db, const char *path,
+                                uint8_t *map, size_t size,
+                                CompactVisit visit, void *ctx) {
     size_t off = 0;
-
-    while (off + 24 <= rmap_size) {
-        size_t rec_size;
-        uint8_t flag;
-        uint16_t klen;
-        uint32_t vlen;
-        int struct_ok = seg_scan_varlen_struct_ok(rh.map, rmap_size, off,
-                                                   db->slot_size, &rec_size,
-                                                   &flag, &klen, &vlen, NULL);
-        int grave = 0;
-        int usable = 0;
-        if (struct_ok && flag == 0 && (klen != 0 || vlen != 0) &&
-            seg_scan_varlen_hash_ok(rh.map, off, klen)) {
-            grave = 1;
-            usable = 1;
-        } else if (struct_ok && flag != 0 &&
-                   seg_scan_varlen_hash_ok(rh.map, off, klen)) {
-            usable = 1;
-        }
-
-        if (usable) {
-            if (grave || flag == 2) {
-                if (free_count == free_cap) {
-                    size_t nc = free_cap ? free_cap * 2 : 256;
-                    uint32_t *old_o = free_offs;
-                    uint32_t *old_c = free_caps;
-                    uint32_t *t = realloc(free_offs, nc * sizeof(uint32_t));
-                    uint32_t *c = realloc(free_caps, nc * sizeof(uint32_t));
-                    if (!t) { free(old_o); free(c ? c : old_c); segcache_release(&rh); return -1; }
-                    if (!c) { free(t); free(old_c); segcache_release(&rh); return -1; }
-                    free_offs = t;
-                    free_caps = c;
-                    free_cap = nc;
-                }
-                free_offs[free_count] = (uint32_t)off;
-                free_caps[free_count] = (uint32_t)rec_size;
-                free_count++;
-            }
+    while (off + 24 <= size) {
+        size_t rec_size = 0;
+        uint8_t flag = 0;
+        uint16_t klen = 0;
+        uint32_t vlen = 0;
+        int struct_ok = seg_scan_varlen_struct_ok(map, size, off, db->slot_size,
+                                                  &rec_size, &flag, &klen,
+                                                  &vlen, NULL);
+        /* A flag=0 record with content is a grave (abandoned staged
+           payload): stepped over at its declared extent only once its hash
+           verifies, like any other record. */
+        if (struct_ok && (flag != 0 || klen != 0 || vlen != 0) &&
+            seg_scan_varlen_hash_ok(map, off, klen)) {
+            if (visit(off, rec_size, flag, klen, ctx) != 0) return -1;
             off += rec_size;
             continue;
         }
-
-        /* Zero-fill/tail header, hash-failed (live/tombstone or content
-           grave — never harvested unverified), or unparseable header:
+        /* Zero-fill/tail header, failed hash, or unparseable header:
            desync. */
         size_t next;
-        int wrc = seg_resync_graves_wide(recipient_path, rh.map, rmap_size,
-                                          off, db->slot_size, &next);
+        int wrc = seg_resync_graves_wide(path, map, size, off, db->slot_size,
+                                         &next);
         if (wrc == 1) {
             off = next;
             continue;
         }
-        if (wrc == 0) {
-            if (struct_ok && flag == 0)
-                break; /* nothing hash-valid ahead: ordinary sparse tail */
-            free(free_offs);
-            free(free_caps);
-            segcache_release(&rh);
-            return -1;
-        }
-        {
-            int saved = errno;   /* wrc < 0: fail closed, errno preserved */
-            free(free_offs);
-            free(free_caps);
-            segcache_release(&rh);
-            errno = saved ? saved : EIO;
-            return -1;
+        if (wrc == 0 && struct_ok && flag == 0)
+            break;                      /* ordinary sparse tail */
+        if (wrc == 0) errno = EUCLEAN;
+        return -1;                      /* fail closed */
+    }
+    return 0;
+}
+
+typedef struct {
+    CompactSlot *slots;
+    size_t       count, cap;
+} CompactFreeList;
+
+/* Tombstones and graves are free space; zeros-only padding and sparse tail
+   bytes are not records and never are. */
+static int compact_free_visit(size_t off, size_t rec_size, uint8_t flag,
+                              uint16_t klen, void *ctx) {
+    (void)klen;
+    CompactFreeList *l = ctx;
+    if (flag != 0 && flag != 2) return 0;
+    if (l->count == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 256;
+        CompactSlot *ns = realloc(l->slots, nc * sizeof(*ns));
+        if (!ns) { errno = ENOMEM; return -1; }
+        l->slots = ns;
+        l->cap = nc;
+    }
+    l->slots[l->count].cap = (uint32_t)rec_size;
+    l->slots[l->count].off = (uint32_t)off;
+    l->count++;
+    return 0;
+}
+
+/* Collect the recipient's free slots into `out`. */
+static int compact_collect_free(SlotcaskDb *db, const char *recipient_path,
+                                CompactRecipient *out) {
+    SlotcaskSegHandle rh;
+    if (segcache_acquire(&rh, recipient_path, 0, 0, 0) != 0) return -1;
+    CompactFreeList l = {0};
+    int rc = compact_walk_records(db, recipient_path, rh.map, rh.map_size,
+                                  compact_free_visit, &l);
+    int saved = errno;
+    segcache_release(&rh);
+    uint32_t *next = NULL;
+    if (rc == 0) {
+        next = malloc((l.count + 1) * sizeof(*next));
+        if (!next) { rc = -1; saved = ENOMEM; }
+    }
+    if (rc != 0) {
+        free(l.slots);
+        errno = saved ? saved : EIO;
+        return -1;
+    }
+    qsort(l.slots, l.count, sizeof(*l.slots), compact_slot_cmp);
+    for (size_t i = 0; i <= l.count; i++) next[i] = (uint32_t)i;
+    out->slots = l.slots;
+    out->next = next;
+    out->count = l.count;
+    return 0;
+}
+
+typedef struct {
+    SlotcaskDb *db;
+    int         stream_id;
+    uint32_t    donor_fid;
+    uint8_t    *map;
+} CompactStale;
+
+/* A donor record still flagged live that the keyfile does not name at this
+   exact place is an old copy: tombstone it, or a later reindex (which trusts
+   the flag) would index it. When the key has a live entry that cannot be
+   read, leave the record alone. */
+static int compact_stale_visit(size_t off, size_t rec_size, uint8_t flag,
+                               uint16_t klen, void *ctx) {
+    CompactStale *c = ctx;
+    if (flag != 1) return 0;
+    const uint8_t *hash = c->map + off;
+    char kfp[PATH_MAX];
+    kf_path_for(kfp, c->db->data_dir,
+                shard_for_hash(hash, c->db->num_shards));
+    SlotcaskKfHandle kh;
+    if (kfcache_acquire(&kh, kfp, c->db->slots_per_shard, 1) != 0) return -1;
+    uint8_t cur_flag, cur_sid;
+    uint16_t cur_fid;
+    uint32_t cur_off;
+    size_t kf_slot_idx;
+    int stale;
+    if (kf_lookup_with_slot(&kh, hash, c->map + off + 24, klen,
+                            c->db->data_dir, &cur_flag, &cur_sid, &cur_fid,
+                            &cur_off, &kf_slot_idx) == 0) {
+        stale = (int)cur_sid != c->stream_id ||
+                (uint32_t)cur_fid != c->donor_fid || (size_t)cur_off != off;
+    } else {
+        stale = 1;
+        size_t cap = kh.capacity;
+        size_t kslot = kf_slot_for(hash, cap);
+        for (size_t ki = 0; ki < cap; ki++) {
+            const SlotcaskKfEntry *ke = &kh.map[kslot];
+            if (ke->flag == 0) break;
+            if (ke->flag == 1 && memcmp(ke->hash, hash, 16) == 0) {
+                stale = 0;
+                break;
+            }
+            if (++kslot == cap) kslot = 0;
         }
     }
+    kfcache_release(&kh);
+    if (stale) {
+        c->map[off + 18] = 2;
+        (void)pool_push_free_cap(&c->db->streams[c->stream_id],
+                                 (uint16_t)c->donor_fid, (uint32_t)off,
+                                 (uint32_t)rec_size, c->db->slot_size);
+    }
+    return 0;
+}
 
-    /* The callback acquires kfcache before briefly reacquiring this recipient
-       handle, matching every other nested cache acquisition path. */
-    segcache_release(&rh);
+/* Tombstone the old copies in a donor that is being kept. Call only after the
+   repoints are durable. Uses its own mapping: the walk takes kf locks, and
+   the cache lock order is kfcache before segcache. */
+static int compact_retire_stale_copies(SlotcaskDb *db, int stream_id,
+                                       uint32_t donor_fid) {
+    char path[PATH_MAX];
+    seg_path_for(path, db->data_dir, stream_id, donor_fid);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return -1; }
+    size_t size = (size_t)st.st_size;
+    uint8_t *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { int e = errno; close(fd); errno = e; return -1; }
+    CompactStale c = { db, stream_id, donor_fid, map };
+    int rc = compact_walk_records(db, path, map, size, compact_stale_visit, &c);
+    int saved = errno;
+    if (rc == 0 && (durability_msync_range(map, 0, size) != 0
+#ifndef __linux__
+                    || shard_fdatasync(fd) != 0
+#endif
+                    )) { rc = -1; saved = errno; }
+    munmap(map, size);
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
+/* Migrate donor → recipient for varlen streams. Returns 0 when every record
+   moved, 1 when some did not fit (the donor must be kept), -1 on error. The
+   donor is O_DIRECT-scanned to discover keys and mmap'd to copy the records
+   the keyfile names. After return the donor still holds (now stale) flag=1
+   records bytewise; the caller invokes compact_drop_seg_file to evict +
+   unlink it. */
+static int compact_migrate_records_varlen(SlotcaskDb *db, int stream_id,
+                                           uint32_t donor_fid,
+                                           uint32_t recipient_fid,
+                                           CompactRecipient *rcp,
+                                           uint32_t *out_kf_failed,
+                                           uint8_t *touched_shards,
+                                           uint32_t *out_moved) {
+    char donor_path[PATH_MAX], recipient_path[PATH_MAX];
+    seg_path_for(donor_path, db->data_dir, stream_id, donor_fid);
+    seg_path_for(recipient_path, db->data_dir, stream_id, recipient_fid);
+
+    if (!rcp->valid || rcp->fid != recipient_fid) {
+        compact_recipient_reset(rcp);
+        if (compact_collect_free(db, recipient_path, rcp) != 0) return -1;
+        rcp->fid = recipient_fid;
+        rcp->valid = 1;
+    }
+
+    int dfd = open(donor_path, O_RDONLY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    struct stat dst;
+    if (fstat(dfd, &dst) != 0) { int e = errno; close(dfd); errno = e; return -1; }
+    void *dmap = mmap(NULL, (size_t)dst.st_size, PROT_READ, MAP_SHARED, dfd, 0);
+    int map_err = errno;
+    close(dfd);
+    if (dmap == MAP_FAILED) { errno = map_err; return -1; }
 
     VarlenCompactCtx ctx = {
         .db = db, .stream_id = stream_id,
         .donor_fid = donor_fid, .recipient_fid = recipient_fid,
-        .free_offs = free_offs, .free_caps = free_caps,
-        .free_count = free_count, .free_next = 0, .rc = 0,
-        .kf_lookup_failed = 0, .touched_shards = touched_shards,
+        .donor_map = dmap, .donor_size = (size_t)dst.st_size,
+        .rcp = rcp, .touched_shards = touched_shards,
     };
     snprintf(ctx.recipient_path, sizeof(ctx.recipient_path), "%s",
              recipient_path);
+    ctx.items = malloc(COMPACT_BATCH_RECORDS * sizeof(*ctx.items));
+    ctx.order = malloc(COMPACT_BATCH_RECORDS * sizeof(*ctx.order));
+    if (!ctx.items || !ctx.order) varlen_compact_fail(&ctx, ENOMEM);
 
     /* Donor is read-only, so use the hardened VARLEN scanner. It validates
        headers and resynchronizes across reused-slot zero-padding gaps. */
-    {
+    if (ctx.rc == 0) {
         int drc = seg_scan_o_direct(donor_path, db->slot_size,
-                                           varlen_compact_cb, &ctx);
-        if (drc < 0) {
-            free(free_offs);
-            free(free_caps);
-            return -1;
-        }
+                                    varlen_compact_cb, &ctx);
+        if (drc < 0)
+            varlen_compact_fail(&ctx, -drc);
+        else
+            varlen_compact_flush(&ctx);
     }
 
+    pool_drop_ranges(&db->streams[stream_id], (uint16_t)recipient_fid,
+                     ctx.used, ctx.used_count);
+    munmap(dmap, (size_t)dst.st_size);
+    int result = (ctx.rc == 0 && ctx.nofit) ? 1 : ctx.rc;
+    *out_moved = (uint32_t)ctx.used_count;
+    free(ctx.used);
+    free(ctx.items);
+    free(ctx.order);
+    free(ctx.keys);
     if (out_kf_failed) *out_kf_failed = ctx.kf_lookup_failed;
-    free(free_offs);
-    free(free_caps);
-    return ctx.rc;
+    if (ctx.rc != 0) errno = ctx.err;
+    return result;
 }
 
 /* Evict from segcache (msync + munmap + close under entry wrlock), unlink,
@@ -15326,6 +15740,7 @@ static int compact_one_stream(SlotcaskDb *db, int stream_id) {
 
     int dropped = 0;
     size_t i = 0, j = nfiles - 1;
+    CompactRecipient rcp = {0};
     while (i < j) {
         if (files[i].total_slots == 0) {
             i++;
@@ -15333,6 +15748,7 @@ static int compact_one_stream(SlotcaskDb *db, int stream_id) {
         }
         if (files[i].live_count == 0) {
             if (compact_drop_seg_file(db, stream_id, files[i].file_id) != 0) {
+                compact_recipient_reset(&rcp);
                 free(files);
                 return -1;
             }
@@ -15345,25 +15761,36 @@ static int compact_one_stream(SlotcaskDb *db, int stream_id) {
         if (recipient_free >= files[i].live_count) {
             uint32_t kf_failed = 0;
             memset(touched, 0, (size_t)db->num_shards);
-            if (compact_migrate_records_varlen(db, stream_id,
-                                                files[i].file_id,
-                                                files[j].file_id,
-                                                &kf_failed, touched) != 0 ||
-                kf_failed != 0 ||
+            uint32_t moved = 0;
+            int mrc = compact_migrate_records_varlen(db, stream_id,
+                                                     files[i].file_id,
+                                                     files[j].file_id, &rcp,
+                                                     &kf_failed, touched,
+                                                     &moved);
+            if (mrc < 0 || kf_failed != 0 ||
                 compact_sync_all_kf(db, touched) != 0 ||
-                compact_drop_seg_file(db, stream_id,
-                                      files[i].file_id) != 0) {
+                (mrc == 1 &&
+                 compact_retire_stale_copies(db, stream_id,
+                                             files[i].file_id) != 0) ||
+                (mrc == 0 &&
+                 compact_drop_seg_file(db, stream_id, files[i].file_id) != 0)) {
+                compact_recipient_reset(&rcp);
                 free(files);
                 return -1;
             }
-            dropped++;
-            files[j].live_count += files[i].live_count;
+            if (mrc == 0) {
+                dropped++;
+                files[j].live_count += files[i].live_count;
+            } else {
+                files[j].live_count += moved;
+            }
             i++;
         } else {
             if (j == i + 1) break;
             j--;
         }
     }
+    compact_recipient_reset(&rcp);
     free(files);
     return dropped;
 }
@@ -15714,12 +16141,67 @@ int slotcask_bmfix_clear_covered(const char *data_dir, int splits,
     return rc;
 }
 
+typedef struct {
+    SlotcaskDb *db;
+    int shard, rc, err;
+} CompactKfArg;
+
+static void *compact_kf_worker(void *raw) {
+    CompactKfArg *a = raw;
+    char kf_path[PATH_MAX];
+    kf_path_for(kf_path, a->db->data_dir, a->shard);
+    SlotcaskKfHandle kh;
+    if (kfcache_acquire(&kh, kf_path, a->db->slots_per_shard, 1) != 0) {
+        a->rc = -1;
+        a->err = errno;
+        return NULL;
+    }
+    if (kh.hdr && kh.hdr->deleted > 0 &&
+        kfcache_resplit_locked(&kh, kh.capacity) != 0) {
+        a->rc = -1;
+        a->err = errno;
+    }
+    kfcache_release(&kh);
+    return NULL;
+}
+
+/* 1 if any <data_dir>/indexes/<field>/ holds a bitmap file, or on any
+   doubt. */
+static int compact_has_bitmaps(const char *data_dir) {
+    char idx[PATH_MAX];
+    int n = snprintf(idx, sizeof(idx), "%s/indexes", data_dir);
+    if (n < 0 || (size_t)n >= sizeof(idx)) return 1;
+    DIR *d = opendir(idx);
+    if (!d) return errno != ENOENT;
+    int found = 0;
+    struct dirent *de;
+    while (!found && (errno = 0, de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char fdir[PATH_MAX];
+        n = snprintf(fdir, sizeof(fdir), "%s/%s", idx, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(fdir)) { found = 1; break; }
+        DIR *f = opendir(fdir);
+        if (!f) { if (errno != ENOTDIR) found = 1; continue; }
+        struct dirent *fe;
+        while (!found && (errno = 0, fe = readdir(f)) != NULL) {
+            size_t len = strlen(fe->d_name);
+            if (len > 3 && strcmp(fe->d_name + len - 3, ".bm") == 0) found = 1;
+        }
+        if (!found && errno != 0) found = 1;
+        closedir(f);
+    }
+    if (!found && errno != 0) found = 1;
+    closedir(d);
+    return found;
+}
+
 /* Rebuild every kf shard in place to drop tombstones (flag=2 entries).
    Reuses the resplit machinery with new_cap = current_cap, so the rebuilt
    kf has total = live count and deleted = 0. Holds each shard's wrlock
    for the rebuild duration; bypassed (silently) for shards that fail to
    acquire. Used by cmd_vacuum so the user-visible "orphaned" count drops
-   to 0 after vacuum (matching pre-kf-derived-counts behavior). */
+   to 0 after vacuum (matching pre-kf-derived-counts behavior). Objects
+   without bitmap indexes rebuild their shards in parallel. */
 int slotcask_compact_kf(SlotcaskDb *db, int *out_skipped) {
     if (out_skipped) *out_skipped = 0;
     if (!db || db->num_shards <= 0) return -1;
@@ -15737,21 +16219,30 @@ int slotcask_compact_kf(SlotcaskDb *db, int *out_skipped) {
         if (out_skipped) *out_skipped = 1;
         return 0;
     }
-    for (int s = 0; s < db->num_shards; s++) {
-        char kf_path[PATH_MAX];
-        kf_path_for(kf_path, db->data_dir, s);
-        SlotcaskKfHandle kh;
-        if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 1) != 0)
-            return -1;
-        int rc = 0;
-        if (kh.hdr && kh.hdr->deleted > 0)
-            rc = kfcache_resplit_locked(&kh, kh.capacity);
-        kfcache_release(&kh);
-        if (rc != 0) return -1;
+    CompactKfArg *args = calloc((size_t)db->num_shards, sizeof(*args));
+    if (!args) return -1;
+    for (int i = 0; i < db->num_shards; i++) {
+        args[i].db = db;
+        args[i].shard = i;
     }
-    return 0;
+    /* A rebuild of a bitmap-indexed shard holds one bitmap cache entry per
+       bitmap field at once. Several at a time can fill the cache and wait on
+       each other forever (one thread instead gets EDEADLK and refuses), so
+       only objects without bitmaps run in parallel. */
+    if (compact_has_bitmaps(db->data_dir)) {
+        for (int i = 0; i < db->num_shards; i++) {
+            compact_kf_worker(&args[i]);
+            if (args[i].rc != 0) break;
+        }
+    } else {
+        parallel_for_io(compact_kf_worker, args, db->num_shards, sizeof(*args));
+    }
+    int rc = 0;
+    for (int i = 0; i < db->num_shards && rc == 0; i++)
+        if (args[i].rc != 0) { rc = -1; errno = args[i].err; }
+    free(args);
+    return rc;
 }
-
 
 /* Ordinary checked reads use exactly the existing keyfile -> segment cache
  * read-handle order. The caller already holds the matching object read lock;
