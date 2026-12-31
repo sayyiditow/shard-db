@@ -36,6 +36,32 @@ static void dod_roundtrip(const char *in, const char *expect_minimal) {
     dec_free(&out); dec_free(&again);
 }
 
+static void dod_packed_order(const char *text) {
+    dec_t d; dec_init(&d);
+    ASSERT_EQ_INT(dec_parse(text, strlen(text), &d, NULL, 0), DEC_OK, "packed parse");
+    uint8_t payload[600]; size_t pn = 0;
+    ASSERT_EQ_INT(dec_pack(&d, payload, sizeof payload, &pn), DEC_OK, "packed pack");
+    dec_t unpacked; dec_init(&unpacked);
+    ASSERT_EQ_INT(dec_unpack(payload, pn, &unpacked), DEC_OK, "packed unpack reference");
+    uint8_t kref[600], kpack[600]; size_t rn = 0, kn = 0;
+    ASSERT_EQ_INT(decimal_order_into(&unpacked, kref, sizeof kref, &rn), 0,
+                  "reference order key");
+    ASSERT_EQ_INT(decimal_order_packed_into(payload, pn, NULL, 0, &kn), 0,
+                  "packed order measure");
+    ASSERT_EQ_INT(kn, rn, "packed order length");
+    kn = 0;
+    ASSERT_EQ_INT(decimal_order_packed_into(payload, pn, kpack, sizeof kpack, &kn), 0,
+                  "packed order key");
+    ASSERT_EQ_INT(kn, rn, "packed order written length");
+    ASSERT_TRUE(memcmp(kref, kpack, rn) == 0, "packed order bytes equal reference");
+    memset(kpack, 0xA5, sizeof kpack); kn = 99;
+    ASSERT_EQ_INT(decimal_order_packed_into(payload, pn, kpack, rn - 1, &kn), -1,
+                  "packed order rejects short capacity");
+    ASSERT_EQ_INT(kn, 0, "short packed order clears length");
+    ASSERT_EQ_INT(kpack[0], 0xA5, "short packed order writes nothing");
+    dec_free(&unpacked); dec_free(&d);
+}
+
 static int dod_run(void) {
     static const struct { const char *in, *minimal; } v[] = {
         {"0", "0"}, {"0.000", "0"}, {"-0.0", "0"}, {"1", "1"}, {"-1", "-1"},
@@ -45,8 +71,10 @@ static int dod_run(void) {
         {"-9007199254740993", "-9007199254740993"},
         {"0.000000000000000000000000000001", "0.000000000000000000000000000001"},
     };
-    for (size_t i = 0; i < sizeof v / sizeof *v; i++)
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
         dod_roundtrip(v[i].in, v[i].minimal);
+        dod_packed_order(v[i].in);
+    }
 
     /* order equivalence: byte order of keys == dec_cmp order */
     static const char *pool[] = {"-100","-10.5","-1","-0.5","-0.0001","0","0.0001",
@@ -86,6 +114,29 @@ static int dod_run(void) {
         dec_free(&out);
     }
     ASSERT_EQ_INT(decimal_order_decode(good, gn, NULL), -1, "null out rejected");
+
+    /* decimal_order_packed_into validates its payload like dec_unpack. */
+    {
+        uint8_t good_pay[64]; size_t gpn = 0;
+        dec_t gd; dec_init(&gd);
+        ASSERT_EQ_INT(dec_parse("12.5", 4, &gd, NULL, 0), DEC_OK, "packed base parse");
+        ASSERT_EQ_INT(dec_pack(&gd, good_pay, sizeof good_pay, &gpn), DEC_OK,
+                      "packed base pack");
+        dec_free(&gd);
+        uint8_t bad[64], key[600]; size_t kn = 0;
+        memcpy(bad, good_pay, gpn); bad[0] = 9; errno = 0;
+        ASSERT_EQ_INT(decimal_order_packed_into(bad, gpn, key, sizeof key, &kn), -1,
+                      "bad version packed order rejected");
+        ASSERT_TRUE(errno == EILSEQ && kn == 0, "bad packed payload is EILSEQ");
+        memcpy(bad, good_pay, gpn); bad[gpn - 1] = 0; errno = 0;
+        ASSERT_EQ_INT(decimal_order_packed_into(bad, gpn, NULL, 0, &kn), -1,
+                      "noncanonical trailing zero rejected");
+        ASSERT_TRUE(errno == EILSEQ && kn == 0, "noncanonical packed payload is EILSEQ");
+        ASSERT_EQ_INT(decimal_order_packed_into(NULL, 0, key, sizeof key, &kn), -1,
+                      "null packed payload rejected");
+        ASSERT_EQ_INT(decimal_order_packed_into(good_pay, gpn, key, sizeof key, NULL), -1,
+                      "packed order null length rejected");
+    }
 
     /* 7-byte payloads: nd == 0 must be rejected (zero is the single byte
        01), never dereferenced through a zero-limb dec_t. */

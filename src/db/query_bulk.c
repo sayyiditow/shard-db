@@ -412,10 +412,6 @@ static void bw_dealloc(BulkInsWindowState *ws,void *ptr){
     BwAllocationHeader *h=(BwAllocationHeader*)ptr-1;
     typed_bulk_index_memory_release(ws->memory,h->size+sizeof(*h));free(h);
 }
-static void *bw_calloc(BulkInsWindowState *ws,size_t count,size_t size){
-    if(size&&count>SIZE_MAX/size){errno=ENOMEM;return NULL;}
-    size_t n=count*size;void *p=bw_alloc(ws,n);if(p)memset(p,0,n);return p;
-}
 static void *bw_realloc(BulkInsWindowState *ws,void *ptr,size_t n){
     if(!ws->memory)return realloc(ptr,n);
     void *p=bw_alloc(ws,n);if(!p)return NULL;

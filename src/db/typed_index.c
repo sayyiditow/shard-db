@@ -139,15 +139,8 @@ static int span_payload(const TypedSchema *ts, size_t i,
     return -1;
   const TypedField *f = &ts->fields[i];
   if (f->type == FT_NUMERIC) {
-    dec_t d; uint16_t db[DEC_INLINE_LIMBS];
-    dec_init_buf(&d, db, DEC_INLINE_LIMBS);
-    dec_status st = dec_unpack(src, span->len, &d);
-    if (st != DEC_OK) {
-      dec_free(&d);
-      return fail(st == DEC_ERR_NOMEM ? ENOMEM : EILSEQ);
-    }
-    int rc = decimal_order_into(&d, out, cap, len);
-    dec_free(&d);
+    int rc = decimal_order_packed_into(src, span->len, out, cap, len);
+    if (rc < 0 && errno != ENOBUFS) errno = EILSEQ;
     return rc;
   }
   if (f->type == FT_VARCHAR) {
@@ -341,30 +334,40 @@ int typed_index_view_key_into(const TypedSchema *ts, const TypedRowView *view,
   if (!ts || !view || !spec || !spec->ok || spec->ncomp <= 0)
     return fail(EINVAL);
   size_t ncomp = (size_t)spec->ncomp;
-  if (out && cap == 0) return fail(ENOBUFS);
-  size_t need = 0;
-  for (size_t j = 0; j < ncomp; j++) {
-    size_t part = 0;
-    if (field_view_key(view, spec->ids[j], j + 1 < ncomp, NULL, 0, &part) < 0)
-      return -1;
-    if (part > ORDERED_KEY_CAP - need) {
-      if (old_rule) return 0;   /* historical oversized old key: no-op */
-      return fail(E2BIG);
-    }
-    need += part;
-  }
-  if (out && need > cap) return fail(ENOBUFS);
-  if (out) {
-    size_t pos = 0;
+  if (!out) {
+    size_t need = 0;
     for (size_t j = 0; j < ncomp; j++) {
       size_t part = 0;
-      if (field_view_key(view, spec->ids[j], j + 1 < ncomp,
-                         out + pos, cap - pos, &part) < 0)
+      if (field_view_key(view, spec->ids[j], j + 1 < ncomp, NULL, 0, &part) < 0)
         return -1;
-      pos += part;
+      if (part > ORDERED_KEY_CAP - need) {
+        if (old_rule) return 0;   /* historical oversized old key: no-op */
+        return fail(E2BIG);
+      }
+      need += part;
     }
+    *len = need;
+    return 1;
   }
-  *len = need;
+  if (cap == 0) return fail(ENOBUFS);
+  size_t pos = 0;
+  for (size_t j = 0; j < ncomp; j++) {
+    size_t key_left = ORDERED_KEY_CAP - pos;
+    size_t cap_left = cap - pos;
+    size_t limit = cap_left < key_left ? cap_left : key_left;
+    size_t part = 0;
+    if (field_view_key(view, spec->ids[j], j + 1 < ncomp,
+                       out + pos, limit, &part) < 0) {
+      if (errno == ENOBUFS && limit == key_left) {
+        if (old_rule) { *len = 0; return 0; }
+        return fail(E2BIG);
+      }
+      *len = 0;
+      return -1;
+    }
+    pos += part;
+  }
+  *len = pos;
   return 1;
 }
 int typed_index_view_payload_into(const TypedSchema *ts,

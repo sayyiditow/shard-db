@@ -386,6 +386,117 @@ int dec_cmp(const dec_t *a, const dec_t *b) {
     return a->sign == DEC_SIGN_POS ? mag : -mag;
 }
 
+static int dec_first_limb_digits(uint16_t first) {
+    return first >= 1000 ? 4 : first >= 100 ? 3 : first >= 10 ? 2 : 1;
+}
+
+static int dec_msd_place(const dec_t *d) {
+    return d->weight * 4 + dec_first_limb_digits(d->digits[0]) - 1;
+}
+
+static int packed_msd_place(const dec_packed_info *p) {
+    return (int)((int64_t)p->m + (int64_t)p->ndigits - 1);
+}
+
+static unsigned packed_digit_at(const uint8_t *buf, const dec_packed_info *p,
+                                uint32_t k) {
+    if (k >= p->ndigits) return 0;
+    uint8_t byte = buf[DEC_PAYLOAD_HEADER + k / 2];
+    return (k & 1) ? (byte & 0x0F) : (byte >> 4);
+}
+
+static unsigned dec_digit_at(const dec_t *d, size_t fd, size_t k) {
+    static const uint16_t pow10[5] = {1, 10, 100, 1000, 10000};
+    if (k < fd) {
+        uint16_t first = d->digits[0];
+        return (unsigned)((first / pow10[fd - 1 - k]) % 10);
+    }
+    size_t rem = k - fd;
+    size_t li = 1 + rem / DEC_LIMB_DIGITS;
+    if (li >= d->ndigits) return 0;
+    int pos = (int)(rem % DEC_LIMB_DIGITS);
+    return (unsigned)((d->digits[li] / pow10[DEC_LIMB_DIGITS - 1 - pos]) % 10);
+}
+
+static int cmp_mag_places(int pa, int pb) {
+    return pa == pb ? 0 : (pa > pb ? 1 : -1);
+}
+
+static int cmp_mag_packed_packed(const uint8_t *a, const dec_packed_info *pa,
+                                 const uint8_t *b, const dec_packed_info *pb) {
+    int c = cmp_mag_places(packed_msd_place(pa), packed_msd_place(pb));
+    if (c) return c;
+    uint32_t n = pa->ndigits > pb->ndigits ? pa->ndigits : pb->ndigits;
+    for (uint32_t k = 0; k < n; k++) {
+        unsigned da = packed_digit_at(a, pa, k);
+        unsigned db = packed_digit_at(b, pb, k);
+        if (da != db) return da < db ? -1 : 1;
+    }
+    return 0;
+}
+
+static int cmp_mag_packed_dec(const uint8_t *a, const dec_packed_info *pa,
+                              const dec_t *b) {
+    int c = cmp_mag_places(packed_msd_place(pa), dec_msd_place(b));
+    if (c) return c;
+    size_t fd = (size_t)dec_first_limb_digits(b->digits[0]);
+    size_t blen = (size_t)(b->ndigits - 1) * DEC_LIMB_DIGITS + fd;
+    size_t n = pa->ndigits > blen ? pa->ndigits : blen;
+    for (size_t k = 0; k < n; k++) {
+        unsigned da = packed_digit_at(a, pa, (uint32_t)k);
+        unsigned db = dec_digit_at(b, fd, k);
+        if (da != db) return da < db ? -1 : 1;
+    }
+    return 0;
+}
+
+dec_status dec_cmp_packed_packed(const uint8_t *a, size_t alen,
+                                 const uint8_t *b, size_t blen, int *cmp) {
+    if (!cmp) return DEC_ERR_INVALID;
+    *cmp = 0;
+    dec_packed_info pa, pb;
+    dec_status st = dec_payload_info(a, alen, &pa);
+    if (st != DEC_OK) return st;
+    st = dec_payload_info(b, blen, &pb);
+    if (st != DEC_OK) return st;
+    if (pa.sign == DEC_SIGN_ZERO) {
+        *cmp = pb.sign == DEC_SIGN_ZERO ? 0 : (pb.sign == DEC_SIGN_POS ? -1 : 1);
+        return DEC_OK;
+    }
+    if (pb.sign == DEC_SIGN_ZERO) {
+        *cmp = pa.sign == DEC_SIGN_POS ? 1 : -1;
+        return DEC_OK;
+    }
+    if (pa.sign != pb.sign) {
+        *cmp = pa.sign == DEC_SIGN_POS ? 1 : -1;
+        return DEC_OK;
+    }
+    int mag = cmp_mag_packed_packed(a, &pa, b, &pb);
+    *cmp = pa.sign == DEC_SIGN_POS ? mag : -mag;
+    return DEC_OK;
+}
+
+int dec_cmp_info_dec(const uint8_t *a, const dec_packed_info *pa,
+                     const dec_t *b) {
+    if (pa->sign == DEC_SIGN_ZERO)
+        return b->sign == DEC_SIGN_ZERO ? 0 : (b->sign == DEC_SIGN_POS ? -1 : 1);
+    if (b->sign == DEC_SIGN_ZERO) return pa->sign == DEC_SIGN_POS ? 1 : -1;
+    if (pa->sign != b->sign) return pa->sign == DEC_SIGN_POS ? 1 : -1;
+    int mag = cmp_mag_packed_dec(a, pa, b);
+    return pa->sign == DEC_SIGN_POS ? mag : -mag;
+}
+
+dec_status dec_cmp_packed_dec(const uint8_t *a, size_t alen,
+                              const dec_t *b, int *cmp) {
+    if (!cmp || !b) return DEC_ERR_INVALID;
+    *cmp = 0;
+    dec_packed_info pa;
+    dec_status st = dec_payload_info(a, alen, &pa);
+    if (st != DEC_OK) return st;
+    *cmp = dec_cmp_info_dec(a, &pa, b);
+    return DEC_OK;
+}
+
 static uint64_t dec_hash_byte(uint64_t h, uint8_t b) {
     h ^= b;
     return h * 1099511628211ULL;   /* FNV-1a 64 */
@@ -932,21 +1043,14 @@ dec_status dec_pack(const dec_t *d, uint8_t *out, size_t cap,
 }
 
 /* ---- shared fast packed-format helpers ------------------------------ */
-typedef struct {
-    dec_sign sign;
-    uint32_t nd;
-    int32_t  m;
-    uint32_t dscale;
-} DecPayloadHdr;
-
 static int payload_hdr_parse(const uint8_t *buf, size_t len,
-                             DecPayloadHdr *h) {
+                             dec_packed_info *h) {
     if (!buf || !h || len < DEC_PAYLOAD_HEADER) return 0;
     if (buf[0] != DEC_PAYLOAD_VERSION) return 0;
     unsigned sign = buf[1];
     if (sign > 2 || buf[2] != 0 || buf[3] != 0) return 0;
     h->sign = (dec_sign)sign;
-    h->nd = (uint32_t)buf[4] << 24 | (uint32_t)buf[5] << 16 |
+    h->ndigits = (uint32_t)buf[4] << 24 | (uint32_t)buf[5] << 16 |
             (uint32_t)buf[6] << 8 | (uint32_t)buf[7];
     h->m = (int32_t)((uint32_t)buf[8] << 24 | (uint32_t)buf[9] << 16 |
                      (uint32_t)buf[10] << 8 | (uint32_t)buf[11]);
@@ -1012,56 +1116,69 @@ dec_status dec_pack_coeff(dec_sign sign, const char *digits, size_t ndigits,
     return DEC_OK;
 }
 
-dec_status dec_validate_payload(const uint8_t *buf, size_t len) {
-    DecPayloadHdr h;
+dec_status dec_payload_info(const uint8_t *buf, size_t len,
+                            dec_packed_info *out) {
+    if (!out) return DEC_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    dec_packed_info h;
     if (!payload_hdr_parse(buf, len, &h)) return DEC_ERR_PAYLOAD;
-    if (h.nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
-    if ((h.sign == DEC_SIGN_ZERO) != (h.nd == 0)) return DEC_ERR_PAYLOAD;
-    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.nd + 1) / 2))
+    if (h.ndigits > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
+    if ((h.sign == DEC_SIGN_ZERO) != (h.ndigits == 0)) return DEC_ERR_PAYLOAD;
+    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.ndigits + 1) / 2))
         return DEC_ERR_PAYLOAD;
     if (h.dscale > DEC_MAX_DSCALE) return DEC_ERR_PAYLOAD;
-    if (h.nd == 0) return h.m == 0 ? DEC_OK : DEC_ERR_PAYLOAD;
+    if (h.ndigits == 0) {
+        if (h.m != 0) return DEC_ERR_PAYLOAD;
+        *out = h;
+        return DEC_OK;
+    }
     if (h.sign != DEC_SIGN_POS && h.sign != DEC_SIGN_NEG)
         return DEC_ERR_PAYLOAD;
-    if ((int64_t)h.m + (int64_t)h.nd > DEC_MAX_INT_DIGITS)
+    if ((int64_t)h.m + (int64_t)h.ndigits > DEC_MAX_INT_DIGITS)
         return DEC_ERR_RANGE;
     if (h.m < 0 && -(int64_t)h.m > DEC_MAX_FRAC_DIGITS)
         return DEC_ERR_RANGE;
     if (h.dscale < (h.m < 0 ? (uint32_t)(-h.m) : 0)) return DEC_ERR_PAYLOAD;
-    if (!payload_digits_canonical(buf, h.nd)) return DEC_ERR_PAYLOAD;
+    if (!payload_digits_canonical(buf, h.ndigits)) return DEC_ERR_PAYLOAD;
+    *out = h;
     return DEC_OK;
+}
+
+dec_status dec_validate_payload(const uint8_t *buf, size_t len) {
+    dec_packed_info info;
+    return dec_payload_info(buf, len, &info);
 }
 
 dec_status dec_validate_fixed_payload(const uint8_t *buf, size_t len,
                                       int32_t precision, int32_t scale) {
     if (precision < 1 || scale < 0 || scale > precision)
         return DEC_ERR_INVALID;
-    DecPayloadHdr h;
+    dec_packed_info h;
     if (!payload_hdr_parse(buf, len, &h)) return DEC_ERR_PAYLOAD;
-    if (h.nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_PAYLOAD;
-    if ((h.sign == DEC_SIGN_ZERO) != (h.nd == 0)) return DEC_ERR_PAYLOAD;
-    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.nd + 1) / 2))
+    if (h.ndigits > DEC_MAX_COEFF_DIGITS) return DEC_ERR_PAYLOAD;
+    if ((h.sign == DEC_SIGN_ZERO) != (h.ndigits == 0)) return DEC_ERR_PAYLOAD;
+    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.ndigits + 1) / 2))
         return DEC_ERR_PAYLOAD;
     if (h.dscale != (uint32_t)scale) return DEC_ERR_PAYLOAD;
-    if (h.nd == 0) return h.m == 0 ? DEC_OK : DEC_ERR_PAYLOAD;
+    if (h.ndigits == 0) return h.m == 0 ? DEC_OK : DEC_ERR_PAYLOAD;
     if (h.sign != DEC_SIGN_POS && h.sign != DEC_SIGN_NEG)
         return DEC_ERR_PAYLOAD;
-    if (h.nd > (uint32_t)precision) return DEC_ERR_PAYLOAD;
+    if (h.ndigits > (uint32_t)precision) return DEC_ERR_PAYLOAD;
     if (h.m < -scale) return DEC_ERR_PAYLOAD;   /* rounding would change it */
-    if ((int64_t)h.m + (int64_t)h.nd > (int64_t)precision - (int64_t)scale)
+    if ((int64_t)h.m + (int64_t)h.ndigits > (int64_t)precision - (int64_t)scale)
         return DEC_ERR_PAYLOAD;
-    if (!payload_digits_canonical(buf, h.nd)) return DEC_ERR_PAYLOAD;
+    if (!payload_digits_canonical(buf, h.ndigits)) return DEC_ERR_PAYLOAD;
     return DEC_OK;
 }
 
 static int payload_text_shape(const uint8_t *buf, size_t len,
-                              DecPayloadHdr *h, int64_t *int_digits_out) {
+                              dec_packed_info *h, int64_t *int_digits_out) {
     if (!payload_hdr_parse(buf, len, h)) return 0;
-    if (h->nd > DEC_MAX_COEFF_DIGITS) return 0;
-    if ((h->sign == DEC_SIGN_ZERO) != (h->nd == 0)) return 0;
-    if (len != DEC_PAYLOAD_HEADER + (size_t)((h->nd + 1) / 2)) return 0;
+    if (h->ndigits > DEC_MAX_COEFF_DIGITS) return 0;
+    if ((h->sign == DEC_SIGN_ZERO) != (h->ndigits == 0)) return 0;
+    if (len != DEC_PAYLOAD_HEADER + (size_t)((h->ndigits + 1) / 2)) return 0;
     if (h->dscale > DEC_MAX_DSCALE) return 0;
-    if (h->nd == 0) {
+    if (h->ndigits == 0) {
         if (h->m != 0 || h->sign != DEC_SIGN_ZERO) return 0;
         *int_digits_out = 1;
         return 1;
@@ -1070,11 +1187,11 @@ static int payload_text_shape(const uint8_t *buf, size_t len,
     /* Same finite-domain bounds dec_unpack enforces; without them a corrupt
        exponent/scale pair makes the formatter's write count exceed the
        length it reported. */
-    if ((int64_t)h->m + (int64_t)h->nd > DEC_MAX_INT_DIGITS) return 0;
+    if ((int64_t)h->m + (int64_t)h->ndigits > DEC_MAX_INT_DIGITS) return 0;
     if (h->m < 0 && -(int64_t)h->m > DEC_MAX_FRAC_DIGITS) return 0;
     if (h->dscale < (h->m < 0 ? (uint32_t)(-h->m) : 0)) return 0;
-    if (!payload_digits_canonical(buf, h->nd)) return 0;
-    int64_t id = (int64_t)h->nd + (int64_t)h->m;
+    if (!payload_digits_canonical(buf, h->ndigits)) return 0;
+    int64_t id = (int64_t)h->ndigits + (int64_t)h->m;
     *int_digits_out = id > 0 ? id : 1;
     return 1;
 }
@@ -1082,7 +1199,7 @@ static int payload_text_shape(const uint8_t *buf, size_t len,
 int dec_payload_text_len(const uint8_t *buf, size_t len, size_t *out_len) {
     if (!out_len) return -1;
     *out_len = 0;
-    DecPayloadHdr h; int64_t id = 0;
+    dec_packed_info h; int64_t id = 0;
     if (!payload_text_shape(buf, len, &h, &id)) return -1;
     uint64_t n = 1; /* NUL */
     if (h.sign == DEC_SIGN_NEG) n++;
@@ -1103,18 +1220,18 @@ int dec_payload_to_text(const uint8_t *buf, size_t len, char *out,
                         size_t cap, size_t *used) {
     if (!out || !used) return -1;
     *used = 0;
-    DecPayloadHdr h; int64_t id = 0;
+    dec_packed_info h; int64_t id = 0;
     if (!payload_text_shape(buf, len, &h, &id)) return -1;
     size_t need = 0;
     if (dec_payload_text_len(buf, len, &need) != 0) return -1;
     if (cap < need) return -1;
     char *p = out;
-    if (h.nd == 0) {
+    if (h.ndigits == 0) {
         *p++ = '0';
     } else {
         if (h.sign == DEC_SIGN_NEG) *p++ = '-';
-        int64_t I = (int64_t)h.nd + (int64_t)h.m;
-        uint32_t nd = h.nd;
+        int64_t I = (int64_t)h.ndigits + (int64_t)h.m;
+        uint32_t nd = h.ndigits;
         if (I > 0) {
             if (h.m >= 0) {
                 for (uint32_t k = 0; k < nd; k++) *p++ = payload_digit(buf, k);
@@ -1128,20 +1245,20 @@ int dec_payload_to_text(const uint8_t *buf, size_t len, char *out,
     }
     if (h.dscale > 0) {
         *p++ = '.';
-        if (h.nd == 0) {
+        if (h.ndigits == 0) {
             for (uint32_t z = 0; z < h.dscale; z++) *p++ = '0';
         } else if (h.m >= 0) {
             for (uint32_t z = 0; z < h.dscale; z++) *p++ = '0';
         } else {
-            int64_t I = (int64_t)h.nd + (int64_t)h.m;
+            int64_t I = (int64_t)h.ndigits + (int64_t)h.m;
             int64_t S = (int64_t)h.dscale;
             if (I > 0) {
-                for (uint32_t k = (uint32_t)I; k < h.nd; k++)
+                for (uint32_t k = (uint32_t)I; k < h.ndigits; k++)
                     *p++ = payload_digit(buf, k);
                 for (int64_t z = 0; z < S + (int64_t)h.m; z++) *p++ = '0';
             } else {
                 for (int64_t z = 0; z < -I; z++) *p++ = '0';
-                for (uint32_t k = 0; k < h.nd; k++) *p++ = payload_digit(buf, k);
+                for (uint32_t k = 0; k < h.ndigits; k++) *p++ = payload_digit(buf, k);
                 for (int64_t z = 0; z < S + (int64_t)h.m; z++) *p++ = '0';
             }
         }
@@ -1155,29 +1272,29 @@ dec_status dec_unpack(const uint8_t *buf, size_t len, dec_t *out) {
     if (!out) return DEC_ERR_INVALID;
     dec_free(out);   /* reused outputs release storage; failures leave zero */
     if (!buf) return DEC_ERR_INVALID;
-    DecPayloadHdr h;
+    dec_packed_info h;
     if (!payload_hdr_parse(buf, len, &h)) return DEC_ERR_PAYLOAD;
-    if (h.nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
-    if ((h.sign == DEC_SIGN_ZERO) != (h.nd == 0)) return DEC_ERR_PAYLOAD;
-    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.nd + 1) / 2))
+    if (h.ndigits > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
+    if ((h.sign == DEC_SIGN_ZERO) != (h.ndigits == 0)) return DEC_ERR_PAYLOAD;
+    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.ndigits + 1) / 2))
         return DEC_ERR_PAYLOAD;
     if (h.dscale > DEC_MAX_DSCALE) return DEC_ERR_PAYLOAD;
-    if (h.nd == 0) {
+    if (h.ndigits == 0) {
         if (h.m != 0) return DEC_ERR_PAYLOAD;
         out->dscale = (int32_t)h.dscale;
         return DEC_OK;
     }
-    if ((int64_t)h.m + (int64_t)h.nd > DEC_MAX_INT_DIGITS)
+    if ((int64_t)h.m + (int64_t)h.ndigits > DEC_MAX_INT_DIGITS)
         return DEC_ERR_RANGE;
     if (h.m < 0 && -(int64_t)h.m > DEC_MAX_FRAC_DIGITS)
         return DEC_ERR_RANGE;
     if (h.dscale < (h.m < 0 ? (uint32_t)(-h.m) : 0))
         return DEC_ERR_PAYLOAD;
-    if (!payload_digits_canonical(buf, h.nd)) return DEC_ERR_PAYLOAD;
+    if (!payload_digits_canonical(buf, h.ndigits)) return DEC_ERR_PAYLOAD;
     /* Build base-10000 limbs directly from the packed BCD digits (no digit
        string allocation/copy); dec_normalize below trims the canonical
        leading/trailing zero padding at limb granularity. */
-    int64_t nd = h.nd, m = h.m;
+    int64_t nd = h.ndigits, m = h.m;
     uint16_t nlimbs;
     int32_t weight;
     size_t nli = 0, nlf = 0, lead_pad = 0;

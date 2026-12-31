@@ -1943,24 +1943,42 @@ static int parse_one_criterion(const char *obj_buf, SearchCriterion *c,Criterion
     return 0;
 }
 
-static int predicate_span_decimal(const TypedRowView *v,size_t i,const TypedRowSpan *span,dec_t *out){
-    (void)v;
-    if(v->schema->packed.fields[i].kind==PKR_NUMERIC){
-        dec_status st=dec_unpack(span->data,span->len,out);
-        if(st==DEC_OK)return 0;
-        errno=st==DEC_ERR_NOMEM?ENOMEM:EILSEQ;return -1;
-    }
-    errno=EILSEQ;return -1;
+static int predicate_packed_status(dec_status st){
+    if(st==DEC_OK)return 0;
+    errno=st==DEC_ERR_NOMEM?ENOMEM:EILSEQ;
+    return -1;
 }
-static int predicate_decimal_match(const dec_t *value,const CompiledCriterion *cc){
-    int cmp=dec_cmp(value,&cc->numeric1);
+static int predicate_packed_cmp_packed(const TypedRowSpan *a,const TypedRowSpan *b,int *cmp){
+    return predicate_packed_status(dec_cmp_packed_packed(a->data,a->len,b->data,b->len,cmp));
+}
+static int predicate_packed_decimal_match(const TypedRowSpan *span,
+                                          const CompiledCriterion *cc,int *matched){
+    dec_packed_info info;
+    if(predicate_packed_status(dec_payload_info(span->data,span->len,&info)))return -1;
+    /* IN lists do not use numeric1; comparing with it is harmless. */
+    int cmp=dec_cmp_info_dec(span->data,&info,&cc->numeric1);
     switch(cc->op){
-    case OP_EQUAL:return cmp==0;case OP_NOT_EQUAL:return cmp!=0;
-    case OP_LESS:return cmp<0;case OP_GREATER:return cmp>0;
-    case OP_LESS_EQ:return cmp<=0;case OP_GREATER_EQ:return cmp>=0;
-    case OP_BETWEEN:{int hi=dec_cmp(value,&cc->numeric2);return (cc->raw->min_exclusive?cmp>0:cmp>=0)&&(cc->raw->max_exclusive?hi<0:hi<=0);}
-    case OP_IN:case OP_NOT_IN:{int found=0;for(int i=0;i<cc->in_count;i++)if(!dec_cmp(value,&cc->in_numeric[i])){found=1;break;}return cc->op==OP_IN?found:!found;}
-    default:return 0;
+    case OP_EQUAL:*matched=cmp==0;return 0;
+    case OP_NOT_EQUAL:*matched=cmp!=0;return 0;
+    case OP_LESS:*matched=cmp<0;return 0;
+    case OP_GREATER:*matched=cmp>0;return 0;
+    case OP_LESS_EQ:*matched=cmp<=0;return 0;
+    case OP_GREATER_EQ:*matched=cmp>=0;return 0;
+    case OP_BETWEEN:{
+        int hi=dec_cmp_info_dec(span->data,&info,&cc->numeric2);
+        *matched=(cc->raw->min_exclusive?cmp>0:cmp>=0)&&
+                 (cc->raw->max_exclusive?hi<0:hi<=0);
+        return 0;
+    }
+    case OP_IN:case OP_NOT_IN:{
+        int found=0;
+        for(int i=0;i<cc->in_count;i++){
+            if(!dec_cmp_info_dec(span->data,&info,&cc->in_numeric[i])){found=1;break;}
+        }
+        *matched=cc->op==OP_IN?found:!found;
+        return 0;
+    }
+    default:*matched=0;return 0;
     }
 }
 static int predicate_bytes_cmp(const uint8_t *a,size_t an,const uint8_t *b,size_t bn){size_t n=an<bn?an:bn;int r=memcmp(a,b,n);return r?r:(an<bn?-1:an>bn);}
@@ -1999,23 +2017,14 @@ int match_typed_checked(const uint8_t *rec,size_t len,const CompiledCriterion *c
         if(rhs.is_null)return 0;
         int cmp=0;
         if(cc->ftype==FT_NUMERIC){
-            if(lhs.len>SIZE_MAX/4||rhs.len>SIZE_MAX/4||lhs.len*4>workspace||rhs.len*4>workspace-lhs.len*4||workspace-lhs.len*4-rhs.len*4<256){errno=ENOMEM;return -1;}
-            dec_t a,b;uint16_t ab[DEC_INLINE_LIMBS],bb[DEC_INLINE_LIMBS];
-            dec_init_buf(&a,ab,DEC_INLINE_LIMBS);dec_init_buf(&b,bb,DEC_INLINE_LIMBS);
-            int status=predicate_span_decimal(&view,i,&lhs,&a);if(!status)status=predicate_span_decimal(&view,j,&rhs,&b);
-            if(!status)cmp=dec_cmp(&a,&b);
-            dec_free(&a);dec_free(&b);if(status)return -1;
+            if(predicate_packed_cmp_packed(&lhs,&rhs,&cmp))return -1;
         }else if(cc->ftype==FT_VARCHAR){cmp=predicate_bytes_cmp(lhs.data,lhs.len,rhs.data,rhs.len);}
         else{const uint8_t *a,*b;if(typed_span_read(fs->ts,i,&lhs,&a)||typed_span_read(fs->ts,j,&rhs,&b))return -1;
             cmp=cmp_typed_field_pair(a,b,cc->tf);}
         *matched=field_vs_field_match(cmp,cc->op);return 0;
     }
     if(cc->ftype==FT_NUMERIC&&predicate_numeric_comparison(cc->op)){
-        if(lhs.len>SIZE_MAX/4||lhs.len*4>workspace||workspace-lhs.len*4<128){errno=ENOMEM;return -1;}
-        dec_t value;uint16_t vb[DEC_INLINE_LIMBS];dec_init_buf(&value,vb,DEC_INLINE_LIMBS);
-        int status=predicate_span_decimal(&view,i,&lhs,&value);
-        if(!status)*matched=predicate_decimal_match(&value,cc);
-        dec_free(&value);return status;
+        return predicate_packed_decimal_match(&lhs,cc,matched);
     }
     if(cc->ftype==FT_VARCHAR&&(cc->op==OP_REGEX||cc->op==OP_NOT_REGEX)){
         return predicate_regex_match(lhs.data,lhs.len,cc,matched);
