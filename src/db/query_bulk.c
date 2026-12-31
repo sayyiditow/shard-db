@@ -276,6 +276,7 @@ struct BulkInsShardWork {
     const int      *idx_field_counts;
     const int      *idx_is_composite;
     const enum IndexType *idx_types;  /* [nidx] — IT_BTREE / IT_BITMAP / IT_TRIGRAM */
+    const TypedIndexSpec *specs;      /* [nidx] resolved once at bridge create */
     /* Two-phase window state for indexed bulk inserts. Populated by
        v2_bulk_ins_prepare_window (before the window's kf marker exists),
        consumed (possibly more than once, on replay) by
@@ -665,6 +666,9 @@ size_t typed_bulk_index_commit_bytes(const Schema *sc,const TypedSchema *ts,
         size_t temp_pairs=bulk_est_add(bulk_est_mul(span,sizeof(BtEntry)),
                                        2*sizeof(BwAllocationHeader));
         total=bulk_est_add(total,bulk_est_add(apply,temp_pairs));
+        /* apply's NEW/OLD row views and their status bytes */
+        total=bulk_est_add(total,
+                           bulk_est_mul(span,2*(sizeof(TypedRowView)+1)));
     }
     if(nbm){
         size_t bfields=(size_t)nbm;
@@ -807,6 +811,13 @@ static void v2_bulk_ins_window_release_state(void *ctx, void *window_state) {
  * window's ops/pending-value bookkeeping is rolled back to a checkpoint
  * taken before this record's first field — so a rejected record leaves
  * zero staged index side effects across every field type. */
+static int bw_view_key(BulkInsWindowState *ws, const TypedSchema *ts,
+                       const TypedRowView *view, const TypedIndexSpec *spec,
+                       int old_rule, uint8_t **out, size_t *len);
+static int bw_view_payload_key(BulkInsWindowState *ws, const TypedSchema *ts,
+                               const TypedRowView *view,
+                               const TypedIndexSpec *spec,
+                               uint8_t **out, size_t *len);
 static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *active,
                                        size_t nactive, void *ctx,
                                        void **out_window_state) {
@@ -878,6 +889,22 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
             old_rec.hdr2  = rec->old_hdr2;
             old = &old_rec;
         }
+        TypedRowView old_view, new_view;
+        int have_old_view = 0, have_new_view = 0;
+        if (old) {
+            if (typed_row_open(sw->ts, old->value, old->vlen, old->hdr2,
+                               &old_view) != 0) {
+                v2_bulk_ins_window_release_state(sw, ws); return -1;
+            }
+            have_old_view = 1;
+        }
+        if (rec->value) {
+            if (typed_row_open(sw->ts, (const uint8_t *)rec->value,
+                               rec->vlen, rec->hdr2, &new_view) != 0) {
+                v2_bulk_ins_window_release_state(sw, ws); return -1;
+            }
+            have_new_view = 1;
+        }
 
         BwOldKeys old_keys __attribute__((cleanup(bw_old_keys_free)))={.memory=ws->memory};
         uint8_t **old_idx_bufs=old_keys.buffers;
@@ -894,16 +921,23 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
                     sw->idx_types ? sw->idx_types[fi] : IT_BTREE;
                 if(old_ity==IT_BTREE){
                     size_t need=0;
-                    if(typed_index_old_record_key_into(sw->ts,old->value,old->vlen,
-                        old->hdr2,sw->idx_fields[fi],NULL,0,&need)<0){
+                    int vrc = (sw->specs && sw->specs[fi].ok && have_old_view)
+                        ? typed_index_view_key_into(sw->ts,&old_view,
+                              &sw->specs[fi],1,NULL,0,&need)
+                        : typed_index_old_record_key_into(sw->ts,old->value,
+                              old->vlen,old->hdr2,sw->idx_fields[fi],NULL,0,&need);
+                    if(vrc<0){
                         v2_bulk_ins_window_release_state(sw,ws);return -1;
                     }
                     continue;
                 }
                 if(ws->memory){
-                    old_idx_have[fi]=bw_record_key(ws,sw->ts,old->value,old->vlen,
-                        old->hdr2,sw->idx_fields[fi],1,1,
-                        &old_idx_bufs[fi],&old_idx_lens[fi]);
+                    old_idx_have[fi] = (sw->specs && sw->specs[fi].ok && have_old_view)
+                        ? bw_view_payload_key(ws,sw->ts,&old_view,&sw->specs[fi],
+                              &old_idx_bufs[fi],&old_idx_lens[fi])
+                        : bw_record_key(ws,sw->ts,old->value,old->vlen,
+                              old->hdr2,sw->idx_fields[fi],1,1,
+                              &old_idx_bufs[fi],&old_idx_lens[fi]);
                     old_idx_owned[fi]=old_idx_have[fi];continue;
                 }
                 old_idx_have[fi] = build_index_payload_from_record(
@@ -934,14 +968,21 @@ static int v2_bulk_ins_prepare_window(SlotcaskBulkRec *recs, const size_t *activ
                checked inside; ENOBUFS is an error, never a missing key. */
             if (itype == IT_BTREE) {
                 size_t need=0;
-                if(typed_index_record_key_into(sw->ts,new_value,rec->vlen,
-                    rec->hdr2,sw->idx_fields[fi],NULL,0,&need)<0){
+                int vrc = (sw->specs && sw->specs[fi].ok && have_new_view)
+                    ? typed_index_view_key_into(sw->ts,&new_view,
+                          &sw->specs[fi],0,NULL,0,&need)
+                    : typed_index_record_key_into(sw->ts,new_value,rec->vlen,
+                          rec->hdr2,sw->idx_fields[fi],NULL,0,&need);
+                if(vrc<0){
                     v2_bulk_ins_window_release_state(sw,ws);return -1;
                 }
                 continue;
             } else if(ws->memory){
-                int rc=bw_record_key(ws,sw->ts,new_value,rec->vlen,rec->hdr2,
-                    sw->idx_fields[fi],1,0,&key_buf,&key_len);
+                int rc=(sw->specs && sw->specs[fi].ok && have_new_view)
+                    ? bw_view_payload_key(ws,sw->ts,&new_view,&sw->specs[fi],
+                          &key_buf,&key_len)
+                    : bw_record_key(ws,sw->ts,new_value,rec->vlen,rec->hdr2,
+                          sw->idx_fields[fi],1,0,&key_buf,&key_len);
                 if(rc<0){v2_bulk_ins_window_release_state(sw,ws);return -1;}
             } else {
                 /* Bitmap/trigram payloads keep the raw untiered layout.
@@ -1204,6 +1245,60 @@ static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
         if (!tmp) rc = -1;
     }
     if (tmp) {
+        TypedRowView *views = NULL;
+        uint8_t *vok = NULL;
+        int have_views = 0;
+        size_t views_charge = 0;
+        if (nactive) {
+            size_t vbytes = 0, okbytes = 0;
+            int bytes_ok = 0;
+            if ((size_t)nactive <= SIZE_MAX / (2 * sizeof(*views))) {
+                vbytes = (size_t)nactive * 2 * sizeof(*views);
+                okbytes = (size_t)nactive * 2;
+                bytes_ok = vbytes <= SIZE_MAX - okbytes;
+            }
+            if (bytes_ok) {
+                if (!ws->memory ||
+                    typed_bulk_index_memory_take(ws->memory,
+                                                 vbytes + okbytes) == 0) {
+                    if (ws->memory) views_charge = vbytes + okbytes;
+                    views = calloc((size_t)nactive, 2 * sizeof(*views));
+                    vok = calloc((size_t)nactive, 2);
+                    if (views && vok) {
+                        have_views = 1;
+                        for (size_t a = 0; a < nactive; a++) {
+                            SlotcaskBulkRec *rec = &recs[active[a]];
+                            if (rec->status != 0) continue;
+                            if (rec->value) {
+                                if (typed_row_open(sw->ts,
+                                                   (const uint8_t *)rec->value,
+                                                   (size_t)rec->vlen, rec->hdr2,
+                                                   &views[2 * a]) != 0)
+                                    vok[2 * a] = 2;
+                                else vok[2 * a] = 1;
+                            }
+                            if (rec->was_update && rec->old_value) {
+                                if (typed_row_open(sw->ts,
+                                                   (const uint8_t *)rec->old_value,
+                                                   (size_t)rec->old_vlen,
+                                                   rec->old_hdr2,
+                                                   &views[2 * a + 1]) != 0)
+                                    vok[2 * a + 1] = 2;
+                                else vok[2 * a + 1] = 1;
+                            }
+                        }
+                    } else {
+                        /* Fallback to per-field bw_record_key; not a window
+                           failure. */
+                        free(views); free(vok); views = NULL; vok = NULL;
+                        if (views_charge)
+                            typed_bulk_index_memory_release(ws->memory,
+                                                            views_charge);
+                        views_charge = 0;
+                    }
+                }
+            }
+        }
         for (int fi = 0; fi < sw->nidx; fi++) {
             enum IndexType itype = sw->idx_types ? sw->idx_types[fi] : IT_BTREE;
             if (itype != IT_BTREE) continue;
@@ -1216,17 +1311,35 @@ static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
                 if (!r) { rc = -1; continue; }
                 uint8_t *oldbuf = NULL; size_t oldlen = 0; int oldhave = 0;
                 if (rec->was_update && rec->old_value) {
-                    int krc = bw_record_key(ws, sw->ts,
-                        (const uint8_t *)rec->old_value, (size_t)rec->old_vlen,
-                        rec->old_hdr2, sw->idx_fields[fi], 0, 1, &oldbuf, &oldlen);
+                    int vuse = have_views ? vok[2 * a + 1] : 0;
+                    if (vuse == 2) { rc = -1; continue; }
+                    int krc;
+                    if (vuse == 1 && sw->specs && sw->specs[fi].ok)
+                        krc = bw_view_key(ws, sw->ts, &views[2 * a + 1],
+                                          &sw->specs[fi], 1, &oldbuf, &oldlen);
+                    else
+                        krc = bw_record_key(ws, sw->ts,
+                            (const uint8_t *)rec->old_value, (size_t)rec->old_vlen,
+                            rec->old_hdr2, sw->idx_fields[fi], 0, 1, &oldbuf, &oldlen);
                     if (krc < 0) { rc = -1; continue; }
                     oldhave = krc;
                 }
                 uint8_t *newbuf = NULL; size_t newlen = 0; int newhave = 0;
                 if (rec->value) {
-                    int krc = bw_record_key(ws, sw->ts,
-                        (const uint8_t *)rec->value, (size_t)rec->vlen,
-                        rec->hdr2, sw->idx_fields[fi], 0, 0, &newbuf, &newlen);
+                    int vuse = have_views ? vok[2 * a] : 0;
+                    if (vuse == 2) {
+                        if (oldbuf) bw_dealloc(ws, oldbuf);
+                        rc = -1;
+                        continue;
+                    }
+                    int krc;
+                    if (vuse == 1 && sw->specs && sw->specs[fi].ok)
+                        krc = bw_view_key(ws, sw->ts, &views[2 * a],
+                                          &sw->specs[fi], 0, &newbuf, &newlen);
+                    else
+                        krc = bw_record_key(ws, sw->ts,
+                            (const uint8_t *)rec->value, (size_t)rec->vlen,
+                            rec->hdr2, sw->idx_fields[fi], 0, 0, &newbuf, &newlen);
                     if (krc < 0) {
                         if (oldbuf) bw_dealloc(ws, oldbuf);
                         rc = -1;
@@ -1271,6 +1384,10 @@ static int v2_bulk_ins_apply_window(SlotcaskBulkRec *recs, const size_t *active,
             for (size_t k = 0; k < count; k++)
                 bw_dealloc(ws, (void *)tmp[k].value);
         }
+        free(views);
+        free(vok);
+        if (views_charge)
+            typed_bulk_index_memory_release(ws->memory, views_charge);
         bw_dealloc(ws, tmp);
     }
 
@@ -1328,11 +1445,46 @@ typedef struct {
     BulkInsRecord *records;
     SlotcaskBulkRec *batch;
     size_t count;
+    TypedIndexSpec *specs;
 } TypedBulkIndexBridge;
-size_t typed_bulk_index_bridge_bytes(size_t count){
+size_t typed_bulk_index_bridge_bytes(size_t count,int nidx){
     size_t unit=sizeof(BulkInsRecord);
-    return count>(SIZE_MAX-sizeof(TypedBulkIndexBridge))/unit?SIZE_MAX:
-        sizeof(TypedBulkIndexBridge)+count*unit;
+    size_t base=sizeof(TypedBulkIndexBridge)+
+        (nidx>0?(size_t)nidx*sizeof(TypedIndexSpec):0);
+    return count>(SIZE_MAX-base)/unit?SIZE_MAX:base+count*unit;
+}
+static int bw_view_key(BulkInsWindowState *ws, const TypedSchema *ts,
+                       const TypedRowView *view, const TypedIndexSpec *spec,
+                       int old_rule, uint8_t **out, size_t *len) {
+    *out = NULL; *len = 0;
+    uint8_t stack[544];
+    int rc = typed_index_view_key_into(ts, view, spec, old_rule,
+                                       stack, sizeof stack, len);
+    if (rc != 1) {
+        if (rc < 0 && errno == ENOBUFS && !old_rule) errno = E2BIG;
+        return rc;
+    }
+    if (*len == 0) return 1;
+    uint8_t *p = bw_alloc(ws, *len);
+    if (!p) { *len = 0; return -1; }
+    memcpy(p, stack, *len);
+    *out = p;
+    return 1;
+}
+static int bw_view_payload_key(BulkInsWindowState *ws, const TypedSchema *ts,
+                               const TypedRowView *view,
+                               const TypedIndexSpec *spec,
+                               uint8_t **out, size_t *len) {
+    *out = NULL; *len = 0;
+    int rc = typed_index_view_payload_into(ts, view, spec, NULL, 0, len);
+    if (rc != 1) return rc;
+    size_t need = *len;
+    uint8_t *p = bw_alloc(ws, need ? need : 1);
+    if (!p) { *len = 0; return -1; }
+    rc = typed_index_view_payload_into(ts, view, spec, p, need, len);
+    if (rc != 1) { bw_dealloc(ws, p); *len = 0; return rc; }
+    *out = p;
+    return 1;
 }
 static int typed_bulk_index_compute(const SlotcaskOldRecord *old,SlotcaskBulkRec *rec){
     BulkInsRecord *r=(BulkInsRecord *)rec->user_ctx;
@@ -1345,15 +1497,22 @@ static int typed_bulk_index_compute(const SlotcaskOldRecord *old,SlotcaskBulkRec
 void *typed_bulk_index_bridge_create(const char *root,const char *object,
     const Schema *sc,const TypedSchema *ts,const char fields[][256],
     const enum IndexType *types,int nidx,SlotcaskBulkShardInput *input,void *memory){
-    size_t charge=typed_bulk_index_bridge_bytes(input->nrecs);
+    size_t charge=typed_bulk_index_bridge_bytes(input->nrecs,nidx);
     if(typed_bulk_index_memory_take(memory,charge))return NULL;
     TypedBulkIndexBridge *b=calloc(1,sizeof(*b));
     if(!b){typed_bulk_index_memory_release(memory,charge);return NULL;}
     b->count=input->nrecs;b->batch=input->recs;
     b->records=calloc(b->count,sizeof(*b->records));
     if(!b->records){free(b);typed_bulk_index_memory_release(memory,charge);return NULL;}
+    if(nidx>0){
+        b->specs=calloc((size_t)nidx,sizeof(*b->specs));
+        if(!b->specs){free(b->records);free(b);typed_bulk_index_memory_release(memory,charge);return NULL;}
+        for(int fi=0;fi<nidx;fi++)
+            typed_index_spec_resolve(ts,fields[fi],&b->specs[fi]);
+    }
     b->sw=(BulkInsShardWork){.db_root=root,.object=object,.sch=sc,.ts=ts,
         .shard_id=input->kf_shard_id,.nidx=nidx,.idx_fields=fields,.idx_types=types,
+        .specs=b->specs,
         .index_memory=memory,.original_compute=input->opts.upsert.value_compute};
     for(size_t i=0;i<b->count;i++){
         if(input->recs[i].has_hash)memcpy(b->records[i].hash,input->recs[i].hash,16);
@@ -1378,8 +1537,8 @@ void *typed_bulk_index_bridge_create(const char *root,const char *object,
 void typed_bulk_index_bridge_free(void *ptr){
     TypedBulkIndexBridge *b=ptr;if(!b)return;
     for(size_t i=0;i<b->count;i++)b->batch[i].user_ctx=b->records[i].original_user;
-    typed_bulk_index_memory_release(b->sw.index_memory,typed_bulk_index_bridge_bytes(b->count));
-    free(b->records);free(b);
+    typed_bulk_index_memory_release(b->sw.index_memory,typed_bulk_index_bridge_bytes(b->count,b->sw.nidx));
+    free(b->specs);free(b->records);free(b);
 }
 
 /* Command-thread compaction: gather every prepared worker's input into

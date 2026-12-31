@@ -931,66 +931,315 @@ dec_status dec_pack(const dec_t *d, uint8_t *out, size_t cap,
     return DEC_OK;
 }
 
+/* ---- shared fast packed-format helpers ------------------------------ */
+typedef struct {
+    dec_sign sign;
+    uint32_t nd;
+    int32_t  m;
+    uint32_t dscale;
+} DecPayloadHdr;
+
+static int payload_hdr_parse(const uint8_t *buf, size_t len,
+                             DecPayloadHdr *h) {
+    if (!buf || !h || len < DEC_PAYLOAD_HEADER) return 0;
+    if (buf[0] != DEC_PAYLOAD_VERSION) return 0;
+    unsigned sign = buf[1];
+    if (sign > 2 || buf[2] != 0 || buf[3] != 0) return 0;
+    h->sign = (dec_sign)sign;
+    h->nd = (uint32_t)buf[4] << 24 | (uint32_t)buf[5] << 16 |
+            (uint32_t)buf[6] << 8 | (uint32_t)buf[7];
+    h->m = (int32_t)((uint32_t)buf[8] << 24 | (uint32_t)buf[9] << 16 |
+                     (uint32_t)buf[10] << 8 | (uint32_t)buf[11]);
+    h->dscale = (uint32_t)buf[12] << 24 | (uint32_t)buf[13] << 16 |
+                (uint32_t)buf[14] << 8 | (uint32_t)buf[15];
+    return 1;
+}
+
+static int payload_digits_canonical(const uint8_t *buf, uint32_t nd) {
+    for (uint32_t k = 0; k < nd; k++) {
+        uint8_t byte = buf[DEC_PAYLOAD_HEADER + k / 2];
+        unsigned nib = (k & 1) ? (byte & 0x0F) : (byte >> 4);
+        if (nib > 9) return 0;
+        if ((k == 0 || k + 1 == nd) && nib == 0) return 0;
+    }
+    if ((nd & 1) && (buf[DEC_PAYLOAD_HEADER + nd / 2] & 0x0F) != 0) return 0;
+    return 1;
+}
+
+dec_status dec_pack_coeff(dec_sign sign, const char *digits, size_t ndigits,
+                          int32_t m, int32_t dscale, uint8_t *out,
+                          size_t cap, size_t *out_len) {
+    if (!out || !out_len) return DEC_ERR_INVALID;
+    *out_len = 0;
+    if (sign > DEC_SIGN_NEG || dscale < 0 || dscale > DEC_MAX_DSCALE)
+        return DEC_ERR_INVALID;
+    if (ndigits == 0) {
+        if (sign != DEC_SIGN_ZERO || m != 0) return DEC_ERR_INVALID;
+    } else {
+        if (!digits || (sign != DEC_SIGN_POS && sign != DEC_SIGN_NEG))
+            return DEC_ERR_INVALID;
+        if (ndigits > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
+        if (digits[0] == '0' || digits[ndigits - 1] == '0')
+            return DEC_ERR_INVALID;
+        for (size_t k = 0; k < ndigits; k++)
+            if (digits[k] < '0' || digits[k] > '9') return DEC_ERR_INVALID;
+        if ((int64_t)m + (int64_t)ndigits > DEC_MAX_INT_DIGITS)
+            return DEC_ERR_RANGE;
+        if (m < 0 && -(int64_t)m > DEC_MAX_FRAC_DIGITS)
+            return DEC_ERR_RANGE;
+        if (dscale < (m < 0 ? -m : 0)) return DEC_ERR_INVALID;
+    }
+    size_t need = DEC_PAYLOAD_HEADER + (ndigits + 1) / 2;
+    if (cap < need) return DEC_ERR_TRUNCATED;
+    memset(out, 0, need);
+    out[0] = DEC_PAYLOAD_VERSION;
+    out[1] = (uint8_t)sign;
+    uint32_t be32 = (uint32_t)ndigits;
+    out[4] = (uint8_t)(be32 >> 24); out[5] = (uint8_t)(be32 >> 16);
+    out[6] = (uint8_t)(be32 >> 8);  out[7] = (uint8_t)be32;
+    uint32_t mbe = (uint32_t)m;
+    out[8] = (uint8_t)(mbe >> 24);  out[9] = (uint8_t)(mbe >> 16);
+    out[10] = (uint8_t)(mbe >> 8);  out[11] = (uint8_t)mbe;
+    uint32_t dsbe = (uint32_t)dscale;
+    out[12] = (uint8_t)(dsbe >> 24); out[13] = (uint8_t)(dsbe >> 16);
+    out[14] = (uint8_t)(dsbe >> 8);  out[15] = (uint8_t)dsbe;
+    for (size_t k = 0; k < ndigits; k++) {
+        uint8_t nib = (uint8_t)(digits[k] - '0');
+        if ((k & 1) == 0) out[DEC_PAYLOAD_HEADER + k / 2] |= (uint8_t)(nib << 4);
+        else out[DEC_PAYLOAD_HEADER + k / 2] |= nib;
+    }
+    *out_len = need;
+    return DEC_OK;
+}
+
+dec_status dec_validate_payload(const uint8_t *buf, size_t len) {
+    DecPayloadHdr h;
+    if (!payload_hdr_parse(buf, len, &h)) return DEC_ERR_PAYLOAD;
+    if (h.nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
+    if ((h.sign == DEC_SIGN_ZERO) != (h.nd == 0)) return DEC_ERR_PAYLOAD;
+    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.nd + 1) / 2))
+        return DEC_ERR_PAYLOAD;
+    if (h.dscale > DEC_MAX_DSCALE) return DEC_ERR_PAYLOAD;
+    if (h.nd == 0) return h.m == 0 ? DEC_OK : DEC_ERR_PAYLOAD;
+    if (h.sign != DEC_SIGN_POS && h.sign != DEC_SIGN_NEG)
+        return DEC_ERR_PAYLOAD;
+    if ((int64_t)h.m + (int64_t)h.nd > DEC_MAX_INT_DIGITS)
+        return DEC_ERR_RANGE;
+    if (h.m < 0 && -(int64_t)h.m > DEC_MAX_FRAC_DIGITS)
+        return DEC_ERR_RANGE;
+    if (h.dscale < (h.m < 0 ? (uint32_t)(-h.m) : 0)) return DEC_ERR_PAYLOAD;
+    if (!payload_digits_canonical(buf, h.nd)) return DEC_ERR_PAYLOAD;
+    return DEC_OK;
+}
+
+dec_status dec_validate_fixed_payload(const uint8_t *buf, size_t len,
+                                      int32_t precision, int32_t scale) {
+    if (precision < 1 || scale < 0 || scale > precision)
+        return DEC_ERR_INVALID;
+    DecPayloadHdr h;
+    if (!payload_hdr_parse(buf, len, &h)) return DEC_ERR_PAYLOAD;
+    if (h.nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_PAYLOAD;
+    if ((h.sign == DEC_SIGN_ZERO) != (h.nd == 0)) return DEC_ERR_PAYLOAD;
+    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.nd + 1) / 2))
+        return DEC_ERR_PAYLOAD;
+    if (h.dscale != (uint32_t)scale) return DEC_ERR_PAYLOAD;
+    if (h.nd == 0) return h.m == 0 ? DEC_OK : DEC_ERR_PAYLOAD;
+    if (h.sign != DEC_SIGN_POS && h.sign != DEC_SIGN_NEG)
+        return DEC_ERR_PAYLOAD;
+    if (h.nd > (uint32_t)precision) return DEC_ERR_PAYLOAD;
+    if (h.m < -scale) return DEC_ERR_PAYLOAD;   /* rounding would change it */
+    if ((int64_t)h.m + (int64_t)h.nd > (int64_t)precision - (int64_t)scale)
+        return DEC_ERR_PAYLOAD;
+    if (!payload_digits_canonical(buf, h.nd)) return DEC_ERR_PAYLOAD;
+    return DEC_OK;
+}
+
+static int payload_text_shape(const uint8_t *buf, size_t len,
+                              DecPayloadHdr *h, int64_t *int_digits_out) {
+    if (!payload_hdr_parse(buf, len, h)) return 0;
+    if (h->nd > DEC_MAX_COEFF_DIGITS) return 0;
+    if ((h->sign == DEC_SIGN_ZERO) != (h->nd == 0)) return 0;
+    if (len != DEC_PAYLOAD_HEADER + (size_t)((h->nd + 1) / 2)) return 0;
+    if (h->dscale > DEC_MAX_DSCALE) return 0;
+    if (h->nd == 0) {
+        if (h->m != 0 || h->sign != DEC_SIGN_ZERO) return 0;
+        *int_digits_out = 1;
+        return 1;
+    }
+    if (h->sign != DEC_SIGN_POS && h->sign != DEC_SIGN_NEG) return 0;
+    /* Same finite-domain bounds dec_unpack enforces; without them a corrupt
+       exponent/scale pair makes the formatter's write count exceed the
+       length it reported. */
+    if ((int64_t)h->m + (int64_t)h->nd > DEC_MAX_INT_DIGITS) return 0;
+    if (h->m < 0 && -(int64_t)h->m > DEC_MAX_FRAC_DIGITS) return 0;
+    if (h->dscale < (h->m < 0 ? (uint32_t)(-h->m) : 0)) return 0;
+    if (!payload_digits_canonical(buf, h->nd)) return 0;
+    int64_t id = (int64_t)h->nd + (int64_t)h->m;
+    *int_digits_out = id > 0 ? id : 1;
+    return 1;
+}
+
+int dec_payload_text_len(const uint8_t *buf, size_t len, size_t *out_len) {
+    if (!out_len) return -1;
+    *out_len = 0;
+    DecPayloadHdr h; int64_t id = 0;
+    if (!payload_text_shape(buf, len, &h, &id)) return -1;
+    uint64_t n = 1; /* NUL */
+    if (h.sign == DEC_SIGN_NEG) n++;
+    n += (uint64_t)id;
+    if (h.dscale > 0) n += 1 + (uint64_t)h.dscale;
+    if (n > SIZE_MAX) return -1;
+    *out_len = (size_t)n;
+    return 0;
+}
+
+static char payload_digit(const uint8_t *buf, uint32_t k) {
+    uint8_t byte = buf[DEC_PAYLOAD_HEADER + k / 2];
+    unsigned nib = (k & 1) ? (byte & 0x0F) : (byte >> 4);
+    return (char)('0' + nib);
+}
+
+int dec_payload_to_text(const uint8_t *buf, size_t len, char *out,
+                        size_t cap, size_t *used) {
+    if (!out || !used) return -1;
+    *used = 0;
+    DecPayloadHdr h; int64_t id = 0;
+    if (!payload_text_shape(buf, len, &h, &id)) return -1;
+    size_t need = 0;
+    if (dec_payload_text_len(buf, len, &need) != 0) return -1;
+    if (cap < need) return -1;
+    char *p = out;
+    if (h.nd == 0) {
+        *p++ = '0';
+    } else {
+        if (h.sign == DEC_SIGN_NEG) *p++ = '-';
+        int64_t I = (int64_t)h.nd + (int64_t)h.m;
+        uint32_t nd = h.nd;
+        if (I > 0) {
+            if (h.m >= 0) {
+                for (uint32_t k = 0; k < nd; k++) *p++ = payload_digit(buf, k);
+                for (int32_t z = 0; z < h.m; z++) *p++ = '0';
+            } else {
+                for (int64_t k = 0; k < I; k++) *p++ = payload_digit(buf, (uint32_t)k);
+            }
+        } else {
+            *p++ = '0';
+        }
+    }
+    if (h.dscale > 0) {
+        *p++ = '.';
+        if (h.nd == 0) {
+            for (uint32_t z = 0; z < h.dscale; z++) *p++ = '0';
+        } else if (h.m >= 0) {
+            for (uint32_t z = 0; z < h.dscale; z++) *p++ = '0';
+        } else {
+            int64_t I = (int64_t)h.nd + (int64_t)h.m;
+            int64_t S = (int64_t)h.dscale;
+            if (I > 0) {
+                for (uint32_t k = (uint32_t)I; k < h.nd; k++)
+                    *p++ = payload_digit(buf, k);
+                for (int64_t z = 0; z < S + (int64_t)h.m; z++) *p++ = '0';
+            } else {
+                for (int64_t z = 0; z < -I; z++) *p++ = '0';
+                for (uint32_t k = 0; k < h.nd; k++) *p++ = payload_digit(buf, k);
+                for (int64_t z = 0; z < S + (int64_t)h.m; z++) *p++ = '0';
+            }
+        }
+    }
+    *p = '\0';
+    *used = (size_t)(p - out);
+    return 0;
+}
+
 dec_status dec_unpack(const uint8_t *buf, size_t len, dec_t *out) {
     if (!out) return DEC_ERR_INVALID;
     dec_free(out);   /* reused outputs release storage; failures leave zero */
     if (!buf) return DEC_ERR_INVALID;
-    if (len < DEC_PAYLOAD_HEADER) return DEC_ERR_PAYLOAD;
-    if (buf[0] != DEC_PAYLOAD_VERSION) return DEC_ERR_PAYLOAD;
-    dec_sign sign = (dec_sign)buf[1];
-    if (sign > DEC_SIGN_NEG) return DEC_ERR_PAYLOAD;
-    if (buf[2] != 0 || buf[3] != 0) return DEC_ERR_PAYLOAD;
-    long long nd = (long long)((uint32_t)buf[4] << 24 |
-                               (uint32_t)buf[5] << 16 |
-                               (uint32_t)buf[6] << 8 |
-                               (uint32_t)buf[7]);
-    long long m = (long long)(int32_t)((uint32_t)buf[8] << 24 |
-                                       (uint32_t)buf[9] << 16 |
-                                       (uint32_t)buf[10] << 8 |
-                                       (uint32_t)buf[11]);
-    long long dscale = (long long)((uint32_t)buf[12] << 24 |
-                                   (uint32_t)buf[13] << 16 |
-                                   (uint32_t)buf[14] << 8 |
-                                   (uint32_t)buf[15]);
-    if (nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
-    if ((sign == DEC_SIGN_ZERO) != (nd == 0)) return DEC_ERR_PAYLOAD;
-    if (len != DEC_PAYLOAD_HEADER + (size_t)((nd + 1) / 2))
+    DecPayloadHdr h;
+    if (!payload_hdr_parse(buf, len, &h)) return DEC_ERR_PAYLOAD;
+    if (h.nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
+    if ((h.sign == DEC_SIGN_ZERO) != (h.nd == 0)) return DEC_ERR_PAYLOAD;
+    if (len != DEC_PAYLOAD_HEADER + (size_t)((h.nd + 1) / 2))
         return DEC_ERR_PAYLOAD;
-    if (dscale < 0 || dscale > DEC_MAX_DSCALE) return DEC_ERR_PAYLOAD;
-    if (nd == 0) {
-        /* canonical zero carries no exponent */
-        if (m != 0) return DEC_ERR_PAYLOAD;
-        out->dscale = (int32_t)dscale;
+    if (h.dscale > DEC_MAX_DSCALE) return DEC_ERR_PAYLOAD;
+    if (h.nd == 0) {
+        if (h.m != 0) return DEC_ERR_PAYLOAD;
+        out->dscale = (int32_t)h.dscale;
         return DEC_OK;
     }
-    /* Integer digits are the digit count shifted by the exponent; the
-       bound holds for every exponent sign (m + nd <= 0 is a value
-       below 1 and always fits). */
-    if (m + nd > DEC_MAX_INT_DIGITS) return DEC_ERR_RANGE;
-    if (m < 0 && -m > DEC_MAX_FRAC_DIGITS) return DEC_ERR_RANGE;
-    if (dscale < (m < 0 ? -m : 0)) return DEC_ERR_PAYLOAD;
-
-    if (nd < 1 || nd > DEC_MAX_COEFF_DIGITS) return DEC_ERR_RANGE;
-    char small[DEC_SMALL_DIGITS];
-    char *dg = (size_t)nd <= sizeof(small) ? small : malloc((size_t)nd);
-    if (!dg) return DEC_ERR_NOMEM;
-    for (long long k = 0; k < nd; k++) {
-        uint8_t byte = buf[DEC_PAYLOAD_HEADER + k / 2];
-        int nib = (k % 2 == 0) ? (byte >> 4) : (byte & 0x0F);
-        if (nib > 9) { if (dg != small) free(dg); return DEC_ERR_PAYLOAD; }
-        dg[k] = (char)('0' + nib);
+    if ((int64_t)h.m + (int64_t)h.nd > DEC_MAX_INT_DIGITS)
+        return DEC_ERR_RANGE;
+    if (h.m < 0 && -(int64_t)h.m > DEC_MAX_FRAC_DIGITS)
+        return DEC_ERR_RANGE;
+    if (h.dscale < (h.m < 0 ? (uint32_t)(-h.m) : 0))
+        return DEC_ERR_PAYLOAD;
+    if (!payload_digits_canonical(buf, h.nd)) return DEC_ERR_PAYLOAD;
+    /* Build base-10000 limbs directly from the packed BCD digits (no digit
+       string allocation/copy); dec_normalize below trims the canonical
+       leading/trailing zero padding at limb granularity. */
+    int64_t nd = h.nd, m = h.m;
+    uint16_t nlimbs;
+    int32_t weight;
+    size_t nli = 0, nlf = 0, lead_pad = 0;
+    int64_t ip = 0;
+    if (m >= 0) {
+        int64_t ivlen = nd + m;
+        nlimbs = (uint16_t)((ivlen + DEC_LIMB_DIGITS - 1) / DEC_LIMB_DIGITS);
+        lead_pad = (size_t)((int64_t)nlimbs * DEC_LIMB_DIGITS - ivlen);
+        weight = (int32_t)nlimbs - 1;
+    } else {
+        ip = nd + m;
+        nli = ip > 0 ? (size_t)((ip + DEC_LIMB_DIGITS - 1) / DEC_LIMB_DIGITS) : 0;
+        nlf = (size_t)(((-m) + DEC_LIMB_DIGITS - 1) / DEC_LIMB_DIGITS);
+        nlimbs = (uint16_t)(nli + nlf);
+        if (ip > 0)
+            lead_pad = nli * DEC_LIMB_DIGITS - (size_t)ip;
+        weight = ip > 0 ? (int32_t)nli - 1 : -1;
     }
-    if (dg[0] == '0' || dg[nd - 1] == '0') {
-        if (dg != small) free(dg);
-        return DEC_ERR_PAYLOAD;   /* digit string must be canonical */
+    dec_status st = dec_reserve(out, nlimbs);
+    if (st != DEC_OK) { dec_free(out); return st; }
+    if (m >= 0) {
+        for (size_t L = 0; L < nlimbs; L++) {
+            uint16_t v = 0;
+            for (int q = 0; q < DEC_LIMB_DIGITS; q++) {
+                int64_t p = (int64_t)L * DEC_LIMB_DIGITS + q;
+                int64_t k = p - (int64_t)lead_pad;
+                unsigned d = (k >= 0 && k < nd)
+                    ? (unsigned)(payload_digit(buf, (uint32_t)k) - '0') : 0;
+                v = (uint16_t)(v * 10 + d);
+            }
+            out->digits[L] = v;
+        }
+    } else {
+        if (ip > 0) {
+            for (size_t L = 0; L < nli; L++) {
+                uint16_t v = 0;
+                for (int q = 0; q < DEC_LIMB_DIGITS; q++) {
+                    int64_t p = (int64_t)(L * DEC_LIMB_DIGITS + q) -
+                                (int64_t)lead_pad;
+                    unsigned d = (p >= 0 && p < nd)
+                        ? (unsigned)(payload_digit(buf, (uint32_t)p) - '0') : 0;
+                    v = (uint16_t)(v * 10 + d);
+                }
+                out->digits[L] = v;
+            }
+        }
+        for (size_t L = 0; L < nlf; L++) {
+            uint16_t v = 0;
+            for (int q = 0; q < DEC_LIMB_DIGITS; q++) {
+                int64_t j = (int64_t)L * DEC_LIMB_DIGITS + q;
+                int64_t idx = ip + j;
+                unsigned d = (idx >= 0 && idx < nd)
+                    ? (unsigned)(payload_digit(buf, (uint32_t)idx) - '0') : 0;
+                v = (uint16_t)(v * 10 + d);
+            }
+            out->digits[nli + L] = v;
+        }
     }
-    if (nd % 2 == 1 &&
-        (buf[DEC_PAYLOAD_HEADER + nd / 2] & 0x0F) != 0) {
-        if (dg != small) free(dg);
-        return DEC_ERR_PAYLOAD;   /* unused low nibble must be zero pad */
-    }
-    dec_status st = dec_from_digits(out, sign, dg, (size_t)nd, m,
-                                    (int32_t)dscale);
-    if (dg != small) free(dg);
-    return st;
+    out->dscale = (int32_t)h.dscale;
+    out->sign = h.sign;
+    out->weight = weight;
+    out->ndigits = nlimbs;
+    dec_normalize(out);
+    return DEC_OK;
 }

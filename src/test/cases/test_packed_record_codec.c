@@ -264,8 +264,188 @@ static void maxima(void) {
     ASSERT_EQ_INT(s.nfields,0,"failed schema cleared");
     ASSERT_EQ_INT(pkr_schema_build(fields,PKR_MAX_FIELDS+1,&s),DEC_ERR_INVALID,"too many fields");
 }
+static void numeric_fast_reference(void) {
+    const char *decls[] = {"numeric:9,2","numeric:18,4","numeric:19,0",
+                           "numeric:38,10","numeric","numeric:3,1","currency"};
+    const char *texts[] = {"0","-0","0.00","1.25","-1.25","1.005","-1.005",
+        "0.005","-0.005","12.34567","1.0e2","0.000",
+        "99999999999999999999999999999999999999",
+        "99999999999999999999999999999999999999.5",
+        "-12345678901234567890123456789012345678.9012345678",
+        "123456789012345678901234567890.1234567890"};
+    for (size_t di = 0; di < sizeof(decls)/sizeof(decls[0]); di++) {
+        PkrField f; memset(&f, 0, sizeof(f));
+        ASSERT_EQ_INT(pkr_field_parse(decls[di], &f), DEC_OK, "fast-reference field");
+        for (size_t ti = 0; ti < sizeof(texts)/sizeof(texts[0]); ti++) {
+            const char *text = texts[ti];
+            size_t tlen = strlen(text);
+            uint8_t fast[128], ref[128]; size_t fn = 0, rn = 0;
+            char err[256];
+            dec_status fs = pkr_numeric_encode(&f, text, tlen,
+                                               fast, sizeof fast, &fn,
+                                               err, sizeof err);
+            dec_t parsed, rounded;
+            uint16_t pb[DEC_INLINE_LIMBS], rb[DEC_INLINE_LIMBS];
+            dec_init_buf(&parsed, pb, DEC_INLINE_LIMBS);
+            dec_init_buf(&rounded, rb, DEC_INLINE_LIMBS);
+            dec_status rs = dec_parse(text, tlen, &parsed, NULL, 0);
+            const dec_t *value = &parsed;
+            if (rs == DEC_OK && !f.bare) {
+                rs = dec_apply_precision(&parsed, f.precision, f.scale,
+                                         &rounded, NULL, 0);
+                value = &rounded;
+            }
+            if (rs == DEC_OK && dec_payload_len(value) > f.payload_max)
+                rs = DEC_ERR_RANGE;
+            if (rs == DEC_OK) rs = dec_pack(value, ref, sizeof ref, &rn);
+            ASSERT_EQ_INT(fs, rs, "fast numeric status matches reference");
+            if (fs == DEC_OK && rs == DEC_OK) {
+                ASSERT_EQ_INT(fn, rn, "fast numeric length matches reference");
+                ASSERT_TRUE(fn == rn && memcmp(fast, ref, fn) == 0,
+                            "fast numeric payload matches reference");
+            }
+            dec_free(&rounded); dec_free(&parsed);
+        }
+    }
+    /* Over-wide fractional input falls back to dec_parse and is rejected. */
+    {
+        PkrField f; memset(&f, 0, sizeof(f));
+        ASSERT_EQ_INT(pkr_field_parse("numeric:10,2", &f), DEC_OK,
+                      "over-wide fraction field");
+        size_t frac = (size_t)DEC_MAX_DSCALE + 1;
+        char *text = malloc(frac + 3);
+        ASSERT_NOT_NULL(text, "over-wide fraction input");
+        if (text) {
+            text[0] = '0'; text[1] = '.';
+            memset(text + 2, '0', frac - 1);
+            text[2 + frac - 1] = '1';
+            size_t tlen = frac + 2;
+            uint8_t out[128]; size_t used = 0; char err[256];
+            ASSERT_EQ_INT(pkr_numeric_encode(&f, text, tlen, out, sizeof out,
+                                             &used, err, sizeof err),
+                          DEC_ERR_RANGE, "bounded numeric refuses >16383 frac digits");
+            ASSERT_EQ_INT(used, 0, "rejected over-wide fraction writes nothing");
+            free(text);
+        }
+    }
+}
+
+static void numeric_text_and_increment_guards(void) {
+    PkrField f; memset(&f, 0, sizeof(f));
+    ASSERT_EQ_INT(pkr_field_parse("numeric:10,2", &f), DEC_OK, "increment field");
+    uint8_t oldp[64]; size_t oldn = 0;
+    ASSERT_EQ_INT(pkr_numeric_encode(&f, "0.00", 4, oldp, sizeof oldp,
+                                     &oldn, NULL, 0), DEC_OK,
+                  "increment zero payload");
+    uint8_t out[64]; size_t used = 0;
+    /* A long fraction is outside the fast increment domain and falls back
+       instead of overflowing the scaling divisor. */
+    {
+        char delta[160]; size_t d = 0;
+        delta[d++] = '0'; delta[d++] = '.';
+        for (int z = 0; z < 80; z++) delta[d++] = '0';
+        delta[d++] = '1'; delta[d] = '\0';
+        ASSERT_EQ_INT(pkr_numeric_fast_increment(&f, oldp, oldn, delta, d,
+                                                 out, sizeof out, &used), 0,
+                      "long-fraction increment falls back");
+    }
+    /* Two signs are outside the fast grammar and fall back. */
+    ASSERT_EQ_INT(pkr_numeric_fast_increment(&f, oldp, oldn, "+-5", 3,
+                                             out, sizeof out, &used), 0,
+                  "double-sign increment falls back");
+    ASSERT_EQ_INT(pkr_numeric_fast_increment(&f, oldp, oldn, "-+5", 3,
+                                             out, sizeof out, &used), 0,
+                  "reverse double-sign increment falls back");
+    /* A regular fast increment matches the canonical encoder. */
+    {
+        uint8_t ten[64], want[64], got[64]; size_t tn = 0, wn = 0, gn = 0;
+        ASSERT_EQ_INT(pkr_numeric_encode(&f, "10.00", 5, ten, sizeof ten,
+                                         &tn, NULL, 0), DEC_OK, "old 10.00");
+        ASSERT_EQ_INT(pkr_numeric_encode(&f, "12.25", 5, want, sizeof want,
+                                         &wn, NULL, 0), DEC_OK, "want 12.25");
+        ASSERT_EQ_INT(pkr_numeric_fast_increment(&f, ten, tn, "2.25", 4,
+                                                 got, sizeof got, &gn), 1,
+                      "fast increment handled");
+        ASSERT_TRUE(gn == wn && memcmp(got, want, wn) == 0,
+                    "fast increment matches reference");
+        /* Half-away-from-zero assignment rounding. */
+        ASSERT_EQ_INT(pkr_numeric_encode(&f, "0.01", 4, want, sizeof want,
+                                         &wn, NULL, 0), DEC_OK, "want 0.01");
+        ASSERT_EQ_INT(pkr_numeric_fast_increment(&f, oldp, oldn, "0.005", 5,
+                                                 got, sizeof got, &gn), 1,
+                      "half increment handled");
+        ASSERT_TRUE(gn == wn && memcmp(got, want, wn) == 0,
+                    "half increment rounds away from zero");
+    }
+    /* Direct rendering matches dec_to_text. */
+    {
+        static const char *vals[] = {"0.00","-12.340","0.00123","100",
+                                     "123456789012345678901234567890.1234567890"};
+        PkrField bare; memset(&bare, 0, sizeof(bare));
+        ASSERT_EQ_INT(pkr_field_parse("numeric", &bare), DEC_OK, "bare render field");
+        for (size_t vi = 0; vi < sizeof(vals)/sizeof(vals[0]); vi++) {
+            uint8_t pay[64]; size_t pn = 0;
+            ASSERT_EQ_INT(pkr_numeric_encode(&bare, vals[vi], strlen(vals[vi]),
+                                             pay, sizeof pay, &pn, NULL, 0),
+                          DEC_OK, "render payload");
+            char fast[512], ref[512]; size_t flen = 0, fn = 0, rlen = 0;
+            ASSERT_EQ_INT(dec_payload_text_len(pay, pn, &flen), 0,
+                          "direct render length");
+            ASSERT_EQ_INT(dec_payload_to_text(pay, pn, fast, sizeof fast, &fn),
+                          0, "direct render");
+            ASSERT_EQ_INT(fn + 1, flen, "direct render length agrees");
+            dec_t d; uint16_t db[DEC_INLINE_LIMBS];
+            dec_init_buf(&d, db, DEC_INLINE_LIMBS);
+            ASSERT_EQ_INT(dec_unpack(pay, pn, &d), DEC_OK, "render unpack");
+            ASSERT_EQ_INT(dec_to_text(&d, ref, sizeof ref, &rlen), DEC_OK,
+                          "reference render");
+            ASSERT_EQ_STR(fast, ref, "direct render matches dec_to_text");
+            dec_free(&d);
+        }
+    }
+    /* A malformed payload whose header scale is below its exponent cannot
+       make direct rendering report a short length and then write past it. */
+    {
+        uint8_t bad[DEC_PAYLOAD_HEADER + 1];
+        memset(bad, 0, sizeof bad);
+        bad[0] = DEC_PAYLOAD_VERSION;
+        bad[1] = DEC_SIGN_POS;
+        bad[4] = 0; bad[5] = 0; bad[6] = 0; bad[7] = 1;      /* nd = 1 */
+        uint32_t m = (uint32_t)-100;
+        bad[8] = (uint8_t)(m >> 24); bad[9] = (uint8_t)(m >> 16);
+        bad[10] = (uint8_t)(m >> 8); bad[11] = (uint8_t)m;   /* m = -100 */
+        bad[12] = 0; bad[13] = 0; bad[14] = 0; bad[15] = 1;  /* dscale = 1 */
+        bad[16] = 0x10;                                      /* digit 1 */
+        size_t n = 77;
+        ASSERT_EQ_INT(dec_payload_text_len(bad, sizeof bad, &n), -1,
+                      "corrupt payload length rejected");
+        uint8_t buf[256]; memset(buf, 0xA5, sizeof buf); size_t bn = 99;
+        ASSERT_EQ_INT(dec_payload_to_text(bad, sizeof bad, (char *)buf,
+                                          sizeof buf, &bn), -1,
+                      "corrupt payload render rejected");
+        ASSERT_EQ_INT(bn, 0, "failed render clears used");
+        int intact = 1;
+        for (size_t i = 0; i < sizeof buf; i++)
+            if (buf[i] != 0xA5) intact = 0;
+        ASSERT_TRUE(intact, "failed render writes nothing");
+        /* Too-small capacity is rejected before any output byte is written. */
+        uint8_t good[64]; size_t gn = 0;
+        ASSERT_EQ_INT(pkr_numeric_encode(&f, "1.25", 4, good, sizeof good,
+                                         &gn, NULL, 0), DEC_OK, "good render payload");
+        memset(buf, 0xA5, sizeof buf); bn = 99;
+        ASSERT_EQ_INT(dec_payload_to_text(good, gn, (char *)buf, 4, &bn), -1,
+                      "short output capacity rejected");
+        ASSERT_EQ_INT(bn, 0, "short capacity clears used");
+        intact = 1;
+        for (size_t i = 0; i < sizeof buf; i++)
+            if (buf[i] != 0xA5) intact = 0;
+        ASSERT_TRUE(intact, "short capacity writes nothing");
+    }
+}
+
 static int test_packed_record_codec_run(void) {
     declarations();mixed_and_capacity();validation();numeric_cells();largest_numeric();maxima();
+    numeric_fast_reference();numeric_text_and_increment_guards();
     return t_ctx->failed ? 1 : 0;
 }
 TEST_REGISTER("test-packed-record-codec",test_packed_record_codec_run)

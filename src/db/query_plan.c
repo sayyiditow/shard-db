@@ -2000,7 +2000,8 @@ int match_typed_checked(const uint8_t *rec,size_t len,const CompiledCriterion *c
         int cmp=0;
         if(cc->ftype==FT_NUMERIC){
             if(lhs.len>SIZE_MAX/4||rhs.len>SIZE_MAX/4||lhs.len*4>workspace||rhs.len*4>workspace-lhs.len*4||workspace-lhs.len*4-rhs.len*4<256){errno=ENOMEM;return -1;}
-            dec_t a,b;dec_init(&a);dec_init(&b);
+            dec_t a,b;uint16_t ab[DEC_INLINE_LIMBS],bb[DEC_INLINE_LIMBS];
+            dec_init_buf(&a,ab,DEC_INLINE_LIMBS);dec_init_buf(&b,bb,DEC_INLINE_LIMBS);
             int status=predicate_span_decimal(&view,i,&lhs,&a);if(!status)status=predicate_span_decimal(&view,j,&rhs,&b);
             if(!status)cmp=dec_cmp(&a,&b);
             dec_free(&a);dec_free(&b);if(status)return -1;
@@ -2011,7 +2012,8 @@ int match_typed_checked(const uint8_t *rec,size_t len,const CompiledCriterion *c
     }
     if(cc->ftype==FT_NUMERIC&&predicate_numeric_comparison(cc->op)){
         if(lhs.len>SIZE_MAX/4||lhs.len*4>workspace||workspace-lhs.len*4<128){errno=ENOMEM;return -1;}
-        dec_t value;dec_init(&value);int status=predicate_span_decimal(&view,i,&lhs,&value);
+        dec_t value;uint16_t vb[DEC_INLINE_LIMBS];dec_init_buf(&value,vb,DEC_INLINE_LIMBS);
+        int status=predicate_span_decimal(&view,i,&lhs,&value);
         if(!status)*matched=predicate_decimal_match(&value,cc);
         dec_free(&value);return status;
     }

@@ -82,7 +82,7 @@ int typed_bulk_insert_command_ex(const char *root,const char *object,
     const char *data,size_t len,int format,char delimiter,int if_not_exists,int dry);
 int typed_bulk_insert_source_ex(const char *root,const char *object,const Schema *sc,
     const TypedSchema *ts,const char *input,int format,char delimiter,int if_not_exists,int dry);
-size_t typed_bulk_index_bridge_bytes(size_t count);
+size_t typed_bulk_index_bridge_bytes(size_t count,int nidx);
 /* touched_idx_mask: bit s set iff idx shard s can receive a new index entry
  * from this request (rows route by record-key hash; idx_shard_for_hash).
  * 0 or UINT64_MAX means "all shards" (fail-safe). */

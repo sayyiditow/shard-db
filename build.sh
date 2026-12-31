@@ -617,6 +617,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_read_param_validation.c \
     src/test/cases/test_find_subtree_totals.c \
     src/test/cases/test_o_direct_scan.c \
+    src/test/cases/test_odirect_carry_record.c \
     src/test/cases/test_registry_single_flight.c \
     src/test/cases/test_add_indexes_single_scan.c \
     src/test/cases/test_secure_random_keys.c \

@@ -138,6 +138,8 @@ dec_status pkr_numeric_encode(const PkrField *f, const char *text, size_t n,
     *used = 0;
     if (!field_ok(f) || f->kind != PKR_NUMERIC || !text || !out)
         return DEC_ERR_INVALID;
+    if (pkr_numeric_fast_encode(f, text, n, out, cap, used, err, errsz))
+        return DEC_OK;
     dec_t parsed, rounded;
     uint16_t pb[DEC_INLINE_LIMBS], rb[DEC_INLINE_LIMBS];
     dec_init_buf(&parsed, pb, DEC_INLINE_LIMBS); dec_init_buf(&rounded, rb, DEC_INLINE_LIMBS);
@@ -152,7 +154,257 @@ dec_status pkr_numeric_encode(const PkrField *f, const char *text, size_t n,
     if (st == DEC_OK) st = dec_pack(value, out, cap, used);
     dec_free(&rounded); dec_free(&parsed); return st;
 }
+#if defined(__SIZEOF_INT128__)
+typedef unsigned __int128 fastmag_t;
+#else
+typedef uint64_t fastmag_t;
+#endif
+#define FAST_MAX_PREC PKR_NUMERIC_FAST_MAX_PREC
+#define FASTMAG_MAX ((fastmag_t)~(fastmag_t)0)
+
+/* Emit the canonical packed payload for |value| = mag * 10^-scale. */
+static int pack_scaled_mag(int neg, fastmag_t mag, int32_t scale,
+                           uint8_t *out, size_t cap, size_t *used) {
+    if (mag == 0) {
+        return dec_pack_coeff(DEC_SIGN_ZERO, NULL, 0, 0, scale,
+                              out, cap, used) == DEC_OK;
+    }
+    int t = 0;
+    while (mag % 10 == 0) { mag /= 10; t++; }
+    char rev[48], digits[48];
+    size_t nd = 0;
+    while (mag) {
+        rev[nd++] = (char)('0' + (unsigned)(mag % 10));
+        mag /= 10;
+    }
+    for (size_t i = 0; i < nd; i++) digits[i] = rev[nd - 1 - i];
+    int32_t m = (int32_t)t - scale;
+    dec_sign sign = neg ? DEC_SIGN_NEG : DEC_SIGN_POS;
+    return dec_pack_coeff(sign, digits, nd, m, scale, out, cap, used) == DEC_OK;
+}
+
+int pkr_numeric_fast_encode(const PkrField *f, const char *text, size_t n,
+                            uint8_t *out, size_t cap, size_t *used,
+                            char *err, size_t errsz) {
+    if (err && errsz) err[0] = '\0';
+    if (!used) return 0;
+    *used = 0;
+    if (!f || f->kind != PKR_NUMERIC || !text || !out) return 0;
+    int bare = f->bare ? 1 : 0;
+    int scale = 0;
+    if (!bare) {
+        if (f->precision < 1 || f->precision > FAST_MAX_PREC ||
+            f->scale < 0 || f->scale > f->precision)
+            return 0;
+        scale = f->scale;
+    }
+    /* Simple decimal grammar: optional sign, digits, optional .digits.
+       Anything else falls back so the general parser owns diagnostics. */
+    size_t i = 0;
+    int neg = 0;
+    if (i < n && (text[i] == '-' || text[i] == '+')) {
+        neg = text[i] == '-';
+        i++;
+    }
+    fastmag_t mag = 0;
+    int any_digit = 0;
+    while (i < n && text[i] >= '0' && text[i] <= '9') {
+        unsigned d = (unsigned)(text[i] - '0');
+        if (mag > (FASTMAG_MAX - d) / 10) return 0;
+        mag = mag * 10 + d;
+        any_digit = 1;
+        i++;
+    }
+    size_t frac_kept = 0, frac_seen = 0;
+    int round_up = 0;
+    if (i < n && text[i] == '.') {
+        i++;
+        while (i < n && text[i] >= '0' && text[i] <= '9') {
+            unsigned d = (unsigned)(text[i] - '0');
+            any_digit = 1;
+            if (bare) {
+                if (frac_seen >= (size_t)DEC_MAX_DSCALE) return 0;
+                if (mag > (FASTMAG_MAX - d) / 10) return 0;
+                mag = mag * 10 + d;
+                frac_seen++;
+            } else if ((int)frac_seen < scale) {
+                if (mag > (FASTMAG_MAX - d) / 10) return 0;
+                mag = mag * 10 + d;
+                frac_kept++;
+                frac_seen++;
+            } else {
+                if ((int)frac_seen == scale && d >= 5) round_up = 1;
+                frac_seen++;
+            }
+            i++;
+        }
+    }
+    if (!any_digit || i != n) return 0;
+    if (bare) {
+        if (frac_seen > (size_t)DEC_MAX_DSCALE) return 0;
+        if (pack_scaled_mag(neg, mag, (int32_t)frac_seen, out, cap, used))
+            return 1;
+        return 0;
+    }
+    /* Keep the historical rejection for over-wide fractional input: fall
+       back to dec_parse, which refuses display scales above DEC_MAX_DSCALE. */
+    if (frac_seen > (size_t)DEC_MAX_DSCALE) return 0;
+    while ((int)frac_kept < scale) {
+        if (mag > FASTMAG_MAX / 10) return 0;
+        mag *= 10;
+        frac_kept++;
+    }
+    if (round_up) {
+        if (mag == FASTMAG_MAX) return 0;
+        mag++;
+    }
+    fastmag_t limit = 1;
+    for (int k = 0; k < f->precision; k++) {
+        if (limit > FASTMAG_MAX / 10) { limit = FASTMAG_MAX; break; }
+        limit *= 10;
+    }
+    if (mag >= limit) return 0;
+    if (!pack_scaled_mag(neg, mag, scale, out, cap, used))
+        return 0;
+    return 1;
+}
+
+/* Parse an unsigned simple decimal magnitude at frac_digits scale (no
+   rounding); returns 1 when the text is in the fast grammar and fits. */
+static int fast_parse_simple(const char *text, size_t n, fastmag_t *mag,
+                             size_t *frac_digits) {
+    size_t i = 0;
+    fastmag_t v = 0;
+    int any = 0;
+    while (i < n && text[i] >= '0' && text[i] <= '9') {
+        unsigned d = (unsigned)(text[i] - '0');
+        if (v > (FASTMAG_MAX - d) / 10) return 0;
+        v = v * 10 + d;
+        any = 1;
+        i++;
+    }
+    size_t frac = 0;
+    if (i < n && text[i] == '.') {
+        i++;
+        while (i < n && text[i] >= '0' && text[i] <= '9') {
+            unsigned d = (unsigned)(text[i] - '0');
+            if (v > (FASTMAG_MAX - d) / 10) return 0;
+            v = v * 10 + d;
+            frac++;
+            any = 1;
+            i++;
+        }
+    }
+    if (!any || i != n) return 0;
+    if (frac > (size_t)DEC_MAX_DSCALE) return 0;
+    *mag = v;
+    *frac_digits = frac;
+    return 1;
+}
+
+int pkr_numeric_fast_increment(const PkrField *f, const uint8_t *oldp,
+                               size_t oldlen, const char *delta, size_t dlen,
+                               uint8_t *out, size_t cap, size_t *used) {
+    if (!used) return 0;
+    *used = 0;
+    if (!f || f->kind != PKR_NUMERIC || f->bare || !oldp || !delta || !out)
+        return 0;
+    if (f->precision < 1 || f->precision > FAST_MAX_PREC ||
+        f->scale < 0 || f->scale > f->precision)
+        return 0;
+    if (dec_validate_fixed_payload(oldp, oldlen, f->precision, f->scale) != DEC_OK)
+        return 0;
+    uint32_t ond = (uint32_t)oldp[4] << 24 | (uint32_t)oldp[5] << 16 |
+                   (uint32_t)oldp[6] << 8 | (uint32_t)oldp[7];
+    int32_t om = (int32_t)((uint32_t)oldp[8] << 24 | (uint32_t)oldp[9] << 16 |
+                           (uint32_t)oldp[10] << 8 | (uint32_t)oldp[11]);
+    fastmag_t oldmag = 0;
+    int oldneg = 0;
+    if (ond != 0) {
+        oldneg = oldp[1] == DEC_SIGN_NEG;
+        for (uint32_t k = 0; k < ond; k++) {
+            uint8_t byte = oldp[DEC_PAYLOAD_HEADER + k / 2];
+            unsigned nib = (k & 1) ? (byte & 0x0F) : (byte >> 4);
+            if (nib > 9) return 0;
+            if (oldmag > (FASTMAG_MAX - nib) / 10) return 0;
+            oldmag = oldmag * 10 + nib;
+        }
+        int shift = om + f->scale;
+        if (shift < 0) return 0;
+        for (int k = 0; k < shift; k++) {
+            if (oldmag > FASTMAG_MAX / 10) return 0;
+            oldmag *= 10;
+        }
+    }
+    size_t di = 0;
+    int dneg = 0;
+    if (di < dlen && (delta[di] == '-' || delta[di] == '+')) {
+        dneg = delta[di] == '-';
+        di++;
+    }
+    fastmag_t dmag = 0;
+    size_t dfac = 0;
+    if (!fast_parse_simple(delta + di, dlen - di, &dmag, &dfac))
+        return 0;
+    size_t C = (size_t)f->scale > dfac ? (size_t)f->scale : dfac;
+    /* The scaling/rounding divisor is 10^(C-scale), and scaling uses
+       10^(C-S)/10^(C-D). Cap C at FAST_MAX_PREC so every power of ten used
+       here fits fastmag_t; wider fractions fall back to decnum instead of
+       overflowing the divisor. */
+    if (C > (size_t)FAST_MAX_PREC) return 0;
+    for (size_t k = (size_t)f->scale; k < C; k++) {
+        if (oldmag > FASTMAG_MAX / 10) return 0;
+        oldmag *= 10;
+    }
+    for (size_t k = dfac; k < C; k++) {
+        if (dmag > FASTMAG_MAX / 10) return 0;
+        dmag *= 10;
+    }
+    /* Signed add at common scale C. */
+    int rneg = 0;
+    fastmag_t rmag = 0;
+    if (oldneg == dneg) {
+        if (oldmag > FASTMAG_MAX - dmag) return 0;
+        rmag = oldmag + dmag;
+        rneg = oldneg;
+    } else if (oldmag >= dmag) {
+        rmag = oldmag - dmag;
+        rneg = oldneg;
+    } else {
+        rmag = dmag - oldmag;
+        rneg = dneg;
+    }
+    if (rmag == 0) rneg = 0;
+    /* Round to field scale S, half away from zero. */
+    if (C > (size_t)f->scale) {
+        fastmag_t div = 1;
+        for (size_t k = (size_t)f->scale; k < C; k++) div *= 10;
+        fastmag_t q = rmag / div;
+        fastmag_t rem = rmag % div;
+        if (rem >= div / 2 + (div & 1)) q++;
+        rmag = q;
+        if (rmag == 0) rneg = 0;
+    }
+    fastmag_t limit = 1;
+    for (int k = 0; k < f->precision; k++) {
+        if (limit > FASTMAG_MAX / 10) { limit = FASTMAG_MAX; break; }
+        limit *= 10;
+    }
+    if (rmag >= limit) return 0;
+    return pack_scaled_mag(rneg, rmag, f->scale, out, cap, used);
+}
+
 static dec_status numeric_payload(const PkrField *f, const uint8_t *p, size_t n) {
+    if (f && f->kind == PKR_NUMERIC) {
+        if (f->bare) {
+            return dec_validate_payload(p, n) == DEC_OK ? DEC_OK
+                                                        : DEC_ERR_PAYLOAD;
+        }
+        if (f->scale >= 0 && f->scale <= f->precision) {
+            return dec_validate_fixed_payload(p, n, f->precision, f->scale) == DEC_OK
+                ? DEC_OK : DEC_ERR_PAYLOAD;
+        }
+    }
     dec_t d, r;
     uint16_t db[DEC_INLINE_LIMBS], rb[DEC_INLINE_LIMBS];
     dec_init_buf(&d, db, DEC_INLINE_LIMBS); dec_init_buf(&r, rb, DEC_INLINE_LIMBS);
@@ -243,15 +495,16 @@ dec_status pkr_compose_measured(const PkrSchema *s, const PkrCell *cells,
     return DEC_OK;
 }
 
-dec_status pkr_view(const PkrSchema *s, const uint8_t *v, size_t n,
-                    uint8_t flags, PkrView *out) {
+static dec_status pkr_view_common(const PkrSchema *s, const uint8_t *v,
+                                  size_t n, uint8_t flags, PkrView *out,
+                                  int skip_schema) {
     if (!out) return DEC_ERR_INVALID;
     memset(out, 0, sizeof(*out));
-    if (!schema_ok(s) || !v) return DEC_ERR_INVALID;
+    if ((!skip_schema && !schema_ok(s)) || !s || !v) { return DEC_ERR_INVALID; }
     if (flags != PKR_FLAGS || n < (size_t)s->prefix + s->directory ||
         n > s->maximum || v[0] != s->prefix - 1) return DEC_ERR_PAYLOAD;
     unsigned rem = s->nfields % 8;
-    if (rem && (v[s->prefix - 1] & (uint8_t)(0xFFu << rem))) return DEC_ERR_PAYLOAD;
+    if (rem && (v[s->prefix - 1] & (uint8_t)(0xFFu << rem))) { return DEC_ERR_PAYLOAD; }
     const uint8_t *dir = v + s->prefix;
     size_t cursor = s->directory, region = n - s->prefix;
     for (size_t i = 0; i < s->nfields; i++) {
@@ -260,29 +513,39 @@ dec_status pkr_view(const PkrSchema *s, const uint8_t *v, size_t n,
         const uint8_t *entry = dir + f->offset;
         if (f->kind == PKR_FIXED) {
             if (is_null) for (size_t j = 0; j < f->width; j++)
-                if (entry[j]) return DEC_ERR_PAYLOAD;
+                if (entry[j]) { return DEC_ERR_PAYLOAD; }
             continue;
         }
         uint32_t off = get32(entry), len = get32(entry + 4);
         if (!len) {
-            if (off || (!is_null && f->kind == PKR_NUMERIC)) return DEC_ERR_PAYLOAD;
+            if (off || (!is_null && f->kind == PKR_NUMERIC)) { return DEC_ERR_PAYLOAD; }
             continue;
         }
         if (is_null || len > f->payload_max || off != cursor ||
-            cursor > region || len > region - cursor) return DEC_ERR_PAYLOAD;
+            cursor > region || len > region - cursor) { return DEC_ERR_PAYLOAD; }
         if (f->kind == PKR_NUMERIC) {
             dec_status st = numeric_payload(f, dir + off, len);
-            if (st != DEC_OK) return st;
+            if (st != DEC_OK) { return st; }
         }
         cursor += len;
     }
-    if (cursor != region) return DEC_ERR_PAYLOAD;
+    if (cursor != region) { return DEC_ERR_PAYLOAD; }
     out->schema = s; out->value = v; out->len = n; return DEC_OK;
 }
-dec_status pkr_span(const PkrView *v, size_t index, PkrSpan *out) {
+dec_status pkr_view(const PkrSchema *s, const uint8_t *v, size_t n,
+                    uint8_t flags, PkrView *out) {
+    return pkr_view_common(s, v, n, flags, out, 0);
+}
+dec_status pkr_view_trusted(const PkrSchema *s, const uint8_t *v, size_t n,
+                            uint8_t flags, PkrView *out) {
+    return pkr_view_common(s, v, n, flags, out, 1);
+}
+static dec_status pkr_span_common(const PkrView *v, size_t index, PkrSpan *out,
+                                  int skip_schema) {
     if (!out) return DEC_ERR_INVALID;
     memset(out, 0, sizeof(*out));
-    if (!v || !schema_ok(v->schema) || !v->value || index >= v->schema->nfields)
+    if (!v || (!skip_schema && !schema_ok(v->schema)) || !v->schema ||
+        !v->value || index >= v->schema->nfields)
         return DEC_ERR_INVALID;
     const PkrSchema *s = v->schema; const PkrField *f = &s->fields[index];
     if (v->value[1 + index / 8] & (1u << (index % 8))) {
@@ -297,6 +560,12 @@ dec_status pkr_span(const PkrView *v, size_t index, PkrSpan *out) {
         out->data = dir + (out->len ? get32(entry) : s->directory);
     }
     return DEC_OK;
+}
+dec_status pkr_span(const PkrView *v, size_t index, PkrSpan *out) {
+    return pkr_span_common(v, index, out, 0);
+}
+dec_status pkr_span_trusted(const PkrView *v, size_t index, PkrSpan *out) {
+    return pkr_span_common(v, index, out, 1);
 }
 static dec_status record_bytes(size_t value, size_t key, size_t *out) {
     if (!out) return DEC_ERR_INVALID;

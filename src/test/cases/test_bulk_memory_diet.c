@@ -225,11 +225,11 @@ static int test_bulk_json_row_table_charged(void) {
 static int test_bulk_struct_slim(void) {
     size_t row = shard_test_bulk_row_size();
     size_t cell = shard_test_bulk_cell_size();
-    TAP_DIAG("bulk_row=%zu bulk_cell=%zu bridge_0=%zu\n", row, cell, typed_bulk_index_bridge_bytes(0));
+    TAP_DIAG("bulk_row=%zu bulk_cell=%zu bridge_0=%zu\n", row, cell, typed_bulk_index_bridge_bytes(0, 0));
     ASSERT_TRUE(row <= 96, "BulkRow <= 96 bytes");
     ASSERT_TRUE(cell == 8, "BulkCell is row pointer only");
-    ASSERT_TRUE(typed_bulk_index_bridge_bytes(100) <=
-                typed_bulk_index_bridge_bytes(0) + 100 * 32,
+    ASSERT_TRUE(typed_bulk_index_bridge_bytes(100, 0) <=
+                typed_bulk_index_bridge_bytes(0, 0) + 100 * 32,
                 "bridge record <= 32 bytes/row");
     return t_ctx->failed > 0 ? 1 : 0;
 }
@@ -281,7 +281,9 @@ static int test_bulk_btree_apply_staging(void) {
     unsigned long long hwm_i = atomic_load(&g_shard_test_bulk_hwm_index);
     TAP_DIAG("btree_apply_staging hwm_index=%llu\n", hwm_i);
     ASSERT_TRUE(ok, "multi-window indexed insert succeeds");
-    ASSERT_TRUE(hwm_i > 0 && hwm_i <= 150000ull, "btree staging stays within bound");
+    /* The per-window TypedRowView arrays are charged to QUERY_BUFFER_MB
+       alongside the btree staging buffer, so the peak includes both. */
+    ASSERT_TRUE(hwm_i > 0 && hwm_i <= 220000ull, "btree staging stays within bound");
     /* Update an indexed field across windows too. */
     off = (size_t)snprintf(body, cap,
         "{\"mode\":\"bulk-update\",\"dir\":\"%s\",\"object\":\"stg\",\"records\":{", DIR);

@@ -238,6 +238,11 @@ typedef struct TypedSchema {
     /* By-value private codec metadata. Zero means legacy. Existing loaders
        never bind packed layouts in Phase 3B. Schemas are immutable in use. */
     PkrSchema packed;
+    /* 1 only on loader-cached, immutable schemas after load_typed_schema
+       verified packed_schema_ok; lets typed_row_open skip the O(nfields)
+       schema walk per row. Local/hand-built schemas (and tests mutating one
+       in place) keep 0 and take the validating fallback. */
+    int packed_valid;
 } TypedSchema;
 
 /* ===== Null bitmap record support (2026.10.2) ===== */

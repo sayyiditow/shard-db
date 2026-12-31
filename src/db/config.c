@@ -2718,6 +2718,18 @@ TypedSchema *load_typed_schema(const char *db_root, const char *object) {
         errno = prc;   /* names the cause for typed_schema_load_failed_reply */
         return NULL;   /* not cached; next load retries the file */
     }
+    /* The cached schema is immutable after this load: verify once and mark
+       it so per-row typed_row_open can skip the O(nfields) schema walk.
+       Hand-built/local schemas (and tests that mutate a schema in place to
+       exercise validation) stay on the validating path. */
+    if (!typed_schema_ready(&ts)) {
+        LOG_ERROR(LOG_SUB_CONFIG, "%s: packed schema failed validation",
+                  cache_key);
+        typed_schema_release(&ts);
+        errno = EPROTO;
+        return NULL;
+    }
+    ts.packed_valid = 1;
 
     /* Store in cache. The returned pointer is to a heap entry that is never
        freed before shutdown, so it stays valid after the unlock. */

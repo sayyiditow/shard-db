@@ -4,6 +4,13 @@ This is the maintained per-release summary. The root [`CHANGELOG.md`](https://gi
 
 Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that month.
 
+## Unreleased (faster numeric handling; a reindex and vacuum scan fix)
+
+- Writing, incrementing, rendering and indexing `numeric` values does less work per row. Stored bytes and results are unchanged.
+- Fixed: scanning a segment file larger than the scan buffer (32 MiB by default) could return a corrupted record when its header straddled a buffer boundary, which could make `reindex` fail or leave a segment uncompacted by `vacuum`.
+
+No wire, on-disk, config or CLI change.
+
 ## Unreleased (request buffers are released)
 
 - A connection that served a request of 1 MiB or more now returns that memory to the OS after its next request under 1 MiB, instead of keeping it until the connection closes.

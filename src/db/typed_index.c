@@ -139,8 +139,8 @@ static int span_payload(const TypedSchema *ts, size_t i,
     return -1;
   const TypedField *f = &ts->fields[i];
   if (f->type == FT_NUMERIC) {
-    dec_t d;
-    dec_init(&d);
+    dec_t d; uint16_t db[DEC_INLINE_LIMBS];
+    dec_init_buf(&d, db, DEC_INLINE_LIMBS);
     dec_status st = dec_unpack(src, span->len, &d);
     if (st != DEC_OK) {
       dec_free(&d);
@@ -249,8 +249,8 @@ int typed_index_text_key_into(const TypedSchema *ts, size_t i, const char *text,
     return fail(EINVAL);
   const TypedField *f = &ts->fields[i];
   if (f->type == FT_NUMERIC) {
-    dec_t d;
-    dec_init(&d);
+    dec_t d; uint16_t db[DEC_INLINE_LIMBS];
+    dec_init_buf(&d, db, DEC_INLINE_LIMBS);
     dec_status st = dec_parse(text, n, &d, NULL, 0);
     if (st != DEC_OK) {
       dec_free(&d);
@@ -318,6 +318,68 @@ static int components(const TypedSchema *ts, const char *spec,
       return fail(EINVAL);
   }
   return 0;
+}
+int typed_index_spec_resolve(const TypedSchema *ts, const char *spec,
+                             TypedIndexSpec *out) {
+  if (!out) return 0;
+  out->ok = 0;
+  out->ncomp = 0;
+  if (!ts || !spec) return 0;
+  size_t ids[MAX_FIELDS], count = 0;
+  if (components(ts, spec, ids, &count) != 0) return 0;
+  if (count == 0 || count > TYPED_INDEX_SPEC_MAX) return 0;
+  out->ok = 1;
+  out->ncomp = (int)count;
+  for (size_t i = 0; i < count; i++) out->ids[i] = (uint16_t)ids[i];
+  return 1;
+}
+int typed_index_view_key_into(const TypedSchema *ts, const TypedRowView *view,
+                              const TypedIndexSpec *spec, int old_rule,
+                              uint8_t *out, size_t cap, size_t *len) {
+  if (!len) return fail(EINVAL);
+  *len = 0;
+  if (!ts || !view || !spec || !spec->ok || spec->ncomp <= 0)
+    return fail(EINVAL);
+  size_t ncomp = (size_t)spec->ncomp;
+  if (out && cap == 0) return fail(ENOBUFS);
+  size_t need = 0;
+  for (size_t j = 0; j < ncomp; j++) {
+    size_t part = 0;
+    if (field_view_key(view, spec->ids[j], j + 1 < ncomp, NULL, 0, &part) < 0)
+      return -1;
+    if (part > ORDERED_KEY_CAP - need) {
+      if (old_rule) return 0;   /* historical oversized old key: no-op */
+      return fail(E2BIG);
+    }
+    need += part;
+  }
+  if (out && need > cap) return fail(ENOBUFS);
+  if (out) {
+    size_t pos = 0;
+    for (size_t j = 0; j < ncomp; j++) {
+      size_t part = 0;
+      if (field_view_key(view, spec->ids[j], j + 1 < ncomp,
+                         out + pos, cap - pos, &part) < 0)
+        return -1;
+      pos += part;
+    }
+  }
+  *len = need;
+  return 1;
+}
+int typed_index_view_payload_into(const TypedSchema *ts,
+                                  const TypedRowView *view,
+                                  const TypedIndexSpec *spec, uint8_t *out,
+                                  size_t cap, size_t *len) {
+  if (!len) return fail(EINVAL);
+  *len = 0;
+  if (!ts || !view || !spec || !spec->ok || spec->ncomp != 1)
+    return fail(EINVAL);
+  TypedRowSpan span;
+  if (typed_row_span(view, spec->ids[0], &span)) return -1;
+  if (span.is_null) return 0;
+  if (span_payload(ts, spec->ids[0], &span, out, cap, len)) return -1;
+  return *len ? 1 : 0;
 }
 int typed_index_record_key_into(const TypedSchema *ts, const uint8_t *v,
                                 size_t n, uint8_t flags, const char *spec,
