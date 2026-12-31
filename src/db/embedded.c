@@ -999,6 +999,7 @@ int shard_db_recover_before_stamp(const char *db_root,
         /* A heal flag survives a startup whose rebuild failed or was cut
            short: honour it even after a clean stop. */
         if (btheal_register_flagged(db_root) != 0 ||
+            btheal_startup_flag_upgrade(db_root) != 0 ||
             btheal_startup_heal(db_root) != 0) {
             btheal_reset();
             return -1;
@@ -1015,11 +1016,12 @@ int shard_db_recover_before_stamp(const char *db_root,
     /* Bitmap-remap repair runs before the replay (see bmfix_recover_all). */
     if (bmfix_recover_all(db_root) != 0) return -1;
 
-    /* Btree damage check: runs before the replay clears the markers that name
-       the shards to verify; a flagged object has its btree/trigram replay
+    /* Runs before the replay clears the markers; a flagged object has its
+       btree/trigram replay
        edits skipped and is rebuilt below, before serving. */
     if (btheal_register_flagged(db_root) != 0 ||
-        btheal_startup_verify(db_root) != 0) {
+        btheal_startup_flag_upgrade(db_root) != 0 ||
+        btheal_startup_flag_pending(db_root) != 0) {
         btheal_reset();
         return -1;
     }
@@ -1084,7 +1086,7 @@ int shard_db_mark_clean_if_safe(const char *db_root) {
     /* A quarantined object whose heal flag is not durable would restart with
        no evidence of the damage: write the flags now, and refuse the clean
        stamp if one cannot be made durable (the next start then replays
-       markers and verifies as after a crash). */
+       markers and rebuilds as after a crash). */
     if (bm_rc != 0) {
         if (flush_rc != 0)
             LOG_ERROR(LOG_SUB_REINDEX,

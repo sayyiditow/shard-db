@@ -5318,6 +5318,7 @@ int cmd_server(const char *db_root, int daemonize) {
        daemonized start with a bad cert/key left zero trace anywhere —
        stderr was already /dev/null and the log writer hadn't started. */
     log_init(db_root);
+    btheal_log_rebuilt();
 
     /* TLS init — if enabled, refuse to start without readable cert/key.
        Done before bind/listen so a misconfig fails fast and visibly. */

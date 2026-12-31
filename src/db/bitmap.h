@@ -163,6 +163,8 @@ void bm_test_fail_reset(void);
 void bm_test_fail_sync_next(int errno_value);
 /* The next dirty flush in the cache drop/eviction path fails with errno_value. */
 void bm_test_fail_flush_next(int errno_value);
+/* The next existence check in bm_open fails with errno_value. */
+void bm_test_fail_stat_next(int errno_value);
 /* The next bm_slotmap_apply on a path containing path_substr (empty = any)
    takes its msync-failure branch after the in-place copy. */
 void bm_test_fail_apply_next(int errno_value, const char *path_substr);

@@ -210,101 +210,64 @@ int btheal_register_flagged(const char *db_root) {
     return 0;
 }
 
-typedef struct {
-    uint8_t *shards;   /* idx shard touched */
-    int splits;
-} HashCtx;
-
-static void hash_cb(const uint8_t hash[16], void *ctx) {
-    HashCtx *c = ctx;
-    int s = idx_shard_for_hash(hash, c->splits);
-    if (s >= 0 && s < c->splits) c->shards[s] = 1;
-}
-
-/* Verify one index file. 1 = damaged, 0 = ok, -1 = could not run. */
-static int verify_one(const char *path, const char *dir, const char *object) {
-    bt_verify_result r = BT_VERIFY_OK;
-    BtVerifyReport rep;
-    memset(&rep, 0, sizeof rep);
-    if (access(path, F_OK) != 0) return errno == ENOENT ? 0 : -1;
-    atomic_fetch_add_explicit(&g_st_verify_files, 1, memory_order_relaxed);
-    if (btree_verify_file(path, 1, &r, &rep) != 0) {
-        LOG_ERROR(LOG_SUB_REINDEX,
-                  "BTHEAL %s/%s: verify of %s could not run (errno=%d)",
-                  dir, object, path, errno);
-        return -1;
-    }
-    if (r == BT_VERIFY_DAMAGED) {
-        atomic_fetch_add_explicit(&g_st_verify_damaged, 1, memory_order_relaxed);
-        LOG_ERROR(LOG_SUB_REINDEX,
-                  "BTHEAL %s/%s: %s damaged (%s)", dir, object, path,
-                  rep.reason);
-        return 1;
-    }
-    if (r == BT_VERIFY_COUNTERS || rep.counters_fixed) {
-        atomic_fetch_add_explicit(&g_st_counters_fixed, 1, memory_order_relaxed);
-        LOG_WARN(LOG_SUB_REINDEX,
-                 "BTHEAL %s/%s: %s counters fixed in place", dir, object, path);
-    }
+/* 1 when the object declares a btree or trigram index, or its index list
+   cannot be read. */
+static int has_paged_index(const char *eff_root, const char *object) {
+    static enum IndexType types[MAX_FIELDS];   /* startup is single-threaded */
+    int n = load_index_specs(eff_root, object, NULL, types, MAX_FIELDS);
+    if (n < 0) return 1;
+    for (int i = 0; i < n; i++)
+        if (types[i] != IT_BITMAP) return 1;
     return 0;
 }
 
-/* Verify the named idx shards (or every shard when `all`) of every field.
- * 1 = damage found, 0 = clean, -1 = could not complete (treated as damage
- * by the caller: an unverifiable index is not trusted). */
-static int verify_object(const char *eff_root, const char *object,
-                         const char *dir, const uint8_t *shards, int nshards,
-                         int all) {
-    char base[PATH_MAX];
-    idx_dir(base, sizeof base, eff_root, object);
-    DIR *d = opendir(base);
-    if (!d) return errno == ENOENT ? 0 : -1;
-    int result = 0;
-    struct dirent *de;
-    errno = 0;
-    while ((de = readdir(d)) != NULL && result != 1) {
-        if (de->d_name[0] == '.') continue;
-        char fdir[PATH_MAX];
-        snprintf(fdir, sizeof fdir, "%s/%s", base, de->d_name);
-        DIR *fd = opendir(fdir);
-        if (!fd) {
-            if (errno == ENOTDIR) { errno = 0; continue; }   /* index.conf and other plain files */
-            result = -1;                      /* cannot look: not trusted */
-            break;
-        }
-        struct dirent *fe;
-        errno = 0;
-        while ((fe = readdir(fd)) != NULL && result != 1) {
-            const char *n = fe->d_name;
-            size_t l = strlen(n);
-            if (l < 5) continue;
-            int is_idx = !strcmp(n + l - 4, ".idx");
-            int is_tg = !strcmp(n + l - 3, ".tg");
-            if (!is_idx && !is_tg) continue;
-            if (strstr(n, ".new.")) continue;
-            if (!all) {
-                char *end = NULL;
-                long id = strtol(n, &end, 16);
-                if (end == n || id < 0 || id >= nshards || !shards[id])
-                    continue;
-            }
-            char p[PATH_MAX];
-            snprintf(p, sizeof p, "%s/%s", fdir, n);
-            int v = verify_one(p, dir, object);
-            if (v == 1) result = 1;
-            else if (v < 0) result = -1;
-            errno = 0;
-        }
-        if (fe == NULL && errno != 0) result = -1;
-        closedir(fd);
-        errno = 0;
-    }
-    if (de == NULL && errno != 0 && result == 0) result = -1;
-    closedir(d);
-    return result;
+/* Make a durable heal flag for the object and queue it for the startup
+   rebuild. 0 ok, -1 refuse startup. */
+static int flag_for_rebuild(const char *eff_root, const char *dir,
+                            const char *object) {
+    if (flag_make_durable(eff_root, object) == 0 &&
+        table_add(eff_root, object) == 0)
+        return 0;
+    LOG_ERROR(LOG_SUB_REINDEX,
+              "BTHEAL %s/%s: heal flag could not be made durable (errno=%d); startup refused",
+              dir, object, errno);
+    return -1;
 }
 
-int btheal_startup_verify(const char *db_root) {
+int btheal_startup_flag_upgrade(const char *db_root) {
+    char disk[64] = {0};
+    int rc = shard_db_version_file_read(db_root, disk, sizeof disk);
+    if (rc == SHARD_DB_VERSION_FILE_MISSING) return 0;   /* fresh root */
+    if (rc != SHARD_DB_VERSION_FILE_OK) return -1;
+    if (shard_db_version_compare(disk, BTHEAL_REINDEX_VERSION) >= 0) return 0;
+    StartupSchemaEntry *ents = NULL;
+    size_t cnt = 0;
+    if (startup_read_schema(db_root, &ents, &cnt) != 0) return -1;
+    for (size_t i = 0; i < cnt; i++) {
+        char eff_root[PATH_MAX], idir[PATH_MAX];
+        snprintf(eff_root, sizeof eff_root, "%s/%s", db_root, ents[i].dir);
+        if (btheal_replay_skip(eff_root, ents[i].object)) continue;
+        /* NULL outputs: only the count matters. -1 = unreadable, rebuild. */
+        if (load_index_specs(eff_root, ents[i].object, NULL, NULL, MAX_FIELDS) == 0)
+            continue;
+        LOG_WARN(LOG_SUB_REINDEX,
+                 "BTHEAL %s/%s: upgrading from %s; object will be reindexed before serving",
+                 ents[i].dir, ents[i].object, disk);
+        idx_dir(idir, sizeof idir, eff_root, ents[i].object);
+        mkdirp(idir);                       /* the flag lives there */
+        if (flag_for_rebuild(eff_root, ents[i].dir, ents[i].object) != 0) {
+            free(ents);
+            return -1;
+        }
+    }
+    free(ents);
+    return 0;
+}
+
+/* Leaves are edited in place, so a kill during a write can leave a btree or
+   trigram page valid but short, which no structural check can see. Any object
+   with pending markers and such an index is rebuilt. */
+int btheal_startup_flag_pending(const char *db_root) {
     StartupSchemaEntry *ents = NULL;
     size_t cnt = 0;
     if (startup_read_schema(db_root, &ents, &cnt) != 0) return -1;
@@ -314,32 +277,12 @@ int btheal_startup_verify(const char *db_root) {
         snprintf(data_dir, sizeof data_dir, "%s/%s/%s", db_root,
                  ents[i].dir, ents[i].object);
         if (btheal_replay_skip(eff_root, ents[i].object)) continue;
-        int pending = object_has_pending_markers(data_dir);
-        if (pending == 0) continue;
-        Schema sch = load_schema(eff_root, ents[i].object);
-        uint8_t *shards = NULL;
-        int all = 1;
-        if (pending > 0 && sch.splits > 0) {
-            shards = calloc((size_t)sch.splits, 1);
-            if (shards) {
-                HashCtx hc = { shards, sch.splits };
-                if (marker_pending_record_hashes(data_dir, hash_cb, &hc) == 0)
-                    all = 0;
-            }
-        }
-        int v = verify_object(eff_root, ents[i].object, ents[i].dir, shards,
-                              sch.splits > 0 ? sch.splits : 0, all);
-        free(shards);
-        if (v == 0) continue;
-        LOG_ERROR(LOG_SUB_REINDEX,
-                  "BTHEAL %s/%s: index %s; recording heal flag, object will be rebuilt before serving",
-                  ents[i].dir, ents[i].object,
-                  v > 0 ? "damaged" : "could not be verified");
-        if (flag_make_durable(eff_root, ents[i].object) != 0 ||
-            table_add(eff_root, ents[i].object) != 0) {
-            LOG_ERROR(LOG_SUB_REINDEX,
-                      "BTHEAL %s/%s: heal flag could not be made durable (errno=%d); startup refused",
-                      ents[i].dir, ents[i].object, errno);
+        if (object_has_pending_markers(data_dir) == 0) continue;
+        if (!has_paged_index(eff_root, ents[i].object)) continue;
+        LOG_WARN(LOG_SUB_REINDEX,
+                 "BTHEAL %s/%s: pending commit markers; recording heal flag, object will be rebuilt before serving",
+                 ents[i].dir, ents[i].object);
+        if (flag_for_rebuild(eff_root, ents[i].dir, ents[i].object) != 0) {
             free(ents);
             return -1;
         }
@@ -438,8 +381,38 @@ static const char *eff_root_dir(const char *eff_root) {
     return sl ? sl + 1 : eff_root;
 }
 
+/* "<dir>/<obj>" rebuilt by the last btheal_startup_heal, kept until logged:
+   the heal runs before log_init. */
+static char **g_rebuilt;
+static size_t g_nrebuilt;
+
+static void rebuilt_clear(void) {
+    for (size_t i = 0; i < g_nrebuilt; i++) free(g_rebuilt[i]);
+    free(g_rebuilt);
+    g_rebuilt = NULL;
+    g_nrebuilt = 0;
+}
+
+/* Best effort: a name that cannot be recorded only goes unlogged. */
+static void rebuilt_add(const char *eff_root, const char *object) {
+    char name[PATH_MAX];
+    snprintf(name, sizeof name, "%s/%s", eff_root_dir(eff_root), object);
+    char **n = realloc(g_rebuilt, (g_nrebuilt + 1) * sizeof *n);
+    if (!n) return;
+    g_rebuilt = n;
+    if ((n[g_nrebuilt] = strdup(name)) != NULL) g_nrebuilt++;
+}
+
+void btheal_log_rebuilt(void) {
+    for (size_t i = 0; i < g_nrebuilt; i++)
+        LOG_WARN(LOG_SUB_REINDEX, "BTHEAL %s: indexes rebuilt at startup",
+                 g_rebuilt[i]);
+    rebuilt_clear();
+}
+
 int btheal_startup_heal(const char *db_root) {
     (void)db_root;
+    rebuilt_clear();
     for (size_t i = 0; i < g_nents; i++) {
         const char *eff_root = g_ents[i].eff_root;
         const char *obj = g_ents[i].object;
@@ -488,6 +461,7 @@ done:
             continue;
         }
         atomic_fetch_add_explicit(&g_st_heals, 1, memory_order_relaxed);
+        rebuilt_add(eff_root, obj);
         LOG_WARN(LOG_SUB_REINDEX,
                  "BTHEAL-REBUILD %s/%s: indexes rebuilt, heal flag cleared",
                  eff_root, obj);

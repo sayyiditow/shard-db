@@ -6002,58 +6002,6 @@ int object_has_pending_markers(const char *data_dir) {
     return rc == 0 ? (nrefs != 0) : -1;
 }
 
-/* Enumerate the record hash of every entry in every retained marker of one
- * object, without requiring the segment record to be live (a staged record
- * is flag 0, a deleted one flag 2). UPSERT names the hash at the new
- * location, DELETE at the old one. Read-only; run before replay clears the
- * markers. Returns 0 when every hash was delivered, -1 when a marker or a
- * record could not be read (errno set); the caller must then treat the
- * touched index shards as unknown. */
-int marker_pending_record_hashes(const char *data_dir,
-        void (*cb)(const uint8_t hash[16], void *), void *ctx) {
-    char kf_dir[PATH_MAX];
-    MarkerRef *refs = NULL;
-    size_t nrefs = 0;
-    int rc = 0;
-
-    snprintf(kf_dir, sizeof(kf_dir), "%s/data/kf", data_dir);
-    if (marker_refs_scan(kf_dir, -1, 0, &refs, &nrefs) != 0) return -1;
-    for (size_t i = 0; i < nrefs && rc == 0; i++) {
-        KfMarkerSlot *slots = NULL;
-        size_t count = 0;
-        int mrc = kfm2_read_batch_marker(refs[i].path, &slots, &count);
-        if (mrc == 1) continue;
-        if (mrc != 0) { rc = -1; break; }
-        for (size_t k = 0; k < count; k++) {
-            KfMarkerSlot ms;
-            char path[PATH_MAX];
-            SlotcaskSegHandle h;
-            uint8_t sid; uint16_t fid; uint32_t off;
-            memcpy(&ms, (const uint8_t *)slots + k * sizeof(ms), sizeof(ms));
-            if (ms.op == KF_MARKER_OP_DELETE) {
-                sid = ms.old_stream_id; fid = ms.old_file_id; off = ms.old_offset;
-            } else {
-                sid = ms.new_stream_id; fid = ms.new_file_id; off = ms.new_offset;
-            }
-            seg_path_for(path, data_dir, sid, fid);
-            if (segcache_acquire(&h, path, 0, 0, 0) != 0) { rc = -1; break; }
-            if (!seg_rec_extent_ok(h.map, h.map_size, off)) {
-                segcache_release(&h);
-                errno = EILSEQ;
-                rc = -1;
-                break;
-            }
-            uint8_t hash[16];
-            memcpy(hash, h.map + off, 16);
-            segcache_release(&h);
-            cb(hash, ctx);
-        }
-        free(slots);
-    }
-    free(refs);
-    return rc;
-}
-
 /* Repoint EXISTING key's slot. Atomic 8B store on the trailing group keeps
    the on-disk state self-consistent if we crash mid-flight. */
 static int kf_repoint(SlotcaskKfHandle *kh, const uint8_t hash[16],

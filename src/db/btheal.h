@@ -5,15 +5,15 @@
 
 /* Btree self-heal, stage 1 (startup only).
  *
- * A crash in the middle of a btree edit can leave an index file structurally
- * torn, and KFM2 marker replay re-inserts entries but does not repair
- * structure. At startup after an unclean stop, every object with pending
- * markers has the index shards those markers route to verified
- * (btree_verify_file). Damage durably records <obj>/indexes/.btheal-pending,
- * marker replay then skips that object's btree/trigram index edits, and the
- * object is rebuilt with the strict reindex before the server accepts
- * connections. A flag found on disk is honoured the same way, on a clean or
- * an unclean start. A rebuild that fails refuses startup (flag stays).
+ * Leaves are edited in place, so a crash during a write can leave an index
+ * file torn or short, and KFM2 marker replay cannot restore what was lost. At
+ * startup after an unclean stop, every object with pending markers and a btree
+ * or trigram index gets <obj>/indexes/.btheal-pending, marker replay skips its
+ * btree/trigram edits, and it is rebuilt with the strict reindex before the
+ * server accepts connections. A flag found on disk is honoured the same way,
+ * on a clean or an unclean start. A rebuild that fails keeps the flag and the
+ * object is served degraded; a flag that cannot be made durable refuses
+ * startup.
  *
  * Startup-only and single-threaded: no locking beyond the object lock the
  * heal itself takes. */
@@ -22,13 +22,26 @@
  * it is trusted). 0 ok, -1 refuse startup. */
 int btheal_register_flagged(const char *db_root);
 
-/* Verify the index shards named by each object's pending markers; flag the
- * damaged objects. Call before the marker replay. 0 ok, -1 refuse startup. */
-int btheal_startup_verify(const char *db_root);
+/* A root last opened by an older version than this gets every indexed object
+ * reindexed once: older releases could leave btree pages that the current
+ * search misreads. Keep until the minimum source version reaches it. */
+#define BTHEAL_REINDEX_VERSION "2027.01.1"
+
+/* Flag every indexed object of a root older than BTHEAL_REINDEX_VERSION. Call
+ * on every start, before the heal. 0 ok, -1 refuse startup. */
+int btheal_startup_flag_upgrade(const char *db_root);
+
+/* Flag every object that has pending markers and a btree or trigram index:
+ * an interrupted in-place edit can leave such an index short. Call before the
+ * marker replay. 0 ok, -1 refuse startup. */
+int btheal_startup_flag_pending(const char *db_root);
 
 /* Rebuild every registered object, then remove its flag. Call after the
  * replay. 0 ok (or nothing registered), -1 refuse startup. */
 int btheal_startup_heal(const char *db_root);
+
+/* Log, then forget, the objects the last btheal_startup_heal rebuilt. */
+void btheal_log_rebuilt(void);
 
 /* 1 when marker replay for this object must skip btree/trigram index edits. */
 int btheal_replay_skip(const char *eff_root, const char *object);

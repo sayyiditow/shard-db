@@ -131,6 +131,11 @@ static _Atomic int g_bm_test_fail_flush_errno;
 void bm_test_fail_flush_next(int errno_value) {
     atomic_store_explicit(&g_bm_test_fail_flush_errno, errno_value, memory_order_release);
 }
+/* The next existence check in bm_open fails with this errno. */
+static _Atomic int g_bm_test_fail_stat_errno;
+void bm_test_fail_stat_next(int errno_value) {
+    atomic_store_explicit(&g_bm_test_fail_stat_errno, errno_value, memory_order_release);
+}
 static int bm_test_consume_sync_failure(void) {
     return atomic_exchange_explicit(&g_bm_test_fail_sync_errno, 0, memory_order_acq_rel);
 }
@@ -971,6 +976,15 @@ static void bm_admission_backoff(void) {
     nanosleep(&ts, NULL);
 }
 
+static int bm_stat(const char *path, struct stat *st) {
+#ifdef TEST_BUILD
+    int e = atomic_exchange_explicit(&g_bm_test_fail_stat_errno, 0,
+                                     memory_order_acq_rel);
+    if (e) { errno = e; return -1; }
+#endif
+    return stat(path, st);
+}
+
 static BitmapShard *bm_open_impl(const char *path, uint32_t slots, int create,
                                  int bool_fastpath, uint32_t max_values,
                                  int writer) {
@@ -990,8 +1004,10 @@ static BitmapShard *bm_open_impl(const char *path, uint32_t slots, int create,
     if (slash) { *slash = '\0'; if (bm_mkdir_p(dir) != 0) return NULL; }
     {
         struct stat st;
-        if (stat(path, &st) != 0) {
-            if (!create) return NULL;
+        if (bm_stat(path, &st) != 0) {
+            /* Only a missing file may be created over: any other failure
+               says nothing about whether a live bitmap is there. */
+            if (errno != ENOENT || !create) return NULL;
             bm_cache_invalidate(path); /* evict stale entry if file was unlinked+recreated */
             if (bm_write_initial(path, slots, bool_fastpath, max_values) != 0)
                 return NULL;

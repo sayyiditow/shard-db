@@ -213,6 +213,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_criteria_empty_value.c \
     src/test/cases/test_find_param_validation.c \
     src/test/cases/test_btree_all_tombstone_leaf.c \
+    src/test/cases/test_btree_tombstone_order.c \
     src/test/cases/test_btree_page_size.c \
     src/test/cases/test_btree_oversize_batch.c \
     src/test/cases/test_btree_subtree_min_key.c \
@@ -967,4 +968,4 @@ echo "Deploy: copy build/bin/ contents to your install dir (e.g. /opt/shard-db/b
 echo "First-time setup: cp db.env.example db.env, edit, then ./shard-db start."
 BUILD_VERSION=$(sed -n 's/^#define SHARD_DB_VERSION "\(.*\)"/\1/p' src/db/version.h)
 BUILD_REQUIRED_SOURCE_VERSION=$(sed -n 's/^#define SHARD_DB_REQUIRED_SOURCE_VERSION "\(.*\)"/\1/p' src/db/version.h)
-echo "Upgrades: this build is shard-db $BUILD_VERSION. A filesystem-empty DB_ROOT initializes directly; every non-empty root must have valid clean-open evidence at or after shard-db $BUILD_REQUIRED_SOURCE_VERSION (the minimum supported source). This release does not migrate: install 2026.11.1, start it once to completion against the DB_ROOT, stop it cleanly, then install this version. Startup also refuses any non-packed object, any token-less schema.conf line, and any unusable rebuild-txn metadata. Run './shard-db version' to inspect a binary without starting it. Legacy v1 objects (pre-2026.05.5) still require the historical 2026.05.4 ./migrate upgrade path before this binary can open them."
+echo "Upgrades: this build is shard-db $BUILD_VERSION. A filesystem-empty DB_ROOT initializes directly; every non-empty root must have valid clean-open evidence at or after shard-db $BUILD_REQUIRED_SOURCE_VERSION (the minimum supported source). The first start on a database older than 2027.01.1 reindexes every indexed object before serving. There is no layout migration: install 2026.11.1, start it once to completion against the DB_ROOT, stop it cleanly, then install this version. Startup also refuses any non-packed object, any token-less schema.conf line, and any unusable rebuild-txn metadata. Run './shard-db version' to inspect a binary without starting it. Legacy v1 objects (pre-2026.05.5) still require the historical 2026.05.4 ./migrate upgrade path before this binary can open them."

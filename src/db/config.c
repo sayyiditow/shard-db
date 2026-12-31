@@ -541,6 +541,10 @@ int load_db_root(char *out, size_t outlen) {
             /* Test-only knob: the startup btree rebuild fails with this
                errno (0 disarms). Not a documented production setting. */
             btheal_test_fail_heal(atoi(p + 22));
+        } else if (strncmp(p, "INDEX_TEST_FAIL_SPILL=", 22) == 0) {
+            /* Test-only knob: index build spill files fail at 1=create or
+               2=write. Not a documented production setting. */
+            index_test_spill_write_fail(atoi(p + 22));
         } else if (strncmp(p, "BT_TEST_PUBLISH_FAIL_STAGE=", 27) == 0) {
             /* Test-only knob: fails the next btree replacement publication
                at 1=pre-rename or 2=post-rename parent-durability reporting

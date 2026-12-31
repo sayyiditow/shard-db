@@ -218,14 +218,16 @@ A daemon `abort()` during an unrecoverable rollback is logged as
 aborting, startup recovery finishes the rollback`, and startup refuses the
 object if it cannot finish it (`RESTORE-RECOVER …: startup refused`).
 
-A crash inside a btree edit can leave an index file torn; startup checks it
+A crash inside an index edit can leave an index file torn or short; startup
+rebuilds every object with pending commit markers
 (see [Indexes → Damaged index files](../concepts/indexes.md#damaged-index-files)).
 Startup log lines (stderr and the log, subsystem `reindex`):
 
 | Log line | Meaning | Recovery |
 |---|---|---|
-| `BTHEAL <dir>/<obj>: <file> damaged (<reason>)` | A shard that a pending commit marker routes to failed the structural check. The object gets a durable heal flag, its marker replay skips btree/trigram edits, and it is rebuilt before the server accepts connections. | None; automatic. |
-| `BTHEAL <dir>/<obj>: <file> counters fixed in place` | Only the header entry counter lagged (a crash between the leaf store and the counter store); corrected without a rebuild. | None. |
+| `BTHEAL <dir>/<obj>: pending commit markers; recording heal flag, object will be rebuilt before serving` | The last stop interrupted writes on an object with a btree or trigram index. It gets a durable heal flag, its marker replay skips btree/trigram edits, and it is rebuilt before the server accepts connections. | None; automatic. |
+| `BTHEAL <dir>/<obj>: upgrading from <version>; object will be reindexed before serving` | First start of 2027.01.1 or later on an older database. | None; automatic. |
+| `BTHEAL <dir>/<obj>: indexes rebuilt at startup` | Written to the log files for every object the startup rebuild finished. | None. |
 | `BTHEAL <dir>/<obj>: heal flag present; object will be rebuilt before serving` | A heal flag from an earlier start was found (a rebuild that failed or was cut short). | None; automatic. |
 | `BTHEAL-REBUILD <path>/<obj>: indexes rebuilt, heal flag cleared` | The startup rebuild finished. | None. |
 | `BTHEAL <dir>/<obj>: heal flag could not be made durable (errno=N); startup refused` | The flag could not be written and fsynced, so replaying into a torn tree would be unsafe. Nothing was changed. | Fix the cause (disk space, permissions, I/O) and start again. |
@@ -242,7 +244,7 @@ Startup log lines (stderr and the log, subsystem `reindex`):
 | `BTHEAL-REBUILD <path>/<obj>: rebuild failed (errno=N); serving by scan, writes refused, retrying` | The startup rebuild failed. Startup continues with the object DEGRADED and the flag kept. | As above. |
 | `BTHEAL-FLAG <dir>/<obj>: heal flag write failed (errno=N); retrying` | The healer could not make the flag durable. The object is DEGRADED until a write succeeds. | Fix the I/O cause. |
 | `BMHEAL-SHUTDOWN: a bitmap flush failed; clean-shutdown stamp withheld` | At clean stop a cached bitmap could not be flushed; a heal marker is written for it and the stamp is withheld, so the next start verifies and rebuilds that shard. If the marker write also failed (the log then says so), run `reindex <dir> <obj>`. | None; or `reindex`. |
-| `BTHEAL-SHUTDOWN: a heal flag could not be made durable; clean-shutdown stamp withheld` | At clean stop a flag could not be written; the next start treats the stop as unclean and verifies. | None. |
+| `BTHEAL-SHUTDOWN: a heal flag could not be made durable; clean-shutdown stamp withheld` | At clean stop a flag could not be written; the next start treats the stop as unclean. | None. |
 | `BTHEAL-OVERFLOW <dir>/<obj>: no table slot to quarantine (<reason>); run reindex <dir> <obj>` | More objects were damaged than the heal table holds (object count + 64). The fault is reported, nothing quarantines the object. | Run `reindex <dir> <obj>`. |
 | `BTHEAL: healer thread not started (<err>); quarantined objects wait for a restart` | The thread could not be created. | Restart; check thread limits. |
 

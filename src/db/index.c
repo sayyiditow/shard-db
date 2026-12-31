@@ -1510,6 +1510,12 @@ static int index_conf_replaces_legacy_bare(const char *canonical,
 static _Atomic int g_index_spill_open_fail_errno;
 static _Atomic int g_index_conf_publish_fail_stage;
 
+/* 1 = spill files cannot be created, 2 = spill buffers cannot be written. */
+static _Atomic int g_index_spill_write_fail;
+void index_test_spill_write_fail(int mode) {
+    atomic_store(&g_index_spill_write_fail, mode);
+}
+
 void index_test_spill_open_fail_errno(int err) {
     atomic_store_explicit(&g_index_spill_open_fail_errno, err,
                           memory_order_release);
@@ -2233,6 +2239,12 @@ typedef struct {
 /* === Spill file helpers ==================================================== */
 
 static int spill_writer_open(SpillWriter *sw, const char *path) {
+#ifdef TEST_BUILD
+    if (atomic_load(&g_index_spill_write_fail) == 1) {
+        sw->fd = -1;
+        errno = EACCES;
+    } else
+#endif
     sw->fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (sw->fd < 0) {
         LOG_ERROR(LOG_SUB_REINDEX, "spill_writer_open: open failed for %s: %s", path, strerror(errno));
@@ -2249,6 +2261,13 @@ static int spill_writer_open(SpillWriter *sw, const char *path) {
 
 static int spill_writer_drain(SpillWriter *sw) {
     if (sw->wbuf_used == 0) return 0;
+#ifdef TEST_BUILD
+    if (atomic_load(&g_index_spill_write_fail) == 2) {
+        LOG_ERROR(LOG_SUB_REINDEX, "spill_writer_drain: injected write failure");
+        errno = ENOSPC;
+        return -1;
+    }
+#endif
     const uint8_t *p = sw->wbuf;
     size_t left = sw->wbuf_used;
     while (left > 0) {
@@ -2269,6 +2288,7 @@ static int spill_writer_drain(SpillWriter *sw) {
 }
 
 static int spill_writer_put(SpillWriter *sw, const void *data, size_t len) {
+    if (!sw->wbuf) return -1;               /* the file was never opened */
     if (sw->wbuf_used + len > SPILL_WRITE_BUF_BYTES) {
         if (spill_writer_drain(sw) != 0) return -1;
         if (len > SPILL_WRITE_BUF_BYTES) {
@@ -2323,13 +2343,17 @@ static int spill_writer_write_run(SpillWriter *sw, BtEntry *entries, uint32_t co
     return 0;
 }
 
-static void spill_writer_close(SpillWriter *sw) {
-    if (sw->wbuf_used > 0) spill_writer_drain(sw);
-    if (sw->fd >= 0) close(sw->fd);
+/* -1 when the buffered tail or the file could not be written: the spill is
+   then incomplete and must not be merged. */
+static int spill_writer_close(SpillWriter *sw) {
+    int rc = 0;
+    if (sw->wbuf && sw->wbuf_used > 0) rc = spill_writer_drain(sw);
+    if (sw->fd >= 0 && close(sw->fd) != 0) rc = -1;
     free(sw->wbuf);
     sw->wbuf = NULL;
     sw->fd = -1;
     sw->wbuf_used = 0;
+    return rc;
 }
 
 /* === Spill run reader ====================================================== */
@@ -2515,7 +2539,7 @@ static int index_spill_open(const char *path) {
    earlier sibling. */
 static int validate_index_spill_file(const char *path) {
     int fd = index_spill_open(path);
-    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    if (fd < 0) return -1;      /* every worker created every spill file */
     struct stat st;
     if (fstat(fd, &st) != 0) {
         int saved_errno = errno;
@@ -4511,10 +4535,15 @@ static void *seg_scan_worker(void *arg) {
 
     /* Final flush of btree/trigram buffers; drain+close bitmap append files. */
     for (int fi = 0; fi < w->n_fields; fi++) {
-        if (w->descs[fi].type == MF_BITMAP)
-            spill_writer_close(&w->bm_writers[fi]);
-        else
-            mf_flush_field(&w->fields[fi], w->splits, w->idx_n);
+        if (w->descs[fi].type == MF_BITMAP) {
+            if (spill_writer_close(&w->bm_writers[fi]) != 0) w->had_error = 1;
+            continue;
+        }
+        MFWorkerField *f = &w->fields[fi];
+        mf_flush_field(f, w->splits, w->idx_n);
+        /* Close here, not in the free: small spills are written only now. */
+        for (int s = 0; s < w->idx_n; s++)
+            if (spill_writer_close(&f->spill_writers[s]) != 0) f->had_error = 1;
     }
     return NULL;
 }
