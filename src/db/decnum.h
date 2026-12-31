@@ -198,5 +198,26 @@ size_t dec_payload_len(const dec_t *d);
 dec_status dec_pack(const dec_t *d, uint8_t *out, size_t cap,
                     size_t *out_len);
 dec_status dec_unpack(const uint8_t *buf, size_t len, dec_t *out);
+/* Fast shared packed-format helpers (bounded/fixed numeric paths).
+   dec_pack_coeff writes the canonical packed payload for a nonzero or zero
+   coefficient given as a most-significant-first ASCII digit string (no
+   leading/trailing zero; ndigits==0 means zero) and exponent m = power of
+   ten of the least-significant digit. dscale is the display scale.
+   dec_validate_payload validates a canonical payload without building limbs.
+   dec_validate_fixed_payload additionally enforces 0 <= scale <= precision:
+   display scale equals scale, no rounding change (m >= -scale), and integer
+   digits <= precision - scale.
+   dec_payload_text_len/dec_payload_to_text format a valid payload directly
+   at its header display scale, matching dec_text_len/dec_to_text. Malformed
+   payloads return -1; dec_payload_to_text writes only when cap fits. */
+dec_status dec_pack_coeff(dec_sign sign, const char *digits, size_t ndigits,
+                          int32_t m, int32_t dscale, uint8_t *out,
+                          size_t cap, size_t *out_len);
+dec_status dec_validate_payload(const uint8_t *buf, size_t len);
+dec_status dec_validate_fixed_payload(const uint8_t *buf, size_t len,
+                                      int32_t precision, int32_t scale);
+int dec_payload_text_len(const uint8_t *buf, size_t len, size_t *out_len);
+int dec_payload_to_text(const uint8_t *buf, size_t len, char *out,
+                        size_t cap, size_t *used);
 
 #endif /* DECNUM_H */

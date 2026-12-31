@@ -221,6 +221,21 @@ static int test_computed_update_packed_run(void) {
     ASSERT_CONTAINS(resp, "{hello}", "varchar brace stays literal");
     free(resp); resp = NULL;
 
+    /* Zero plus a delta far below half a cent, written with more
+       fraction digits than the fast path can scale: stays 0.00. */
+    tc_request(tc, "{\"mode\":\"update\",\"dir\":\"default\",\"object\":\"cpp\","
+        "\"key\":\"c1\",\"value\":{\"price\":\"0.00\"}}", &resp);
+    free(resp); resp = NULL;
+    tc_request(tc, "{\"mode\":\"update\",\"dir\":\"default\",\"object\":\"cpp\","
+        "\"key\":\"c1\",\"value\":{\"price\":{\"$incr\":"
+        "\"0.000069999999999999999999999999999999999999\"}},"
+        "\"return_record\":true}", &resp);
+    ASSERT_CONTAINS(resp, "\"price\":0.00",
+                    "long-fraction increment rounds to zero");
+    ASSERT_TRUE(resp && SAFE_STRSTR(resp, "0.01") == NULL,
+                "long-fraction increment does not add a cent");
+    free(resp); resp = NULL;
+
     /* 11. $copy source names are escaped — the error response stays
            valid JSON (a raw quote in the name must not break the wire). */
     tc_request(tc, "{\"mode\":\"update\",\"dir\":\"default\",\"object\":\"cpp\","
@@ -362,6 +377,92 @@ static int test_computed_update_packed_run(void) {
     ASSERT_TRUE(resp && SAFE_STRSTR(resp, "update failed") == NULL,
                 "fallback no longer used after fault cleared");
     free(resp); resp = NULL;
+
+    /* 18. Numeric $incr long-fraction / double-sign regressions.
+           A delta with >38 fractional digits must not overflow the fast
+           scaling divisor (SIGFPE) or round to a wrong stored value; a
+           quoted delta with two signs must be rejected; and a bounded
+           numeric field must still refuse >16,383 fractional digits. */
+    tc_request(tc, "{\"mode\":\"update\",\"dir\":\"default\",\"object\":\"cpp\","
+        "\"key\":\"c1\",\"value\":{\"price\":\"0.00\"}}", &resp);
+    free(resp); resp = NULL;
+    {
+        static const int pads[] = {41, 80, 129};
+        for (size_t pi = 0; pi < sizeof(pads)/sizeof(pads[0]); pi++) {
+            char delta[256], req[1024];
+            size_t d = 0;
+            delta[d++] = '0'; delta[d++] = '.';
+            for (int z = 0; z < pads[pi]; z++) delta[d++] = '0';
+            delta[d++] = '1'; delta[d] = '\0';
+            int n = snprintf(req, sizeof(req),
+                "{\"mode\":\"update\",\"dir\":\"default\",\"object\":\"cpp\","
+                "\"key\":\"c1\",\"value\":{\"price\":{\"$incr\":\"%s\"}}}",
+                delta);
+            ASSERT_TRUE(n > 0 && (size_t)n < sizeof(req), "build long-fraction $incr");
+            if (n > 0 && (size_t)n < sizeof(req)) {
+                tc_request(tc, req, &resp);
+                ASSERT_CONTAINS(resp, "\"status\":\"updated\"",
+                                "long-fraction $incr accepted");
+                free(resp); resp = NULL;
+                tc_request(tc, "{\"mode\":\"get\",\"dir\":\"default\","
+                    "\"object\":\"cpp\",\"key\":\"c1\"}", &resp);
+                ASSERT_CONTAINS(resp, "\"price\":0.00",
+                                "long-fraction $incr stays 0.00");
+                free(resp); resp = NULL;
+            }
+        }
+    }
+    tc_request(tc, "{\"mode\":\"update\",\"dir\":\"default\",\"object\":\"cpp\","
+        "\"key\":\"c1\",\"value\":{\"price\":\"10.00\"}}", &resp);
+    free(resp); resp = NULL;
+    {
+        static const char *bad_signs[] = {"+-5", "-+5", "++5", "--5"};
+        for (size_t si = 0; si < sizeof(bad_signs)/sizeof(bad_signs[0]); si++) {
+            char req[512];
+            int n = snprintf(req, sizeof(req),
+                "{\"mode\":\"update\",\"dir\":\"default\",\"object\":\"cpp\","
+                "\"key\":\"c1\",\"value\":{\"price\":{\"$incr\":\"%s\"}}}",
+                bad_signs[si]);
+            ASSERT_TRUE(n > 0 && (size_t)n < sizeof(req), "build double-sign $incr");
+            if (n > 0 && (size_t)n < sizeof(req)) {
+                tc_request(tc, req, &resp);
+                ASSERT_CONTAINS(resp, "\"error\"", "double-sign $incr rejected");
+                free(resp); resp = NULL;
+            }
+        }
+        tc_request(tc, "{\"mode\":\"get\",\"dir\":\"default\","
+            "\"object\":\"cpp\",\"key\":\"c1\"}", &resp);
+        ASSERT_CONTAINS(resp, "\"price\":10.00", "double-sign left value unchanged");
+        free(resp); resp = NULL;
+    }
+    {
+        const int frac = 16384;
+        size_t cap = (size_t)frac + 256;
+        char *req = malloc(cap);
+        ASSERT_NOT_NULL(req, "allocate over-wide fraction request");
+        if (req) {
+            size_t off = 0;
+            int ok = tu_appendf(req, cap, &off,
+                "{\"mode\":\"update\",\"dir\":\"default\",\"object\":\"cpp\","
+                "\"key\":\"c1\",\"value\":{\"price\":\"0.") == 0;
+            for (int z = 0; ok && z < frac; z++)
+                ok = tu_appendf(req, cap, &off, "0") == 0;
+            if (ok) ok = tu_appendf(req, cap, &off, "1\"}}") == 0;
+            ASSERT_TRUE(ok, "build over-wide fraction request");
+            if (ok) {
+                tc_request(tc, req, &resp);
+                ASSERT_CONTAINS(resp, "\"error\"",
+                                "bounded numeric refuses >16383 fraction digits");
+                free(resp); resp = NULL;
+            }
+            free(req);
+        }
+        tc_request(tc, "{\"mode\":\"get\",\"dir\":\"default\","
+            "\"object\":\"cpp\",\"key\":\"c1\"}", &resp);
+        ASSERT_CONTAINS(resp, "\"price\":10.00",
+                        "over-wide fraction left value unchanged");
+        free(resp); resp = NULL;
+    }
 
     tc_close(tc);
     test_env_stop(&env);

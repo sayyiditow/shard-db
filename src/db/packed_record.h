@@ -70,7 +70,31 @@ dec_status pkr_compose_measured(const PkrSchema *schema, const PkrCell *cells,
  * for present-empty varchar. pkr_span requires an unchanged validated view. */
 dec_status pkr_view(const PkrSchema *schema, const uint8_t *value, size_t n,
                     uint8_t flags, PkrView *out);
+/* Trusted variants: caller already proved schema_ok(schema) once. Same
+   record validation, skipping the per-call O(nfields) schema walk. */
+dec_status pkr_view_trusted(const PkrSchema *schema, const uint8_t *value,
+                            size_t n, uint8_t flags, PkrView *out);
 dec_status pkr_span(const PkrView *view, size_t index, PkrSpan *out);
+dec_status pkr_span_trusted(const PkrView *view, size_t index, PkrSpan *out);
+/* Fast exact encoder for a bounded numeric/currency field (non-bare,
+   0 <= scale <= precision <= PKR_NUMERIC_FAST_MAX_PREC) or a short bare
+   numeric: simple decimal text -> canonical packed payload, no decnum
+   allocation. Returns 1 encoded, 0 fall back to the general decnum path
+   (non-simple text, overflow, out of domain, or too many fraction digits). */
+#if defined(__SIZEOF_INT128__)
+#define PKR_NUMERIC_FAST_MAX_PREC 38
+#else
+#define PKR_NUMERIC_FAST_MAX_PREC 19
+#endif
+int pkr_numeric_fast_encode(const PkrField *f, const char *text, size_t n,
+                            uint8_t *out, size_t cap, size_t *used,
+                            char *err, size_t errsz);
+/* Fast exact $incr for bounded fixed-scale numerics (0<=S<=P<=max above):
+   old packed payload + simple decimal delta -> new canonical packed
+   payload; returns 1 handled, 0 fall back to the general decnum path. */
+int pkr_numeric_fast_increment(const PkrField *f, const uint8_t *oldp,
+                               size_t oldlen, const char *delta, size_t dlen,
+                               uint8_t *out, size_t cap, size_t *used);
 /* Pure structural metadata check; no allocation. Returns DEC_OK or
  * DEC_ERR_INVALID, including for NULL. Does not inspect any record bytes. */
 dec_status pkr_schema_validate(const PkrSchema *schema);

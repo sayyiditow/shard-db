@@ -25,7 +25,7 @@ static uint32_t packed_fixed_width(const TypedField *f){
     default:return 0;
     }
 }
-static int packed_schema_ok(const TypedSchema *ts) {
+static int packed_schema_ok_full(const TypedSchema *ts) {
     if (!ts || !ts->typed || ts->nfields < 1 || ts->nfields > MAX_FIELDS ||
         ts->packed.nfields != (uint32_t)ts->nfields ||
         ts->packed.prefix != (uint32_t)ts->nullmap_prefix ||
@@ -45,10 +45,19 @@ static int packed_schema_ok(const TypedSchema *ts) {
     }
     return 1;
 }
+static int packed_schema_ok(const TypedSchema *ts) {
+    if (!ts) return 0;
+    if (ts->packed_valid == 1) return 1;
+    return packed_schema_ok_full(ts);
+}
 int typed_schema_bind_packed(TypedSchema *ts,const char *const *types,
                               size_t n,char *err,size_t errsz) {
     if (!ts||!types||!ts->typed||n<1||n>MAX_FIELDS||n!=(size_t)ts->nfields)
         return row_error(err,errsz,EINVAL,"invalid packed schema");
+    /* Re-binding may follow in-place schema edits; never carry a cached
+       validity bit across a bind. Only the trusted schema loader marks a
+       finished immutable schema valid. */
+    ts->packed_valid = 0;
     PkrField fields[MAX_FIELDS];enum FieldType kinds[MAX_FIELDS];
     for(size_t i=0;i<n;i++){
         const TypedField *field=&ts->fields[i];
@@ -109,7 +118,9 @@ int typed_row_open(const TypedSchema *ts,const uint8_t *value,size_t len,
         errno=EINVAL;return -1;}
     TypedRowView v={0};v.schema=ts;v.value=value;v.len=len;v.hdr2=hdr2;
     if(!packed_schema_ok(ts)){errno=EILSEQ;return -1;}
-    dec_status st=pkr_view(&ts->packed,value,len,hdr2,&v.packed);
+    dec_status st=ts->packed_valid==1
+        ? pkr_view_trusted(&ts->packed,value,len,hdr2,&v.packed)
+        : pkr_view(&ts->packed,value,len,hdr2,&v.packed);
     if(st!=DEC_OK){errno=st==DEC_ERR_NOMEM?ENOMEM:EILSEQ;return -1;}
     v.base=value+ts->packed.prefix;v.region=len-ts->packed.prefix;
     v.bitmap=value+1;v.bitmap_bytes=(int)ts->packed.prefix-1;
@@ -119,7 +130,10 @@ int typed_row_span(const TypedRowView *v,size_t index,TypedRowSpan *out) {
     if(!out){errno=EINVAL;return -1;}memset(out,0,sizeof(*out));
     if(!v||!v->schema||index>=(size_t)v->schema->nfields){errno=EINVAL;return -1;}
     {
-        PkrSpan p;if(pkr_span(&v->packed,index,&p)!=DEC_OK){errno=EILSEQ;return -1;}
+        PkrSpan p;dec_status sst = v->schema->packed_valid==1
+            ? pkr_span_trusted(&v->packed,index,&p)
+            : pkr_span(&v->packed,index,&p);
+        if(sst!=DEC_OK){errno=EILSEQ;return -1;}
         out->data=p.data;out->len=p.len;out->is_null=p.state==PKR_NULL;
         out->complete=1;return 0;
     }
@@ -236,19 +250,28 @@ static int prepared_set(TypedPrepared *p,size_t i,const TypedInput *in,int borro
         }
         used=n;
     }else if(pf->kind==PKR_NUMERIC){
-        dec_t a,b;uint16_t ab[DEC_INLINE_LIMBS],bb[DEC_INLINE_LIMBS];
-        dec_init_buf(&a,ab,DEC_INLINE_LIMBS);dec_init_buf(&b,bb,DEC_INLINE_LIMBS);
-        dec_status st=dec_parse(text,n,&a,err,cap);const dec_t *value=&a;
-        if(st==DEC_OK&&!pf->bare){
-            st=dec_apply_precision(&a,pf->precision,pf->scale,&b,err,cap);value=&b;}
-        if(st==DEC_OK){
-            used=dec_payload_len(value);
-            if(used>pf->payload_max)st=DEC_ERR_RANGE;
-            else{bytes=cell_buf(p,used,&own);if(!bytes)st=DEC_ERR_NOMEM;
-                else st=dec_pack(value,bytes,used,&used);}
+        uint8_t fastbuf[64]; size_t fastlen=0;
+        if(pkr_numeric_fast_encode(pf,text,n,fastbuf,sizeof fastbuf,&fastlen,err,cap)){
+            if(fastlen>pf->payload_max){errno=EINVAL;goto done;}
+            bytes=cell_buf(p,fastlen,&own);
+            if(!bytes){errno=ENOMEM;goto done;}
+            memcpy(bytes,fastbuf,fastlen);
+            used=fastlen;
+        }else{
+            dec_t a,b;uint16_t ab[DEC_INLINE_LIMBS],bb[DEC_INLINE_LIMBS];
+            dec_init_buf(&a,ab,DEC_INLINE_LIMBS);dec_init_buf(&b,bb,DEC_INLINE_LIMBS);
+            dec_status st=dec_parse(text,n,&a,err,cap);const dec_t *value=&a;
+            if(st==DEC_OK&&!pf->bare){
+                st=dec_apply_precision(&a,pf->precision,pf->scale,&b,err,cap);value=&b;}
+            if(st==DEC_OK){
+                used=dec_payload_len(value);
+                if(used>pf->payload_max)st=DEC_ERR_RANGE;
+                else{bytes=cell_buf(p,used,&own);if(!bytes)st=DEC_ERR_NOMEM;
+                    else st=dec_pack(value,bytes,used,&used);}
+            }
+            dec_free(&b);dec_free(&a);
+            if(st!=DEC_OK){errno=st==DEC_ERR_NOMEM?ENOMEM:EINVAL;goto done;}
         }
-        dec_free(&b);dec_free(&a);
-        if(st!=DEC_OK){errno=st==DEC_ERR_NOMEM?ENOMEM:EINVAL;goto done;}
     }else{
         /* R4: no sentinel downgrade and no separate enum pre-check —
            row_encode_fixed reaches encode_field_checked, which enforces
@@ -628,6 +651,22 @@ static int row_compute_apply(TypedPrepared *p,const SlotcaskOldRecord *old,
             literal=decoded;
         }
         int rc=-1;char text[128];
+        if(pf->kind==PKR_NUMERIC && !pf->bare && pf->scale>=0 &&
+           pf->scale<=pf->precision &&
+           pf->precision<=PKR_NUMERIC_FAST_MAX_PREC){
+            uint8_t pay[64];size_t plen=0;
+            if(pkr_numeric_fast_increment(pf,sp.data,sp.len,literal,length,
+                                          pay,sizeof pay,&plen)){
+                char numtxt[128];size_t tl=0;
+                if(dec_payload_to_text(pay,plen,numtxt,sizeof numtxt,&tl)==0){
+                    TypedInput in={numtxt,tl,1,0,0};
+                    rc=typed_prepared_set(p,(size_t)i,&in,err,cap);
+                    free(decoded);
+                    if(rc)return -1;
+                    continue;
+                }
+            }
+        }
         if(f->type==FT_FLOAT||f->type==FT_DOUBLE){
             char *operand=malloc(length+1);
             if(!operand){free(decoded);return row_error(err,cap,ENOMEM,"oom");}
@@ -988,6 +1027,9 @@ typedef struct {
     const char *data;
     size_t len;
     int quoted, numeric;
+    const uint8_t *numeric_payload;
+    size_t numeric_payload_len;
+    int numeric_fast;
     char fixed[512];
     dec_t decimal;
 } RowText;
@@ -1002,9 +1044,17 @@ static int row_text_open(const TypedRowView *view,size_t index,RowText *text){
         text->data=(const char*)span.data;text->len=span.len;text->quoted=1;return 0;
     }
     if(pf->kind==PKR_NUMERIC){
+        size_t cap=0;
+        if(dec_payload_text_len(span.data,span.len,&cap)==0 && cap>0){
+            text->numeric=1;text->numeric_fast=1;
+            text->numeric_payload=span.data;
+            text->numeric_payload_len=span.len;
+            text->len=cap-1;
+            return 0;
+        }
         dec_status st=dec_unpack(span.data,span.len,&text->decimal);
         if(st!=DEC_OK){errno=st==DEC_ERR_NOMEM?ENOMEM:EILSEQ;return -1;}
-        size_t cap=dec_text_len(&text->decimal);
+        cap=dec_text_len(&text->decimal);
         if(!cap){errno=EILSEQ;return -1;}
         text->numeric=1;text->len=cap-1;return 0;
     }
@@ -1056,6 +1106,11 @@ static int row_text_length(const RowText *text,int json,size_t *out){
 static int row_text_write(const RowText *text,int json,char *out,size_t cap,size_t *used){
     *used=0;
     if(text->numeric){
+        if(text->numeric_fast){
+            if(dec_payload_to_text(text->numeric_payload,text->numeric_payload_len,
+                                   out,cap,used)!=0){errno=EOVERFLOW;return -1;}
+            return 0;
+        }
         dec_status st=dec_to_text(&text->decimal,out,cap,used);
         if(st!=DEC_OK){errno=EOVERFLOW;return -1;}return 0;
     }

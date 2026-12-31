@@ -1928,7 +1928,7 @@ static int bulk_chunk_need(const BulkChunkPlan *p,size_t rows,size_t *need_out){
     for(size_t i=0;i<rows;i++){
         int sh=p->shards?p->shards[i]:0;
         if(!groups||sh!=last){
-            if(groups&&p->nidx)bridge_sum=need_add(bridge_sum,typed_bulk_index_bridge_bytes(in_shard));
+            if(groups&&p->nidx)bridge_sum=need_add(bridge_sum,typed_bulk_index_bridge_bytes(in_shard,p->nidx));
             groups++;in_shard=0;last=sh;
         }
         in_shard++;
@@ -1939,7 +1939,7 @@ static int bulk_chunk_need(const BulkChunkPlan *p,size_t rows,size_t *need_out){
         if(p->sc->max_value>=0&&new_len>(size_t)p->sc->max_value)new_len=(size_t)p->sc->max_value;
         bulk_need_add(&acc,sh,new_len,old_len,base,1);
     }
-    if(groups&&p->nidx)bridge_sum=need_add(bridge_sum,typed_bulk_index_bridge_bytes(in_shard));
+    if(groups&&p->nidx)bridge_sum=need_add(bridge_sum,typed_bulk_index_bridge_bytes(in_shard,p->nidx));
     acc.ninputs=groups;
     size_t total=0;
     bulk_need_total(&acc,NULL,NULL,&total);
@@ -2511,7 +2511,7 @@ static int typed_bulk_command(const char *root,const char *object,
             reserve=over?SIZE_MAX:groups*sizeof(void*);
             for(int sh=0;sh<sc->splits&&!over;sh++){
                 if(!b.shard_n[sh])continue;
-                size_t bb=typed_bulk_index_bridge_bytes(b.shard_n[sh]);
+                size_t bb=typed_bulk_index_bridge_bytes(b.shard_n[sh],nidx);
                 if(bb>SIZE_MAX-reserve){over=1;reserve=SIZE_MAX;}else reserve+=bb;
             }
             if(bulk_take(&b.memory,reserve)){free(inputs);free(cells);free(recs);goto fail;}
@@ -2661,7 +2661,7 @@ static int typed_bulk_command(const char *root,const char *object,
         if(matched&&o->mvlens){
             size_t bridge_sum=0;
             if(nidx)for(size_t g=0;g<groups;g++)
-                bridge_sum=need_add(bridge_sum,typed_bulk_index_bridge_bytes(inputs[g].nrecs));
+                bridge_sum=need_add(bridge_sum,typed_bulk_index_bridge_bytes(inputs[g].nrecs,nidx));
             size_t fixed_calc=bulk_matched_fixed_charges(b.count,groups,bridge_sum,nidx);
             assert(fixed_calc==used_now);
         }
