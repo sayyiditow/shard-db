@@ -477,3 +477,34 @@ static int test_bitmap_padding_count_run(void) {
 }
 
 TEST_REGISTER("test-bitmap-padding-count", test_bitmap_padding_count_run)
+
+/* A failed existence check is not "no file": creating over the path would
+   replace a live bitmap with an empty one. */
+static int test_bitmap_stat_error_keeps_file_run(void) {
+    bm_cache_init(8);
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/shard-db-bm-stat-%d.bm", (int)getpid());
+    bh_make(path, K_ENUM);
+
+    bm_test_fail_stat_next(EIO);
+    errno = 0;
+    BitmapShard *bm = bm_open(path, 64, 1, 0, 0, 1);
+    int e = errno;
+    ASSERT_TRUE(bm == NULL, "open fails");
+    ASSERT_EQ_INT(e, EIO, "with the check's errno");
+    if (bm) bm_close(bm);
+
+    bm = bm_open(path, 0, 0, 0, 0, 0);
+    ASSERT_NOT_NULL(bm, "file still opens");
+    if (bm) {
+        ASSERT_EQ_INT((int)bm_count(bm, (const uint8_t *)"green", 5), 1,
+                      "values survive");
+        bm_close(bm);
+    }
+    bm_cache_invalidate(path);
+    unlink(path);
+    return t_ctx->failed ? 1 : 0;
+}
+
+TEST_REGISTER("test-bitmap-stat-error-keeps-file",
+              test_bitmap_stat_error_keeps_file_run)

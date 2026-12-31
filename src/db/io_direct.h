@@ -94,6 +94,8 @@ void od_test_force_probe_untrusted(int on);
 uint64_t od_test_probe_count(void);
 void od_test_probe_cache_reset(void);
 void od_test_resync_bytes_reset(void);
+void od_test_read_faults(size_t cap, off_t eof_at);
+void od_test_leaf_scan_hook(void (*hook)(void));
 #endif
 
 /* ---------------------------------------------------------------------------

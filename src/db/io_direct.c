@@ -150,6 +150,39 @@ void od_test_resync_bytes_reset(void) {
 }
 #endif /* TEST_BUILD */
 
+#ifdef TEST_BUILD
+/* Fault seam (test-odirect-short-read): cap the bytes one scan read returns,
+   and make reads at or past an offset return 0. 0 = off. */
+static _Atomic size_t g_od_read_cap = 0;
+static _Atomic long long g_od_read_eof_at = 0;
+
+void od_test_read_faults(size_t cap, off_t eof_at) {
+    atomic_store(&g_od_read_cap, cap);
+    atomic_store(&g_od_read_eof_at, (long long)eof_at);
+}
+#endif /* TEST_BUILD */
+
+#ifdef TEST_BUILD
+/* test-odirect-leaf-scan-republish: runs between the btree scan's first and
+   second look at the file. */
+static void (*g_od_leaf_scan_hook)(void);
+
+void od_test_leaf_scan_hook(void (*hook)(void)) {
+    g_od_leaf_scan_hook = hook;
+}
+#endif /* TEST_BUILD */
+
+static ssize_t od_scan_pread(int fd, void *buf, size_t len, off_t off)
+{
+#ifdef TEST_BUILD
+    size_t cap = atomic_load(&g_od_read_cap);
+    long long eof_at = atomic_load(&g_od_read_eof_at);
+    if (eof_at > 0 && (long long)off >= eof_at) return 0;
+    if (cap > 0 && len > cap) len = cap;
+#endif
+    return pread(fd, buf, len, off);
+}
+
 /* ============================================================
  * SEEK_DATA trust probe (hole-aware wide resync support)
  * ========================================================= */
@@ -362,32 +395,29 @@ int seg_resync_wide_fd(int fd, const char *path, off_t file_size,
             buf = nb;
             buf_cap = want;
         }
-        /* EINTR-safe pread; a short read happens only at EOF. */
+        /* EINTR-safe pread of the whole span. */
         size_t got_total = 0;
         while (got_total < want) {
-            ssize_t got = pread(fd, buf + got_total, want - got_total,
+            ssize_t got = od_scan_pread(fd, buf + got_total, want - got_total,
                                 start + (off_t)got_total);
-            if (got < 0) {
-                if (errno == EINTR) continue;
+            if (got <= 0) {
+                if (got < 0 && errno == EINTR) continue;
 #ifdef TEST_BUILD
                 g_od_resync_bytes_read += got_total;
 #endif
-                int e = errno;
+                int e = got < 0 ? errno : EIO;
                 rc_found = -1;
                 free(buf);                    /* done: frees again; null it */
                 buf = NULL;
                 errno = e;
                 goto done;
             }
-            if (got == 0) break;
 #ifdef TEST_BUILD
             g_od_resync_bytes_read += (uint64_t)got;
 #endif
             got_total += (size_t)got;
         }
         size_t n = got_total;
-        if (n < want)
-            file_size = start + (off_t)n;     /* file shrank/short read = EOF */
         size_t rel = 0;
         if (seg_scan_varlen_resync_graves(buf, n, 0, max_slot_size, n, &rel)) {
             *out_off = start + (off_t)rel;
@@ -551,6 +581,32 @@ void *od_alloc_buf(void)
     return p;
 }
 
+/* Read at least `expect` bytes at `off` (`len` >= expect is the aligned
+   request). A short count is not the end of the data: keep reading, buffered,
+   since the next offset may be unaligned. A 0 return before `expect` is an
+   I/O error (scanned files never shrink), never a clean end of scan.
+   Returns the byte count, or -1 with errno set. */
+static ssize_t od_read_full(int fd, uint8_t *buf, size_t len, off_t off,
+                            size_t expect)
+{
+    size_t done = 0;
+    while (done < expect) {
+        ssize_t got = od_scan_pread(fd, buf + done, len - done,
+                                    off + (off_t)done);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (got == 0) {
+            errno = EIO;
+            return -1;
+        }
+        done += (size_t)got;
+        if (done < expect) od_disable_odirect(fd);
+    }
+    return (ssize_t)done;
+}
+
 /* ============================================================
  * Double-buffer state machine
  * ========================================================= */
@@ -620,7 +676,8 @@ static void *prefetch_worker(void *arg)
         if (want_a > odirect_buf_size) want_a = odirect_buf_size;
         pthread_mutex_unlock(&c->lock);
 
-        ssize_t got = pread(c->fd, c->buf[inactive], want_a, off);
+        ssize_t got = od_read_full(c->fd, c->buf[inactive], want_a, off,
+                                   want < want_a ? want : want_a);
 
         pthread_mutex_lock(&c->lock);
         if (c->worker_quit) break;
@@ -695,7 +752,8 @@ static int dbctx_init(DbCtx *c, int fd, off_t file_size, off_t start_off, int si
         if (wanta > odirect_buf_size) wanta = odirect_buf_size;
     }
 
-    ssize_t got = pread(fd, c->buf[0], wanta, start_off);
+    size_t expect = (size_t)remain < wanta ? (size_t)remain : wanta;
+    ssize_t got = od_read_full(fd, c->buf[0], wanta, start_off, expect);
     if (got < 0) {
         int e = errno;
         free(c->buf[0]); free(c->buf[1]);
@@ -869,16 +927,15 @@ static int od_varlen_resume_target(int fd, const char *seg_path,
     if (!buf) return -1;
     size_t got_total = 0;
     while (got_total < avail) {
-        ssize_t got = pread(fd, buf + got_total, avail - got_total,
+        ssize_t got = od_scan_pread(fd, buf + got_total, avail - got_total,
                             target + (off_t)got_total);
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            int e = errno;
+        if (got <= 0) {
+            if (got < 0 && errno == EINTR) continue;
+            int e = got < 0 ? errno : EIO;
             free(buf);
             errno = e;
             return -1;
         }
-        if (got == 0) break;
         got_total += (size_t)got;
     }
     size_t rec_size;
@@ -933,10 +990,11 @@ static int od_varlen_resync_find(int fd, const char *seg_path, off_t file_size,
 
     size_t got_total = 0;
     while (got_total < read_cap) {
-        ssize_t got = pread(fd, buf + got_total, read_cap - got_total,
+        ssize_t got = od_scan_pread(fd, buf + got_total, read_cap - got_total,
                              aligned_off + (off_t)got_total);
-        if (got < 0) {
-            if (errno == EINTR) continue;
+        if (got <= 0) {
+            if (got < 0 && errno == EINTR) continue;
+            if (got == 0) errno = EIO;
             LOG_ERROR(LOG_SUB_SLOTCASK,
                       "od_varlen_resync_find: %s pread failed at %lld: %s",
                       seg_path, (long long)(aligned_off + (off_t)got_total),
@@ -944,7 +1002,6 @@ static int od_varlen_resync_find(int fd, const char *seg_path, off_t file_size,
             free(buf);
             return -1;
         }
-        if (got == 0) break;
 #ifdef TEST_BUILD
         g_od_resync_bytes_read += (uint64_t)got;
 #endif
@@ -1449,18 +1506,29 @@ int btree_leaf_scan_o_direct(const char *btree_path,
     if (btree_test_walk_open_fails(btree_path)) return -EIO;
 #endif
 
+    /* Open first and size the open file: a bulk merge renames a new shard
+       over the path while scans run. */
+    int fd = od_open(btree_path);
+    if (fd < 0) return -errno;
+#ifdef TEST_BUILD
+    if (g_od_leaf_scan_hook) g_od_leaf_scan_hook();
+#endif
     struct stat st;
-    if (stat(btree_path, &st) != 0) return -errno;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
     off_t file_size = st.st_size;
 
     int page_sz = bt_page_size;
     if (page_sz < 512) page_sz = 4096;
     /* A valid shard is at least header + root leaf (2 pages); a zero-size
        or truncated file is damage (creation is atomic), not "absent". */
-    if (file_size < (off_t)page_sz) return -EINVAL;
-
-    int fd = od_open(btree_path);
-    if (fd < 0) return -errno;
+    if (file_size < (off_t)page_sz) {
+        close(fd);
+        return -EINVAL;
+    }
 
     /* Stream-decode strategy.
      *
