@@ -838,6 +838,14 @@ void durability_test_msync_reset(void);
 void durability_test_msync_fail_next(int count, int err);
 void durability_test_msync_fail_on_call(int call_number, int err);
 void durability_test_msync_counts(int *succeeded, int *failed);
+/* Fail syncs of cached keyfile / segment entries, chosen by kind and path
+   suffix (NULL: any), without making the system call. */
+typedef enum { DUR_SYNC_KF, DUR_SYNC_SEG } DurSyncKind;
+void durability_test_sync_fail(DurSyncKind kind, const char *path_suffix,
+                               int count, int err);
+int  durability_test_sync_take(DurSyncKind kind, const char *path); /* errno or 0 */
+int  durability_test_sync_failed_count(void);
+void durability_test_sync_reset(void);
 void durability_test_fsync_reset(void);
 void durability_test_fsync_fail_on_call(int call_number, int err);
 void index_test_spill_open_fail_errno(int err);

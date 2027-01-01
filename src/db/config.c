@@ -6268,9 +6268,12 @@ void schema_caches_shutdown(void) {
 void test_reset_caches(void) {
     schema_caches_shutdown();
     if (g_db) {
-        bt_cache_init(g_db->btcache_cap);
-        bm_cache_init(g_db->btcache_cap);
-        slotcask_init(g_db->fcache_cap, g_db->fcache_cap);
+        if (bt_cache_init(g_db->btcache_cap) != 0 ||
+            bm_cache_init(g_db->btcache_cap) != 0 ||
+            slotcask_init(g_db->fcache_cap, g_db->fcache_cap) != 0) {
+            fprintf(stderr, "test_reset_caches: cannot allocate caches\n");
+            abort();
+        }
     }
 }
 #endif

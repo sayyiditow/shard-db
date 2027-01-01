@@ -80,6 +80,8 @@ void db_defaults_set(ShardDb *db) {
     db->auto_reshard_enable             = 1;
 }
 
+static void db_cleanup_before_pools(ShardDb *db);
+
 /* shard_db_open_internal: allocate, configure, and initialise all
    instance-scoped caches/pools.  Does NOT start the CPU/IO thread pools
    (those are started by the caller — cmd_server or shard_db_open).
@@ -143,9 +145,14 @@ ShardDb *shard_db_open_internal(const char *db_root) {
         }
     }
 
-    bt_cache_init(db->btcache_cap);
-    bm_cache_init(db->btcache_cap);
-    slotcask_init(db->fcache_cap, db->fcache_cap);
+    if (bt_cache_init(db->btcache_cap) != 0 ||
+        bm_cache_init(db->btcache_cap) != 0 ||
+        slotcask_init(db->fcache_cap, db->fcache_cap) != 0) {
+        fprintf(stderr, "shard-db: cannot allocate file caches: %s\n",
+                strerror(errno));
+        db_cleanup_before_pools(db);
+        return NULL;
+    }
 
     load_dirs();
     load_tokens_conf(db->db_root);
@@ -1070,6 +1077,7 @@ int shard_db_mark_clean_if_safe(const char *db_root) {
     /* Flush cached bitmaps first: a failure records a heal marker, and the
        flag flush below then retries any marker that write missed. */
     int bm_rc = bm_cache_flush_all();
+    int cache_rc = slotcask_cache_flush_all();
     int flush_rc = btheal_flush_flags();
     if (startup_read_schema(db_root, &entries, &count) != 0) return -1;
     for (size_t i = 0; i < count; i++) {
@@ -1081,6 +1089,12 @@ int shard_db_mark_clean_if_safe(const char *db_root) {
             free(entries);
             return -1;
         }
+    }
+    if (cache_rc != 0) {
+        free(entries);
+        LOG_ERROR(LOG_SUB_DURABILITY,
+                  "shutdown: keyfile or segment data may be unsaved; no clean stamp");
+        return -1;
     }
     free(entries);
     /* A quarantined object whose heal flag is not durable would restart with

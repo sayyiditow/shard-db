@@ -364,7 +364,7 @@ typedef int (*bt_value_only_cb)(const char *value, size_t vlen, void *ctx);
 int btree_walk_all_values(const char *path, bt_value_only_cb cb, void *ctx);
 
 /* Read-only cache of mmap'd B+ tree files. Capacity from db.env BT_CACHE_MAX. */
-void bt_cache_init(int cap);
+int  bt_cache_init(int cap);   /* -1 with errno: nothing allocated */
 void bt_cache_shutdown(void);
 void btree_cache_invalidate(const char *path);
 void btree_mutation_locks_shutdown(void);

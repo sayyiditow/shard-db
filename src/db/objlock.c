@@ -707,6 +707,16 @@ RebuildTxn *rebuild_txn_begin(const char *db_root, const char *object,
         errno = e ? e : ENOTDIR;
         return NULL;
     }
+    /* A rebuild would copy from, or roll back to, files whose unsaved pages
+       may already have been replaced by the older ones on disk. */
+    if (slotcask_sync_failed_under(txn->data_dir)) {
+        LOG_ERROR(LOG_SUB_SLOTCASK,
+                  "rebuild txn: refused for %s/%s: an earlier disk sync failed; "
+                  "reboot, then restart", db_root, object);
+        rebuild_txn_free(txn);
+        errno = EIO;
+        return NULL;
+    }
     /* A leftover .done is the evidence of an earlier commit or completed
        rollback (the rename from .active). Make that rename durable before
        deleting it, so a power loss can never resurrect .active over a
@@ -832,6 +842,11 @@ int rebuild_txn_set_indexes_may_change(RebuildTxn *txn) {
 int rebuild_txn_commit_ex(RebuildTxn *txn, int *durable) {
     if (durable) *durable = 0;
     if (!txn) return -1;
+    /* A sync of the new tree failed: roll back and keep the old one. */
+    if (slotcask_sync_failed_under(txn->data_dir)) {
+        errno = EIO;
+        return -1;
+    }
     if (rename(txn->active, txn->done) != 0) {
         LOG_ERROR(LOG_SUB_SLOTCASK, "rebuild txn: commit rename failed: %s",
                   strerror(errno));

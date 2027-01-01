@@ -1399,6 +1399,14 @@ int cmd_restore(const char *db_root, const char *object,
         return 1;
     }
 
+    char live_data[PATH_MAX];
+    snprintf(live_data, sizeof(live_data), "%s/%s/data", db_root, object);
+    if (slotcask_sync_failed_under(live_data)) {
+        objlock_wrunlock(db_root, object);
+        OUT("{\"error\":\"restore refused: an earlier disk sync of this object failed; reboot, then restart\"}\n");
+        return 1;
+    }
+
     /* Finish or refuse an earlier interrupted restore before anything else
        looks at this object (I4/I5). A rollback that failed after moving
        something may leave the live tree part-rolled-back, so this call must

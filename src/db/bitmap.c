@@ -348,8 +348,8 @@ static int bm_entry_lock_call(int site,
     return op(lock);
 }
 
-void bm_cache_init(int cap) {
-    if (g_bm_cache) return;
+int bm_cache_init(int cap) {
+    if (g_bm_cache) return 0;
 #ifdef TEST_BUILD
     /* Startup-only test override (bm_test_set_cache_cap): consulted on the
      * first initialization, before the ordinary floor/sizing arithmetic.
@@ -359,6 +359,15 @@ void bm_cache_init(int cap) {
     if (cap < 16) cap = 16;
     g_bm_cache_slots = bm_next_pow2(cap * 2);
     g_bm_cache = calloc((size_t)g_bm_cache_slots, sizeof(BmCacheEntry));
+    if (!g_bm_cache ||
+        pathidx_init(&g_bm_cache_ix, g_bm_cache_slots, g_bm_cache_slots,
+                     g_bm_cache[0].path, sizeof(BmCacheEntry)) != 0) {
+        free(g_bm_cache);
+        g_bm_cache = NULL;
+        g_bm_cache_slots = 0;
+        errno = ENOMEM;
+        return -1;
+    }
     g_bm_cache_count = 0;
     for (int i = 0; i < g_bm_cache_slots; i++) {
         rwlock_init_writer_preferring(&g_bm_cache[i].rwlock);
@@ -372,6 +381,7 @@ void bm_cache_init(int cap) {
                  bm_test_cache_cap_override, cap, g_bm_cache_slots,
                  g_bm_cache_slots / 2);
 #endif
+    return 0;
 }
 
 void bm_cache_shutdown(void) {
@@ -385,6 +395,7 @@ void bm_cache_shutdown(void) {
             if (e->fd >= 0) close(e->fd);
             pthread_rwlock_destroy(&e->rwlock);
         }
+        pathidx_destroy(&g_bm_cache_ix);
         free(g_bm_cache);
         g_bm_cache = NULL;
         g_bm_cache_slots = 0;
@@ -400,16 +411,7 @@ static uint32_t bm_path_hash(const char *s) {
 }
 
 static int bm_cache_probe(const char *path, int *out_found) {
-    uint32_t h = bm_path_hash(path);
-    int mask = g_bm_cache_slots - 1;
-    int idx = (int)(h & (uint32_t)mask);
-    for (int i = 0; i < g_bm_cache_slots; i++) {
-        int s = (idx + i) & mask;
-        if (!g_bm_cache[s].used) { *out_found = 0; return s; }
-        if (strcmp(g_bm_cache[s].path, path) == 0) { *out_found = 1; return s; }
-    }
-    *out_found = 0;
-    return -1;
+    return pathidx_probe(&g_bm_cache_ix, bm_path_hash(path), path, out_found);
 }
 
 /* Caller holds g_bm_cache_lock. The entry lock is acquired without holding
@@ -492,6 +494,8 @@ static int bm_cache_drop_slot(int slot, int wait) {
     atomic_store_explicit(&e->validated_publish_generation, 0,
                           memory_order_relaxed);
     atomic_store_explicit(&e->used, 0, memory_order_relaxed);
+    /* Before any error return below: the entry is gone either way. */
+    pathidx_remove(&g_bm_cache_ix, slot);
     e->path[0] = '\0';
     g_bm_cache_count--;
     bm_test_note_entry_unlock();
@@ -1217,6 +1221,7 @@ retry_bm_acquire:;
 
     if (slot < 0 || g_bm_cache_count >= g_bm_cache_slots / 2) {
         slot = -1;
+        int evicted = 0;
         int first_error = 0;
         int wait_candidate = -1;
         uint64_t floor_ts = 0;
@@ -1234,17 +1239,17 @@ retry_bm_acquire:;
             if (lru < 0) break;
             int drop_rc = bm_cache_drop_slot(lru, 0);
             if (drop_rc > 0) {
-                slot = lru;
+                evicted = 1;
                 break;
             }
             if (drop_rc < 0 && first_error == 0) first_error = errno;
             if (drop_rc == 0 && wait_candidate < 0) wait_candidate = lru;
             floor_ts = oldest + 1;
         }
-        if (slot < 0 && writer && wait_candidate >= 0) {
+        if (!evicted && writer && wait_candidate >= 0) {
             int drop_rc = bm_cache_drop_slot(wait_candidate, 1);
             if (drop_rc > 0) {
-                slot = wait_candidate;
+                evicted = 1;
             } else if (drop_rc < 0) {
                 /* A selected blocking-wait failure overrides any earlier try
                    error and is returned promptly — never retried. */
@@ -1254,7 +1259,7 @@ retry_bm_acquire:;
                earlier try error; only when no error exists does the changed
                identity retry. */
         }
-        if (slot < 0 && first_error != 0) {
+        if (!evicted && first_error != 0) {
             /* Readers and writers alike: a returned acquisition error with
                no successful eviction fails the open with that exact error
                (the selected writer wait's error took precedence above). */
@@ -1264,6 +1269,23 @@ retry_bm_acquire:;
             close(fd);
             errno = saved_error;
             return NULL;
+        }
+        if (evicted) {
+            /* Eviction unlocked the table: another thread may have installed
+               this path meanwhile. */
+            int refound = 0;
+            slot = bm_cache_probe(path, &refound);
+            if (refound) {
+                pthread_mutex_unlock(&g_bm_cache_lock);
+                munmap(map, sz);
+                close(fd);
+                if (++admission_retries > BM_OPEN_ADMISSION_RETRIES) {
+                    errno = EBUSY;
+                    return NULL;
+                }
+                bm_admission_backoff();
+                goto retry_bm_acquire;
+            }
         }
     }
 
@@ -1297,6 +1319,7 @@ retry_bm_acquire:;
     atomic_store_explicit(&e->validated_publish_generation,
                           opened_generation, memory_order_release);
     atomic_store_explicit(&e->used, 1, memory_order_relaxed);
+    pathidx_insert(&g_bm_cache_ix, bm_path_hash(path), slot);
     e->last_access = __atomic_add_fetch(&g_bm_cache_clock, 1, __ATOMIC_RELAXED);
     g_bm_cache_count++;
     pthread_rwlock_t *lock = &e->rwlock;

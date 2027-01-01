@@ -146,7 +146,14 @@ static int test_durability_cache_paths_run(void) {
                   "failed dirty eviction restores dirty state");
     kfcache_release(&first_replacement);
 
+    /* The failed entry is never evicted again. The replacement above evicted
+       paths[1]; dirty the next oldest entry for a successful eviction. */
     durability_test_msync_reset();
+    int next_slot = find_kf_slot(paths[2]);
+    ASSERT_TRUE(next_slot >= 0, "next oldest keyfile entry is cached");
+    if (next_slot >= 0)
+        durability_mark_dirty(&g_kfcache[next_slot].dirty,
+                              &g_kfcache[next_slot].dirty_since_ms);
     snprintf(paths[17], sizeof(paths[17]), "%s/17.kf", dir);
     SlotcaskKfHandle second_replacement;
     ASSERT_EQ_INT(kfcache_acquire(&second_replacement, paths[17], 8, 1), 0,
@@ -164,13 +171,16 @@ static int test_durability_cache_paths_run(void) {
     ASSERT_EQ_INT(succeeded, 1,
                   "successful dirty eviction completes blocking sync");
     ASSERT_EQ_INT(failed, 0, "successful dirty eviction has no sync failure");
-    ASSERT_EQ_INT(find_kf_slot(paths[0]), -1,
+    ASSERT_EQ_INT(find_kf_slot(paths[2]), -1,
                   "successfully synced dirty victim is replaced");
+    ASSERT_TRUE(find_kf_slot(paths[0]) >= 0,
+                "entry with a failed sync stays cached");
     kfcache_release(&second_replacement);
 
     int expected_failures = 0;
     for (int i = 0; i < g_kfcache_slots; i++) {
-        if (atomic_load_explicit(&g_kfcache[i].used, memory_order_acquire)) {
+        if (atomic_load_explicit(&g_kfcache[i].used, memory_order_acquire) &&
+            !atomic_load(&g_kfcache[i].sync_failed)) {
             durability_mark_dirty(&g_kfcache[i].dirty,
                                   &g_kfcache[i].dirty_since_ms);
             expected_failures++;
@@ -192,6 +202,13 @@ static int test_durability_cache_paths_run(void) {
                   "writer tries each distinct dirty victim before failing");
 
     durability_test_msync_reset();
+
+    /* Every entry now carries a failed sync; start again with clean ones. */
+    slotcask_shutdown();
+    slotcask_test_sync_failed_reset();
+    slotcask_init(16, 16);
+    for (int i = 0; i < 16; i++)
+        ASSERT_EQ_INT(open_release_kf(paths[i]), 0, "repopulate keyfile cache");
 
     int held_slots[64];
     int held_count = 0;

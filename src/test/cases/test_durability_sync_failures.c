@@ -3,6 +3,7 @@
 #include "test_assert.h"
 #include "types.h"
 #include "slotcask.h"
+#include "shard_db_internal.h"
 #include "bitmap.h"
 
 #include <errno.h>
@@ -196,32 +197,49 @@ static int test_durability_msync_injection_run(void) {
     return t_ctx->failed > 0 ? 1 : 0;
 }
 
-/* Forward-replay-only design (docs/plans/2026-08-21-main-durability-and-
-   window.md): a transient sync fault hit after the marker is durable is
-   never surfaced to the caller as a failure. The coordinator retries the
-   window forward inline until it converges, so a one-shot injected fault
-   (as opposed to a sticky/persistent one) always resolves to success and
-   the record ends up durably holding its new value. */
-static void assert_kf_sync_failure_recovers(SlotcaskDb *db, int rc,
-                                            const char *key, size_t klen,
-                                            const char *expected_val,
-                                            size_t expected_vlen,
+/* A keyfile whose sync failed is not synced again by this process. The write
+   stays pending behind its marker and is completed after a restart. */
+static void assert_kf_sync_failure_recovers(const char *root, const char *name,
+                                            int insert_only, int update,
+                                            const SlotcaskUpsertOpts *opts,
                                             const char *what) {
-    ASSERT_EQ_INT(rc, 0, what);
-    durability_test_msync_reset();
+    char object_dir[PATH_MAX], kf[PATH_MAX];
+    snprintf(object_dir, sizeof(object_dir), "%s/%s", root, name);
+    SlotcaskDb db;
+    ASSERT_EQ_INT(slotcask_open(&db, object_dir, 1, 1, 256), 0,
+                  "open unindexed sync-failure fixture");
+    size_t klen = strlen(name);
+    if (update)
+        ASSERT_EQ_INT(slotcask_upsert_with_hooks(&db, 0, name, klen, "old", 3,
+                                                 NULL, NULL), 0, "seed update");
+    slotcask_kf_path(kf, sizeof(kf), object_dir, 0);
+    durability_test_sync_fail(DUR_SYNC_KF, kf, 1, EIO);
+    errno = 0;
+    int rc = insert_only
+        ? slotcask_insert_with_hooks(&db, 0, name, klen, "value", 5, opts, NULL)
+        : slotcask_upsert_with_hooks(&db, 0, name, klen, "value", 5, opts, NULL);
+    ASSERT_TRUE(rc == -1 && errno == EINPROGRESS, what);
+    ASSERT_EQ_INT(object_has_pending_markers(object_dir), 1,
+                  "the commit marker is kept");
+
+    slotcask_close(&db);
+    slotcask_shutdown();
+    slotcask_test_sync_failed_reset();
+    slotcask_init(64, 64);
+    ASSERT_EQ_INT(slotcask_open(&db, object_dir, 1, 1, 256), 0, "reopen");
+    ASSERT_EQ_INT(slotcask_upsert_with_hooks(&db, 0, "later", 5, "v", 1, NULL,
+                                             NULL), 0,
+                  "a write after restart completes the pending one");
+    ASSERT_EQ_INT(object_has_pending_markers(object_dir), 0, "marker cleared");
 
     void *val = NULL;
     size_t vlen = 0;
-    ASSERT_EQ_INT(slotcask_get(db, key, klen, &val, &vlen), 0,
+    ASSERT_EQ_INT(slotcask_get(&db, name, klen, &val, &vlen), 0,
                   "record is readable after forward-replay recovery");
-    if (val) {
-        ASSERT_EQ_INT((int)vlen, (int)expected_vlen,
-                      "recovered record has the new value's length");
-        ASSERT_TRUE(vlen == expected_vlen &&
-                    memcmp(val, expected_val, expected_vlen) == 0,
-                    "recovered record holds the new value, not the old one");
-        free(val);
-    }
+    ASSERT_TRUE(val && vlen == 5 && memcmp(val, "value", 5) == 0,
+                "recovered record holds the new value");
+    free(val);
+    slotcask_close(&db);
 }
 
 static int test_unindexed_kf_sync_failure_propagates(void) {
@@ -229,59 +247,23 @@ static int test_unindexed_kf_sync_failure_propagates(void) {
     ASSERT_NOT_NULL(mkdtemp(root), "create unindexed sync-failure fixture");
     if (!root[0]) return 1;
 
-    char object_dir[PATH_MAX];
-    snprintf(object_dir, sizeof(object_dir), "%s/object", root);
     slotcask_shutdown();
     slotcask_init(64, 64);
-    SlotcaskDb db;
-    ASSERT_EQ_INT(slotcask_open(&db, object_dir, 8, 1, 256), 0,
-                  "open unindexed sync-failure fixture");
-
-    ASSERT_EQ_INT(slotcask_upsert_with_hooks(&db, 0, "fast-update", 11,
-                                              "old", 3, NULL, NULL), 0,
-                  "seed fast-path update");
+    durability_test_sync_reset();
     SlotcaskUpsertOpts slow_opts = { .check_needs_old = 1 };
-    ASSERT_EQ_INT(slotcask_upsert_with_hooks(&db, 0, "slow-update", 11,
-                                              "old", 3, &slow_opts, NULL), 0,
-                  "seed slow-path update");
 
-    durability_test_msync_reset();
-    durability_test_msync_fail_on_call(2, EIO);
-    assert_kf_sync_failure_recovers(&db,
-        slotcask_upsert_with_hooks(&db, 0, "fast-insert", 11, "value", 5,
-                                   NULL, NULL),
-        "fast-insert", 11, "value", 5,
-        "fast new-key upsert recovers from keyfile sync failure via replay");
+    assert_kf_sync_failure_recovers(root, "fast-insert", 0, 0, NULL,
+        "fast new-key upsert is retained as pending");
+    assert_kf_sync_failure_recovers(root, "fast-update", 0, 1, NULL,
+        "fast existing-key upsert is retained as pending");
+    assert_kf_sync_failure_recovers(root, "slow-insert", 0, 0, &slow_opts,
+        "slow new-key upsert is retained as pending");
+    assert_kf_sync_failure_recovers(root, "slow-update", 0, 1, &slow_opts,
+        "slow existing-key upsert is retained as pending");
+    assert_kf_sync_failure_recovers(root, "insert-only", 1, 0, NULL,
+        "insert-only path is retained as pending");
 
-    durability_test_msync_fail_on_call(2, EIO);
-    assert_kf_sync_failure_recovers(&db,
-        slotcask_upsert_with_hooks(&db, 0, "fast-update", 11, "new", 3,
-                                   NULL, NULL),
-        "fast-update", 11, "new", 3,
-        "fast existing-key upsert recovers from keyfile sync failure via replay");
-
-    durability_test_msync_fail_on_call(2, EIO);
-    assert_kf_sync_failure_recovers(&db,
-        slotcask_upsert_with_hooks(&db, 0, "slow-insert", 11, "value", 5,
-                                   &slow_opts, NULL),
-        "slow-insert", 11, "value", 5,
-        "slow new-key upsert recovers from keyfile sync failure via replay");
-
-    durability_test_msync_fail_on_call(2, EIO);
-    assert_kf_sync_failure_recovers(&db,
-        slotcask_upsert_with_hooks(&db, 0, "slow-update", 11, "new", 3,
-                                   &slow_opts, NULL),
-        "slow-update", 11, "new", 3,
-        "slow existing-key upsert recovers from keyfile sync failure via replay");
-
-    durability_test_msync_fail_on_call(2, EIO);
-    assert_kf_sync_failure_recovers(&db,
-        slotcask_insert_with_hooks(&db, 0, "insert-only", 11, "value", 5,
-                                   NULL, NULL),
-        "insert-only", 11, "value", 5,
-        "insert-only path recovers from keyfile sync failure via replay");
-
-    slotcask_close(&db);
+    durability_test_sync_reset();
     slotcask_shutdown();
     rmrf(root);
     return t_ctx->failed > 0 ? 1 : 0;

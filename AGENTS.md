@@ -59,6 +59,7 @@ Bench cases live in `src/bench/bench_*.c`, run via `./build/bin/shard-db-bench`.
 - `tls.c / tls.h` — OpenSSL wrapper; `tls_fopen()` wraps `SSL *` as a stdio `FILE *` via fopencookie/funopen so existing OUT() / fgets() call sites stay untouched
 - `btree.c / btree.h` — B+ tree (page-based, prefix-compressed leaves, mmap'd, `BtRangeIter`, unified `bt_acquire/bt_release`)
 - `objlock.c` — per-object rwlock (normal ops share; vacuum/rebuild exclusive)
+- `pathidx.c / pathidx.h` — path → slot hash index shared by the four file caches
 - `keyset.c` — lock-free open-addressed hash table of 16-byte xxh128 keys (OR-union + AND-intersect candidates)
 - `main.c` — CLI entry point
 - `slotcask.c / slotcask.h` — keyfile + segment storage engine (kfcache, KFM2 commit markers, free-slot pools, bulk commit windows)

@@ -241,6 +241,10 @@ directory to already be in a good, recovery-clean state (see
 [release notes](../release-notes/) for the upgrade runbook) — this code no
 longer interprets a prior release's abort-sidecar files.
 
+### After a disk sync error
+
+Linux reports a writeback error once per open file, so a later sync can succeed although pages were lost. A keyfile or segment whose sync fails is therefore flagged until the process ends: it is never synced or evicted again, writes that need it fail (`EIO`, or `EINPROGRESS` with the marker kept if the write had already committed), the keyfile is not grown, rebuilds (`vacuum --compact`/`--splits`, `truncate`, add-field, edit-field) and restore refuse the object, and shutdown records no clean stamp. The log names the file. Until then the server keeps the file open, so its disk space is not freed even if the object is dropped. Fix the disk, **reboot the machine** (so no unsaved page is read from memory), then start the server; marker replay completes the pending writes.
+
 ### Btree damage after a crash
 
 Marker replay re-inserts a window's index entries but cannot restore what an interrupted in-place edit lost. At startup after an unclean stop, every object with pending markers and a btree or trigram index gets a durable `.btheal-pending` flag, its replay skips btree/trigram edits, and it is rebuilt before serving. Details: [Indexes → Damaged index files](indexes.md#damaged-index-files).
@@ -252,7 +256,7 @@ Two LRU caches sit between the engine and disk:
 - **kfcache** — path-keyed cache of mmap'd keyfile shards. Capacity from `FCACHE_MAX` (default 4096 entries). Each entry holds `(fd, mmap, header, slot_array, capacity, rwlock)`. Readers take rdlock; writers (inserts, updates, deletes, resplit) take wrlock. Per-entry locks mean a write to one shard blocks only that one shard — every other shard remains fully concurrent.
 - **segcache** — path-keyed cache of mmap'd segment files. Same model; capacity `FCACHE_MAX`. Routine record writes take rdlock (each writer owns a unique reserved offset, so they don't conflict on bytes); eviction and recovery take wrlock.
 
-Both caches LRU-evict once half-full. mmap regions are `MAP_SHARED` so writes hit the page cache directly and become visible to other readers as soon as the atomic store lands.
+All caches keep at most one entry per file. Both caches LRU-evict once half-full. mmap regions are `MAP_SHARED` so writes hit the page cache directly and become visible to other readers as soon as the atomic store lands.
 
 See [Concepts → Concurrency](concurrency.md) for the full locking model.
 
