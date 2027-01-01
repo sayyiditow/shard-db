@@ -171,7 +171,8 @@ static int test_find_timeout_after_rows_run(void) {
         TAP_DIAG("# test-find-timeout-after-rows: daemon spawn failed\n");
         return 1;
     }
-    TestClientCfg cfg = { .port = env.port, .io_timeout_ms = 60000 };
+    /* The trigram load below takes just over a minute under coverage. */
+    TestClientCfg cfg = { .port = env.port, .io_timeout_ms = 300000 };
     TestClient *tc = tc_connect(&cfg);
     if (!tc) { ASSERT_NOT_NULL(tc, "connect"); test_env_stop(&env); return 1; }
     char *resp = NULL;
