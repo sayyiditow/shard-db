@@ -298,6 +298,10 @@ systemctl stop shard-db
 systemctl start shard-db
 ```
 
+## After a disk error
+
+A log line `sync failed for <file>` means data may not have reached the disk. Writes to that file are refused until restart. Check the disk, reboot the machine, then start the server. Restarting without a reboot can read unsaved pages from memory as if they were on disk.
+
 ## Resource sizing
 
 Rough rules:

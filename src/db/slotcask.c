@@ -443,16 +443,26 @@ static void seg_path_for(char out[PATH_MAX], const char *data_dir,
 /* ============================================================ kfcache */
 /* KfCacheEntry moved to shard_db_internal.h; g_kfcache* moved to ShardDb struct */
 
-void kfcache_init(int cap) {
-    if (g_kfcache) return;
+int kfcache_init(int cap) {
+    if (g_kfcache) return 0;
     if (cap < 16) cap = 16;
     g_kfcache_slots = next_pow2(cap * 2);
     g_kfcache = calloc(g_kfcache_slots, sizeof(KfCacheEntry));
+    if (!g_kfcache ||
+        pathidx_init(&g_kfcache_ix, g_kfcache_slots, g_kfcache_slots, g_kfcache[0].path,
+                     sizeof(KfCacheEntry)) != 0) {
+        free(g_kfcache);
+        g_kfcache = NULL;
+        g_kfcache_slots = 0;
+        errno = ENOMEM;
+        return -1;
+    }
     g_kfcache_count = 0;
     for (int i = 0; i < g_kfcache_slots; i++) {
         rwlock_init_writer_preferring(&g_kfcache[i].rwlock);
         g_kfcache[i].fd = -1;
     }
+    return 0;
 }
 
 void kfcache_shutdown(void) {
@@ -466,6 +476,7 @@ void kfcache_shutdown(void) {
             if (e->fd >= 0) close(e->fd);
             pthread_rwlock_destroy(&e->rwlock);
         }
+        pathidx_destroy(&g_kfcache_ix);
         free(g_kfcache);
         g_kfcache = NULL;
         g_kfcache_slots = 0;
@@ -475,16 +486,7 @@ void kfcache_shutdown(void) {
 }
 
 static int kfcache_probe(const char *path, int *out_found) {
-    uint32_t h = path_hash(path);
-    int mask = g_kfcache_slots - 1;
-    int idx = h & mask;
-    for (int i = 0; i < g_kfcache_slots; i++) {
-        int s = (idx + i) & mask;
-        if (!g_kfcache[s].used) { *out_found = 0; return s; }
-        if (strcmp(g_kfcache[s].path, path) == 0) { *out_found = 1; return s; }
-    }
-    *out_found = 0;
-    return -1;
+    return pathidx_probe(&g_kfcache_ix, path_hash(path), path, out_found);
 }
 
 #ifdef TEST_BUILD
@@ -498,6 +500,174 @@ int slotcask_test_kfcache_resident(const char *path) {
     return found;
 }
 #endif
+
+/* Files whose sync failed, remembered by identity for the life of the
+   process: dropping a cache entry (rebuild, restore, reopen) must not forget
+   it, because a fresh open reports no error for pages already lost. The held
+   descriptor keeps the inode number from being reused. */
+typedef struct { dev_t dev; ino_t ino; int fd; char *path; } SyncFailedFile;
+static pthread_mutex_t g_sync_failed_lock = PTHREAD_MUTEX_INITIALIZER;
+static SyncFailedFile *g_sync_failed;
+static int g_sync_failed_cap;
+static _Atomic int g_sync_failed_n;    /* 0 lets writes skip the lookup */
+static _Atomic int g_sync_failed_lost; /* could not record one: refuse all */
+
+static int sync_failed_find_locked(dev_t dev, ino_t ino) {
+    for (int i = 0; i < atomic_load(&g_sync_failed_n); i++)
+        if (g_sync_failed[i].dev == dev && g_sync_failed[i].ino == ino) return 1;
+    return 0;
+}
+
+static void sync_failed_record(const char *path, int fd, int err) {
+    struct stat st;
+    int added = 0;
+    pthread_mutex_lock(&g_sync_failed_lock);
+    if (fstat(fd, &st) != 0) {
+        atomic_store(&g_sync_failed_lost, 1);
+    } else if (!sync_failed_find_locked(st.st_dev, st.st_ino)) {
+        int n = atomic_load(&g_sync_failed_n);
+        if (n == g_sync_failed_cap) {
+            int cap = g_sync_failed_cap ? g_sync_failed_cap * 2 : 16;
+            SyncFailedFile *grown = realloc(g_sync_failed,
+                                            (size_t)cap * sizeof(*grown));
+            if (grown) { g_sync_failed = grown; g_sync_failed_cap = cap; }
+        }
+        char *copy = strdup(path);
+        int held = n < g_sync_failed_cap && copy ? dup(fd) : -1;
+        if (held >= 0) {
+            g_sync_failed[n] = (SyncFailedFile){ st.st_dev, st.st_ino,
+                                                 held, copy };
+            atomic_store(&g_sync_failed_n, n + 1);
+        } else {
+            free(copy);
+            atomic_store(&g_sync_failed_lost, 1);
+        }
+        added = 1;
+    }
+    pthread_mutex_unlock(&g_sync_failed_lock);
+    if (added)
+        LOG_ERROR(LOG_SUB_SLOTCASK,
+                  "sync failed for %s: %s; writes to this file are refused "
+                  "until restart; reboot the machine before restarting",
+                  path, strerror(err));
+}
+
+static int sync_failed_any(void) {
+    return atomic_load(&g_sync_failed_n) > 0 ||
+           atomic_load(&g_sync_failed_lost);
+}
+
+static int sync_failed_stat(const struct stat *st) {
+    if (atomic_load(&g_sync_failed_lost)) return 1;
+    pthread_mutex_lock(&g_sync_failed_lock);
+    int found = sync_failed_find_locked(st->st_dev, st->st_ino);
+    pthread_mutex_unlock(&g_sync_failed_lock);
+    return found;
+}
+
+static int sync_failed_fd(int fd) {
+    struct stat st;
+    if (!sync_failed_any()) return 0;
+    return fstat(fd, &st) != 0 || sync_failed_stat(&st);
+}
+
+static int sync_failed_path(const char *path) {
+    struct stat st;
+    if (!sync_failed_any()) return 0;
+    return stat(path, &st) != 0 || sync_failed_stat(&st);
+}
+
+/* After a sync of a segment through a descriptor with no cache entry. */
+static int seg_uncached_sync_end(const char *path, int fd, int rc) {
+    if (rc < 0) {
+        int err = errno ? errno : EIO;
+        sync_failed_record(path, fd, err);
+        errno = err;
+    } else if (sync_failed_fd(fd)) {
+        errno = EIO;
+        return -1;
+    }
+    return rc;
+}
+
+/* `dir` is an object's data directory. Records are matched on the part below
+   data/, so a file recorded while a rebuild held the tree under another name
+   still counts after it is renamed back. */
+int slotcask_sync_failed_under(const char *dir) {
+    if (atomic_load(&g_sync_failed_lost)) return 1;
+    int found = 0;
+    pthread_mutex_lock(&g_sync_failed_lock);
+    for (int i = 0; i < atomic_load(&g_sync_failed_n); i++) {
+        const SyncFailedFile *f = &g_sync_failed[i];
+        const char *tail = NULL, *p = f->path;
+        while ((p = strstr(p, "/data/")) != NULL) tail = p += 5;
+        char now[PATH_MAX];
+        struct stat st;
+        if (tail && snprintf(now, sizeof(now), "%s%s", dir, tail) <
+                        (int)sizeof(now) &&
+            stat(now, &st) == 0 && st.st_dev == f->dev && st.st_ino == f->ino)
+            found = 1;
+    }
+    pthread_mutex_unlock(&g_sync_failed_lock);
+    return found;
+}
+
+#ifdef TEST_BUILD
+int slotcask_test_record_sync_failed(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    sync_failed_record(path, fd, EIO);
+    close(fd);
+    return 0;
+}
+int slotcask_test_uncached_sync_end(const char *path, int rc) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -2;
+    errno = EIO;
+    int out = seg_uncached_sync_end(path, fd, rc);
+    close(fd);
+    return out;
+}
+void slotcask_test_sync_failed_reset(void) {
+    pthread_mutex_lock(&g_sync_failed_lock);
+    for (int i = 0; i < atomic_load(&g_sync_failed_n); i++) {
+        close(g_sync_failed[i].fd);
+        free(g_sync_failed[i].path);
+    }
+    atomic_store(&g_sync_failed_n, 0);
+    atomic_store(&g_sync_failed_lost, 0);
+    pthread_mutex_unlock(&g_sync_failed_lock);
+}
+#endif
+
+/* Every sync through a cached keyfile entry is bracketed by these. The
+   caller holds the entry's write lock. A failed sync flags the entry: a later
+   sync of the same open file can succeed although pages were lost. */
+static void kf_sync_end(KfCacheEntry *e, int rc) {
+    if (rc >= 0) return;   /* durability_flush_dirty returns 1 when it saved */
+    int err = errno ? errno : EIO;
+    atomic_store(&e->sync_failed, 1);
+    sync_failed_record(e->path, e->fd, err);
+    errno = err;
+}
+
+static int kf_sync_begin(KfCacheEntry *e) {
+    if (atomic_load(&e->sync_failed) || sync_failed_fd(e->fd)) {
+        errno = EIO;
+        return -1;
+    }
+#ifdef TEST_BUILD
+    int err = durability_test_sync_take(DUR_SYNC_KF, e->path);
+    if (err) {
+        errno = err;
+        kf_sync_end(e, -1);
+        return -1;
+    }
+#else
+    (void)e;
+#endif
+    return 0;
+}
 
 /* Caller holds g_kfcache_lock. Returns with it held. Lock entries before
    re-taking the table mutex so every cache path follows entry -> table and
@@ -526,11 +696,25 @@ static int kfcache_drop_slot(int slot, CacheDropReason reason, int wait) {
         pthread_rwlock_unlock(&e->rwlock);
         return 0;
     }
-    if (reason == CACHE_DROP_EVICT && e->base && e->map_size > 0 &&
-        durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
-                               e->base, e->map_size) < 0) {
+    if (reason == CACHE_DROP_EVICT && atomic_load(&e->sync_failed)) {
         pthread_rwlock_unlock(&e->rwlock);
+        errno = EIO;
         return -1;
+    }
+    if (reason == CACHE_DROP_EVICT && e->base && e->map_size > 0 &&
+        atomic_load_explicit(&e->dirty, memory_order_acquire)) {
+        int rc = kf_sync_begin(e);
+        if (rc == 0) {
+            rc = durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
+                                        e->base, e->map_size);
+            kf_sync_end(e, rc);
+        }
+        if (rc < 0) {
+            int err = errno;
+            pthread_rwlock_unlock(&e->rwlock);
+            errno = err;
+            return -1;
+        }
     }
     if (e->base) munmap(e->base, e->map_size);
     if (e->fd >= 0) close(e->fd);
@@ -541,6 +725,7 @@ static int kfcache_drop_slot(int slot, CacheDropReason reason, int wait) {
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->used, 0, memory_order_relaxed);
+    pathidx_remove(&g_kfcache_ix, slot);
     e->path[0] = '\0';
     /* Increment gen under g_kfcache_lock (caller always holds it).
        Any SlotRef pointing at this slot will fail its gen check after
@@ -601,6 +786,7 @@ static int kfcache_invalidate_slot_if_prefix(int slot, const char *prefix,
             atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
             atomic_fetch_add_explicit(&e->gen, 1, memory_order_release);
             atomic_store_explicit(&e->used, 0, memory_order_release);
+            pathidx_remove(&g_kfcache_ix, slot);
             __sync_fetch_and_sub(&g_kfcache_count, 1);
         pthread_mutex_unlock(&g_kfcache_lock);
         pthread_rwlock_unlock(&e->rwlock);
@@ -1094,7 +1280,9 @@ retry_kfcache_acquire:
     identity_test_pre_install();
     pthread_mutex_lock(&g_kfcache_lock);
 
-    /* Re-probe — another thread may have installed it while we were opening. */
+    /* Re-probe — another thread may have installed it while we were opening,
+       or while an eviction below had the table unlocked. */
+kf_install_probe:
     slot = kfcache_probe(path, &found);
     if (found) {
         g_kfcache[slot].last_access =
@@ -1176,18 +1364,15 @@ retry_kfcache_acquire:
             }
             if (lru < 0) break;
             int drop_rc = kfcache_drop_slot(lru, CACHE_DROP_EVICT, 0);
-            if (drop_rc > 0) {
-                slot = lru;
-                break;
-            }
+            if (drop_rc > 0) goto kf_install_probe;
             if (drop_rc < 0 && first_error == 0) first_error = errno;
             if (drop_rc == 0 && wait_candidate < 0) wait_candidate = lru;
             floor_ts = oldest + 1;
         }
         if (slot < 0 && writer && wait_candidate >= 0) {
             int drop_rc = kfcache_drop_slot(wait_candidate, CACHE_DROP_EVICT, 1);
-            if (drop_rc > 0) slot = wait_candidate;
-            else if (drop_rc < 0 && first_error == 0) first_error = errno;
+            if (drop_rc > 0) goto kf_install_probe;
+            if (drop_rc < 0 && first_error == 0) first_error = errno;
             else if (drop_rc == 0) first_error = 0;
         }
         if (slot < 0 && writer && first_error != 0) {
@@ -1228,7 +1413,10 @@ retry_kfcache_acquire:
     atomic_store_explicit(&e->unbooked_reuse_warned, 0, memory_order_relaxed);
     atomic_store_explicit(&e->cap_reached_warned, 0, memory_order_relaxed);
     atomic_store_explicit(&e->marker_clean_epoch, 0, memory_order_relaxed);
+    atomic_store_explicit(&e->sync_failed, sync_failed_fd(e->fd),
+                          memory_order_relaxed);
     atomic_store_explicit(&e->used, 1, memory_order_release);
+    pathidx_insert(&g_kfcache_ix, path_hash(path), slot);
     e->last_access = __atomic_add_fetch(&g_kfcache_clock, 1, __ATOMIC_RELAXED);
     e->file_dev = dev;
     e->file_ino = ino;
@@ -2309,6 +2497,11 @@ static int kfcache_sync_slots_locked_impl(SlotcaskKfHandle *h,
     return kfcache_sync_ranges_locked(h, slots, nslots, header_changed);
 }
 
+/* The system calls of kfcache_sync_ranges_locked. */
+static int kf_sync_pages_locked(SlotcaskKfHandle *h, size_t page,
+                                size_t aligned_lo, size_t aligned_hi,
+                                int hdr_separate);
+
 static int kfcache_sync_ranges_locked(SlotcaskKfHandle *h,
                               const size_t *slots, size_t nslots,
                               int header_changed) {
@@ -2349,6 +2542,17 @@ static int kfcache_sync_ranges_locked(SlotcaskKfHandle *h,
     int hdr_separate = header_changed && aligned_lo > 0;
     if (!hdr_separate && aligned_lo >= aligned_hi) return 0;
 
+    KfCacheEntry *e = h->slot >= 0 ? &g_kfcache[h->slot] : NULL;
+    if (e && kf_sync_begin(e) != 0) return -1;
+    int rc = kf_sync_pages_locked(h, page, aligned_lo, aligned_hi,
+                                  hdr_separate);
+    if (e) kf_sync_end(e, rc);
+    return rc;
+}
+
+static int kf_sync_pages_locked(SlotcaskKfHandle *h, size_t page,
+                                size_t aligned_lo, size_t aligned_hi,
+                                int hdr_separate) {
 #ifdef __linux__
     /* One fdatasync covers every dirty page of the keyfile, the header page
        and the slot range alike (see durability_sync_mapped_range): the
@@ -2570,16 +2774,26 @@ void slotcask_test_set_seg_max_bytes(size_t bytes) {
 }
 #endif
 
-void segcache_init(int cap) {
-    if (g_segcache) return;
+int segcache_init(int cap) {
+    if (g_segcache) return 0;
     if (cap < 16) cap = 16;
     g_segcache_slots = next_pow2(cap * 2);
     g_segcache = calloc(g_segcache_slots, sizeof(SegCacheEntry));
+    if (!g_segcache ||
+        pathidx_init(&g_segcache_ix, g_segcache_slots, g_segcache_slots, g_segcache[0].path,
+                     sizeof(SegCacheEntry)) != 0) {
+        free(g_segcache);
+        g_segcache = NULL;
+        g_segcache_slots = 0;
+        errno = ENOMEM;
+        return -1;
+    }
     g_segcache_count = 0;
     for (int i = 0; i < g_segcache_slots; i++) {
         rwlock_init_writer_preferring(&g_segcache[i].rwlock);
         g_segcache[i].fd = -1;
     }
+    return 0;
 }
 
 void segcache_shutdown(void) {
@@ -2595,6 +2809,7 @@ void segcache_shutdown(void) {
             pthread_mutex_destroy(&e->sync_mu);
             pthread_cond_destroy(&e->sync_cv);
         }
+        pathidx_destroy(&g_segcache_ix);
         free(g_segcache);
         g_segcache = NULL;
         g_segcache_slots = 0;
@@ -2603,17 +2818,65 @@ void segcache_shutdown(void) {
     pthread_mutex_unlock(&g_segcache_lock);
 }
 
-static int segcache_probe(const char *path, int *out_found) {
-    uint32_t h = path_hash(path);
-    int mask = g_segcache_slots - 1;
-    int idx = h & mask;
-    for (int i = 0; i < g_segcache_slots; i++) {
-        int s = (idx + i) & mask;
-        if (!g_segcache[s].used) { *out_found = 0; return s; }
-        if (strcmp(g_segcache[s].path, path) == 0) { *out_found = 1; return s; }
+/* Every sync through a cached segment entry is bracketed by these, with the
+   entry lock held. Syncs of one segment run concurrently under the read lock,
+   so each claims sync_in_flight. */
+static int seg_sync_injected(SegCacheEntry *e) {
+#ifdef TEST_BUILD
+    return durability_test_sync_take(DUR_SYNC_SEG, e->path);
+#else
+    (void)e;
+    return 0;
+#endif
+}
+
+static void seg_sync_mark_failed(SegCacheEntry *e) {
+    int err = errno ? errno : EIO;
+    atomic_store(&e->sync_failed, 1);
+    sync_failed_record(e->path, e->fd, err);
+}
+
+static void seg_sync_release(SegCacheEntry *e) {
+    pthread_mutex_lock(&e->sync_mu);
+    e->sync_in_flight = 0;
+    pthread_cond_broadcast(&e->sync_cv);
+    pthread_mutex_unlock(&e->sync_mu);
+}
+
+static void seg_sync_end(SegCacheEntry *e, int rc) {
+    if (rc < 0) {
+        int err = errno;
+        seg_sync_mark_failed(e);
+        errno = err;
     }
-    *out_found = 0;
-    return -1;
+    seg_sync_release(e);
+}
+
+static int seg_sync_begin(SegCacheEntry *e) {
+    pthread_mutex_lock(&e->sync_mu);
+    while (e->sync_in_flight)
+        pthread_cond_wait(&e->sync_cv, &e->sync_mu);
+    if (atomic_load(&e->sync_failed) || sync_failed_fd(e->fd)) {
+        pthread_mutex_unlock(&e->sync_mu);
+        errno = EIO;
+        return -1;
+    }
+    e->sync_in_flight = 1;
+    pthread_mutex_unlock(&e->sync_mu);
+    int err = seg_sync_injected(e);
+    if (err) {
+#ifdef TEST_BUILD
+        usleep(200000);   /* hold the claim so a second syncer queues */
+#endif
+        errno = err;
+        seg_sync_end(e, -1);
+        return -1;
+    }
+    return 0;
+}
+
+static int segcache_probe(const char *path, int *out_found) {
+    return pathidx_probe(&g_segcache_ix, path_hash(path), path, out_found);
 }
 
 /* Mirrors kfcache_invalidate_prefix -- drop every cached segment under a
@@ -2659,11 +2922,25 @@ static int segcache_drop_slot(int slot, CacheDropReason reason, int wait) {
         pthread_rwlock_unlock(&e->rwlock);
         return 0;
     }
-    if (reason == CACHE_DROP_EVICT && e->map && e->map_size > 0 &&
-        durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
-                               e->map, e->map_size) < 0) {
+    if (reason == CACHE_DROP_EVICT && atomic_load(&e->sync_failed)) {
         pthread_rwlock_unlock(&e->rwlock);
+        errno = EIO;
         return -1;
+    }
+    if (reason == CACHE_DROP_EVICT && e->map && e->map_size > 0 &&
+        atomic_load_explicit(&e->dirty, memory_order_acquire)) {
+        int rc = seg_sync_begin(e);
+        if (rc == 0) {
+            rc = durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
+                                        e->map, e->map_size);
+            seg_sync_end(e, rc);
+        }
+        if (rc < 0) {
+            int err = errno;
+            pthread_rwlock_unlock(&e->rwlock);
+            errno = err;
+            return -1;
+        }
     }
     if (e->map) munmap(e->map, e->map_size);
     if (e->fd >= 0) close(e->fd);
@@ -2673,6 +2950,7 @@ static int segcache_drop_slot(int slot, CacheDropReason reason, int wait) {
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     e->used = 0;
+    pathidx_remove(&g_segcache_ix, slot);
     e->path[0] = '\0';
     /* Increment gen under g_segcache_lock (caller always holds it).
        Any SlotRef pointing at this slot will fail its gen check, forcing
@@ -2846,6 +3124,8 @@ retry_segcache_acquire:
     identity_test_pre_install();
     pthread_mutex_lock(&g_segcache_lock);
 
+    /* Probe again after every eviction: it unlocks the table. */
+seg_install_probe:
     slot = segcache_probe(path, &found);
     if (found) {
         g_segcache[slot].last_access =
@@ -2914,10 +3194,7 @@ retry_segcache_acquire:
             }
             if (lru < 0) break;
             int drop_rc = segcache_drop_slot(lru, CACHE_DROP_EVICT, 0);
-            if (drop_rc > 0) {
-                slot = lru;
-                break;
-            }
+            if (drop_rc > 0) goto seg_install_probe;
             if (drop_rc < 0 && first_error == 0) first_error = errno;
             if (drop_rc == 0 && wait_candidate < 0) wait_candidate = lru;
             floor_ts = oldest + 1;
@@ -2925,8 +3202,8 @@ retry_segcache_acquire:
         if (slot < 0 && must_cache && wait_candidate >= 0) {
             int drop_rc = segcache_drop_slot(wait_candidate,
                                              CACHE_DROP_EVICT, 1);
-            if (drop_rc > 0) slot = wait_candidate;
-            else if (drop_rc < 0 && first_error == 0) first_error = errno;
+            if (drop_rc > 0) goto seg_install_probe;
+            if (drop_rc < 0 && first_error == 0) first_error = errno;
             else if (drop_rc == 0) first_error = 0;
         }
         if (slot < 0 && must_cache && first_error != 0) {
@@ -2963,7 +3240,10 @@ retry_segcache_acquire:
     pthread_mutex_init(&e->sync_mu, NULL);
     pthread_cond_init(&e->sync_cv, NULL);
     e->sync_in_flight = 0;
+    atomic_store_explicit(&e->sync_failed, sync_failed_fd(e->fd),
+                          memory_order_relaxed);
     e->used = 1;
+    pathidx_insert(&g_segcache_ix, path_hash(path), slot);
     e->last_access = __atomic_add_fetch(&g_segcache_clock, 1, __ATOMIC_RELAXED);
     e->file_dev = dev;
     e->file_ino = ino;
@@ -3085,9 +3365,70 @@ int segcache_acquire_direct(SlotcaskSegHandle *h, SlotRef *ref,
 
 /* ============================================================ Init / shutdown */
 
-void slotcask_init(int kfcache_cap, int segcache_cap) {
-    kfcache_init(kfcache_cap);
-    segcache_init(segcache_cap);
+/* Save every dirty keyfile and segment entry. -1 when a save fails or any
+   entry carries sync_failed: data may be unsaved, so the caller must not
+   record a clean shutdown. */
+int slotcask_cache_flush_all(void) {
+    int bad = 0;
+    pthread_mutex_lock(&g_kfcache_lock);
+    for (int i = 0; g_kfcache && i < g_kfcache_slots; i++) {
+        KfCacheEntry *e = &g_kfcache[i];
+        if (!atomic_load(&e->used)) continue;
+        pthread_mutex_unlock(&g_kfcache_lock);
+        pthread_rwlock_wrlock(&e->rwlock);
+        if (atomic_load(&e->used)) {
+            if (atomic_load(&e->sync_failed)) {
+                bad = 1;
+            } else if (atomic_load(&e->dirty)) {
+                int rc = kf_sync_begin(e);
+                if (rc == 0) {
+                    rc = durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
+                                                e->base, e->map_size);
+                    kf_sync_end(e, rc);
+                }
+                if (rc < 0) bad = 1;
+            }
+        }
+        pthread_rwlock_unlock(&e->rwlock);
+        pthread_mutex_lock(&g_kfcache_lock);
+    }
+    pthread_mutex_unlock(&g_kfcache_lock);
+
+    pthread_mutex_lock(&g_segcache_lock);
+    for (int i = 0; g_segcache && i < g_segcache_slots; i++) {
+        SegCacheEntry *e = &g_segcache[i];
+        if (!atomic_load(&e->used)) continue;
+        pthread_mutex_unlock(&g_segcache_lock);
+        pthread_rwlock_wrlock(&e->rwlock);
+        if (atomic_load(&e->used)) {
+            if (atomic_load(&e->sync_failed)) {
+                bad = 1;
+            } else if (atomic_load(&e->dirty)) {
+                int rc = seg_sync_begin(e);
+                if (rc == 0) {
+                    rc = durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
+                                                e->map, e->map_size);
+                    seg_sync_end(e, rc);
+                }
+                if (rc < 0) bad = 1;
+            }
+        }
+        pthread_rwlock_unlock(&e->rwlock);
+        pthread_mutex_lock(&g_segcache_lock);
+    }
+    pthread_mutex_unlock(&g_segcache_lock);
+    return bad || sync_failed_any() ? -1 : 0;
+}
+
+int slotcask_init(int kfcache_cap, int segcache_cap) {
+    int had_kf = g_kfcache != NULL;
+    if (kfcache_init(kfcache_cap) != 0) return -1;
+    if (segcache_init(segcache_cap) != 0) {
+        if (!had_kf) kfcache_shutdown();
+        errno = ENOMEM;
+        return -1;
+    }
+    return 0;
 }
 
 void slotcask_shutdown(void) {
@@ -3570,6 +3911,9 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
        rebuild loop below copies only flag=1 (live) entries, so the
        resulting kf has total = live, deleted = 0. */
     if (new_cap < kh->capacity) return -1;
+    /* Growth copies from the mapping, where the kernel may have replaced
+       unsaved pages with the older ones on disk. */
+    if (atomic_load(&g_kfcache[kh->slot].sync_failed)) { errno = EIO; return -1; }
     /* ENG-13 (D5): central growth-ceiling enforcement at the one choke
        point all five resplit callers share, BEFORE any allocation —
        never inside kf_put_new, where a refusal would strand a durable
@@ -3928,7 +4272,8 @@ int slotcask_pregrow_kf_shard(SlotcaskDb *db, int kf_shard_id,
        would make the later replay repoint the wrong slot. On failure, skip
        the resplit (the gate logs only when it starts a replay; replay stays
        available to the next writer). */
-    if (kf_shard_marker_gate(kf_shard_id, &kh, db->data_dir) != 0) {
+    if (atomic_load(&g_kfcache[kh.slot].sync_failed) ||
+        kf_shard_marker_gate(kf_shard_id, &kh, db->data_dir) != 0) {
         kfcache_release(&kh);
         rc = -1;
         goto out_gate;
@@ -6300,6 +6645,8 @@ static size_t seg_ext_ramped(uint64_t reserve_off) {
 #ifdef __linux__
 /* Zero-write [from, to) of one segment file on a private descriptor, then
    (sync != 0) one fdatasync. Returns 0, or an errno value. */
+/* A failed sync here is not recorded: the range is not published yet and is
+   zeroed again on retry. */
 static int seg_ext_zero_write(SlotcaskDb *db, int stream_id, uint32_t fid,
                               size_t from, size_t to, int sync) {
     static const uint8_t zeros[1 << 20];
@@ -6693,8 +7040,16 @@ static int seg_write_flag_durable(const char *data_dir, uint8_t stream_id,
         SegCacheEntry *entry = &g_segcache[h.slot];
         durability_mark_dirty(&entry->dirty, &entry->dirty_since_ms);
     }
-    if (durability_sync_mapped_range(h.map, offset + 18, 1, h.fd) == 0)
-        rc = 0;
+    {
+        SegCacheEntry *entry = h.slot >= 0 ? &g_segcache[h.slot] : NULL;
+        int src = entry ? seg_sync_begin(entry) : 0;
+        if (src == 0) {
+            src = durability_sync_mapped_range(h.map, offset + 18, 1, h.fd);
+            if (entry) seg_sync_end(entry, src);
+            else src = seg_uncached_sync_end(path, h.fd, src);
+        }
+        if (src == 0) rc = 0;
+    }
 #ifdef TEST_BUILD
     if (rc == 0) atomic_fetch_add(&g_test_seg_flag_durable, 1);
 #endif
@@ -7827,8 +8182,9 @@ static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
         if (h.slot >= 0) {
             SegCacheEntry *e = &g_segcache[h.slot];
             durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
-        } else if (durability_sync_mapped_range(h.map, lo, hi + 18 - lo,
-                                                h.fd) != 0) {
+        } else if (seg_uncached_sync_end(path, h.fd,
+                       durability_sync_mapped_range(h.map, lo, hi + 18 - lo,
+                                                    h.fd)) != 0) {
             int err = errno ? errno : EIO;
             segcache_release(&h);
             errno = err;
@@ -8419,8 +8775,14 @@ static void bulk_stage_fallback_batch(SlotcaskDb *db, SlotcaskBulkRec *recs,
                 uint32_t lo = (uint32_t)(run[j].key & 0xffffffffu);
                 int last = run[jend - 1].i;
                 uint32_t hi = st[last].target_off + run[jend - 1].cap;
-                int rc = durability_sync_mapped_range(h.map, lo, hi - lo,
+                SegCacheEntry *se = h.slot >= 0 ? &g_segcache[h.slot] : NULL;
+                int rc = se ? seg_sync_begin(se) : 0;
+                if (rc == 0) {
+                    rc = durability_sync_mapped_range(h.map, lo, hi - lo,
                                                       h.fd);
+                    if (se) seg_sync_end(se, rc);
+                    else rc = seg_uncached_sync_end(path, h.fd, rc);
+                }
                 if (rc != 0) {
                     for (int k = j; k < jend; k++) {
                         int i = run[k].i;
@@ -8525,6 +8887,13 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
     BulkDelCand *cands = NULL;
     int *cand_base = NULL, *cand_cnt = NULL, *cand_done = NULL;
     size_t nreserved = 0;
+
+    /* Refused before the marker: a write that cannot be synced would leave
+       one pending, and the marker blocks the whole keyfile. */
+    if (kh->slot >= 0 && atomic_load(&g_kfcache[kh->slot].sync_failed)) {
+        errno = EIO;
+        return -1;
+    }
 
     SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_P);
     durability_test_pause(txn->db->data_dir, "win-P");
@@ -8698,6 +9067,22 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
         BULK_ENG_SUB(span * (4 * sizeof(*cands) + 3 * sizeof(int)));
         free(cands); free(cand_base); free(cand_cnt); free(cand_done);
         cands = NULL; cand_base = NULL; cand_cnt = NULL; cand_done = NULL;
+    }
+
+    /* Marking the old record dead comes after the marker; on a segment with
+       a failed sync it can never succeed. */
+    if (sync_failed_any()) {
+        for (size_t i = begin; i < end; i++) {
+            SlotcaskBulkRec *r = &recs[i];
+            SlotcaskBulkState *s = &st[i];
+            if (r->status != 0 || !s->needs_write || !s->old_found) continue;
+            char path[PATH_MAX];
+            seg_path_for(path, txn->db->data_dir, s->old_sid, s->old_fid);
+            if (!sync_failed_path(path)) continue;
+            r->status = -1;
+            r->stage_errno = EIO;
+            s->needs_write = 0;
+        }
     }
 
     if (nold > 0) {
@@ -9105,6 +9490,12 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
                our bytes are durable (and a failed IO restores dirty=1). */
             while (e->sync_in_flight)
                 pthread_cond_wait(&e->sync_cv, &e->sync_mu);
+            if (atomic_load(&e->sync_failed) || sync_failed_fd(e->fd)) {
+                pthread_mutex_unlock(&e->sync_mu);
+                segcache_release(&h);
+                errno = EIO;
+                return -1;
+            }
             if (!atomic_load_explicit(&e->dirty, memory_order_acquire)) {
                 skip = 1;
             } else {
@@ -9124,7 +9515,13 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
             lo = 0;
             hi = h.map_size;
 #endif
-            int rc = durability_sync_mapped_range(h.map, lo, hi - lo, h.fd);
+            int rc, injected = e ? seg_sync_injected(e) : 0;
+            if (injected) {
+                errno = injected;
+                rc = -1;
+            } else {
+                rc = durability_sync_mapped_range(h.map, lo, hi - lo, h.fd);
+            }
 #ifdef TEST_BUILD
             if (rc == 0 && a_pass)
                 atomic_fetch_add(&g_slotcask_test_seg_sync_a_pass, 1);
@@ -9133,10 +9530,9 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
                 if (rc != 0)
                     atomic_store_explicit(&e->dirty, 1,
                                           memory_order_release);
-                pthread_mutex_lock(&e->sync_mu);
-                e->sync_in_flight = 0;
-                pthread_cond_broadcast(&e->sync_cv);
-                pthread_mutex_unlock(&e->sync_mu);
+                seg_sync_end(e, rc);
+            } else {
+                rc = seg_uncached_sync_end(path, h.fd, rc);
             }
             if (rc != 0) {
                 segcache_release(&h);
@@ -10066,6 +10462,10 @@ static int bulk_commit_one_kf_window(BulkMutationTxn *txn,
 
     if (kf_shard_acquire(&kh, txn->db, shard->kf_shard_id, 1) != 0)
         return -1;
+    if (atomic_load(&g_kfcache[kh.slot].sync_failed)) {
+        errno = EIO;             /* a replay could not be synced either */
+        goto out;
+    }
     if (kf_shard_marker_gate(shard->kf_shard_id, &kh, txn->db->data_dir) != 0) {
         rc = -2;                 /* retained marker; replay did not converge */
         errno = EINPROGRESS;
@@ -10864,8 +11264,10 @@ static int slotcask_bulk_stage_shard(SlotcaskBulkRequest *req,
        Preserve the gate's errno: EILSEQ for corrupt/v1 markers is not
        retryable, I/O errors are. Overwriting with EINPROGRESS would
        misreport corruption as retryable. */
-    if (kf_batch_marker_gate_refs(kf_shard_id, &kh,
-                                  req->db->data_dir) != 0) {
+    int flagged = atomic_load(&g_kfcache[kh.slot].sync_failed);
+    if (flagged) errno = EIO;    /* refuse before staging payloads */
+    if (flagged || kf_batch_marker_gate_refs(kf_shard_id, &kh,
+                                             req->db->data_dir) != 0) {
         kfcache_release(&kh);
         rs->stage_failed = 1;
         for (size_t i = 0; i < n; i++) recs[i].status = -1;
@@ -12750,6 +13152,8 @@ int slotcask_upsert_with_hooks(SlotcaskDb *db, int stream_id_hint,
             errno = KF_ECAP;
         else if (actx.owned_errno)
             errno = actx.owned_errno;
+        else if (rec.stage_errno)
+            errno = rec.stage_errno;
         return -1;
     }
 
@@ -12889,6 +13293,8 @@ int slotcask_insert_with_hooks(SlotcaskDb *db, int stream_id_hint,
             errno = KF_ECAP;
         else if (actx.owned_errno)
             errno = actx.owned_errno;
+        else if (rec.stage_errno)
+            errno = rec.stage_errno;
         return -1;
     }
 
@@ -13719,7 +14125,10 @@ int slotcask_delete_with_hooks(SlotcaskDb *db,
         }
         return -2;
     }
-    if (rec.status != 0) return -1;
+    if (rec.status != 0) {
+        if (rec.stage_errno) errno = rec.stage_errno;
+        return -1;
+    }
     return 0;
 }
 
@@ -15250,13 +15659,20 @@ static void varlen_compact_copy(VarlenCompactCtx *c) {
         if (target_off < lo) lo = target_off;
         if (end > hi) hi = end;
     }
-    if (c->rc == 0 && hi > 0 &&
-        (durability_msync_range(rh.map, lo, hi - lo) != 0
+    if (c->rc == 0 && hi > 0) {
+        SegCacheEntry *se = rh.slot >= 0 ? &g_segcache[rh.slot] : NULL;
+        int src = se ? seg_sync_begin(se) : 0;
+        if (src == 0) {
+            src = (durability_msync_range(rh.map, lo, hi - lo) != 0
 #ifndef __linux__
-         || shard_fdatasync(rh.fd) != 0  /* msync alone does not reach the drive on macOS */
+                   || shard_fdatasync(rh.fd) != 0  /* msync alone does not reach the drive on macOS */
 #endif
-         ))
-        varlen_compact_fail(c, errno);
+                   ) ? -1 : 0;
+            if (se) seg_sync_end(se, src);
+            else src = seg_uncached_sync_end(c->recipient_path, rh.fd, src);
+        }
+        if (src != 0) varlen_compact_fail(c, errno);
+    }
     segcache_release(&rh);
 }
 
@@ -15308,7 +15724,11 @@ static void varlen_compact_retire_copies(VarlenCompactCtx *c) {
         const CompactItem *it = &c->items[i];
         if (!it->emitted || it->attempted) continue;
         rh.map[it->target_off + 18] = 2;
-        (void)durability_msync_range(rh.map, it->target_off, 24);
+        SegCacheEntry *se = rh.slot >= 0 ? &g_segcache[rh.slot] : NULL;
+        if (se && seg_sync_begin(se) != 0) continue;
+        int src = durability_msync_range(rh.map, it->target_off, 24);
+        if (se) seg_sync_end(se, src);
+        else (void)seg_uncached_sync_end(c->recipient_path, rh.fd, src);
     }
     segcache_release(&rh);
 }
@@ -15533,11 +15953,14 @@ static int compact_retire_stale_copies(SlotcaskDb *db, int stream_id,
     CompactStale c = { db, stream_id, donor_fid, map };
     int rc = compact_walk_records(db, path, map, size, compact_stale_visit, &c);
     int saved = errno;
-    if (rc == 0 && (durability_msync_range(map, 0, size) != 0
+    if (rc == 0) {
+        int src = (durability_msync_range(map, 0, size) != 0
 #ifndef __linux__
-                    || shard_fdatasync(fd) != 0
+                   || shard_fdatasync(fd) != 0
 #endif
-                    )) { rc = -1; saved = errno; }
+                   ) ? -1 : 0;
+        if (seg_uncached_sync_end(path, fd, src) != 0) { rc = -1; saved = errno; }
+    }
     munmap(map, size);
     close(fd);
     errno = saved;
@@ -15622,6 +16045,19 @@ void slotcask_test_compact_kf_syncs_reset(void) { atomic_store(&g_compact_kf_sha
 uint64_t slotcask_test_compact_kf_syncs(void) { return atomic_load(&g_compact_kf_shard_syncs); }
 #endif
 
+static int kf_sync_whole_locked(SlotcaskKfHandle *kh) {
+    if (!kh->hdr) return 0;
+    KfCacheEntry *e = kh->slot >= 0 ? &g_kfcache[kh->slot] : NULL;
+    if (e && kf_sync_begin(e) != 0) return -1;
+    int rc = (msync(kh->hdr, kh->map_size, MS_SYNC) != 0
+#ifndef __linux__
+              || (kh->fd >= 0 && shard_fdatasync(kh->fd) != 0)
+#endif
+              ) ? -1 : 0;
+    if (e) kf_sync_end(e, rc);
+    return rc;
+}
+
 /* Make the keyfile shards a donor's migration repointed durable (touched_shards,
    one flag per shard; NULL = every shard). Compaction moved
    records out of a donor file by repointing kf entries in the mapping (page
@@ -15636,11 +16072,7 @@ static int compact_sync_all_kf(SlotcaskDb *db, const uint8_t *touched_shards) {
         kf_path_for(kf_path, db->data_dir, s);
         SlotcaskKfHandle kh;
         if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 1) != 0) return -1;
-        int rc = (kh.hdr && (msync(kh.hdr, kh.map_size, MS_SYNC) != 0
-#ifndef __linux__
-                             || (kh.fd >= 0 && shard_fdatasync(kh.fd) != 0)
-#endif
-                             )) ? -1 : 0;
+        int rc = kf_sync_whole_locked(&kh);
         int saved = errno;
         kfcache_release(&kh);
 #ifdef TEST_BUILD
@@ -15664,11 +16096,7 @@ int slotcask_sync_all_kf(SlotcaskDb *db) {
         kf_path_for(kf_path, db->data_dir, s);
         SlotcaskKfHandle kh;
         if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 1) != 0) return -1;
-        int rc = (kh.hdr && (msync(kh.hdr, kh.map_size, MS_SYNC) != 0
-#ifndef __linux__
-                             || (kh.fd >= 0 && shard_fdatasync(kh.fd) != 0)
-#endif
-                             )) ? -1 : 0;
+        int rc = kf_sync_whole_locked(&kh);
         int saved = errno;
         kfcache_release(&kh);
         if (rc != 0) { errno = saved ? saved : EIO; return -1; }

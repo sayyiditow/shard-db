@@ -135,7 +135,7 @@ typedef struct {
                                 cleared by bulk_apply_and_sync_kf_locked */
 } SlotcaskKfHandle;
 
-void kfcache_init(int cap);
+int  kfcache_init(int cap);    /* -1 with errno: nothing allocated */
 void kfcache_shutdown(void);
 /* Acquire (open or hit) a keyfile shard. writer=1 takes wrlock + creates if
    absent (sized to slots_capacity * 24B). writer=0 takes rdlock; fails if
@@ -180,7 +180,7 @@ typedef struct {
     size_t  map_size;        /* always SLOTCASK_SEG_MAX_BYTES on success */
 } SlotcaskSegHandle;
 
-void segcache_init(int cap);
+int  segcache_init(int cap);   /* -1 with errno: nothing allocated */
 void segcache_shutdown(void);
 /* writer=1: create+mmap MAP_SHARED. writer=0: open+mmap, fail if absent. */
 /* `create` controls O_CREAT + ftruncate-to-max in seg_open_file (set on
@@ -482,7 +482,16 @@ int slotcask_sum_kf_totals(SlotcaskDb *db,
                            uint64_t *out_total, uint64_t *out_deleted);
 
 /* Initialize global caches. Call once at process startup, after db.env load. */
-void slotcask_init(int kfcache_cap, int segcache_cap);
+int  slotcask_init(int kfcache_cap, int segcache_cap);
+/* Save every dirty keyfile and segment entry; -1 when data may be unsaved. */
+int  slotcask_cache_flush_all(void);
+/* 1 when a keyfile or segment below `dir` has had a sync fail. */
+int  slotcask_sync_failed_under(const char *dir);
+#ifdef TEST_BUILD
+void slotcask_test_sync_failed_reset(void);
+int  slotcask_test_record_sync_failed(const char *path);
+int  slotcask_test_uncached_sync_end(const char *path, int rc);
+#endif
 void slotcask_shutdown(void);
 
 /* Compute the recommended stream count for this host. Public so callers can

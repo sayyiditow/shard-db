@@ -27,6 +27,8 @@ Clients should match on the `error` string, not on the full message.
 | `durability outcome pending; do not retry blindly` | The server durably published an indexed mutation marker but could not synchronously converge it. | Do not retry the mutation. The retained marker blocks later writes on that shard until synchronous replay or startup recovery completes. |
 | `object writes disabled: bitmap repair failed at startup; run reindex` | The object's bitmap repair failed at startup and the escape flag (`indexes/.bmfix-disabled`) is set: reads fall back to btree or scan, but every record mutation and every schema/maintenance mode (insert/update/delete/bulk-*, add-field, edit-field, rename-field, remove-field, add-index, remove-index, vacuum, truncate) is refused up front. | Run a full (non-composites-only) `reindex` — it repairs, clears the flag and re-enables writes. |
 
+After a log line `sync failed for <file>`, writes that need that keyfile or segment fail until restart, and rebuilds and restore refuse the object. Reboot the machine before restarting the server ([why](../concepts/storage-model.md#after-a-disk-sync-error)).
+
 ### Layout and startup compatibility
 
 These refuse start (the daemon exits; an embedded `shard_db_open` returns NULL)

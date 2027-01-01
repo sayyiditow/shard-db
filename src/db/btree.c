@@ -723,16 +723,26 @@ bt_publish_result btree_bulk_merge_publish_result(void) {
     return g_bt_last_bulk_merge_publish;
 }
 
-void bt_cache_init(int cap) {
-    if (bt_cache) return;
+int bt_cache_init(int cap) {
+    if (bt_cache) return 0;
     if (cap < 16) cap = 16;
     bt_cache_slots = bt_next_pow2(cap * 2);
     bt_cache = calloc(bt_cache_slots, sizeof(BtCacheEntry));
+    if (!bt_cache ||
+        pathidx_init(&bt_cache_ix, bt_cache_slots, bt_cache_slots,
+                     bt_cache[0].path, sizeof(BtCacheEntry)) != 0) {
+        free(bt_cache);
+        bt_cache = NULL;
+        bt_cache_slots = 0;
+        errno = ENOMEM;
+        return -1;
+    }
     bt_cache_count = 0;
     for (int i = 0; i < bt_cache_slots; i++) {
         rwlock_init_writer_preferring(&bt_cache[i].rwlock);
         bt_cache[i].fd = -1;
     }
+    return 0;
 }
 
 void bt_cache_shutdown(void) {
@@ -747,6 +757,7 @@ void bt_cache_shutdown(void) {
             if (e->fd >= 0) close(e->fd);
             pthread_rwlock_destroy(&e->rwlock);
         }
+        pathidx_destroy(&bt_cache_ix);
         free(bt_cache);
         bt_cache = NULL;
         bt_cache_slots = 0;
@@ -765,38 +776,15 @@ static uint32_t bt_path_hash(const char *s) {
 enum {
     BT_CACHE_EMPTY = 0,
     BT_CACHE_LIVE = 1,
-    BT_CACHE_TOMBSTONE = 2,
 };
 
-/* Linear probe. Returns slot index of match (out_found=1) or first empty slot
-   or tombstone for insertion (out_found=0). A removed entry must leave a
-   tombstone: clearing a linear-probed slot to empty stops a later lookup
-   before it can find a colliding live entry, creating a second cache mapping
-   for that path. That becomes unsafe when a bulk rebuild unlinks the file. */
+/* The matching slot (out_found=1), else the slot an install must use, or -1
+   when every slot is taken. */
 static int bt_cache_probe(const char *path, int *out_found) {
-    uint32_t h = bt_path_hash(path);
-    int mask = bt_cache_slots - 1;
-    int idx = h & mask;
-    int first_tombstone = -1;
-    for (int i = 0; i < bt_cache_slots; i++) {
-        int s = (idx + i) & mask;
-        if (bt_cache[s].used == BT_CACHE_EMPTY) {
-            *out_found = 0;
-            return first_tombstone >= 0 ? first_tombstone : s;
-        }
-        if (bt_cache[s].used == BT_CACHE_TOMBSTONE) {
-            if (first_tombstone < 0) first_tombstone = s;
-            continue;
-        }
-        if (strcmp(bt_cache[s].path, path) == 0) {
-            *out_found = 1;
-            return s;
-        }
-    }
-    *out_found = 0;
-    if (first_tombstone >= 0) return first_tombstone;
-    LOG_WARN(LOG_SUB_BTREE, "bt_cache_probe %s: table full after probing all %d slots, falling back to uncached mapping", path, bt_cache_slots);
-    return -1;
+    int slot = pathidx_probe(&bt_cache_ix, bt_path_hash(path), path, out_found);
+    if (slot < 0 && bt_cache)
+        LOG_WARN(LOG_SUB_BTREE, "bt_cache_probe %s: table full (%d slots), falling back to uncached mapping", path, bt_cache_slots);
+    return slot;
 }
 
 /* bt_cache_evict_slot return codes. */
@@ -863,7 +851,8 @@ static int bt_cache_evict_slot(int slot, CacheDropReason reason, int wait,
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->validated_publish_generation, 0,
                           memory_order_relaxed);
-    atomic_store_explicit(&e->used, BT_CACHE_TOMBSTONE, memory_order_relaxed);
+    atomic_store_explicit(&e->used, BT_CACHE_EMPTY, memory_order_relaxed);
+    pathidx_remove(&bt_cache_ix, slot);
     e->path[0] = '\0';
     bt_cache_count--;
     pthread_rwlock_unlock(&e->rwlock);
@@ -1523,17 +1512,12 @@ retry_bt_acquire:
         int refound = 0;
         slot = bt_cache_probe(path, &refound);
         if (refound) {
-            /* Lost the install race: another thread cached this path while
-               we were opening. Serve our fresh mapping uncached — duplicate
-               MAP_SHARED of the same file is coherent (same accepted
-               tradeoff as the cache-full fallback below); bt_release will
-               munmap+close it. */
+            /* Lost the install race: use the cached entry, not a second
+               mapping with no lock. */
             pthread_mutex_unlock(&bt_cache_lock);
-            bt->slot = -1;
-            bt->fd = fd;
-            bt->map = map;
-            bt->map_size = sz;
-            return 0;
+            bt_dispose_mapping(fd, map, sz);
+            if (++recached_retries > 64) { errno = EAGAIN; return -1; }
+            goto retry_bt_acquire;
         }
     } else {
         if (!init_temp) {
@@ -1570,6 +1554,7 @@ retry_bt_acquire:
        different candidate. */
     if (slot < 0 || bt_cache_count >= bt_cache_slots / 2) {
         slot = -1;
+        int evicted = 0;
         int first_error = 0;
         int wait_candidate = -1;
         uint64_t floor_ts = 0;
@@ -1587,7 +1572,7 @@ retry_bt_acquire:
             int drop_rc = bt_cache_evict_slot(lru, CACHE_DROP_EVICT, 0,
                                               &vic_fd, &vic_map, &vic_sz);
             if (drop_rc == BT_EVICT_DETACHED) {
-                slot = lru;
+                evicted = 1;
                 break;
             }
             if (drop_rc < 0 && first_error == 0) first_error = errno;
@@ -1595,20 +1580,33 @@ retry_bt_acquire:
             /* BT_EVICT_ABSENT: already evicted; scan bumped floor_ts above. */
             floor_ts = oldest + 1;
         }
-        if (slot < 0 && writer && wait_candidate >= 0) {
+        if (!evicted && writer && wait_candidate >= 0) {
             int drop_rc = bt_cache_evict_slot(wait_candidate,
                                               CACHE_DROP_EVICT, 1,
                                               &vic_fd, &vic_map, &vic_sz);
-            if (drop_rc == BT_EVICT_DETACHED) slot = wait_candidate;
+            if (drop_rc == BT_EVICT_DETACHED) evicted = 1;
             else if (drop_rc < 0 && first_error == 0) first_error = errno;
             else if (drop_rc == BT_EVICT_BUSY) first_error = 0;
         }
-        if (slot < 0 && writer && first_error != 0) {
+        if (!evicted && writer && first_error != 0) {
             pthread_mutex_unlock(&bt_cache_lock);
             bt_dispose_mapping(vic_fd, vic_map, vic_sz);
             bt_dispose_mapping(fd, map, sz);
             errno = first_error;
             return -1;
+        }
+        if (evicted) {
+            /* Eviction unlocked the table: another thread may have installed
+               this path meanwhile. */
+            int refound = 0;
+            slot = bt_cache_probe(path, &refound);
+            if (refound) {
+                pthread_mutex_unlock(&bt_cache_lock);
+                bt_dispose_mapping(vic_fd, vic_map, vic_sz);
+                bt_dispose_mapping(fd, map, sz);
+                if (++recached_retries > 64) { errno = EAGAIN; return -1; }
+                goto retry_bt_acquire;
+            }
         }
     }
 
@@ -1644,6 +1642,7 @@ retry_bt_acquire:
        flagged exactly that — kfcache's install already publishes with
        release). */
     atomic_store_explicit(&e->used, BT_CACHE_LIVE, memory_order_release);
+    pathidx_insert(&bt_cache_ix, bt_path_hash(path), slot);
     e->last_access = __atomic_add_fetch(&bt_cache_clock, 1, __ATOMIC_RELAXED);
     bt_cache_count++;
     pthread_rwlock_t *lock = &e->rwlock;

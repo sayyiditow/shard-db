@@ -42,6 +42,49 @@ void durability_test_msync_fail_on_call(int call_number, int err) {
     pthread_mutex_unlock(&g_durability_msync_test_lock);
 }
 
+static DurSyncKind g_sync_fail_kind;
+static char g_sync_fail_suffix[PATH_MAX];
+static int g_sync_fail_left, g_sync_fail_errno, g_sync_fail_done;
+
+void durability_test_sync_fail(DurSyncKind kind, const char *path_suffix,
+                               int count, int err) {
+    pthread_mutex_lock(&g_durability_msync_test_lock);
+    g_sync_fail_kind = kind;
+    snprintf(g_sync_fail_suffix, sizeof(g_sync_fail_suffix), "%s",
+             path_suffix ? path_suffix : "");
+    g_sync_fail_left = count > 0 ? count : 0;
+    g_sync_fail_errno = err > 0 ? err : EIO;
+    pthread_mutex_unlock(&g_durability_msync_test_lock);
+}
+
+int durability_test_sync_take(DurSyncKind kind, const char *path) {
+    int err = 0;
+    pthread_mutex_lock(&g_durability_msync_test_lock);
+    size_t n = strlen(path), m = strlen(g_sync_fail_suffix);
+    if (g_sync_fail_left > 0 && kind == g_sync_fail_kind && n >= m &&
+        strcmp(path + n - m, g_sync_fail_suffix) == 0) {
+        g_sync_fail_left--;
+        g_sync_fail_done++;
+        err = g_sync_fail_errno;
+    }
+    pthread_mutex_unlock(&g_durability_msync_test_lock);
+    return err;
+}
+
+int durability_test_sync_failed_count(void) {
+    pthread_mutex_lock(&g_durability_msync_test_lock);
+    int n = g_sync_fail_done;
+    pthread_mutex_unlock(&g_durability_msync_test_lock);
+    return n;
+}
+
+void durability_test_sync_reset(void) {
+    pthread_mutex_lock(&g_durability_msync_test_lock);
+    g_sync_fail_left = g_sync_fail_done = 0;
+    g_sync_fail_suffix[0] = '\0';
+    pthread_mutex_unlock(&g_durability_msync_test_lock);
+}
+
 void durability_test_msync_counts(int *succeeded, int *failed) {
     pthread_mutex_lock(&g_durability_msync_test_lock);
     if (succeeded) *succeeded = g_durability_msync_succeeded;

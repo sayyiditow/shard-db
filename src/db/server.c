@@ -5416,13 +5416,26 @@ int cmd_server(const char *db_root, int daemonize) {
                 g_max_concurrent_queries,
                 (g_query_buffer_max_bytes * (size_t)g_max_concurrent_queries) / (1024 * 1024));
     }
-    bt_cache_init(g_btcache_cap);
+    int caches_rc = bt_cache_init(g_btcache_cap);
     /* Bitmap shard cache — same sizing as bt_cache. Per-entry rwlock
        lets concurrent readers share the mmap; writers serialise. */
-    bm_cache_init(g_btcache_cap);
+    if (caches_rc == 0) caches_rc = bm_cache_init(g_btcache_cap);
     /* Slotcask kfcache + segcache both sized from FCACHE_MAX; all live
        objects are v2 and route reads/writes through these. */
-    slotcask_init(g_fcache_cap, g_fcache_cap);
+    if (caches_rc == 0) caches_rc = slotcask_init(g_fcache_cap, g_fcache_cap);
+    if (caches_rc != 0) {
+        fprintf(stderr, "shard-db: cannot allocate file caches: %s\n",
+                strerror(errno));
+        LOG_ERROR(LOG_SUB_SERVER, "cannot allocate file caches: %s",
+                  strerror(errno));
+        bt_cache_shutdown();
+        bm_cache_shutdown();
+        slotcask_shutdown();
+        close(sfd);
+        remove_pid_file(db_root);
+        db_root_lock_release(&lock_fd);
+        return 1;
+    }
     /* CPU pool size: explicit THREADS wins; otherwise nproc - 2 (leaves
        2 cores for the OS / interactive shell so long full-scan queries
        don't peg every CPU and freeze the operator's session).

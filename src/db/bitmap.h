@@ -98,7 +98,7 @@ void bm_build_path(char *out, size_t outlen,
    at daemon startup with the desired capacity (number of cached .bm
    files); leave uninitialised in test fixtures to fall back to fresh
    mmap-per-call. */
-void bm_cache_init(int cap);
+int  bm_cache_init(int cap);   /* -1 with errno: nothing allocated */
 void bm_cache_shutdown(void);
 
 /* Drop the cache entry for `path` (e.g. after a reindex unlinks it).

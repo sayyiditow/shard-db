@@ -1,6 +1,8 @@
 #ifndef SHARD_DB_INTERNAL_H
 #define SHARD_DB_INTERNAL_H
 
+#include "pathidx.h"
+
 /* Included from the end of types.h — all types.h declarations are visible. */
 
 /* ── Private struct definitions (moved from their .c files) ── */
@@ -74,6 +76,8 @@ typedef struct {
                                     shard re-warns (accepted) */
     int reserved;   /* the file is fully block-reserved; mapping stores are
                        safe. Kf writer lock; set at install and resplit. */
+    _Atomic int sync_failed; /* a sync through this entry failed; never
+                                cleared: writeback errors are reported once */
 } KfCacheEntry;
 
 /* slotcask.c — kf_open_file() single-flight guard */
@@ -105,6 +109,7 @@ typedef struct {
     dev_t    file_dev;      /* identity of the file open at install time — */
     ino_t    file_ino;      /* detects rename-away-and-recreate at `path` */
     _Atomic uint64_t identity_epoch; /* C2: see KfCacheEntry.identity_epoch */
+    _Atomic int sync_failed; /* see KfCacheEntry.sync_failed */
 } SegCacheEntry;
 
 /* C2: per-acquire identity-stat elision. A warm hit skips stat() only when no
@@ -404,6 +409,7 @@ struct ShardDb {
 
     /* btree cache */
     BtCacheEntry        *bt_cache;
+    PathIdx              bt_cache_ix;
     int                  bt_cache_slots;
     int                  bt_cache_count;
     pthread_mutex_t      bt_cache_lock;
@@ -415,6 +421,7 @@ struct ShardDb {
 
     /* bitmap cache */
     BmCacheEntry        *bm_cache;
+    PathIdx              bm_cache_ix;
     int                  bm_cache_slots;
     int                  bm_cache_count;
     pthread_mutex_t      bm_cache_lock;
@@ -422,6 +429,7 @@ struct ShardDb {
 
     /* slotcask kfcache */
     KfCacheEntry        *kfcache;
+    PathIdx              kfcache_ix;
     int                  kfcache_slots;
     int                  kfcache_count;
     pthread_mutex_t      kfcache_lock;
@@ -432,6 +440,7 @@ struct ShardDb {
 
     /* slotcask segcache */
     SegCacheEntry       *segcache;
+    PathIdx              segcache_ix;
     int                  segcache_slots;
     int                  segcache_count;
     pthread_mutex_t      segcache_lock;
@@ -570,6 +579,7 @@ extern ShardDb *g_shard_db_instance;
 /* btree.c — note: bt_cache is a static local name in btree.c, aliased here */
 #define bt_cache                    (g_db->bt_cache)
 #define bt_cache_slots              (g_db->bt_cache_slots)
+#define bt_cache_ix                 (g_db->bt_cache_ix)
 #define bt_cache_count              (g_db->bt_cache_count)
 #define bt_cache_lock               (g_db->bt_cache_lock)
 #define bt_cache_clock              (g_db->bt_cache_clock)
@@ -581,6 +591,7 @@ extern ShardDb *g_shard_db_instance;
 /* bitmap.c */
 #define g_bm_cache                  (g_db->bm_cache)
 #define g_bm_cache_slots            (g_db->bm_cache_slots)
+#define g_bm_cache_ix               (g_db->bm_cache_ix)
 #define g_bm_cache_count            (g_db->bm_cache_count)
 #define g_bm_cache_lock             (g_db->bm_cache_lock)
 #define g_bm_cache_clock            (g_db->bm_cache_clock)
@@ -588,6 +599,7 @@ extern ShardDb *g_shard_db_instance;
 /* slotcask.c */
 #define g_kfcache                   (g_db->kfcache)
 #define g_kfcache_slots             (g_db->kfcache_slots)
+#define g_kfcache_ix                (g_db->kfcache_ix)
 #define g_kfcache_count             (g_db->kfcache_count)
 #define g_kfcache_lock              (g_db->kfcache_lock)
 #define g_kfcache_clock             (g_db->kfcache_clock)
@@ -597,6 +609,7 @@ extern ShardDb *g_shard_db_instance;
 #define g_kf_open_file_call_count   (g_db->kf_open_file_call_count)
 #define g_segcache                  (g_db->segcache)
 #define g_segcache_slots            (g_db->segcache_slots)
+#define g_segcache_ix               (g_db->segcache_ix)
 #define g_segcache_count            (g_db->segcache_count)
 #define g_segcache_lock             (g_db->segcache_lock)
 #define g_segcache_clock            (g_db->segcache_clock)
