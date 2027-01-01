@@ -427,6 +427,7 @@ uint64_t slotcask_test_kf_sync_bytes(void);
 /* Sync jobs outstanding at the last single write's index sync; -1 = none. */
 int slotcask_test_overlap_jobs(void);
 void slotcask_test_kf_pwrite_fail_sticky(int err);
+void slotcask_test_kf_pwrite_fail_all(int err);
 int slotcask_test_seg_flag_durable_count(void);
 long slotcask_test_kf_pwrites(void);
 /* kf shards msync'd by segment compaction since the last reset. */

@@ -157,6 +157,7 @@ void bm_close(BitmapShard *bm);
 
 #ifdef TEST_BUILD
 void bm_test_fail_close_next(int count);
+void bm_test_force_no_falloc(int on);
 void bm_test_fail_invalidate_next(int count);
 void bm_test_fail_reset(void);
 /* The next live bm_sync fails with errno_value (and reports the damage). */
@@ -174,6 +175,7 @@ void bm_test_fail_publish_next(int step);
 /* One-shot: the next space reservation (create / new value / grow) fails with
    errno_value (e.g. ENOSPC). */
 void bm_test_fail_falloc_next(int errno_value);
+void bm_test_fail_falloc_sticky(int errno_value);
 /* fd currently backing a handle (-1 for NULL). */
 int  bm_test_handle_fd(const BitmapShard *bm);
 /* Test-only corruption helper (TEST_BUILD builds only): open the normal

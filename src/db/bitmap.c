@@ -171,12 +171,19 @@ void bm_test_fail_invalidate_next(int count) {
     atomic_store_explicit(&g_bm_test_fail_invalidate_count, count,
                           memory_order_release);
 }
-/* One-shot injected failure of the next space reservation (bm_reserve). */
+/* One-shot injected failure of the next space reservation. */
 static _Atomic int g_bm_test_fail_falloc_errno;
 void bm_test_fail_falloc_next(int errno_value) {
     atomic_store_explicit(&g_bm_test_fail_falloc_errno, errno_value, memory_order_release);
 }
+/* Every reservation fails with this errno until cleared with 0. */
+static _Atomic int g_bm_test_fail_falloc_sticky;
+void bm_test_fail_falloc_sticky(int errno_value) {
+    atomic_store_explicit(&g_bm_test_fail_falloc_sticky, errno_value, memory_order_release);
+}
 static int bm_test_consume_falloc_failure(void) {
+    int e = atomic_load_explicit(&g_bm_test_fail_falloc_sticky, memory_order_acquire);
+    if (e) return e;
     return atomic_exchange_explicit(&g_bm_test_fail_falloc_errno, 0, memory_order_acq_rel);
 }
 /* One-shot injected failure of bm_publish's pre-rename steps: 1 = open the
@@ -195,6 +202,7 @@ void bm_test_fail_reset(void) {
     bm_test_fail_invalidate_next(0);
     bm_test_fail_publish_next(0);
     bm_test_fail_falloc_next(0);
+    bm_test_fail_falloc_sticky(0);
     bm_test_fail_sync_next(0);
     bm_test_fail_flush_next(0);
     bm_test_fail_apply_next(0, "");
@@ -599,27 +607,63 @@ static size_t bm_file_size(const struct BmHeader *h) {
 static int bm_hdr_validate(const struct BmHeader *h, size_t map_size, const uint8_t *map);
 static uint64_t bm_dict_hash(const uint8_t *map, const struct BmHeader *h);
 
-/* Size `fd` to `total` bytes and reserve the blocks. The file body is later
-   written through a shared mapping (rebuild temporaries, new dictionary
-   values, grown tails); a sparse hole there would fault with SIGBUS if the
-   disk filled, whereas a reservation fails here with ENOSPC. Filesystems
-   without fallocate fall back to the plain extend; macOS has no
-   posix_fallocate at all (same policy as bm_slotmap_stage). Sets errno on
-   failure. */
-static int bm_reserve(int fd, size_t total) {
-    if (ftruncate(fd, (off_t)total) != 0) return -1;
 #ifdef TEST_BUILD
-    {
-        int te = bm_test_consume_falloc_failure();
-        if (te != 0) { errno = te; return -1; }
-    }
+/* Forces the path taken where posix_fallocate is missing or unsupported. */
+static _Atomic int g_bm_test_no_falloc;
+void bm_test_force_no_falloc(int on) { atomic_store(&g_bm_test_no_falloc, on); }
+#endif
+
+static int bm_fill_blocks(int fd, size_t old, size_t total);
+
+/* Grow `fd` to at least `total` bytes and reserve the blocks. The file body is
+   later written through a shared mapping (rebuild temporaries, new dictionary
+   values, grown tails); a sparse hole there would fault with SIGBUS if the
+   disk filled, whereas a reservation fails here with ENOSPC. Where
+   posix_fallocate is missing or unsupported, zeros are written over the new
+   range only. Sets errno on failure. */
+static int bm_reserve_blocks(int fd, size_t total) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    size_t old = (size_t)st.st_size;
+    if (old < total && ftruncate(fd, (off_t)total) != 0) return -1;
+    if (bm_fill_blocks(fd, old, total) == 0) return 0;
+    /* Do not leave a longer file with holes: a later open would map it and
+       assume its blocks exist. */
+    int e = errno;
+    if (old < total && ftruncate(fd, (off_t)old) != 0)
+        LOG_ERROR(LOG_SUB_BTREE, "bitmap reserve: cannot restore size (errno=%d)",
+                  errno);
+    errno = e;
+    return -1;
+}
+
+static int bm_fill_blocks(int fd, size_t old, size_t total) {
+#ifdef TEST_BUILD
+    int te = bm_test_consume_falloc_failure();
+    if (te != 0) { errno = te; return -1; }
 #endif
 #if defined(__APPLE__)
     int fr = EOPNOTSUPP;
 #else
-    int fr = posix_fallocate(fd, 0, (off_t)total);
+    int fr;
+#ifdef TEST_BUILD
+    if (atomic_load(&g_bm_test_no_falloc)) fr = EOPNOTSUPP;
+    else
 #endif
-    if (fr != 0 && fr != EOPNOTSUPP && fr != EINVAL) { errno = fr; return -1; }
+    fr = posix_fallocate(fd, 0, (off_t)total);
+#endif
+    if (fr == 0) return 0;
+    if (fr != EOPNOTSUPP && fr != EINVAL) { errno = fr; return -1; }
+    static const uint8_t zeros[65536];
+    while (old < total) {
+        size_t n = total - old < sizeof(zeros) ? total - old : sizeof(zeros);
+        ssize_t w = pwrite(fd, zeros, n, (off_t)old);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        old += (size_t)w;
+    }
     return 0;
 }
 
@@ -891,7 +935,7 @@ static int bm_write_initial(const char *path, uint32_t slots, int bool_fastpath,
 
     /* Compute total size and ftruncate to it. */
     size_t total = bm_file_size(&hdr);
-    if (bm_reserve(fd, total) != 0) {
+    if (bm_reserve_blocks(fd, total) != 0) {
         int e = errno; close(fd); unlink(tmp); errno = e; return -1;
     }
 
@@ -1457,7 +1501,7 @@ static int bm_dict_add(BitmapShard *bm, const uint8_t *value, size_t vlen) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", bm->path);
     int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
-    if (bm_reserve(fd, total) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (bm_reserve_blocks(fd, total) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
 
     /* Write header. */
     if (pwrite(fd, &nhdr, sizeof(nhdr), 0) != (ssize_t)sizeof(nhdr)) {
@@ -1718,7 +1762,7 @@ int bm_grow(BitmapShard *bm, uint32_t new_slots) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", bm->path);
     int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
-    if (bm_reserve(fd, total) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
+    if (bm_reserve_blocks(fd, total) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
 
     /* Header + dict pass through unchanged. */
     if (pwrite(fd, &nhdr, sizeof(nhdr), 0) != (ssize_t)sizeof(nhdr)) {
@@ -1874,27 +1918,16 @@ int bm_slotmap_stage(BitmapShard *bm, const char *tmp_path, BmSlotmapStage *st) 
         }
     }
 
+    /* Reserve the blocks even when the file does not grow (a restored copy can
+       be sparse): a store into a hole at apply time could fault with SIGBUS. */
+    if (bm_reserve_blocks(bm->fd, len > bm->mmap_size ? len : bm->mmap_size) != 0) {
+        saved = errno;
+        munmap(src, len);
+        errno = saved;
+        return -1;
+    }
+
     if (len > bm->mmap_size) {
-        /* Reserve the blocks now: a later store into a sparse hole could
-           otherwise fault with SIGBUS on ENOSPC at apply time. Filesystems
-           without fallocate fall back to a plain extend. macOS has no
-           posix_fallocate at all and takes the same plain extend. */
-#if defined(__APPLE__)
-        int fr = EOPNOTSUPP;
-#else
-        int fr = posix_fallocate(bm->fd, 0, (off_t)len);
-#endif
-        if (fr != 0 && fr != EOPNOTSUPP && fr != EINVAL) {
-            munmap(src, len);
-            errno = fr;
-            return -1;
-        }
-        if (fr != 0 && ftruncate(bm->fd, (off_t)len) != 0) {
-            saved = errno;
-            munmap(src, len);
-            errno = saved;
-            return -1;
-        }
         /* The new size must be durable before any byte of the new header can
            be: a crash must never leave a header that describes more bytes
            than the file has. */

@@ -156,6 +156,10 @@ int btree_verify_file(const char *path, int fix_counters,
 
 #ifdef TEST_BUILD
 void btree_test_sync_reset(void);
+/* The next `after` reservations that need disk succeed, every later one fails
+   with ENOSPC. -1 = off. */
+void btree_test_fail_reserve(int after);
+int  btree_test_reserve_pages(const char *path, uint32_t n, size_t *out_target);
 int  btree_test_sync_count(void);
 #endif
 

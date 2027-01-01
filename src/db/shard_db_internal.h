@@ -17,6 +17,7 @@ typedef struct {
     _Atomic uint64_t dirty_since_ms;
     _Atomic uint64_t validated_publish_generation;
     uint64_t last_access;
+    size_t   reserved;   /* bytes below this have disk blocks (writer lock) */
 } BtCacheEntry;
 
 /* bitmap.c */
@@ -71,6 +72,8 @@ typedef struct {
                                     zeroed at install (entry (re)fill) like
                                     the bit above, so an evicted-and-reopened
                                     shard re-warns (accepted) */
+    int reserved;   /* the file is fully block-reserved; mapping stores are
+                       safe. Kf writer lock; set at install and resplit. */
 } KfCacheEntry;
 
 /* slotcask.c — kf_open_file() single-flight guard */

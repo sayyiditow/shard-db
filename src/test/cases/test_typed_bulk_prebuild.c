@@ -149,7 +149,10 @@ static int test_bulk_mapping_equivalence(void){
     atomic_store(&g_shard_test_mapstore_windows,0);
     atomic_store(&g_shard_test_mapstore_min,(size_t)1<<30);p_run(&a,"pwrite");
     ASSERT_EQ_INT((int)atomic_load(&g_shard_test_mapstore_windows),0,"switch off: no mapping windows");
+    int saved_fa=atomic_load(&g_shard_test_kf_fallocate);
+    atomic_store(&g_shard_test_kf_fallocate,1);   /* mapping stores need reserved keyfiles */
     atomic_store(&g_shard_test_mapstore_min,1);p_run(&b,"mapping");
+    atomic_store(&g_shard_test_kf_fallocate,saved_fa);
 #ifdef __linux__
     ASSERT_TRUE(atomic_load(&g_shard_test_mapstore_windows)>0,"switch on: mapping windows used");
 #endif
