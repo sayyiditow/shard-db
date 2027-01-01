@@ -1,5 +1,9 @@
 #include "typed_index.h"
 #include "types.h"
+
+#ifndef EUCLEAN
+#define EUCLEAN EIO   /* not defined on macOS */
+#endif
 #include "btheal.h"
 
 #ifdef TEST_BUILD
