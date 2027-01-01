@@ -214,6 +214,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_find_param_validation.c \
     src/test/cases/test_btree_all_tombstone_leaf.c \
     src/test/cases/test_btree_tombstone_order.c \
+    src/test/cases/test_full_disk.c \
     src/test/cases/test_btree_page_size.c \
     src/test/cases/test_btree_oversize_batch.c \
     src/test/cases/test_btree_subtree_min_key.c \
@@ -647,6 +648,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_nql_agg_filter_override_leak.c \
     src/test/cases/test_nql_filter_parse_error_leak.c \
     src/test/cases/test_kf_window_replay_double_booking.c \
+    src/test/cases/test_marker_replay_unlocked.c \
     src/test/cases/test_nql_order_by_direction.c \
     src/test/cases/test_json_aggregate_order_case.c \
     src/test/cases/test_runner_parallel.c \

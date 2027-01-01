@@ -541,6 +541,10 @@ int load_db_root(char *out, size_t outlen) {
             /* Test-only knob: the startup btree rebuild fails with this
                errno (0 disarms). Not a documented production setting. */
             btheal_test_fail_heal(atoi(p + 22));
+        } else if (strncmp(p, "BT_TEST_FAIL_RESERVE=", 21) == 0) {
+            /* Test-only knob: index reservations fail with ENOSPC after N
+               succeed. Not a documented production setting. */
+            btree_test_fail_reserve(atoi(p + 21));
         } else if (strncmp(p, "INDEX_TEST_FAIL_SPILL=", 22) == 0) {
             /* Test-only knob: index build spill files fail at 1=create or
                2=write. Not a documented production setting. */

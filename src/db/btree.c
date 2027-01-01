@@ -573,6 +573,8 @@ typedef struct {
     int      fd;         /* mirror of cache entry fd; used for grow remap */
     uint8_t *map;
     size_t   map_size;
+    size_t   reserved;   /* bytes below this have disk blocks; 0 = unknown */
+    int      flag_heal;  /* write the durable heal flag once the lock is dropped */
 } BtFile;
 
 /* BtCacheEntry moved to shard_db_internal.h; bt_cache* moved to ShardDb struct */
@@ -856,6 +858,7 @@ static int bt_cache_evict_slot(int slot, CacheDropReason reason, int wait,
     e->map = NULL;
     e->fd = -1;
     e->map_size = 0;
+    e->reserved = 0;
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->validated_publish_generation, 0,
@@ -960,6 +963,132 @@ static int bt_rename_noreplace(const char *from, const char *to) {
     errno = ENOTSUP;
     return -1;
 #endif
+}
+
+/* ========== Disk space reservation ==========
+   Index files are written through mmap. A store into a range with no disk
+   block behind it raises SIGBUS when the disk is full, so blocks are reserved
+   before a tree is modified and a shortage is an ordinary ENOSPC. */
+
+#define BT_RESERVE_STEP ((size_t)64 * 1024)
+
+#ifdef TEST_BUILD
+static _Atomic int bt_test_reserve_after = -1;   /* -1 = off */
+void btree_test_fail_reserve(int after) {
+    atomic_store(&bt_test_reserve_after, after < 0 ? -1 : after);
+}
+static int bt_test_reserve_fails(void) {
+    int n = atomic_load(&bt_test_reserve_after);
+    while (n > 0 &&
+           !atomic_compare_exchange_weak(&bt_test_reserve_after, &n, n - 1)) {}
+    if (n != 0) return 0;
+    errno = ENOSPC;
+    return 1;
+}
+#else
+#define bt_test_reserve_fails() 0
+#endif
+
+/* 0 = reserved, 1 = this filesystem/platform cannot, -1 = failed (errno). */
+static int bt_falloc(int fd, off_t from, off_t to) {
+#ifdef __linux__
+    while (fallocate(fd, 0, from, to - from) != 0) {
+        if (errno == EINTR) continue;
+        if (errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL) return 1;
+        return -1;
+    }
+    return 0;
+#else
+    (void)fd; (void)from; (void)to;
+    return 1;
+#endif
+}
+
+/* Give [from, to) disk blocks. Where fallocate is unavailable the range is
+   overwritten with zeros, so it must hold no data. */
+static int bt_reserve_fd(int fd, off_t from, off_t to) {
+    if (to <= from) return 0;
+    if (bt_test_reserve_fails()) return -1;
+    int rc = bt_falloc(fd, from, to);
+    if (rc <= 0) return rc;
+    static const uint8_t zeros[65536];
+    while (from < to) {
+        size_t n = (size_t)(to - from) < sizeof(zeros) ? (size_t)(to - from)
+                                                       : sizeof(zeros);
+        ssize_t w = pwrite(fd, zeros, n, from);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        from += w;
+    }
+    return 0;
+}
+
+/* Extend file and mapping to hold `needed` bytes. On failure the old mapping
+   stays usable. */
+static int bt_grow(BtFile *bt, size_t needed) {
+    size_t old_size = bt->map_size;
+    /* Grow in chunks: double or add 1MB, whichever is larger */
+    size_t new_size = old_size * 2;
+    if (new_size < old_size + 1024 * 1024) new_size = old_size + 1024 * 1024;
+    if (new_size < needed) new_size = needed;
+
+    /* Extend and fsync the file BEFORE remapping, so the mapping never
+       reaches past the end of the file. */
+    if (ftruncate(bt->fd, (off_t)new_size) < 0) return -1;
+    if (shard_fsync(bt->fd) < 0) {
+        int e = errno;
+        if (bt->slot >= 0) {
+            bt_fault(bt_cache[bt->slot].path, "fsync failed while growing", e);
+            bt->flag_heal = 1;
+        }
+        errno = e;
+        return -1;
+    }
+#ifdef __linux__
+    void *new_map = mremap(bt->map, old_size, new_size, MREMAP_MAYMOVE);
+    if (new_map == MAP_FAILED) return -1;
+#else
+    void *new_map = mmap(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                         bt->fd, 0);
+    if (new_map == MAP_FAILED) return -1;
+    munmap(bt->map, old_size);
+#endif
+    bt->map = new_map;
+    bt->map_size = new_size;
+    if (bt->slot >= 0) {
+        BtCacheEntry *e = &bt_cache[bt->slot];
+        e->map = bt->map;
+        e->map_size = bt->map_size;
+    }
+    return 0;
+}
+
+/* Make sure the next `n` page allocations have disk blocks. Writer only, and
+   before the tree is modified. */
+static int bt_reserve_pages(BtFile *bt, uint32_t n) {
+    size_t ps = (size_t)bt_page_size;
+    BtFileHeader *fh = (BtFileHeader *)bt->map;
+    size_t pages = fh->page_count;
+    if (pages < 2 || pages > bt->map_size / ps) {
+        bt_note_damage();
+        errno = EUCLEAN;
+        return -1;
+    }
+    size_t target = (pages + n) * ps;
+    if (target <= bt->reserved) return 0;
+    if (target > bt->map_size && bt_grow(bt, target) != 0) return -1;
+
+    /* Existing pages can have holes: a large header page is only partly
+       written, and a backup copy keeps data extents only. They hold data, so
+       only fallocate may touch them, never zero-fill. */
+    if (bt->reserved == 0 && bt_falloc(bt->fd, 0, (off_t)(pages * ps)) < 0)
+        return -1;
+
+    size_t to = (target + BT_RESERVE_STEP - 1) / BT_RESERVE_STEP * BT_RESERVE_STEP;
+    if (to > bt->map_size) to = bt->map_size;
+    if (bt_reserve_fd(bt->fd, (off_t)(pages * ps), (off_t)to) != 0) return -1;
+    bt->reserved = to;
+    if (bt->slot >= 0) bt_cache[bt->slot].reserved = to;
+    return 0;
 }
 
 static int bt_create_shard_file(const char *path) {
@@ -1096,6 +1225,10 @@ static int bt_open_file_ex(const char *path, int writer, int init_temp,
         if (ftruncate(fd, init_size) < 0) {
             int e = errno;
             LOG_ERROR(LOG_SUB_BTREE, "bt_open_file %s: ftruncate to %zu failed: %s", path, init_size, strerror(e));
+            close(fd); errno = e; return -1;
+        }
+        if (bt_reserve_fd(fd, 0, (off_t)init_size) != 0) {
+            int e = errno;
             close(fd); errno = e; return -1;
         }
         sz = init_size;
@@ -1250,6 +1383,8 @@ static int bt_acquire_impl(BtFile *bt, const char *path, int writer,
     bt->fd = -1;
     bt->map = NULL;
     bt->map_size = 0;
+    bt->reserved = 0;
+    bt->flag_heal = 0;
     int recached_retries = 0;   /* survives the goto: bounds the re-probe loop */
 
     if (!init_temp && bt_hook_blocked && !bt_tl_suppress && bt_hook_blocked(path)) {
@@ -1348,6 +1483,7 @@ retry_bt_acquire:
             bt->fd = e->fd;
             bt->map = e->map;
             bt->map_size = e->map_size;
+            bt->reserved = e->reserved;
             return 0;
         }
 
@@ -1497,6 +1633,7 @@ retry_bt_acquire:
     e->fd = fd;
     e->map = map;
     e->map_size = sz;
+    e->reserved = 0;
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->validated_publish_generation,
@@ -1571,6 +1708,10 @@ static int bt_acquire_init_temp(BtFile *bt, const char *tmp_path) {
 }
 
 static void bt_release(BtFile *bt) {
+    char flag_path[PATH_MAX];
+    flag_path[0] = '\0';
+    if (bt->flag_heal && bt->slot >= 0)
+        snprintf(flag_path, sizeof(flag_path), "%s", bt_cache[bt->slot].path);
     if (bt->slot >= 0) {
         if (bt->writer) {
             BtCacheEntry *e = &bt_cache[bt->slot];
@@ -1578,6 +1719,7 @@ static void bt_release(BtFile *bt) {
                next reader picks up the new mapping. Safe: we hold wrlock. */
             e->map = bt->map;
             e->map_size = bt->map_size;
+            e->reserved = bt->reserved;
             durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
         }
         pthread_rwlock_unlock(&bt_cache[bt->slot].rwlock);
@@ -1589,6 +1731,8 @@ static void bt_release(BtFile *bt) {
     bt->map = NULL;
     bt->fd = -1;
     bt->slot = -1;
+    bt->flag_heal = 0;
+    if (flag_path[0]) bt_fault_flag(flag_path);
 }
 
 /* Reader acquire for a lazily-created shard file. Index shards come into
@@ -1692,53 +1836,19 @@ static inline uint8_t *bt_page(BtFile *bt, uint32_t page_id) {
    so no concurrent reader is dereferencing the old map, and we update the cache
    entry's map/map_size in place so the next acquirer (waiting on the rwlock)
    picks up the new mapping. */
+/* Hands out a page bt_reserve_pages has already given disk blocks; never
+   grows the file. 0 = failed (errno set). */
 static uint32_t bt_alloc_page(BtFile *bt) {
     BtFileHeader *fh = (BtFileHeader *)bt->map;
     uint32_t new_id = fh->page_count;
     size_t needed = (size_t)(new_id + 1) * bt_page_size;
 
-    if (needed > bt->map_size) {
-        /* Grow in chunks: double or add 1MB, whichever is larger */
-        size_t old_size = bt->map_size;
-        size_t new_size = old_size * 2;
-        if (new_size < old_size + 1024 * 1024)
-            new_size = old_size + 1024 * 1024;
-        if (new_size < needed) new_size = needed;
-        /* Extend and fsync the file BEFORE remapping — the previous order
-           remapped to new_size first, leaving a window where the mapping
-           extended beyond the actual file size (SIGBUS on access to those
-           pages if ftruncate failed or hadn't landed yet). */
-        if (ftruncate(bt->fd, (off_t)new_size) < 0 || shard_fsync(bt->fd) < 0) {
-            fprintf(stderr, "btree: allocation grow %zu→%zu failed: %s\n",
-                    old_size, new_size, strerror(errno));
-            abort();
-        }
-        /* Use mremap on Linux for O(1) page-table remap (vs munmap+mmap
-           which is O(virtual address range) — matters at 500MB+ file sizes).
-           Fall back to munmap+mmap on non-Linux (macOS, *BSD). */
-#ifdef __linux__
-        void *new_map = mremap(bt->map, old_size, new_size, MREMAP_MAYMOVE);
-        bt->map = new_map == MAP_FAILED ? NULL : new_map;
-#else
-        munmap(bt->map, old_size);
-        void *new_map = mmap(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED, bt->fd, 0);
-        bt->map = new_map == MAP_FAILED ? NULL : new_map;
+    if (needed > bt->reserved) {
+#ifdef TEST_BUILD
+        assert(!"bt_alloc_page without a reservation");
 #endif
-        /* No caller of bt_alloc_page (11 sites) checks an error sentinel —
-           there isn't one, it always returns a uint32_t page id. Silently
-           continuing with a NULL or stale map here would corrupt the
-           B+tree on the next access. Fail loudly instead (CID 1696467). */
-        if (!bt->map) {
-            fprintf(stderr, "btree: page allocation remap failed: %s\n", strerror(errno));
-            abort();
-        }
-        bt->map_size = new_size;
+        if (bt_reserve_pages(bt, 1) != 0) return 0;
         fh = (BtFileHeader *)bt->map;
-        if (bt->slot >= 0) {
-            BtCacheEntry *e = &bt_cache[bt->slot];
-            e->map = bt->map;
-            e->map_size = bt->map_size;
-        }
     }
 
     fh->page_count = new_id + 1;
@@ -2418,6 +2528,11 @@ static uint32_t bt_split_leaf(BtFile *bt, uint32_t page_id,
     memcpy(promote_hash, recs[split_at].hash, BT_HASH_SIZE);
 
     uint32_t new_id = bt_alloc_page(bt);
+    if (new_id == 0) {
+        BT_MM_SUB(mm_bytes);
+        free(recs); free(buf); free(hashbuf);
+        return 0;
+    }
     /* bt_alloc_page may have remapped; refresh both page pointers. */
     old_pg = bt_page(bt, page_id);
     uint8_t *new_pg = bt_page(bt, new_id);
@@ -2468,6 +2583,7 @@ static uint32_t bt_split_internal(BtFile *bt, uint32_t page_id,
                                   char *promote_val, size_t *promote_vlen,
                                   uint8_t promote_hash[BT_HASH_SIZE]) {
     uint32_t new_id = bt_alloc_page(bt);
+    if (new_id == 0) return 0;
     uint8_t *old_pg = bt_page(bt, page_id);
     uint8_t *new_pg = bt_page(bt, new_id);
 
@@ -2664,6 +2780,7 @@ static int bt_insert_rec(BtFile *bt, uint32_t page_id,
         *new_child = bt_split_internal(bt, page_id, promote_val, promote_vlen,
                                         promote_hash);
         BT_EXIT_POINT(2);
+        if (*new_child == 0) { *failed = 1; return BT_INSERT_NO_SPLIT; }
 
         page = bt_page(bt, page_id);
         uint8_t *new_pg = bt_page(bt, *new_child);
@@ -2795,15 +2912,25 @@ static int btree_insert_locked(const char *path, const char *value, size_t vlen,
     uint32_t new_child;
     int failed = 0;
 
+    /* One page per level for splits, plus a new root. */
+    if (bt_reserve_pages(&bt, (fh->height < 64 ? fh->height : 64) + 1) != 0) {
+        int saved_err = errno;
+        bt_release(&bt);
+        errno = saved_err;
+        return -1;
+    }
+    fh = (BtFileHeader *)bt.map;
+
     errno = 0;
     int result = bt_insert_rec(&bt, fh->root_page, value, vlen, hash,
                                promote_val, &promote_vlen, promote_hash,
                                &new_child, &failed);
 
-    if (result == BT_INSERT_SPLIT) {
+    uint32_t new_root = 0;
+    if (result == BT_INSERT_SPLIT && (new_root = bt_alloc_page(&bt)) == 0)
+        failed = 1;
+    if (new_root != 0) {
         /* Root was split — create new root */
-        fh = (BtFileHeader *)bt.map; /* re-fetch */
-        uint32_t new_root = bt_alloc_page(&bt);
         fh = (BtFileHeader *)bt.map; /* re-fetch after alloc */
         uint8_t *root_pg = bt_page(&bt, new_root);
 
@@ -2890,13 +3017,22 @@ static int btree_insert_batch_locked(const char *path, BtEntry *entries, size_t 
         uint32_t new_child;
         int failed = 0;
 
+        if (bt_reserve_pages(&bt, (fh->height < 64 ? fh->height : 64) + 1) != 0) {
+            int saved_err = errno;
+            bt_release(&bt);
+            errno = saved_err;
+            return -1;
+        }
+        fh = (BtFileHeader *)bt.map;
+
         errno = 0;
         int result = bt_insert_rec(&bt, fh->root_page, entries[i].value, entries[i].vlen,
                                    entries[i].hash, promote_val, &promote_vlen,
                                    promote_hash, &new_child, &failed);
-        if (result == BT_INSERT_SPLIT) {
-            fh = (BtFileHeader *)bt.map;
-            uint32_t new_root = bt_alloc_page(&bt);
+        uint32_t new_root = 0;
+        if (result == BT_INSERT_SPLIT && (new_root = bt_alloc_page(&bt)) == 0)
+            failed = 1;
+        if (new_root != 0) {
             fh = (BtFileHeader *)bt.map;
             uint8_t *root_pg = bt_page(&bt, new_root);
             BtPageHeader *rh = (BtPageHeader *)root_pg;
@@ -4243,6 +4379,15 @@ static size_t bt_subtree_min_key(BtFile *bt, uint32_t page_id, char *key_buf,
     }
 }
 
+/* Drop a failed build's temp: out of the cache first, or the cached
+   descriptor keeps its blocks allocated after the unlink. */
+static void bt_discard_temp(const char *tmp_path) {
+    int saved = errno;
+    btree_cache_invalidate(tmp_path);
+    unlink(tmp_path);
+    errno = saved;
+}
+
 static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t count) {
     /* Same whole-batch admission as btree_insert_batch_locked, checked
        before opening/creating the temp output or touching the target. */
@@ -4260,7 +4405,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
 
     BtFile bt;
     if (bt_acquire_init_temp(&bt, tmp_path) != 0) {
-        unlink(tmp_path);
+        bt_discard_temp(tmp_path);
         return -1;
     }
 
@@ -4273,7 +4418,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
         bt_release(&bt);
         bt_publish_result pr = bt_publish_replace(path, tmp_path);
         g_bt_last_bulk_merge_publish = pr;
-        if (pr == BT_PUBLISH_PRE_RENAME_FAILED) unlink(tmp_path);
+        if (pr == BT_PUBLISH_PRE_RENAME_FAILED) bt_discard_temp(tmp_path);
         return pr == BT_PUBLISH_OK ? 0 : -1;
     }
 
@@ -4283,7 +4428,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
     leaf_ids = malloc(leaf_cap * sizeof(uint32_t));
     if (!leaf_ids) {
         bt_release(&bt);
-        unlink(tmp_path);
+        bt_discard_temp(tmp_path);
         errno = ENOMEM;
         return -1;
     }
@@ -4304,7 +4449,9 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
                                  entries[i].hash, last_key, &last_key_len);
         if (result == -1) {
             /* Page full — allocate new leaf */
-            uint32_t new_leaf = bt_alloc_page(&bt);
+            uint32_t new_leaf = bt_reserve_pages(&bt, 1) == 0
+                                    ? bt_alloc_page(&bt) : 0;
+            if (new_leaf == 0) goto reserve_failed;
             /* Re-fetch after potential remap */
             page = bt_page(&bt, cur_leaf);
             BtPageHeader *ph = (BtPageHeader *)page;
@@ -4344,7 +4491,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
                 BT_MM_SUB(leaf_cap * sizeof(uint32_t));
                 free(leaf_ids);
                 bt_release(&bt);
-                unlink(tmp_path);
+                bt_discard_temp(tmp_path);
                 errno = EMSGSIZE;
                 return -1;
             }
@@ -4360,13 +4507,16 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
     size_t child_cap = leaf_cap;
 
     BtFileHeader *fh;
+    uint32_t *parent_ids = NULL;
     while (child_count > 1) {
         size_t parent_cap = (child_count + 1) / 2 + 1;
-        uint32_t *parent_ids = malloc(parent_cap * sizeof(uint32_t));
+        parent_ids = malloc(parent_cap * sizeof(uint32_t));
         if (parent_ids) BT_MM_ADD(parent_cap * sizeof(uint32_t));
         size_t parent_count = 0;
 
-        uint32_t cur_parent = bt_alloc_page(&bt);
+        uint32_t cur_parent = bt_reserve_pages(&bt, 1) == 0
+                                  ? bt_alloc_page(&bt) : 0;
+        if (cur_parent == 0) goto parent_failed;
         uint8_t *ppg = bt_page(&bt, cur_parent);
         BtPageHeader *pph = (BtPageHeader *)ppg;
         pph->page_type = 0;
@@ -4414,7 +4564,9 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
                                         key_buf, kvlen,
                                         key_hash, child_ids[i]) == -1) {
                 /* Parent full — new parent */
-                cur_parent = bt_alloc_page(&bt);
+                cur_parent = bt_reserve_pages(&bt, 1) == 0
+                                 ? bt_alloc_page(&bt) : 0;
+                if (cur_parent == 0) goto parent_failed;
                 ppg = bt_page(&bt, cur_parent);
                 pph = (BtPageHeader *)ppg;
                 pph->page_type = 0;
@@ -4464,7 +4616,7 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
     bt_publish_result pr = bt_publish_replace(path, tmp_path);
     g_bt_last_bulk_merge_publish = pr;
     if (pr == BT_PUBLISH_PRE_RENAME_FAILED) {
-        unlink(tmp_path);
+        bt_discard_temp(tmp_path);
         return -1;
     }
     if (pr == BT_PUBLISH_POST_RENAME_FSYNC_FAILED) {
@@ -4476,15 +4628,48 @@ static int btree_bulk_build_locked(const char *path, BtEntry *entries, size_t co
     }
     return 0;
 
+parent_failed:
+    if (parent_ids) BT_MM_SUB(((child_count + 1) / 2 + 1) * sizeof(uint32_t));
+    free(parent_ids);
+    if (child_ids != leaf_ids) {
+        BT_MM_SUB(child_cap * sizeof(uint32_t));
+        free(child_ids);
+    }
+reserve_failed:
+    {
+        int saved_err = errno;
+        BT_MM_SUB(leaf_cap * sizeof(uint32_t));
+        free(leaf_ids);
+        bt_release(&bt);
+        bt_discard_temp(tmp_path);
+        errno = saved_err;
+        return -1;
+    }
+
 leaf_oom:
     /* Out of memory while growing leaf_ids — release the file lock and
        bail out. The on-disk temp file is partial but was never published;
        the live target is untouched. */
     bt_release(&bt);
-    unlink(tmp_path);
+    bt_discard_temp(tmp_path);
     errno = ENOMEM;
     return -1;
 }
+
+#ifdef TEST_BUILD
+int btree_test_reserve_pages(const char *path, uint32_t n, size_t *out_target) {
+    BtFile bt;
+    if (bt_acquire(&bt, path, 1) != 0) return -1;
+    size_t target = ((size_t)((BtFileHeader *)bt.map)->page_count + n) *
+                    (size_t)bt_page_size;
+    int rc = bt_reserve_pages(&bt, n);
+    int saved = errno;
+    bt_release(&bt);
+    errno = saved;
+    if (out_target) *out_target = target;
+    return rc;
+}
+#endif
 
 int btree_bulk_build(const char *path, BtEntry *entries, size_t count) {
     pthread_mutex_t *lock = NULL;
@@ -4518,6 +4703,7 @@ struct BtStreamBuilder {
     size_t    last_key_len;
     size_t    total_entries;
     int       fatal;         /* set on alloc failure — finish becomes a no-op release */
+    int       fatal_errno;   /* errno of a failed reservation, or 0 */
     pthread_mutex_t *mutation_lock;  /* held from open until finish */
     int              bt_held;        /* bt_acquire succeeded; dispose must release */
     char      target_path[PATH_MAX];
@@ -4527,17 +4713,20 @@ struct BtStreamBuilder {
 
 static bt_publish_result bt_stream_build_dispose(BtStreamBuilder *b, bt_publish_result rc) {
     if (!b) return rc;
+    int saved_errno = errno;
     if (b->bt_held) {
         bt_release(&b->bt);
         b->bt_held = 0;
     }
-    if (rc == BT_PUBLISH_PRE_RENAME_FAILED && b->tmp_created) unlink(b->tmp_path);
+    if (rc == BT_PUBLISH_PRE_RENAME_FAILED && b->tmp_created)
+        bt_discard_temp(b->tmp_path);
     if (b->mutation_lock) {
         bt_mutation_unlock(b->mutation_lock);
         b->mutation_lock = NULL;
     }
     free(b->leaf_ids);
     free(b);
+    errno = saved_errno;
     return rc;
 }
 
@@ -4596,7 +4785,13 @@ int bt_stream_build_add(BtStreamBuilder *b,
                          b->last_key, &b->last_key_len);
     if (rc == -1) {
         /* Leaf full — allocate a new one, link it in, retry. */
-        uint32_t new_leaf = bt_alloc_page(&b->bt);
+        uint32_t new_leaf = bt_reserve_pages(&b->bt, 1) == 0
+                                ? bt_alloc_page(&b->bt) : 0;
+        if (new_leaf == 0) {
+            b->fatal = 1;
+            b->fatal_errno = errno;
+            return -1;
+        }
         /* bt_alloc_page may have remapped — re-fetch the old leaf for
            the next_leaf write. */
         page = bt_page(&b->bt, b->cur_leaf);
@@ -4650,7 +4845,10 @@ void bt_stream_build_abort(BtStreamBuilder *b) {
 
 bt_publish_result bt_stream_build_finish(BtStreamBuilder *b) {
     if (!b) return BT_PUBLISH_PRE_RENAME_FAILED;
-    if (b->fatal) return bt_stream_build_dispose(b, BT_PUBLISH_PRE_RENAME_FAILED);
+    if (b->fatal) {
+        if (b->fatal_errno) errno = b->fatal_errno;
+        return bt_stream_build_dispose(b, BT_PUBLISH_PRE_RENAME_FAILED);
+    }
 
     /* No entries → leave the file as an empty (header-only) btree.
        Header has page_type=1, count=0 on page 1 from bt_acquire. */
@@ -4680,7 +4878,13 @@ bt_publish_result bt_stream_build_finish(BtStreamBuilder *b) {
         }
         size_t parent_count = 0;
 
-        uint32_t cur_parent = bt_alloc_page(&b->bt);
+        uint32_t cur_parent = bt_reserve_pages(&b->bt, 1) == 0
+                                  ? bt_alloc_page(&b->bt) : 0;
+        if (cur_parent == 0) {
+            if (child_ids != b->leaf_ids) free(child_ids);
+            free(parent_ids);
+            return bt_stream_build_dispose(b, BT_PUBLISH_PRE_RENAME_FAILED);
+        }
         uint8_t *ppg = bt_page(&b->bt, cur_parent);
         BtPageHeader *pph = (BtPageHeader *)ppg;
         pph->page_type = 0;
@@ -4719,7 +4923,13 @@ bt_publish_result bt_stream_build_finish(BtStreamBuilder *b) {
             if (page_insert_at_internal(ppg, pph->count,
                                         key_buf, kvlen,
                                         key_hash, child_ids[i]) == -1) {
-                cur_parent = bt_alloc_page(&b->bt);
+                cur_parent = bt_reserve_pages(&b->bt, 1) == 0
+                                 ? bt_alloc_page(&b->bt) : 0;
+                if (cur_parent == 0) {
+                    if (child_ids != b->leaf_ids) free(child_ids);
+                    free(parent_ids);
+                    return bt_stream_build_dispose(b, BT_PUBLISH_PRE_RENAME_FAILED);
+                }
                 ppg = bt_page(&b->bt, cur_parent);
                 pph = (BtPageHeader *)ppg;
                 pph->page_type = 0;

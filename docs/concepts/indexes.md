@@ -216,6 +216,8 @@ Older formats (`BTRE`, `BTRF`, `BTRG`) are rejected at open with a clear error a
 
 ## Index maintenance
 
+**Full disk.** Index files are written through a memory mapping, so disk blocks are reserved (in 64 KiB steps) before a tree is modified: a shortage is an `ENOSPC` error and the tree is unchanged. An insert can therefore be refused on a nearly full disk although its page has room. If a write that is already committed cannot be applied to an index, or its window cannot be finished (no space, I/O error, or any other failure), the object goes into the limited mode described above: queries scan, writes are refused, and the indexes are rebuilt once the cause is gone (retries back off up to 1 h; `reindex` rebuilds at once). Without `fallocate` (macOS, some filesystems) only newly added space is reserved, so a sparse copy of a database (a restored backup) can still fault there; `reindex` rewrites the index files. Copy-on-write filesystems can still fail when an existing block is overwritten.
+
 Indexes are **kept in sync automatically** on `insert`, `update`, `delete`, and bulk ops. The slotcask engine's `pre_commit` hook fires while the kf wrlock is held — it resolves the per-field value for both the new payload and (on update) the old payload, and writes to (new value) or deletes from (old value) every relevant idx shard before the kf atomic store commits the record. If any index update fails, the commit is aborted and the record is not visible to readers.
 
 ### When to rebuild

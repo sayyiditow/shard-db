@@ -16,6 +16,7 @@
  */
 #define _GNU_SOURCE
 #include "slotcask.h"
+#include "btheal.h"
 #include "types.h"        /* compute_record_shard — single byte-order source */
 
 #include <stdio.h>
@@ -32,6 +33,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -175,6 +177,7 @@ _Atomic size_t g_shard_test_kf_max_slots;
 /* kf allocation seams (see shard_test_ctl.h). alloc_fail is ONE-SHOT: the
  * first kf_alloc_file call after arming consumes it. */
 _Atomic int g_shard_test_kf_alloc_fail;
+_Atomic int g_shard_test_kf_alloc_fail_sticky;
 _Atomic int g_shard_test_kf_fallocate;
 /* Bitmap-remap fault injection (tests): mode 1 = fail the prepare/stage step,
    2 = report the commit msync as unconfirmed, 3 = fail the keyfile rename;
@@ -625,48 +628,79 @@ static void kfcache_invalidate_prefix(const char *prefix) {
 #define KF_OPEN_MAGIC_WAIT_ATTEMPTS    100
 #define KF_OPEN_MAGIC_WAIT_INTERVAL_MS 2
 
-/* Size `fd` to `size` bytes and reserve the blocks. The kf body is written
-   through a shared mapping (bulk commit windows store whole records via
-   map stores); a sparse hole there faults with SIGBUS on a full disk,
-   whereas a reservation fails here with ENOSPC before any data is
-   committed. The plain ftruncate always runs first (it defines the file's
-   size); fallocate then reserves the blocks. Filesystems that cannot
-   (EOPNOTSUPP/ENOSYS/EINVAL — macOS has no fallocate at all) fall back to
-   the plain sparse extend with one log line per process; any other failure
-   (ENOSPC) fails the call and the caller aborts what it was doing. Test
-   builds default to the sparse path (g_shard_test_kf_fallocate — fallocate
-   on tmpfs commits RAM) and can inject a one-shot errno
-   (g_shard_test_kf_alloc_fail); an injected EOPNOTSUPP/ENOSYS/EINVAL
-   exercises the fallback, anything else fails the call. */
-int kf_alloc_file(int fd, size_t size) {
-    if (ftruncate(fd, (off_t)size) != 0) return -1;
-    int fr = 0, e = 0;
+/* Ask the filesystem for real blocks under [0, size); existing data is kept.
+   0 = reserved, 1 = cannot here (EOPNOTSUPP/ENOSYS/EINVAL, or not Linux),
+   2 = test builds only: switched off, -1 = failed (errno). Test builds default
+   to off (g_shard_test_kf_fallocate — fallocate on tmpfs commits RAM) and can
+   inject an errno (g_shard_test_kf_alloc_fail). */
+static int kf_reserve_blocks(int fd, size_t size) {
+    int e = 0;
 #ifdef TEST_BUILD
-    int inject = atomic_exchange(&g_shard_test_kf_alloc_fail, 0);
-    if (inject != 0) { fr = -1; e = inject; }          /* shares the handling below */
-    else if (!atomic_load(&g_shard_test_kf_fallocate)) return 0;
+    e = atomic_load(&g_shard_test_kf_alloc_fail_sticky);
+    if (!e) e = atomic_exchange(&g_shard_test_kf_alloc_fail, 0);
+    if (!e && !atomic_load(&g_shard_test_kf_fallocate)) return 2;
 #endif
-    if (fr == 0) {
+    if (!e) {
 #ifdef __linux__
+        int fr;
         do {
             fr = fallocate(fd, 0, 0, (off_t)size);
         } while (fr != 0 && errno == EINTR);
-        if (fr != 0) e = errno;
+        if (fr == 0) return 0;
+        e = errno;
 #else
-        return 0;   /* F_PREALLOCATE is out of scope; other platforms stay sparse */
+        (void)fd; (void)size;
+        return 1;   /* F_PREALLOCATE is out of scope */
 #endif
     }
-    if (fr == 0) return 0;
-    if (e == EOPNOTSUPP || e == ENOSYS || e == EINVAL) {
-        static _Atomic int fallback_logged;
-        if (atomic_exchange(&fallback_logged, 1) == 0)
-            LOG_WARN(LOG_SUB_SLOTCASK,
-                     "kf fallocate unsupported on this filesystem (%s); "
-                     "keyfile stays sparse", strerror(e));
-        return 0;
-    }
+    if (e == EOPNOTSUPP || e == ENOSYS || e == EINVAL) return 1;
     errno = e;
     return -1;
+}
+
+/* Size a new, empty keyfile to `size` bytes and give it blocks: bulk commit
+   windows store through the mapping, and a hole there faults with SIGBUS on a
+   full disk. Where the filesystem cannot preallocate, zeros are written
+   instead. 0 = reserved, 1 = left sparse (test builds only), -1 = failed. */
+int kf_alloc_file(int fd, size_t size) {
+    if (ftruncate(fd, (off_t)size) != 0) return -1;
+    int rc = kf_reserve_blocks(fd, size);
+    if (rc == 0) return 0;
+    if (rc == 2) return 1;
+    if (rc < 0) return -1;
+    static const uint8_t zeros[65536];
+    size_t done = 0;
+    while (done < size) {
+        size_t n = size - done < sizeof(zeros) ? size - done : sizeof(zeros);
+        ssize_t w = pwrite(fd, zeros, n, (off_t)done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+/* Before a bulk window stores through the mapping: an existing keyfile may
+   have holes (restored, copied, made on a platform that left it sparse). Give
+   it blocks once per cache entry. 0 = the mapping is not safe to store into;
+   the window then uses pwrite, which fails cleanly. */
+static int kf_ensure_reserved(SlotcaskKfHandle *kh) {
+    if (kh->slot < 0) return 0;
+    KfCacheEntry *e = &g_kfcache[kh->slot];
+    if (e->reserved) return 1;
+    struct stat st;
+    struct statvfs vfs;
+    if (fstat(kh->fd, &st) != 0 || fstatvfs(kh->fd, &vfs) != 0) return 0;
+    uint64_t have = (uint64_t)st.st_blocks * 512u;
+    uint64_t size = kh->map_size;
+    uint64_t need = have >= size ? 0 : size - have;
+    /* A fallocate that cannot fit still commits part of the space. */
+    if (need > (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize) return 0;
+    if (kf_reserve_blocks(kh->fd, kh->map_size) != 0) return 0;
+    e->reserved = 1;
+    return 1;
 }
 
 /* Open + size + mmap a keyfile shard. Caller may NOT hold g_kfcache_lock when
@@ -674,8 +708,9 @@ int kf_alloc_file(int fd, size_t size) {
    table mutex (matching bt_open_file's contract in btree.c). */
 static int kf_open_file(const char *path, size_t slots_capacity, int writer,
                         int *out_fd, uint8_t **out_base, size_t *out_size,
-                        dev_t *out_dev, ino_t *out_ino) {
+                        dev_t *out_dev, ino_t *out_ino, int *out_reserved) {
     int fd;
+    int reserved = 0;
     int created_fresh = 0;  /* track first-time creation for header init */
     if (g_db) __atomic_fetch_add(&g_kf_open_file_call_count, 1, __ATOMIC_RELAXED);
     if (writer) {
@@ -707,7 +742,9 @@ static int kf_open_file(const char *path, size_t slots_capacity, int writer,
     if (created_fresh || (size_t)st.st_size == 0) {
         /* Brand-new file. Size + reserve blocks + initialise header. */
         if (!writer) { close(fd); return -1; }
-        if (kf_alloc_file(fd, want) < 0) {
+        int alloc = kf_alloc_file(fd, want);
+        reserved = alloc == 0;
+        if (alloc < 0) {
             int e = errno;
             /* Unlink only the file THIS call created. A pre-existing
                zero-size file (a crash before the header was stamped, an
@@ -799,6 +836,7 @@ static int kf_open_file(const char *path, size_t slots_capacity, int writer,
     *out_size = want;
     *out_dev = st.st_dev;
     *out_ino = st.st_ino;
+    if (out_reserved) *out_reserved = reserved;
     return 0;
 }
 
@@ -928,7 +966,7 @@ retry_kfcache_acquire:
         }
         /* Read-only cache-disabled fallback: direct mmap, no locking. */
         int fd; uint8_t *base; size_t sz; dev_t dev; ino_t ino;
-        if (kf_open_file(path, slots_capacity, writer, &fd, &base, &sz, &dev, &ino) < 0) return -1;
+        if (kf_open_file(path, slots_capacity, writer, &fd, &base, &sz, &dev, &ino, NULL) < 0) return -1;
         kf_handle_from_uncached(h, fd, base, sz);
         return 0;
     }
@@ -1050,7 +1088,9 @@ retry_kfcache_acquire:
     /* C2: the stamp is the epoch loaded BEFORE the open that proves identity. */
     uint64_t install_epoch = atomic_load_explicit(&g_cache_identity_epoch,
                                                   memory_order_acquire);
-    if (kf_open_file(path, slots_capacity, writer, &fd, &base, &sz, &dev, &ino) < 0) return -1;
+    int fresh_reserved = 0;
+    if (kf_open_file(path, slots_capacity, writer, &fd, &base, &sz, &dev, &ino,
+                     &fresh_reserved) < 0) return -1;
     identity_test_pre_install();
     pthread_mutex_lock(&g_kfcache_lock);
 
@@ -1182,6 +1222,7 @@ retry_kfcache_acquire:
     e->base = base;
     e->map_size = sz;
     e->capacity = (sz - SLOTCASK_KF_HDR_SIZE) / sizeof(SlotcaskKfEntry);
+    e->reserved = fresh_reserved;
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->unbooked_reuse_warned, 0, memory_order_relaxed);
@@ -2223,6 +2264,9 @@ static _Atomic long g_test_kf_pwrites;
 long slotcask_test_kf_pwrites(void) { return atomic_load(&g_test_kf_pwrites); }
 /* Every kf pwrite of this thread fails until cleared with 0. */
 void slotcask_test_kf_pwrite_fail_sticky(int err) { tls_test_kf_pwrite_sticky = err; }
+/* The same for every thread, armed through the test control channel. */
+static _Atomic int g_test_kf_pwrite_fail_all;
+void slotcask_test_kf_pwrite_fail_all(int err) { atomic_store(&g_test_kf_pwrite_fail_all, err); }
 /* Durable segment flag writes (only recovery uses them). */
 static _Atomic int g_test_seg_flag_durable;
 int slotcask_test_seg_flag_durable_count(void) {
@@ -3557,7 +3601,8 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
     snprintf(new_path, sizeof(new_path), "%s.new", e->path);
     int new_fd = open(new_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (new_fd < 0) return -1;
-    if (kf_alloc_file(new_fd, new_size) < 0) {
+    int new_alloc = kf_alloc_file(new_fd, new_size);
+    if (new_alloc < 0) {
         close(new_fd); unlink(new_path); return -1;
     }
     /* MAP_POPULATE prefaults every page of the new mapping in one syscall,
@@ -3727,6 +3772,7 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
     e->base = (uint8_t *)fresh;
     e->map_size = new_size;
     e->capacity = new_cap;
+    e->reserved = new_alloc == 0;
     /* Phase E swaps in the renamed inode's fd: record its identity too, or
        the next acquire's identity check sees a mismatch, drops and reopens
        the entry — the drop that used to forget dir_unsynced. */
@@ -4439,8 +4485,10 @@ static int kf_pwrite_at(const SlotcaskKfHandle *kh, off_t off,
     const uint8_t *p = buf;
 #ifdef TEST_BUILD
     atomic_fetch_add(&g_test_kf_pwrites, 1);
-    if (tls_test_kf_pwrite_sticky) {
-        if (!tls_kf_pwrite_err) tls_kf_pwrite_err = tls_test_kf_pwrite_sticky;
+    int sticky = tls_test_kf_pwrite_sticky ? tls_test_kf_pwrite_sticky
+                                           : atomic_load(&g_test_kf_pwrite_fail_all);
+    if (sticky) {
+        if (!tls_kf_pwrite_err) tls_kf_pwrite_err = sticky;
         tls_kf_pwrite_fail_seq++;
         return -1;
     }
@@ -4959,49 +5007,61 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root,
         const char *object, const char *data_dir, int kf_shard,
         void *kh_opaque, const KfMarkerSlot *marker);
 
+/* A private copy of one live segment record. No segment-cache lock is held
+   once it is read: replay updates indexes from it, which takes bitmap locks,
+   and other paths take a segment lock while holding a bitmap lock. */
 typedef struct {
-    SlotcaskSegHandle handle;
+    uint8_t *bytes;     /* key followed by value */
     const uint8_t *key;
     const uint8_t *value;
     uint8_t hash[16];
     uint16_t klen;
     uint32_t vlen;
     uint8_t hdr2;       /* segment header byte 19 (generation) */
-    int open;
 } MarkerRecord;
 
 static void marker_record_destroy(MarkerRecord *record) {
-    if (record && record->open) segcache_release(&record->handle);
+    if (record) free(record->bytes);
     if (record) memset(record, 0, sizeof(*record));
 }
 
 static int marker_record_read_live(const char *data_dir, uint8_t stream_id,
         uint16_t file_id, uint32_t offset, MarkerRecord *out) {
     char path[PATH_MAX];
+    SlotcaskSegHandle handle;
     const uint8_t *record;
 
     if (!data_dir || !out) { errno = EINVAL; return -1; }
     memset(out, 0, sizeof(*out));
     seg_path_for(path, data_dir, stream_id, file_id);
-    if (segcache_acquire(&out->handle, path, 0, 0, 0) != 0) return -1;
-    out->open = 1;
-    if (!seg_rec_extent_ok(out->handle.map, out->handle.map_size, offset)) {
+    if (segcache_acquire(&handle, path, 0, 0, 0) != 0) return -1;
+    if (!seg_rec_extent_ok(handle.map, handle.map_size, offset)) {
+        segcache_release(&handle);
         errno = EILSEQ;
-        marker_record_destroy(out);
         return -1;
     }
-    record = out->handle.map + offset;
+    record = handle.map + offset;
     if (__atomic_load_n(&record[18], __ATOMIC_ACQUIRE) != 1) {
+        segcache_release(&handle);
         errno = EILSEQ;
-        marker_record_destroy(out);
         return -1;
     }
     memcpy(out->hash, record, sizeof(out->hash));
     out->klen = seg_rec_klen(record);
     out->vlen = seg_rec_vlen(record);
     out->hdr2 = record[19];
-    out->key = record + 24;
-    out->value = out->key + out->klen;
+    size_t len = (size_t)out->klen + out->vlen;
+    out->bytes = malloc(len ? len : 1);
+    if (!out->bytes) {
+        segcache_release(&handle);
+        memset(out, 0, sizeof(*out));
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(out->bytes, record + 24, len);
+    segcache_release(&handle);
+    out->key = out->bytes;
+    out->value = out->bytes + out->klen;
     return 0;
 }
 
@@ -5092,7 +5152,8 @@ static int kf_marker_apply_recovery_diff(const char *eff_root,
 
     if (!identity) { errno = EINVAL; return -1; }
     if (!g_recovery_index_diff_fn) return 0;
-    return g_recovery_index_diff_fn(eff_root, object, kf_shard, kf_slot,
+    errno = 0;
+    int rc = g_recovery_index_diff_fn(eff_root, object, kf_shard, kf_slot,
         identity->hash,
         old_record ? old_record->value : NULL,
         old_record ? old_record->vlen : 0,
@@ -5100,6 +5161,13 @@ static int kf_marker_apply_recovery_diff(const char *eff_root,
         new_record ? new_record->value : NULL,
         new_record ? new_record->vlen : 0,
         new_record ? new_record->hdr2 : 0, err_buf, sizeof(err_buf));
+    if (rc != 0) {
+        int err = errno ? errno : EIO;
+        btheal_quarantine_object(eff_root, object,
+                                 "index replay of a committed write failed", err);
+        errno = err;
+    }
+    return rc;
 }
 
 /* The kf slot named by a delete marker must still hold the exact OLD
@@ -5302,9 +5370,8 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
     /* Step 1: read new record from segment (verifies the live flag). */
     if (read_marker_new_live(data_dir, marker, &new_rec) != 0) return -1;
 
-    /* Step 2: if update, read old record. Keep the segcache handle open —
-       old_value must stay valid through the index-diff call in steps 4-5
-       below, which reads raw bytes directly out of the mmap'd segment. */
+    /* Step 2: if update, copy the old record; old_value is read by the
+       index-diff call in steps 4-5 below. */
     if (marker->has_old && read_marker_old_live(data_dir, marker,
                                                 &old_rec) != 0) {
         /* Gap C (approved): the OLD record is already tombstoned because a
@@ -9213,6 +9280,17 @@ static int idx_touch_cmp(const void *a, const void *b) {
     return 0;
 }
 
+/* A committed window that cannot be applied leaves the indexes wrong. */
+static void bulk_quarantine_indexes(const BulkMutationTxn *txn,
+                                    const char *reason, int err) {
+    char eff_root[PATH_MAX], object[256];
+    int saved = errno;
+    split_data_dir(txn->db->data_dir, eff_root, sizeof(eff_root),
+                   object, sizeof(object));
+    btheal_quarantine_object(eff_root, object, reason, err ? err : EIO);
+    errno = saved;
+}
+
 static int bulk_apply_indexes_locked(BulkMutationTxn *txn,
                                      BulkWindowPlan *plan) {
     BulkMutationShard *shard = plan->shard;
@@ -9229,6 +9307,7 @@ static int bulk_apply_indexes_locked(BulkMutationTxn *txn,
 
         SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_I);
         durability_test_pause(txn->db->data_dir, "win-I");
+        errno = 0;
 
         /* Record instead of syncing whenever something syncs the set
            afterwards: the bulk flush, the request commit barrier (every
@@ -9260,7 +9339,11 @@ static int bulk_apply_indexes_locked(BulkMutationTxn *txn,
                 tls_idx_touch = NULL;
             }
         }
-        if (rc != 0) plan->i_rc = -1;
+        if (rc != 0) {
+            plan->i_rc = -1;
+            bulk_quarantine_indexes(txn, "index apply of a committed write failed",
+                                    errno);
+        }
     }
     if (plan->i_rc != 0) return -1;
 
@@ -9688,10 +9771,10 @@ static int bulk_apply_and_sync_kf_locked(BulkMutationTxn *txn,
     /* A window with enough records stores its keyfile slots and counters
        through the mapping (no per-record syscall); the pages are made
        durable by the same fdatasync. Pre-extended segments make the
-       segment side safe (no first-touch allocation); the keyfile stays
-       sparse (docs/plans/2026-12-26-segment-preextend.md, decision 4). */
+       segment side safe (no first-touch allocation); the keyfile needs its
+       blocks reserved first (kf_ensure_reserved). */
 #ifdef __linux__
-    kh->map_stores = plan->nactive >= BULK_MAPSTORE_MIN;
+    kh->map_stores = plan->nactive >= BULK_MAPSTORE_MIN && kf_ensure_reserved(kh);
 #ifdef TEST_BUILD
     if (kh->map_stores) atomic_fetch_add(&g_shard_test_mapstore_windows, 1);
 #endif
@@ -10041,6 +10124,8 @@ replay:
         rc = 0;
 replay_refused:
     if (rc != 0) {
+        if (published && plan.i_entered)
+            bulk_quarantine_indexes(txn, "committed write did not converge", errno);
         errno = EINPROGRESS;
         bulk_mark_durability_degraded(shard);
         if (published) bulk_mark_own_published(shard);
@@ -11033,6 +11118,10 @@ static int slotcask_bulk_finalize_shard(SlotcaskBulkRequest *req,
                 rs->failed = 1;
                 rc = -1;
                 if (!saved_errno) saved_errno = errno ? errno : EIO;
+                if (rw->plan.i_entered)
+                    bulk_quarantine_indexes(&rs->txn,
+                                            "committed write did not converge",
+                                            saved_errno);
                 /* ENG-3: stop here. This window's planned slots are still
                    staged flag==0 holes; finalizing later windows behind
                    them would commit their records unreachable on probe

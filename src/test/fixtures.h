@@ -112,6 +112,10 @@ int test_env_ctl_set_kf_seams(TestEnv *env, size_t initial, size_t max);
    makes the daemon actually reserve kf blocks (test builds default to the
    sparse ftruncate path). Requires a test-server daemon. */
 int test_env_ctl_set_kf_alloc(TestEnv *env, int inject_errno, int fallocate);
+/* Full-disk faults, daemon-wide until cleared with 0. */
+int test_env_ctl_set_bt_reserve_fail(TestEnv *env, int on, int after);
+int test_env_ctl_set_bm_falloc_sticky(TestEnv *env, int err);
+int test_env_ctl_set_kf_pwrite_fail(TestEnv *env, int err);
 /* Bitmap-remap fault injection: mode 1 = fail prepare/stage, 2 = unconfirmed commit msync,
    3 = fail the keyfile rename; the next `count` hits fire. mode 0 disarms. */
 int test_env_ctl_set_bmfix_fault(TestEnv *env, int mode, int count);

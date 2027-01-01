@@ -119,6 +119,12 @@ int  btheal_path_shape(const char *path, char *dir, size_t dcap,
 int  btheal_path_blocked(const char *path);                 /* btree acquire */
 int  btheal_object_state(const char *dir, const char *object);
 void btheal_quarantine_path(const char *path, const char *reason, int err);
+/* A committed change could not be applied to an index of this object: put all
+   of its indexes and bitmaps in limited mode. Safe under a kf lock (it may
+   read index.conf on a cache miss); a no-op for an object without indexes and
+   until the runtime heal is enabled. */
+void btheal_quarantine_object(const char *eff_root, const char *object,
+                              const char *reason, int err);
 int  btheal_ensure_flag(const char *path);   /* durable flag for path's object */
 int  btheal_ensure_bm_marker(const char *path);   /* synchronous heal marker (failed bm_sync) */
 int  btheal_flush_flags(void);               /* -1 if any is still missing */

@@ -771,6 +771,46 @@ void btheal_quarantine_path(const char *path, const char *reason, int err) {
     if (inserted || grew) rt_notify();
 }
 
+void btheal_quarantine_object(const char *eff_root, const char *object,
+                              const char *reason, int err) {
+    if (atomic_load_explicit(&g_rt_enabled, memory_order_relaxed) == 0) return;
+    int saved = errno;
+    size_t rl = strlen(g_rt_root);
+    if (!rl || strncmp(eff_root, g_rt_root, rl) != 0 || eff_root[rl] != '/') return;
+    const char *dir = eff_root + rl + 1;
+    /* Without indexes there is nothing to be wrong; an unreadable index.conf
+       quarantines. */
+    char one[1][256];
+    if (load_index_specs(eff_root, object, one, NULL, 1) == 0) { errno = saved; return; }
+    int inserted = 0, overflow = 0, grew = 0;
+    pthread_rwlock_wrlock(&g_rt_rw);
+    RtEntry *e = rt_find(dir, object);
+    if (!e) {
+        e = rt_insert_locked(dir, object, BTHEAL_QUARANTINED);
+        if (e) {
+            inserted = 1;
+            e->kinds = BTHEAL_K_BTREE | BTHEAL_K_BITMAP;
+            e->bm_all = 1;
+            e->err = err;
+            snprintf(e->reason, sizeof e->reason, "%s", reason ? reason : "");
+            atomic_fetch_add_explicit(&g_st_bm_quarantines, 1, memory_order_relaxed);
+        } else overflow = 1;
+    } else {
+        grew = rt_merge_locked(e, BTHEAL_K_BTREE, -1);
+        if (rt_merge_locked(e, BTHEAL_K_BITMAP, -1)) {
+            grew = 1;
+            atomic_fetch_add_explicit(&g_st_bm_quarantines, 1, memory_order_relaxed);
+        }
+    }
+    pthread_rwlock_unlock(&g_rt_rw);
+    if (overflow)
+        LOG_ERROR(LOG_SUB_REINDEX,
+                  "BTHEAL-OVERFLOW %s/%s: no table slot to quarantine (%s); run reindex %s %s",
+                  dir, object, reason ? reason : "", dir, object);
+    if (inserted || grew) rt_notify();
+    errno = saved;
+}
+
 /* ---- flags ---- */
 
 static void rt_eff_root(const char *dir, char *out, size_t cap) {

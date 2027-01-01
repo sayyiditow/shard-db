@@ -25,6 +25,7 @@
 #include "test_control.h"
 #include "btree.h"
 #include "btheal.h"
+#include "bitmap.h"
 /* query.c (TEST_BUILD): find-side per-leaf KeySet alloc-fault injection. */
 void build_keyset_leaf_test_set_fail_alloc(int fail_n);
 void set_ordered_find_keyset_max_for_test(size_t v);
@@ -115,6 +116,12 @@ enum {
    b = g_shard_test_kf_fallocate (1 = real fallocate; test builds default
    to the sparse ftruncate path). */
 #define TEST_HOOK_SET_GLOBALS_KF_ALLOC 21
+/* Disk-full seams: a = 1 arms btree_test_fail_reserve(b), 0 disarms. */
+#define TEST_HOOK_SET_GLOBALS_BT_RESERVE_FAIL 22
+/* a = errno for bm_test_fail_falloc_sticky (0 disarms). */
+#define TEST_HOOK_SET_GLOBALS_BM_FALLOC_STICKY 23
+/* a = errno for slotcask_test_kf_pwrite_fail_all (0 disarms). */
+#define TEST_HOOK_SET_GLOBALS_KF_PWRITE_FAIL 24
 /* GET_GLOBALS selectors: 12 replies .a = retained path count; 13 takes
    .a = entry index (0 = oldest retained) and replies .a = XXH64 of the
    exact path bytes (0 when the index is out of range; an unknown
@@ -488,6 +495,12 @@ static void *test_control_thread_main(void *arg) {
             } else if (msg.phase == TEST_HOOK_SET_GLOBALS_KF_ALLOC) {
                 atomic_store(&g_shard_test_kf_alloc_fail, (int)msg.a);
                 atomic_store(&g_shard_test_kf_fallocate, (int)msg.b);
+            } else if (msg.phase == TEST_HOOK_SET_GLOBALS_BT_RESERVE_FAIL) {
+                btree_test_fail_reserve(msg.a ? (int)msg.b : -1);
+            } else if (msg.phase == TEST_HOOK_SET_GLOBALS_KF_PWRITE_FAIL) {
+                slotcask_test_kf_pwrite_fail_all((int)msg.a);
+            } else if (msg.phase == TEST_HOOK_SET_GLOBALS_BM_FALLOC_STICKY) {
+                bm_test_fail_falloc_sticky((int)msg.a);
             } else if (msg.phase == TEST_HOOK_SET_GLOBALS_RESTORE_FAULT) {
                 atomic_store(&g_restore_test_swap_rename_at, (int)msg.b);
                 atomic_store(&g_restore_test_fault_mask, (int)msg.a);

@@ -2,9 +2,9 @@
 /* kf fallocate is Linux-only; the fallback behavior under test is too. */
 #ifdef __linux__
 /* test_kf_fallocate_fallback.c — a filesystem without fallocate (the seam
- * injects EOPNOTSUPP into the daemon's kf_alloc_file) falls back to the
- * plain sparse ftruncate: create-object succeeds and the keyfiles stay
- * sparse. Daemon-backed. */
+ * injects EOPNOTSUPP into the daemon's kf_alloc_file) falls back to writing
+ * zeros: create-object succeeds and that keyfile still has its blocks.
+ * Daemon-backed. */
 #include "test_runner.h"
 #include "test_assert.h"
 #include "fixtures.h"
@@ -32,7 +32,7 @@ static int test_kf_fallocate_fallback_run(void) {
 
     /* Arm: the next kf_alloc_file behaves as if fallocate returned
        EOPNOTSUPP (fallback). The fallocate flag stays 0 so every other
-       shard of the same create also takes the sparse path — the one-shot
+       shard of the same create takes the test build's sparse path — the one-shot
        injection hits exactly one of the eight parallel shard opens, and
        this keeps the on-disk state deterministic on tmpfs (where a real
        fallocate would succeed and commit RAM). */
@@ -48,17 +48,21 @@ static int test_kf_fallocate_fallback_run(void) {
     ASSERT_CONTAINS(r, "\"created\"", "unsupported fs falls back, not fails");
     free(r);
 
-    /* Keyfile stays sparse (the fallback is the plain ftruncate). */
+    /* The one shard that took the fallback is fully reserved; the other
+       seven took the test build's sparse path. */
     char kf[600];
-    snprintf(kf, sizeof(kf), "%s/dd/fb/data/kf/000.kf", env.db_root);
     struct stat st;
-    ASSERT_EQ_INT(stat(kf, &st), 0, "kf 000 exists");
-    long long sz = (long long)st.st_size;
-    ASSERT_EQ_INT(sz, 24 + 512 * 1024 * 24, "kf 000 is tier-sized");
-    ASSERT_TRUE((long long)st.st_blocks * 512 < sz,
-                "fallback leaves the keyfile sparse");
+    int reserved = 0;
+    for (int shard = 0; shard < 8; shard++) {
+        snprintf(kf, sizeof(kf), "%s/dd/fb/data/kf/%03d.kf", env.db_root, shard);
+        ASSERT_EQ_INT(stat(kf, &st), 0, "kf exists");
+        ASSERT_EQ_INT((long long)st.st_size, 24 + 512 * 1024 * 24,
+                      "kf is tier-sized");
+        if ((long long)st.st_blocks * 512 >= (long long)st.st_size) reserved++;
+    }
+    ASSERT_EQ_INT(reserved, 1, "the fallback reserved its keyfile with zeros");
 
-    /* Insert still works through the sparse mapping. */
+    /* Insert works on the zero-filled keyfile. */
     snprintf(req, sizeof(req),
              "{\"mode\":\"insert\",\"dir\":\"dd\",\"object\":\"fb\","
              "\"key\":\"k1\",\"value\":{\"name\":\"n1\"}}");

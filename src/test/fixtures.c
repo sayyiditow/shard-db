@@ -1371,6 +1371,21 @@ int test_env_ctl_set_kf_alloc(TestEnv *env, int inject_errno, int fallocate) {
                            (uint64_t)fallocate);
 }
 
+int test_env_ctl_set_bt_reserve_fail(TestEnv *env, int on, int after) {
+    /* phase 22 = TEST_HOOK_SET_GLOBALS_BT_RESERVE_FAIL (test_control.c). */
+    return ctl_set_globals(env, 22, (uint64_t)(on ? 1 : 0), (uint64_t)after);
+}
+
+int test_env_ctl_set_bm_falloc_sticky(TestEnv *env, int err) {
+    /* phase 23 = TEST_HOOK_SET_GLOBALS_BM_FALLOC_STICKY (test_control.c). */
+    return ctl_set_globals(env, 23, (uint64_t)err, 0);
+}
+
+int test_env_ctl_set_kf_pwrite_fail(TestEnv *env, int err) {
+    /* phase 24 = TEST_HOOK_SET_GLOBALS_KF_PWRITE_FAIL (test_control.c). */
+    return ctl_set_globals(env, 24, (uint64_t)err, 0);
+}
+
 int test_env_ctl_set_bmfix_fault(TestEnv *env, int mode, int count) {
     /* phase 2 = TEST_HOOK_SET_GLOBALS_BMFIX_FAULT (test_control.c). */
     return ctl_set_globals(env, 2, (uint64_t)mode, (uint64_t)count);

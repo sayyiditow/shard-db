@@ -183,6 +183,7 @@ extern _Atomic size_t g_shard_test_kf_max_slots;
  * (ftruncate); 1 = the real fallocate runs (only tests that assert
  * allocation enable it, at splits 4/8 — fallocate on tmpfs commits RAM). */
 extern _Atomic int g_shard_test_kf_alloc_fail;
+extern _Atomic int g_shard_test_kf_alloc_fail_sticky;   /* until set to 0 */
 extern _Atomic int g_shard_test_kf_fallocate;
 /* Bitmap-remap fault points (g_shard_test_bmfix_fault_mode values; 0 = disarmed). */
 enum {
@@ -328,6 +329,7 @@ static inline void shard_test_ctl_reset(void) {
     atomic_store(&g_shard_test_count_gap_hit, 0);
     atomic_store(&g_shard_test_kf_initial_slots, 0);
     atomic_store(&g_shard_test_kf_alloc_fail, 0);
+    atomic_store(&g_shard_test_kf_alloc_fail_sticky, 0);
     atomic_store(&g_shard_test_kf_fallocate, 0);
     atomic_store(&g_shard_test_mapstore_min, 0);
     atomic_store(&g_seg_ext_claims, 0);

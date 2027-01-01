@@ -449,7 +449,9 @@ static int test_bmheal_sync_failure_run(void) {
     ASSERT_CONTAINS(w, "error", "the write whose bitmap sync failed errors");
     free(w);
     ASSERT_TRUE(rt_wait_held(r, 1, 15000), "the object quarantined; healer parked");
-    ASSERT_EQ_INT((int)rt_ctl(r, OP_ENTRY, E_KINDS, "hs/t"), 2, "BITMAP kind");
+    /* The window's flush failed, so it cannot converge: a committed write
+       that does not converge quarantines both index kinds. */
+    ASSERT_EQ_INT((int)rt_ctl(r, OP_ENTRY, E_KINDS, "hs/t"), 3, "btree and bitmap kinds");
     ASSERT_EQ_INT(any_bmfix(r), 1, "the heal marker was written before the failing call returned");
     (void)mp;
     rt_ctl(r, OP_RELEASE, 0, "");

@@ -30,7 +30,13 @@ static void mk(TestClient *tc, const char *obj) {
 
 static int test_single_write_pending_run(void) {
     TestEnv env = {0};
-    if (test_env_start(&env) != 0) return 1;
+    /* This case covers the marker gate. With runtime heal on, the first
+       unconverged write pauses writes on the whole object (covered by
+       test-full-disk-limited-mode), so the gate would never be reached. */
+    setenv("BT_TEST_NO_RUNTIME_HEAL", "1", 1);
+    int started = test_env_start(&env);
+    unsetenv("BT_TEST_NO_RUNTIME_HEAL");
+    if (started != 0) return 1;
     TestClientCfg cfg = { .port = env.port, .io_timeout_ms = 60000 };
     TestClient *tc = tc_connect(&cfg);
     ASSERT_NOT_NULL(tc, "connect");
