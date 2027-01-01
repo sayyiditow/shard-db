@@ -4632,7 +4632,7 @@ static long kf_probe_slot(const KfMap *k, const uint8_t hash[16]) {
 /* Phase 2b — turn captured (kf_shard, value, hash) bitmap spills into .bm
    files. Reads every keyfile shard once (sequential, ~1.6GB total) to map
    hash→slot, then sets bits. Single-threaded: per field opens all `splits`
-   bm writers + holds `splits` kf mmaps, so fd use is ~2×splits. */
+   private bm writers (`splits` fds) and holds `splits` kf mmaps. */
 static index_build_result resolve_bitmaps(const char *db_root, const char *object,
                            const Schema *sch, TypedSchema *ts,
                            SlotcaskDb *sdb,
@@ -4648,35 +4648,42 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
     /* mmap every kf shard once, read-only, shared across all bitmap fields. */
     KfMap *kf = calloc((size_t)splits, sizeof(KfMap));
     if (!kf) {
+        int e = errno;
         LOG_ERROR(LOG_SUB_BITMAP, "resolve_bitmaps: calloc failed for %d KfMap entries (%s/%s)", splits, db_root, object);
-        return index_build_failed(0);
+        return index_build_failed(e);
     }
     for (int s = 0; s < splits; s++) {
         char kp[PATH_MAX];
         slotcask_kf_path(kp, sizeof(kp), sdb->data_dir, s);
         int fd = open(kp, O_RDONLY);
         if (fd < 0) {
+            int e = errno;
             LOG_ERROR(LOG_SUB_BITMAP, "resolve_bitmaps: open(%s) failed: %s",
-                      kp, strerror(errno));
-            result = index_build_failed(0);
+                      kp, strerror(e));
+            result = index_build_failed(e);
             goto cleanup_kf;
         }
         struct stat st;
-        if (fstat(fd, &st) != 0 || st.st_size <= 24 ||
-            ((size_t)st.st_size - 24) % sizeof(SlotcaskKfEntry) != 0 ||
-            ((size_t)st.st_size - 24) / sizeof(SlotcaskKfEntry) == 0) {
+        int kf_errno = fstat(fd, &st) != 0 ? errno : 0;
+        if (!kf_errno &&
+            (st.st_size <= 24 ||
+             ((size_t)st.st_size - 24) % sizeof(SlotcaskKfEntry) != 0 ||
+             ((size_t)st.st_size - 24) / sizeof(SlotcaskKfEntry) == 0))
+            kf_errno = EUCLEAN;
+        if (kf_errno) {
             LOG_ERROR(LOG_SUB_BITMAP, "resolve_bitmaps: malformed kf shard %s",
                       kp);
             close(fd);
-            result = index_build_failed(0);
+            result = index_build_failed(kf_errno);
             goto cleanup_kf;
         }
         void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        int map_errno = m == MAP_FAILED ? errno : 0;
         close(fd);
         if (m == MAP_FAILED) {
             LOG_ERROR(LOG_SUB_BITMAP, "resolve_bitmaps: mmap(%s) failed: %s",
-                      kp, strerror(errno));
-            result = index_build_failed(0);
+                      kp, strerror(map_errno));
+            result = index_build_failed(map_errno);
             goto cleanup_kf;
         }
         kf[s].map = m;
@@ -4702,9 +4709,12 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
         char (*targets)[PATH_MAX] = calloc((size_t)splits, sizeof(*targets));
         char (*temps)[PATH_MAX] = calloc((size_t)splits, sizeof(*temps));
         int field_failed = !bm || !targets || !temps;
+        /* First failure of this field; logged and returned at cleanup. */
+        int field_errno = 0;
+#define FIELD_FAIL(e) do { int fe_ = (e); field_failed = 1; \
+        if (!field_errno) field_errno = fe_ ? fe_ : EIO; } while (0)
         if (field_failed) {
-            LOG_ERROR(LOG_SUB_BITMAP, "resolve_bitmaps: allocation failed for %s/%s/%s",
-                      db_root, object, descs[fi].name);
+            FIELD_FAIL(ENOMEM);
             goto field_cleanup;
         }
         durability_test_pause(spill_dir, "bm-resolve-before-open");
@@ -4712,18 +4722,20 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
             bm_build_path(targets[s], sizeof(targets[s]), db_root, object,
                           descs[fi].name, s);
             if (bm_rebuild_temp_path(targets[s], temps[s]) != 0) {
-                field_failed = 1;
+                FIELD_FAIL(errno);
                 break;
             }
             /* Keyfile shards can auto-resplit independently. Rebuild each
                bitmap at its actual keyfile capacity, not the original
                default tier, otherwise a live record whose kf slot is above
                that tier makes bm_set() fail during the join. */
-            bm[s] = bm_open(temps[s], (uint32_t)kf[s].cap, 1 /* create */,
-                            descs[fi].bm_bool_fastpath, descs[fi].bm_max_values,
-                            1 /* writer */);
+            /* Private handles: one per split is held at once, more than
+               the bitmap cache may have room for. */
+            bm[s] = bm_open_private(temps[s], (uint32_t)kf[s].cap,
+                                    descs[fi].bm_bool_fastpath,
+                                    descs[fi].bm_max_values);
             if (!bm[s]) {
-                field_failed = 1;
+                FIELD_FAIL(errno);
                 break;
             }
         }
@@ -4734,21 +4746,23 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
             int fd = open(path, O_RDONLY);
             if (fd < 0) {
                 if (errno == ENOENT) continue;
-                field_failed = 1;
+                FIELD_FAIL(errno);
                 break;
             }
             struct stat st;
-            if (fstat(fd, &st) != 0 || st.st_size < 0) {
+            int st_errno = fstat(fd, &st) != 0 ? errno
+                           : st.st_size < 0 ? EUCLEAN : 0;
+            if (st_errno) {
                 close(fd);
-                field_failed = 1;
+                FIELD_FAIL(st_errno);
                 break;
             }
             if (st.st_size > 0) {
                 uint8_t *m = mmap(NULL, (size_t)st.st_size, PROT_READ,
                                   MAP_PRIVATE, fd, 0);
                 if (m == MAP_FAILED) {
+                    FIELD_FAIL(errno);
                     close(fd);
-                    field_failed = 1;
                     break;
                 }
 #ifdef __linux__
@@ -4760,19 +4774,32 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
                     uint16_t vl  = (uint16_t)m[pos+2] | ((uint16_t)m[pos+3] << 8);
                     pos += 4;
                     if (pos + (size_t)vl + 16 > sz || kfs >= splits || !bm[kfs]) {
-                        field_failed = 1;
+                        FIELD_FAIL(EUCLEAN);
                         break;
                     }
                     const uint8_t *val  = m + pos;
                     const uint8_t *hash = m + pos + vl;
                     pos += (size_t)vl + 16;
                     long slot = kf_probe_slot(&kf[kfs], hash);
-                    if (slot < 0 || bm_set(bm[kfs], val, vl, (uint32_t)slot) != 0) {
-                        field_failed = 1;
+                    if (slot < 0) {
+                        FIELD_FAIL(EUCLEAN);
+                        break;
+                    }
+                    errno = 0;
+                    if (bm_set(bm[kfs], val, vl, (uint32_t)slot) != 0) {
+                        int e = errno;
+                        if (!e && bm_dict_would_exceed_cap(bm[kfs], val, vl) == 1) {
+                            LOG_ERROR(LOG_SUB_BITMAP,
+                                      "resolve_bitmaps: %s/%s/%s has more distinct values than the bitmap index allows (%u)",
+                                      db_root, object, descs[fi].name,
+                                      bm_max_values(bm[kfs]));
+                            e = E2BIG;
+                        }
+                        FIELD_FAIL(e);
                         break;
                     }
                 }
-                if (pos != sz) field_failed = 1;
+                if (pos != sz) FIELD_FAIL(EUCLEAN);
 #ifdef __linux__
                 madvise(m, (size_t)st.st_size, MADV_DONTNEED);
 #endif
@@ -4784,14 +4811,14 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
         }
 
         for (int s = 0; s < splits; s++) {
-            if (bm[s] && !field_failed && bm_sync(bm[s]) != 0) field_failed = 1;
-            if (bm[s] && bm_close_checked(bm[s]) != 0) field_failed = 1;
+            if (bm[s] && !field_failed && bm_sync(bm[s]) != 0) FIELD_FAIL(errno);
+            if (bm[s] && bm_close_checked(bm[s]) != 0) FIELD_FAIL(errno);
             bm[s] = NULL;
         }
         if (!field_failed) {
             for (int s = 0; s < splits; s++) {
                 if (bm_cache_invalidate_checked(temps[s]) != 0) {
-                    field_failed = 1;
+                    FIELD_FAIL(errno);
                     break;
                 }
             }
@@ -4800,7 +4827,7 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
             for (int s = 0; s < splits; s++) {
                 bm_publish_result publish = bm_publish_replace(targets[s], temps[s]);
                 if (publish == BM_PUBLISH_PRE_RENAME_FAILED) {
-                    field_failed = 1;
+                    FIELD_FAIL(errno);
                     break;
                 }
                 if (publish == BM_PUBLISH_POST_RENAME_FSYNC_FAILED &&
@@ -4811,7 +4838,9 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
 
 field_cleanup:
         if (field_failed) {
-            result = index_build_failed(0);
+            LOG_ERROR(LOG_SUB_BITMAP, "resolve_bitmaps: %s/%s/%s failed: %s",
+                      db_root, object, descs[fi].name, strerror(field_errno));
+            result = index_build_failed(field_errno);
             for (int s = 0; s < splits; s++) {
                 if (bm && bm[s]) bm_close(bm[s]);
                 if (temps && temps[s][0]) unlink(temps[s]);
@@ -4822,6 +4851,7 @@ field_cleanup:
         free(temps);
         rmdir(spill_dir);
         if (field_failed) break;
+#undef FIELD_FAIL
     }
 
 cleanup_kf:

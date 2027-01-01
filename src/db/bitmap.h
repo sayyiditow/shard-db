@@ -150,6 +150,13 @@ BitmapShard *bm_open(const char *path, uint32_t slots, int create,
    value (never 0 — defaults to BM_DEFAULT_MAX_VALUES). */
 uint32_t bm_max_values(const BitmapShard *bm);
 
+/* Create the file and open it for writing without the cache: no slot, no
+   lock, closed by bm_close. Only for an unpublished temporary that no other
+   thread can name; any number may be held at once. Skips bm_open's heal
+   block and existence check, neither of which applies to `.rebuild-*`. */
+BitmapShard *bm_open_private(const char *path, uint32_t slots,
+                             int bool_fastpath, uint32_t max_values);
+
 /* Close + unmap. Checked form returns the first release failure; the
    compatibility wrapper intentionally discards it. Both are safe on NULL. */
 int bm_close_checked(BitmapShard *bm);

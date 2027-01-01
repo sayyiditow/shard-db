@@ -1029,6 +1029,27 @@ static int bm_stat(const char *path, struct stat *st) {
     return stat(path, st);
 }
 
+/* Own fd and mapping, no cache slot and no lock. */
+static BitmapShard *bm_open_uncached(const char *path, int writer) {
+    BitmapShard *bm = calloc(1, sizeof(*bm));
+    if (!bm) return NULL;
+    bm->slot = -1;
+    bm->writer = writer;
+    snprintf(bm->path, sizeof(bm->path), "%s", path);
+    if (bm_file_open_mmap(path, &bm->fd, (uint8_t **)&bm->mmap_ptr,
+                          &bm->mmap_size, &bm->hdr) != 0) {
+        int saved = errno;
+        free(bm);
+        errno = saved;
+        return NULL;
+    }
+    if (bm->hdr.max_values == 0) {
+        bm->hdr.max_values = BM_DEFAULT_MAX_VALUES;
+        memcpy(bm->mmap_ptr, &bm->hdr, sizeof(struct BmHeader));
+    }
+    return bm;
+}
+
 static BitmapShard *bm_open_impl(const char *path, uint32_t slots, int create,
                                  int bool_fastpath, uint32_t max_values,
                                  int writer) {
@@ -1058,24 +1079,8 @@ static BitmapShard *bm_open_impl(const char *path, uint32_t slots, int create,
         }
     }
 
-    /* Uncached fallback: cache not initialised (test fixtures). Direct
-       mmap, no rwlock. */
-    if (!g_bm_cache) {
-        BitmapShard *bm = calloc(1, sizeof(*bm));
-        if (!bm) return NULL;
-        bm->slot = -1;
-        bm->writer = writer;
-        snprintf(bm->path, sizeof(bm->path), "%s", path);
-        if (bm_file_open_mmap(path, &bm->fd, (uint8_t **)&bm->mmap_ptr,
-                              &bm->mmap_size, &bm->hdr) != 0) {
-            free(bm); return NULL;
-        }
-        if (bm->hdr.max_values == 0) {
-            bm->hdr.max_values = BM_DEFAULT_MAX_VALUES;
-            memcpy(bm->mmap_ptr, &bm->hdr, sizeof(struct BmHeader));
-        }
-        return bm;
-    }
+    /* Uncached fallback: cache not initialised (test fixtures). */
+    if (!g_bm_cache) return bm_open_uncached(path, writer);
 
     /* Cached path — mirror bt_acquire's verify-and-retry pattern. With an
        initialized cache every returned handle is cache-backed: stale
@@ -1366,6 +1371,23 @@ BitmapShard *bm_open(const char *path, uint32_t slots, int create,
     return bm_open_impl(path, slots, create, bool_fastpath, max_values, writer);
 }
 
+BitmapShard *bm_open_private(const char *path, uint32_t slots,
+                             int bool_fastpath, uint32_t max_values) {
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) { *slash = '\0'; if (bm_mkdir_p(dir) != 0) return NULL; }
+    if (bm_write_initial(path, slots, bool_fastpath, max_values) != 0)
+        return NULL;
+    BitmapShard *bm = bm_open_uncached(path, 1 /* writer */);
+    if (!bm) {
+        int saved = errno;
+        unlink(path);
+        errno = saved;
+    }
+    return bm;
+}
+
 uint32_t bm_max_values(const BitmapShard *bm) {
     return bm ? bm->hdr.max_values : 0;
 }
@@ -1390,7 +1412,12 @@ int bm_sync(BitmapShard *bm) {
         return -1;
     }
 #endif
-    int rc = shard_fdatasync(bm->fd);
+    int rc = 0;
+#ifndef __linux__
+    /* An uncached mapping has no later cache flush to msync it. */
+    if (bm->slot < 0) rc = msync(bm->mmap_ptr, bm->mmap_size, MS_SYNC);
+#endif
+    if (rc == 0) rc = shard_fdatasync(bm->fd);
     if (rc != 0) {
         int serr = errno;
         bm_fault(bm->path, "bitmap fdatasync failed", serr);

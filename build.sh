@@ -215,6 +215,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_btree_all_tombstone_leaf.c \
     src/test/cases/test_btree_tombstone_order.c \
     src/test/cases/test_full_disk.c \
+    src/test/cases/test_bitmap_rebuild_large.c \
     src/test/cases/test_btree_page_size.c \
     src/test/cases/test_btree_oversize_batch.c \
     src/test/cases/test_btree_subtree_min_key.c \
