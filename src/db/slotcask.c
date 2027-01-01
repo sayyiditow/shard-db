@@ -5007,49 +5007,61 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root,
         const char *object, const char *data_dir, int kf_shard,
         void *kh_opaque, const KfMarkerSlot *marker);
 
+/* A private copy of one live segment record. No segment-cache lock is held
+   once it is read: replay updates indexes from it, which takes bitmap locks,
+   and other paths take a segment lock while holding a bitmap lock. */
 typedef struct {
-    SlotcaskSegHandle handle;
+    uint8_t *bytes;     /* key followed by value */
     const uint8_t *key;
     const uint8_t *value;
     uint8_t hash[16];
     uint16_t klen;
     uint32_t vlen;
     uint8_t hdr2;       /* segment header byte 19 (generation) */
-    int open;
 } MarkerRecord;
 
 static void marker_record_destroy(MarkerRecord *record) {
-    if (record && record->open) segcache_release(&record->handle);
+    if (record) free(record->bytes);
     if (record) memset(record, 0, sizeof(*record));
 }
 
 static int marker_record_read_live(const char *data_dir, uint8_t stream_id,
         uint16_t file_id, uint32_t offset, MarkerRecord *out) {
     char path[PATH_MAX];
+    SlotcaskSegHandle handle;
     const uint8_t *record;
 
     if (!data_dir || !out) { errno = EINVAL; return -1; }
     memset(out, 0, sizeof(*out));
     seg_path_for(path, data_dir, stream_id, file_id);
-    if (segcache_acquire(&out->handle, path, 0, 0, 0) != 0) return -1;
-    out->open = 1;
-    if (!seg_rec_extent_ok(out->handle.map, out->handle.map_size, offset)) {
+    if (segcache_acquire(&handle, path, 0, 0, 0) != 0) return -1;
+    if (!seg_rec_extent_ok(handle.map, handle.map_size, offset)) {
+        segcache_release(&handle);
         errno = EILSEQ;
-        marker_record_destroy(out);
         return -1;
     }
-    record = out->handle.map + offset;
+    record = handle.map + offset;
     if (__atomic_load_n(&record[18], __ATOMIC_ACQUIRE) != 1) {
+        segcache_release(&handle);
         errno = EILSEQ;
-        marker_record_destroy(out);
         return -1;
     }
     memcpy(out->hash, record, sizeof(out->hash));
     out->klen = seg_rec_klen(record);
     out->vlen = seg_rec_vlen(record);
     out->hdr2 = record[19];
-    out->key = record + 24;
-    out->value = out->key + out->klen;
+    size_t len = (size_t)out->klen + out->vlen;
+    out->bytes = malloc(len ? len : 1);
+    if (!out->bytes) {
+        segcache_release(&handle);
+        memset(out, 0, sizeof(*out));
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(out->bytes, record + 24, len);
+    segcache_release(&handle);
+    out->key = out->bytes;
+    out->value = out->bytes + out->klen;
     return 0;
 }
 
@@ -5358,9 +5370,8 @@ static int kf_marker_replay_upsert_entry_locked(const char *eff_root, const char
     /* Step 1: read new record from segment (verifies the live flag). */
     if (read_marker_new_live(data_dir, marker, &new_rec) != 0) return -1;
 
-    /* Step 2: if update, read old record. Keep the segcache handle open —
-       old_value must stay valid through the index-diff call in steps 4-5
-       below, which reads raw bytes directly out of the mmap'd segment. */
+    /* Step 2: if update, copy the old record; old_value is read by the
+       index-diff call in steps 4-5 below. */
     if (marker->has_old && read_marker_old_live(data_dir, marker,
                                                 &old_rec) != 0) {
         /* Gap C (approved): the OLD record is already tombstoned because a

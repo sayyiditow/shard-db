@@ -11,6 +11,7 @@ Versions follow `yyyy.mm.N` — year-month, with `N` as the counter within that 
 - The first start of 2027.01.1 on an older database reindexes every indexed object before serving, which repairs indexes already damaged. That start takes longer, in proportion to the size of the database. After restoring a backup taken before this release, or copying objects out of an old filesystem snapshot, run `reindex <dir> <obj>`.
 
 - Fixed: a full disk could kill the server with `SIGBUS`, during ordinary writes or during an index rebuild. Index, keyfile and bitmap space is now reserved before it is written; a shortage returns an error. If a committed write cannot be finished (not only on a full disk), the object is served by scan with writes refused until it is rebuilt (retried automatically; `reindex` does it at once). Each index file may use up to 64 KiB (or a few pages) more disk, and a keyfile that takes a large bulk insert uses its full size.
+- Fixed: replaying a pending commit marker held a segment lock while updating indexes, which could in rare timings deadlock against another writer.
 
 No wire, on-disk, config or CLI change.
 - Fixed: an index rebuild could report success with a short index when a disk write failed, or when a segment read returned only part of the data; both now fail the rebuild.
