@@ -345,7 +345,8 @@ static int test_btheal_heal_retry(void) {
 static int test_btheal_sweep_fails(void) {
     Rt *r = calloc(1, sizeof *r);
     if (rt_open(r, 30) != 0) { free(r); return 1; }
-    rt_ctl(r, OP_BACKOFF, 150, "");
+    /* Long enough for this process to see the state before the retry. */
+    rt_ctl(r, OP_BACKOFF, 2000, "");
     rt_ctl(r, OP_FAIL_SWEEP_N, 1, "");
     rt_ctl(r, OP_QUARANTINE, 0, "hs/t");
     ASSERT_TRUE(rt_wait_state(r, 2, 10000), "failed sweep leaves DEGRADED");
