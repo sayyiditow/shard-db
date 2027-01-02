@@ -908,12 +908,31 @@ static int kf_ensure_reserved(SlotcaskKfHandle *kh) {
 /* Open + size + mmap a keyfile shard. Caller may NOT hold g_kfcache_lock when
    the file system call could block, so we do the heavy lifting outside the
    table mutex (matching bt_open_file's contract in btree.c). */
+#ifdef TEST_BUILD
+_Atomic int g_shard_test_fail_open;
+_Atomic int g_shard_test_fail_open_skip;
+
+static int test_open_fails(int which) {
+    if (atomic_load(&g_shard_test_fail_open) == which &&
+        atomic_fetch_sub(&g_shard_test_fail_open_skip, 1) > 0)
+        return 0;
+    if (!atomic_compare_exchange_strong(&g_shard_test_fail_open, &which, 0))
+        return 0;
+    errno = EMFILE;
+    return 1;
+}
+#define TEST_OPEN_FAILS(which) test_open_fails(which)
+#else
+#define TEST_OPEN_FAILS(which) 0
+#endif
+
 static int kf_open_file(const char *path, size_t slots_capacity, int writer,
                         int *out_fd, uint8_t **out_base, size_t *out_size,
                         dev_t *out_dev, ino_t *out_ino, int *out_reserved) {
     int fd;
     int reserved = 0;
     int created_fresh = 0;  /* track first-time creation for header init */
+    if (TEST_OPEN_FAILS(SHARD_FAIL_KF)) return -1;
     if (g_db) __atomic_fetch_add(&g_kf_open_file_call_count, 1, __ATOMIC_RELAXED);
     if (writer) {
         char dir[PATH_MAX];
@@ -2948,6 +2967,7 @@ static int seg_create_open(const char *path) {
 static int seg_open_file(const char *path, int create,
                          int *out_fd, uint8_t **out_map, size_t *out_size,
                          dev_t *out_dev, ino_t *out_ino) {
+    if (TEST_OPEN_FAILS(SHARD_FAIL_SEG)) return -1;
     int fd = create ? seg_create_open(path) : open_shed(path, O_RDWR);
     if (fd < 0) return -1;
 
@@ -5159,7 +5179,7 @@ static int kf_lookup_with_slot(SlotcaskKfHandle *kh, const uint8_t hash[16],
         if (e->flag == 2) return -1;
         int km = verify_stored_key(data_dir, e->stream_id, e->file_id,
                                    e->offset, key, klen);
-        if (km < 0) return -1;
+        if (km < 0) return -2;   /* stored record unreadable */
         if (km == 1) {
             *flag_out = e->flag;
             *stream_id_out = e->stream_id;
@@ -8831,10 +8851,12 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
             continue;
         }
 
-        found = (kf_lookup_with_slot(kh, s->hash, r->key, r->klen,
-                                     txn->db->data_dir, &old_flag,
-                                     &s->old_sid, &s->old_fid,
-                                     &s->old_off, &s->old_kf_slot) == 0);
+        int lrc = kf_lookup_with_slot(kh, s->hash, r->key, r->klen,
+                                      txn->db->data_dir, &old_flag,
+                                      &s->old_sid, &s->old_fid,
+                                      &s->old_off, &s->old_kf_slot);
+        if (lrc == -2) { r->status = -1; continue; }
+        found = (lrc == 0);
         s->old_found = (uint8_t)(found ? 1 : 0);
 
         if (found && uo && (uo->if_not_exists || r->if_not_exists)) {
@@ -13350,8 +13372,9 @@ bulk_lookup_in_kfshard_impl(SlotcaskDb *db, int kf_shard_id,
             seg_path_for(path, db->data_dir, sid, fid);
             SlotcaskSegHandle h;
             SlotRef *seg_ref = seg_ref_for(db, (int)sid, (uint32_t)fid);
+            errno = 0;
             if (segcache_acquire_direct(&h, seg_ref, path) != 0) {
-                if (checked) failed = errno ? errno : EIO;
+                if (checked) failed = errno && errno != ENOENT ? errno : EIO;
                 for (int j = k; j < run_end; j++) recs[ord[j].i].status = -1;
                 k = run_end;
                 continue;
@@ -13426,7 +13449,7 @@ int slotcask_bulk_lookup_in_kfshard_checked(SlotcaskDb *db, int kf_shard_id,
 static inline __attribute__((always_inline)) SlotcaskResolvedRec *
 bulk_resolve_hashes_impl(SlotcaskDb *db, const uint8_t (*hashes)[16],
                          size_t n, size_t *out_n, const int checked) {
-    if (checked) errno = 0;
+    errno = 0;
     if (n == 0 || !out_n) { if (out_n) *out_n = 0; return NULL; }
 
     SlotcaskResolvedRec *resolved = calloc(n, sizeof(SlotcaskResolvedRec));
@@ -13489,8 +13512,7 @@ bulk_resolve_hashes_impl(SlotcaskDb *db, const uint8_t (*hashes)[16],
         kf_path_for(kf_path, db->data_dir, s);
         SlotcaskKfHandle kh;
         if (kfcache_acquire(&kh, kf_path, db->slots_per_shard, 0) != 0) {
-            if (checked) { failure = errno ? errno : EIO; break; }
-            continue;  /* skip shard on error */
+            failure = errno ? errno : EIO; break;
         }
 
         for (size_t j = 0; j < cnt; j++) {
@@ -13523,7 +13545,7 @@ bulk_resolve_hashes_impl(SlotcaskDb *db, const uint8_t (*hashes)[16],
 
     if (failure) { free(resolved); *out_n = 0; errno = failure; return NULL; }
     *out_n = resolved_n;
-    if (resolved_n == 0) { free(resolved); return NULL; }
+    if (resolved_n == 0) { free(resolved); errno = 0; return NULL; }
     return resolved;
 }
 
@@ -13591,7 +13613,7 @@ kf_reval_fetch_impl(KfRevalFetchArg *fa, const int checked) {
     kf_path_for(kf_path, fa->db->data_dir, fa->kf_shard);
     SlotcaskKfHandle kh;
     if (kfcache_acquire(&kh, kf_path, fa->db->slots_per_shard, 0) != 0) {
-        if (checked) fa->error = errno ? errno : EIO;
+        fa->error = errno ? errno : EIO;
         /* Whole partition unreadable — retire every record in it. */
         for (size_t i = 0; i < fa->count; i++)
             fa->recs[fa->start + i].sid = 0xFF;
@@ -13840,7 +13862,7 @@ int slotcask_bulk_resolve_and_fetch(SlotcaskDb *db,
                                      SlotcaskScanCb cb) {
     size_t resolved_n = 0;
     SlotcaskResolvedRec *resolved = slotcask_bulk_resolve_hashes(db, hashes, n, &resolved_n);
-    if (!resolved || resolved_n == 0) { free(resolved); return 0; }
+    if (!resolved) return errno ? -1 : 0;
     resolve_gap();
     int rc = slotcask_bulk_fetch_resolved(db, resolved, resolved_n, ctx, cb);
     free(resolved);
@@ -13855,7 +13877,7 @@ int slotcask_bulk_resolve_and_fetch_match(SlotcaskDb *db,
         SlotcaskMatchFn match, void *match_arg) {
     size_t resolved_n = 0;
     SlotcaskResolvedRec *resolved = slotcask_bulk_resolve_hashes(db, hashes, n, &resolved_n);
-    if (!resolved || resolved_n == 0) { free(resolved); return 0; }
+    if (!resolved) return errno ? -1 : 0;
     resolve_gap();
     int rc = slotcask_bulk_fetch_resolved_match(db, resolved, resolved_n, ctx, cb,
                                                match, match_arg);
@@ -14583,7 +14605,13 @@ static int walk_one_shard_inner(SlotcaskDb *db, int kf_shard_id,
             char seg_path[PATH_MAX];
             seg_path_for(seg_path, db->data_dir, e->stream_id, e->file_id);
             SlotcaskSegHandle sh;
-            if (segcache_acquire(&sh, seg_path, 0, 0) != 0) continue;
+            errno = 0;
+            if (segcache_acquire(&sh, seg_path, 0, 0) != 0) {
+                /* Never a shorter walk: the caller would take it as data. */
+                if (!errno) errno = EIO;
+                stop = -1;
+                break;
+            }
             const uint8_t *rec = sh.map + e->offset;
             if (seg_rec_live_with_hash(rec, e->hash)) {
                 uint16_t klen = seg_rec_klen(rec);
@@ -14593,8 +14621,10 @@ static int walk_one_shard_inner(SlotcaskDb *db, int kf_shard_id,
             }
             segcache_release(&sh);
         }
+        int err = errno;
         if (kf_set_seq) madvise(kh.hdr, kh.map_size, MADV_NORMAL);
         kfcache_release(&kh);
+        errno = err;
         return stop;
     }
     size_t nrefs = 0;
@@ -14686,9 +14716,12 @@ done_collect:
             sh.slot = -1; sh.fd = -1;
             char seg_path[PATH_MAX];
             seg_path_for(seg_path, db->data_dir, r->sid, r->fid);
+            errno = 0;
             if (segcache_acquire(&sh, seg_path, 0, 0) != 0) {
-                held_sid = held_fid = -1;
-                continue;
+                if (!errno) errno = EIO;
+                sh.slot = -1; sh.fd = -1;
+                stop = -1;
+                break;
             }
             held_sid = r->sid;
             held_fid = r->fid;
@@ -14727,27 +14760,13 @@ done_collect:
         if (cb(e->hash, rec + 24, klen, rec + 24 + klen, vlen, rec[19], ctx) != 0)
             stop = 1;
     }
+    int err = errno;
     if (sh.slot >= 0 || sh.fd >= 0) segcache_release(&sh);
     free(refs);
     if (kf_set_seq) madvise(kh.hdr, kh.map_size, MADV_NORMAL);
     kfcache_release(&kh);
+    errno = err;
     return stop;
-}
-
-typedef struct {
-    SlotcaskDb     *db;
-    int             kf_shard_id;
-    SlotcaskScanCb  cb;
-    void           *ctx;
-    int            *stop_flag;
-} WalkWorkerArg;
-
-static void *walk_worker(void *arg) {
-    WalkWorkerArg *w = (WalkWorkerArg *)arg;
-    if (__atomic_load_n(w->stop_flag, __ATOMIC_ACQUIRE)) return NULL;
-    int stop = walk_one_shard(w->db, w->kf_shard_id, w->cb, w->ctx);
-    if (stop) __atomic_store_n(w->stop_flag, 1, __ATOMIC_RELEASE);
-    return NULL;
 }
 
 int slotcask_walk_live(SlotcaskDb *db, SlotcaskScanCb cb, void *ctx) {
@@ -14757,15 +14776,10 @@ int slotcask_walk_live(SlotcaskDb *db, SlotcaskScanCb cb, void *ctx) {
        storage primitive just exposes a per-shard walker. See
        slotcask_walk_one_shard for the per-shard entry point used by the
        engine's parallel scan_shards_v2. */
-    int stop_flag = 0;
     for (int s = 0; s < db->num_shards; s++) {
-        if (__atomic_load_n(&stop_flag, __ATOMIC_ACQUIRE)) break;
-        WalkWorkerArg arg = {
-            .db = db, .kf_shard_id = s,
-            .cb = cb, .ctx = ctx,
-            .stop_flag = &stop_flag,
-        };
-        walk_worker(&arg);
+        int rc = walk_one_shard(db, s, cb, ctx);
+        if (rc < 0) return -1;
+        if (rc > 0) break;
     }
     return 0;
 }
@@ -15077,6 +15091,17 @@ int slotcask_scan_live_kf_one(SlotcaskDb *db, int kf_shard_id,
     return w.rc;
 }
 
+/* 1 = the segment is gone or shorter than a segment, so its records are lost
+   for good. 0 = anything else, including a failed stat. Decided from the file,
+   not from the open's errno. */
+static int seg_file_lost(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return errno == ENOENT;
+    return S_ISREG(st.st_mode) && (size_t)st.st_size < slotcask_seg_max_bytes();
+}
+
+#define SEG_LOST_LOGGED_MAX 8
+
 /* Slot-aware walker: iterates kf entries in slot order, calling cb per
    live entry with the slot index alongside the usual (hash, key, value).
    Used by the bitmap-index reindex path. Single-threaded — no fan-out;
@@ -15089,6 +15114,8 @@ int slotcask_walk_one_shard_slots_locked(SlotcaskDb *db, int kf_shard_id,
         return -1;
 
     int rc = 0;
+    uint64_t lost[SEG_LOST_LOGGED_MAX];
+    int n_lost = 0;
     for (size_t s = 0; s < kh->capacity; s++) {
         SlotcaskKfEntry *e = &kh->map[s];
         if (e->flag != 1) continue;
@@ -15107,7 +15134,27 @@ int slotcask_walk_one_shard_slots_locked(SlotcaskDb *db, int kf_shard_id,
         char path[PATH_MAX];
         seg_path_for(path, db->data_dir, e->stream_id, e->file_id);
         SlotcaskSegHandle h;
-        if (segcache_acquire(&h, path, 0, 0) != 0) continue;
+        errno = 0;
+        if (segcache_acquire(&h, path, 0, 0) != 0) {
+            int err = errno ? errno : EIO;
+            if (seg_file_lost(path)) {
+                /* Failing here would refuse startup over records that can
+                   never come back. Say so once per segment and go on. */
+                uint64_t id = ((uint64_t)e->stream_id << 32) | e->file_id;
+                int seen = 0;
+                for (int i = 0; i < n_lost; i++) seen |= lost[i] == id;
+                if (!seen && n_lost < SEG_LOST_LOGGED_MAX) {
+                    lost[n_lost++] = id;
+                    LOG_ERROR(LOG_SUB_SLOTCASK, "SEG_RECORDS_LOST path=%s "
+                              "kf_shard=%d errno=%d: left out of the bitmap",
+                              path, kf_shard_id, err);
+                }
+                continue;
+            }
+            errno = err;
+            rc = -1;
+            break;
+        }
         const uint8_t *base = (const uint8_t *)h.map + (size_t)e->offset;
         if ((size_t)e->offset + 24 > h.map_size) { segcache_release(&h); continue; }
         uint16_t klen_be = (uint16_t)base[16] | ((uint16_t)base[17] << 8);
@@ -15175,7 +15222,11 @@ static int slotcask_lookup_scan_kf(SlotcaskDb *db, const uint8_t hash16[16],
         char seg_path[PATH_MAX];
         seg_path_for(seg_path, db->data_dir, e->stream_id, e->file_id);
         SlotcaskSegHandle sh;
-        if (segcache_acquire(&sh, seg_path, 0, 0) != 0) continue;
+        errno = 0;
+        if (segcache_acquire(&sh, seg_path, 0, 0) != 0) {
+            if (!errno) errno = EIO;
+            return -1;
+        }
         if (!seg_rec_extent_ok(sh.map, sh.map_size, e->offset)) {
             segcache_release(&sh);
             errno = EILSEQ;
@@ -15269,10 +15320,13 @@ int slotcask_lookup_by_hash_try(SlotcaskDb *db, const uint8_t hash16[16],
     SlotRef *kf_ref = (db->kf_slot_refs) ? &db->kf_slot_refs[sid_kf] : NULL;
     if (kfcache_try_acquire_direct(&kh, kf_ref, kf_path, db->slots_per_shard,
                                    db, sid_kf) != 0)
-        return (errno == EBUSY) ? 2 : 1;
+        return (errno == EBUSY) ? 2 : -1;
+    errno = 0;
     int src = slotcask_lookup_scan_kf(db, hash16, &kh, cb, ctx);
+    int serr = errno;
     kfcache_release(&kh);
-    if (src != 0) return 1;   /* damaged record: caller falls back to the blocking, checked path */
+    errno = serr;
+    if (src != 0) return -1;
     return 0;
 }
 
@@ -16755,7 +16809,11 @@ static int slotcask_emit_checked(SlotcaskDb *db,const SlotcaskKfEntry *entry,
     if(entry->stream_id>=db->num_streams){errno=EUCLEAN;return -1;}
     char path[PATH_MAX];seg_path_for(path,db->data_dir,entry->stream_id,entry->file_id);
     SlotcaskSegHandle segment={.slot=-1,.fd=-1};
-    if(segcache_acquire(&segment,path,0,0))return -1;
+    errno=0;
+    if(segcache_acquire(&segment,path,0,0)){
+        if(!errno||errno==ENOENT)errno=EIO;   /* a live record's file is gone */
+        return -1;
+    }
     int rc=0;
     if(entry->offset>segment.map_size||segment.map_size-entry->offset<24){errno=EUCLEAN;rc=-1;}
     else{
@@ -16984,7 +17042,11 @@ int slotcask_lookup_by_hash_checked(SlotcaskDb *db,const uint8_t hash[16],
     int shard=shard_for_hash(hash,db->num_shards);char path[PATH_MAX];
     kf_path_for(path,db->data_dir,shard);SlotcaskKfHandle keyfile;
     SlotRef *ref=db->kf_slot_refs?&db->kf_slot_refs[shard]:NULL;
-    if(kfcache_acquire_direct(&keyfile,ref,path,db->slots_per_shard,db,shard))return -1;
+    errno=0;
+    if(kfcache_acquire_direct(&keyfile,ref,path,db->slots_per_shard,db,shard)){
+        if(!errno||errno==ENOENT)errno=EIO;
+        return -1;
+    }
     int rc=0;size_t start=kf_slot_for(hash,keyfile.capacity);
     for(size_t i=0;i<keyfile.capacity;i++){
         const SlotcaskKfEntry *entry=&keyfile.map[(start+i)%keyfile.capacity];
@@ -17073,8 +17135,9 @@ int slotcask_kf_shard_fetch_checked(SlotcaskDb *db, int kf_shard,
             char seg_path[PATH_MAX];
             SlotcaskSegHandle h;
             seg_path_for(seg_path, db->data_dir, hits[i].sid, hits[i].fid);
+            errno = 0;
             if (segcache_acquire(&h, seg_path, 0, 0) != 0) {
-                error = errno ? errno : EIO;
+                error = errno && errno != ENOENT ? errno : EIO;
                 break;
             }
             for (size_t j = i; j < run_end; j++) {

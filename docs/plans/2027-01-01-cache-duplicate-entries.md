@@ -1185,6 +1185,22 @@ Leave as is: `slotcask_pool_rebuild_worker` and `bulk_reclaim_old_payloads_locke
 (only reusable space is lost until a vacuum), the trigram size estimate, and
 `slotcask_count_live`, which only tests call.
 
+Widened on 2027-01-02 after the Opus review (approved). The four sites were not where
+most failures hid: the batched resolve and fetch skipped a keyfile it could not open,
+and callers ignored its -1, so count, find, join, aggregate and bulk by criteria
+returned short answers. So:
+
+- Resolve and fetch always report a keyfile open failure; every caller puts it in the
+  request's error. `read_record_ref_try` returns -1 on a failure, and the other
+  fallbacks use `read_record_ref_status`.
+- The slot walk used by bitmap rebuild skips a segment that is gone or shorter than a
+  segment (`SEG_RECORDS_LOST`), decided by `stat`, so a lost file cannot refuse
+  startup. Every other failure fails the walk.
+- A checked lookup (`get`) reports a missing or short file as a storage error, not
+  "Not found".
+- `walk_one_shard_inner` is reached only from tests (`slotcask_walk_live`,
+  `slotcask_walk_one_shard`); changed anyway.
+
 ### PR 4
 
 #### Task 16: a crash while a file is being created

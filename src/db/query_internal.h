@@ -636,6 +636,12 @@ int bitmap_emit_for_shard(const char *db_root, const char *object,
                           const uint8_t *value, size_t vlen,
                           bt_result_cb cb, void *ctx, SlotcaskDb *sdb);
 
+int bitmap_emit_generic_for_shard(const char *db_root, const char *object,
+                          const char *field, int shard_idx,
+                          SearchCriterion *crit, const TypedField *tf,
+                          bt_result_cb cb, void *ctx, SlotcaskDb *sdb,
+                          const TypedSchema *schema, size_t budget);
+
 /* query.c — criteria tree operations (used by query_aggregate.c) */
 int recompile_criteria_tree(CriteriaNode *n, const TypedSchema *ts);
 int pick_index_for_leaf_schema(const TypedSchema*,const char*,const char*,const SearchCriterion*);

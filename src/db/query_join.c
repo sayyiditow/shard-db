@@ -725,7 +725,9 @@ int resolve_join_record(const JoinSpec *j,const char *root,
         }
         if(keylen>(size_t)j->remote_sch.max_key){free(text);return 0;}
         uint8_t hash[16];compute_hash_raw((const char*)key,keylen,hash);
-        int found=read_record_ref(root,j->object,&j->remote_sch,hash,out)==0;
+        int rs=read_record_ref_status(root,j->object,&j->remote_sch,hash,out);
+        if(rs<0){int error=errno;free(text);errno=error;return -1;}
+        int found=rs==0;
         if(found&&(out->klen!=keylen||memcmp(out->key,key,keylen))){release_record_ref(out);found=0;}
         free(text);return found;
     }
@@ -791,7 +793,8 @@ int resolve_join_record(const JoinSpec *j,const char *root,
         return -1;
     }
     if(!hit.found)return 0;
-    return read_record_ref(root,j->object,&j->remote_sch,hit.hash,out)==0;
+    int lookup=read_record_ref_status(root,j->object,&j->remote_sch,hit.hash,out);
+    return lookup<0?-1:lookup==0;
 }
 
 

@@ -597,6 +597,7 @@ gcc $MODE_CFLAGS -DTEST_BUILD -o shard-db-test \
     src/test/cases/test_join_scan.c \
     src/test/cases/test_rebuild_paced.c \
     src/test/cases/test_find_update_gap.c \
+    src/test/cases/test_failed_open.c \
     src/test/cases/test_btree_walk_order.c \
     src/test/cases/test_bulk_split_leftover.c \
     src/test/cases/test_cache_single_entry.c \

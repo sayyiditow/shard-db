@@ -153,6 +153,11 @@ void shard_db_test_set_count_gap_hook(shard_db_test_count_gap_fn fn, void *ctx);
 
 /* query.c: fail the next index leaf-scan allocation. */
 extern _Atomic int g_shard_test_fail_od_alloc;
+/* One-shot: an open of that kind of file fails with EMFILE, after letting
+   g_shard_test_fail_open_skip of them succeed. */
+enum { SHARD_FAIL_KF = 1, SHARD_FAIL_SEG = 2 };
+extern _Atomic int g_shard_test_fail_open;
+extern _Atomic int g_shard_test_fail_open_skip;
 
 /* query_find.c: runs after each chunk of a scan-driven join is fetched, with
    no handle held. */

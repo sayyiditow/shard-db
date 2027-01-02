@@ -143,7 +143,9 @@ static void keyset_emit_agg(const char *db_root, const char *object,
             if (query_deadline_tick(dl, &dl_counter)) break;
             if (ks->state[b] != 2) continue;
             RecordRef rr;
-            if (read_record_ref(db_root, object, sch, ks->keys[b], &rr) != 0) continue;
+            int rs = read_record_ref_status(db_root, object, sch, ks->keys[b], &rr);
+            if (rs < 0) { agg_note_error(agg_ctx, errno ? errno : EIO); break; }
+            if (rs) continue;
             SlotHeader hdr = {0};
             memcpy(hdr.hash, ks->keys[b], 16);
             hdr.flag = 1 | (((unsigned)rr.hdr2 & 0xFF) << 8);
@@ -184,8 +186,9 @@ static void keyset_emit_agg(const char *db_root, const char *object,
         cb_ctx.agg_ctx = agg_ctx;
         cb_ctx.dl = dl;
         pthread_mutex_init(&cb_ctx.lock, NULL);
-        query_fetch_filtered(sdb, hashes, n, &cb_ctx, keyset_emit_agg_cb,
-                agg_filter_of(agg_ctx), agg_fs_of(agg_ctx));
+        if (query_fetch_filtered(sdb, hashes, n, &cb_ctx, keyset_emit_agg_cb,
+                agg_filter_of(agg_ctx), agg_fs_of(agg_ctx)) < 0)
+            agg_note_error(agg_ctx, errno ? errno : EIO);
         pthread_mutex_destroy(&cb_ctx.lock);
     } else {
         agg_note_error(agg_ctx, EIO);   /* registry miss: records unverifiable */
@@ -2155,12 +2158,14 @@ static void flush_wfc_batch(SlotcaskDb *sdb, WfcArg *w,
     if (sdb) {
         /* Plain fetch: the walk stops at its first match, so a record that
            moved ahead must not supply a value. */
-        slotcask_bulk_resolve_and_fetch(sdb, batch, (size_t)bn, bc, wfc_batch_cb);
+        if (slotcask_bulk_resolve_and_fetch(sdb, batch, (size_t)bn, bc, wfc_batch_cb) < 0)
+            __atomic_store_n(&bc->predicate_error, errno ? errno : EIO, __ATOMIC_RELAXED);
     } else {
         for (int i = 0; i < bn; i++) {
             RecordRef rr;
-            if (read_record_ref(w->db_root, w->object, w->sch,
-                                batch[i], &rr) != 0) continue;
+            int rs = read_record_ref_status(w->db_root, w->object, w->sch, batch[i], &rr);
+            if (rs < 0) { bc->predicate_error = errno ? errno : EIO; break; }
+            if (rs) continue;
             wfc_batch_cb(batch[i], NULL, 0, rr.val, rr.vlen, rr.hdr2, bc);
             release_record_ref(&rr);
         }
@@ -3849,9 +3854,10 @@ static void *shard_agg_worker(void *arg) {
        two-phase model resolves all KF shards internally (no pre-grouping
        needed) and parallelizes segment reads across unique segment files. */
     pthread_mutex_init(&sa->lock, NULL);
-    query_fetch_filtered(sdb, hashes, (size_t)sa->entry_count,
+    if (query_fetch_filtered(sdb, hashes, (size_t)sa->entry_count,
                                      sa, agg_batch_cb,
-                sa->local.filter, sa->local.fs);
+                sa->local.filter, sa->local.fs) < 0)
+        sa->local.agg_error = errno ? errno : EIO;
     pthread_mutex_destroy(&sa->lock);
 
     free(hashes);

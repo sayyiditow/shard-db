@@ -1506,8 +1506,8 @@ static void *shard_count_worker(void *arg) {
             char kf_p[PATH_MAX];
             kf_path_for(kf_p, sdb->data_dir, shard_id);
             if (kfcache_acquire(&kh, kf_p, sdb->slots_per_shard, 0) != 0) {
-                slotcask_registry_put(sdb);
-                sdb = NULL;  // disable KF probe if acquire fails
+                sc->predicate_error = errno ? errno : EIO;
+                return NULL;
             }
         }
         {
@@ -1542,14 +1542,14 @@ static void *shard_count_worker(void *arg) {
         /* No bitmap post-filters — all entries need record fetch. */
         n_need_fetch = sc->entry_count;
         fetch_hashes = calloc((size_t)n_need_fetch, sizeof(*fetch_hashes));
-        if (!fetch_hashes) { sc->count = 0; goto cleanup; }
+        if (!fetch_hashes) { sc->predicate_error = ENOMEM; goto cleanup; }
         for (int ei = 0; ei < n_need_fetch; ei++)
             memcpy(fetch_hashes[ei], sc->entries[ei].hash, 16);
     } else {
         /* Bitmap post-filters present: two-pass approach.
            Pass 1: run bitmap pre-filter, capture resolved locations. */
         resolved = calloc((size_t)sc->entry_count, sizeof(*resolved));
-        if (!resolved) { sc->count = 0; goto cleanup; }
+        if (!resolved) { sc->predicate_error = ENOMEM; goto cleanup; }
 
         for (int ei = 0; ei < sc->entry_count; ei++) {
             if (query_deadline_tick(sc->deadline, &sc->dl_counter)) break;
@@ -1679,18 +1679,18 @@ static void *shard_count_worker(void *arg) {
             CountBatchCbCtx cb_ctx = { sc, &local };
             if (resolved) {
                 /* Bitmap path: already have resolved locations, skip KF re-probe */
-                query_fetch_resolved_filtered(sdb, resolved,
+                if (query_fetch_resolved_filtered(sdb, resolved,
                                               (size_t)n_need_fetch,
                                               &cb_ctx, count_batch_cb,
-                sc->tree, sc->fs);
+                sc->tree, sc->fs) < 0) sc->predicate_error = errno ? errno : EIO;
             } else {
                 /* Non-bitmap path: use combined resolve+fetch */
-                query_fetch_filtered(sdb, fetch_hashes,
+                if (query_fetch_filtered(sdb, fetch_hashes,
                                                   (size_t)n_need_fetch,
                                                   &cb_ctx, count_batch_cb,
-                sc->tree, sc->fs);
+                sc->tree, sc->fs) < 0) sc->predicate_error = errno ? errno : EIO;
             }
-        }
+        } else sc->predicate_error = EIO;
     }
 
     free(fetch_hashes);
@@ -1868,6 +1868,7 @@ typedef struct BatchFetchBuf_ {
                      uint8_t hdr2, void *ctx);
     void       *record_ctx;
     volatile int stop;
+    int         error;
 } BatchFetchBuf;
 
 static int batch_buf_init(BatchFetchBuf *b, SlotcaskDb *sdb,
@@ -1891,6 +1892,7 @@ static int batch_buf_init(BatchFetchBuf *b, SlotcaskDb *sdb,
     b->record_cb = NULL;
     b->record_ctx = NULL;
     b->stop = 0;
+    b->error = 0;
     return 0;
 }
 
@@ -1946,14 +1948,16 @@ static void batch_buf_flush_copy(BatchFetchBuf *b) {
     pthread_mutex_unlock(&b->lock);
 
     if (copy) {
-        slotcask_bulk_resolve_and_fetch(b->sdb, copy, n,
-                                        b->record_ctx, b->record_cb);
+        if (slotcask_bulk_resolve_and_fetch(b->sdb, copy, n,
+                                        b->record_ctx, b->record_cb) < 0)
+            __atomic_store_n(&b->error, errno ? errno : EIO, __ATOMIC_RELAXED);
         free(copy);
     } else if (n > 0) {
         /* malloc failed — flush under lock (rare). */
         pthread_mutex_lock(&b->lock);
-        slotcask_bulk_resolve_and_fetch(b->sdb, b->pending, n,
-                                        b->record_ctx, b->record_cb);
+        if (slotcask_bulk_resolve_and_fetch(b->sdb, b->pending, n,
+                                        b->record_ctx, b->record_cb) < 0)
+            __atomic_store_n(&b->error, errno ? errno : EIO, __ATOMIC_RELAXED);
         b->pending_n = 0;
         pthread_mutex_unlock(&b->lock);
     }
@@ -2165,13 +2169,20 @@ static void *chunk_walk_worker(void *raw) {
 
         if (bn > 0) {
             /* No bt lock is held here — blocking on kfcache is safe. */
+            int frc;
             if (sh->follow) {
                 MovedMatch m = { sh->filter_tree, sh->fs, sh->seen };
-                slotcask_bulk_resolve_and_fetch_match(sh->sdb, batch, bn,
+                frc = slotcask_bulk_resolve_and_fetch_match(sh->sdb, batch, bn,
                     sh->record_ctx, sh->record_cb, moved_match, &m);
             } else {
-                slotcask_bulk_resolve_and_fetch(sh->sdb, batch, bn,
+                frc = slotcask_bulk_resolve_and_fetch(sh->sdb, batch, bn,
                     sh->record_ctx, sh->record_cb);
+            }
+            if (frc < 0) {
+                int none = 0;
+                __atomic_compare_exchange_n(&sh->walk_err, &none, errno ? errno : EIO, 0,
+                                            __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                break;
             }
             bn = 0;
         }
@@ -2470,9 +2481,10 @@ static void bm_defer_drain_if_armed(bt_result_cb cb, SlotcaskDb *sdb) {
 #ifdef TEST_BUILD
     bm_defer_gate_park();   /* parks with NO handles held on this build */
 #endif
-    query_fetch_filtered(sdb, t->hashes, t->n,
+    if (query_fetch_filtered(sdb, t->hashes, t->n,
                                     sc->bfb.record_ctx, sc->bfb.record_cb,
-                sc->tree, sc->fs);
+                sc->tree, sc->fs) < 0)
+        __atomic_store_n(&sc->predicate_error, errno ? errno : EIO, __ATOMIC_RELAXED);
     free(t->hashes);
     t->hashes = NULL; t->n = 0; t->cap = 0; t->sc = NULL;
 }
@@ -2751,6 +2763,7 @@ static int idx_find_streaming(const char *db_root, const char *object,
     }
 
     batch_buf_destroy(&sc.bfb);
+    if (sc.bfb.error && !sc.predicate_error) sc.predicate_error = sc.bfb.error;
     pthread_mutex_destroy(&sc.lock);
     if(sc.predicate_error){errno=sc.predicate_error;return -1;}
     return sc.printed;
@@ -2830,8 +2843,9 @@ static int prepared_stream_iter_cb(const uint8_t hash[16], void *raw) {
 #endif
     RecordRef ref;
     PREP_OBS_ACQUIRE();
-    int rr = read_record_ref(it->db_root, it->object, it->sch, hash, &ref);
+    int rr = read_record_ref_status(it->db_root, it->object, it->sch, hash, &ref);
     int rc = 0;
+    if (rr < 0) { __atomic_store_n(&sc->predicate_error, errno ? errno : EIO, __ATOMIC_RELAXED); PREP_OBS_RELEASE(); return 1; }
     /* A candidate whose record is gone keeps the existing validation
        semantics: it simply does not match. */
     if (rr == 0)
@@ -2981,8 +2995,9 @@ static int composite_prefix_cb(const char *val, size_t vlen,
     int rc = read_record_ref_try(c->db_root, c->object, c->sch, hash16, &rr);
     if (rc == 2) {
         btree_ordered_walk_release_for_blocking(wh);
-        rc = read_record_ref(c->db_root, c->object, c->sch, hash16, &rr) != 0 ? 1 : 0;
+        rc = read_record_ref_status(c->db_root, c->object, c->sch, hash16, &rr);
     }
+    if (rc < 0) { c->predicate_error = errno ? errno : EIO; return -1; }
     if (rc != 0) return 0;
     const uint8_t *key_start = rr.key;
     const uint8_t *raw       = rr.val;
@@ -3418,8 +3433,9 @@ static int order_index_walk_cb(const char *val, size_t vlen,
     int rc = read_record_ref_try(c->db_root, c->object, c->sch, hash16, &rr);
     if (rc == 2) {
         btree_ordered_walk_release_for_blocking(wh);
-        rc = read_record_ref(c->db_root, c->object, c->sch, hash16, &rr) != 0 ? 1 : 0;
+        rc = read_record_ref_status(c->db_root, c->object, c->sch, hash16, &rr);
     }
+    if (rc < 0) { c->predicate_error = errno ? errno : EIO; return -1; }
     if (rc != 0) return 0;
     const uint8_t *key_start = rr.key;
     const uint8_t *raw       = rr.val;
@@ -3900,7 +3916,7 @@ static int bm_open_read(const char *path, BitmapShard **out) {
 
 /* Walk a single shard's bitmap dict-scan style. Returns 1 if cb
    signalled stop. Mirrors bitmap_emit_for_shard's contract. */
-static int bitmap_emit_generic_for_shard(const char *db_root, const char *object,
+int bitmap_emit_generic_for_shard(const char *db_root, const char *object,
                                           const char *field, int shard_idx,
                                           SearchCriterion *crit,
                                           const TypedField *tf,
@@ -3911,8 +3927,12 @@ static int bitmap_emit_generic_for_shard(const char *db_root, const char *object
     char kfp[PATH_MAX];
     slotcask_kf_path(kfp, sizeof(kfp), sdb->data_dir, shard_idx);
     SlotcaskKfHandle kh;
-    if (kfcache_acquire(&kh, kfp, sdb->slots_per_shard, 0) != 0)
-        return 0;
+    errno = 0;
+    if (kfcache_acquire(&kh, kfp, sdb->slots_per_shard, 0) != 0) {
+        if (errno == ENOENT) return 0;      /* no keyfile: empty shard */
+        if (!errno) errno = EIO;
+        return -1;
+    }
 
     char bp[1024];
     bm_build_path(bp, sizeof(bp), db_root, object, field, shard_idx);
@@ -4271,8 +4291,12 @@ int bitmap_emit_for_shard(const char *db_root, const char *object,
     char kfp[PATH_MAX];
     slotcask_kf_path(kfp, sizeof(kfp), sdb->data_dir, shard_idx);
     SlotcaskKfHandle kh;
-    if (kfcache_acquire(&kh, kfp, sdb->slots_per_shard, 0) != 0)
-        return 0;
+    errno = 0;
+    if (kfcache_acquire(&kh, kfp, sdb->slots_per_shard, 0) != 0) {
+        if (errno == ENOENT) return 0;      /* no keyfile: empty shard */
+        if (!errno) errno = EIO;
+        return -1;
+    }
 
     char bp[1024];
     bm_build_path(bp, sizeof(bp), db_root, object, field, shard_idx);
@@ -7100,7 +7124,9 @@ static size_t keyset_count_from_or(const char *db_root, const char *object,
                 if (query_deadline_tick(dl, &dl_counter)) break;
                 if (ks->state[b] != 2) continue;
                 RecordRef rr;
-                if (read_record_ref(db_root, object, sch, ks->keys[b], &rr) != 0) continue;
+                int rs = read_record_ref_status(db_root, object, sch, ks->keys[b], &rr);
+                if (rs < 0) { int e = errno; keyset_free(ks); errno = e; return SIZE_MAX; }
+                if (rs) continue;
                 int matched=0;int status=criteria_match_tree_checked(rr.val,rr.vlen,tree,fs,rr.hdr2,&matched);
                 if(status){int error=errno;release_record_ref(&rr);keyset_free(ks);errno=error;return SIZE_MAX;}
                 if(matched)n++;
@@ -7123,7 +7149,8 @@ static size_t keyset_count_from_or(const char *db_root, const char *object,
         if (!sdb) {
             free(hashes);
             keyset_free(ks);
-            return 0;
+            errno = EIO;
+            return SIZE_MAX;
         }
 
         OrCountCtx cb_ctx;
@@ -7138,9 +7165,12 @@ static size_t keyset_count_from_or(const char *db_root, const char *object,
         while (processed < n_hashes) {
             size_t batch_n = n_hashes - processed;
             if (batch_n > CB_BATCH) batch_n = CB_BATCH;
-            query_fetch_filtered(sdb, hashes + processed,
+            if (query_fetch_filtered(sdb, hashes + processed,
                                              batch_n, &cb_ctx, or_count_batch_cb,
-                cb_ctx.tree, cb_ctx.fs);
+                cb_ctx.tree, cb_ctx.fs) < 0) {
+                int e = errno ? errno : EIO;
+                free(hashes); keyset_free(ks); errno = e; return SIZE_MAX;
+            }
             processed += batch_n;
         }
 #undef CB_BATCH
@@ -8765,8 +8795,9 @@ static int cursor_find_cb(const char *val, size_t vlen,
     int rc = read_record_ref_try(c->db_root, c->object, c->sch, hash16, &rr);
     if (rc == 2) {
         btree_ordered_walk_release_for_blocking(wh);
-        rc = read_record_ref(c->db_root, c->object, c->sch, hash16, &rr) != 0 ? 1 : 0;
+        rc = read_record_ref_status(c->db_root, c->object, c->sch, hash16, &rr);
     }
+    if (rc < 0) { c->predicate_error = errno ? errno : EIO; return -1; }
     if (rc != 0) return 0;
     const uint8_t *key_start = rr.key;
     const uint8_t *raw       = rr.val;
@@ -9909,16 +9940,19 @@ int bulk_delete_phase1_indexed(const char *db_root, const char *object,
         if (s != 2) continue;
         memcpy(batch[batch_n++], ks->keys[b], 16);
         if (batch_n == BDI_BATCH) {
-            slotcask_bulk_resolve_and_fetch(sdb, batch, BDI_BATCH,
-                                             out_ctx, bulk_criteria_indexed_cb);
+            if (slotcask_bulk_resolve_and_fetch(sdb, batch, BDI_BATCH,
+                                             out_ctx, bulk_criteria_indexed_cb) < 0) {
+                out_ctx->predicate_error = errno ? errno : EIO; batch_n = 0; break;
+            }
             batch_n = 0;
             if (out_ctx->budget_exceeded || dl->timed_out) break;
             if (limit > 0 && out_ctx->count >= limit) break;
         }
     }
     if (batch_n > 0 && !out_ctx->budget_exceeded && !dl->timed_out)
-        slotcask_bulk_resolve_and_fetch(sdb, batch, (size_t)batch_n,
-                                         out_ctx, bulk_criteria_indexed_cb);
+        if (slotcask_bulk_resolve_and_fetch(sdb, batch, (size_t)batch_n,
+                                         out_ctx, bulk_criteria_indexed_cb) < 0)
+            out_ctx->predicate_error = errno ? errno : EIO;
     keyset_free(ks);
     return 1;
 }
@@ -10155,8 +10189,9 @@ static int prepared_count_candidate_cb(const uint8_t hash[16], void *raw) {
     PreparedCountCtx *c = raw;
     if (candidate_deadline_expired(c->deadline)) return 1;
     RecordRef rr;
-    if (read_record_ref(c->db_root, c->object, c->sch, hash, &rr) != 0)
-        return 0;
+    int rs = read_record_ref_status(c->db_root, c->object, c->sch, hash, &rr);
+    if (rs < 0) { c->error = errno ? errno : EIO; return 1; }
+    if (rs) return 0;
     int matched = 0;
     int status = criteria_match_tree_checked(rr.val, rr.vlen, c->tree, c->fs,
                                              rr.hdr2, &matched);
@@ -10936,8 +10971,9 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                     if (!sort_error && n_kept == 0) {
                         for (size_t i = 0; i < n_pre; i++) {
                             RecordRef rr;
-                            if (read_record_ref(db_root, object, &sch,
-                                                sp_rows[i].hash, &rr) != 0) continue;
+                            int rs = read_record_ref_status(db_root, object, &sch, sp_rows[i].hash, &rr);
+                            if (rs < 0) { sort_error = errno ? errno : EIO; break; }
+                            if (rs) continue;
                             int matched=0;
                             if(criteria_match_tree_checked(rr.val,rr.vlen,tree,&driver_fs,rr.hdr2,&matched)){
                                 sort_error=errno?errno:EILSEQ;release_record_ref(&rr);break;
@@ -11678,8 +11714,9 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                     if (!sort_error && n_kept == 0) {
                         for (size_t i = 0; i < n_pre; i++) {
                             RecordRef rr;
-                            if (read_record_ref(db_root, object, &sch,
-                                                 rows[i].hash, &rr) != 0) continue;
+                            int rs = read_record_ref_status(db_root, object, &sch, rows[i].hash, &rr);
+                            if (rs < 0) { sort_error = errno ? errno : EIO; break; }
+                            if (rs) continue;
                             int matched=0;
                             if(criteria_match_tree_checked(rr.val,rr.vlen,tree,&driver_fs,rr.hdr2,&matched)){
                                 sort_error=errno?errno:EILSEQ;release_record_ref(&rr);break;
