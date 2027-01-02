@@ -5,11 +5,14 @@
  */
 
 #define _GNU_SOURCE
+#include "slottab.h"
+static int bt_cache_shed_one(void);
 #include "types.h"
 #include "btree.h"
 int bt_page_size = 4096;
 
 /* Monitoring counters — now accessed via ShardDb struct macros */
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -723,25 +726,27 @@ bt_publish_result btree_bulk_merge_publish_result(void) {
     return g_bt_last_bulk_merge_publish;
 }
 
+static void bt_entry_init(void *entry) {
+    BtCacheEntry *e = entry;
+    rwlock_init_writer_preferring(&e->rwlock);
+    e->fd = -1;
+}
+
+static void bt_entry_destroy(void *entry) {
+    pthread_rwlock_destroy(&((BtCacheEntry *)entry)->rwlock);
+}
+
 int bt_cache_init(int cap) {
     if (bt_cache) return 0;
     if (cap < 16) cap = 16;
-    bt_cache_slots = bt_next_pow2(cap * 2);
-    bt_cache = calloc(bt_cache_slots, sizeof(BtCacheEntry));
-    if (!bt_cache ||
-        pathidx_init(&bt_cache_ix, bt_cache_slots, bt_cache_slots,
-                     bt_cache[0].path, sizeof(BtCacheEntry)) != 0) {
-        free(bt_cache);
-        bt_cache = NULL;
-        bt_cache_slots = 0;
-        errno = ENOMEM;
+    int n = bt_next_pow2(cap * 2);
+    if (slottab_init(&bt_cache_tab, n, sizeof(BtCacheEntry),
+                     offsetof(BtCacheEntry, path), bt_entry_init) != 0)
         return -1;
-    }
+    bt_cache = (BtCacheEntry *)bt_cache_tab.base;
+    bt_cache_slots = n;
     bt_cache_count = 0;
-    for (int i = 0; i < bt_cache_slots; i++) {
-        rwlock_init_writer_preferring(&bt_cache[i].rwlock);
-        bt_cache[i].fd = -1;
-    }
+    slottab_register_shed(bt_cache_shed_one);
     return 0;
 }
 
@@ -755,10 +760,8 @@ void bt_cache_shutdown(void) {
                 msync(e->map, e->map_size, MS_SYNC);
             if (e->map) munmap(e->map, e->map_size);
             if (e->fd >= 0) close(e->fd);
-            pthread_rwlock_destroy(&e->rwlock);
         }
-        pathidx_destroy(&bt_cache_ix);
-        free(bt_cache);
+        slottab_destroy(&bt_cache_tab, bt_entry_destroy);
         bt_cache = NULL;
         bt_cache_slots = 0;
         bt_cache_count = 0;
@@ -776,73 +779,75 @@ static uint32_t bt_path_hash(const char *s) {
 enum {
     BT_CACHE_EMPTY = 0,
     BT_CACHE_LIVE = 1,
+    BT_CACHE_ORPHAN = 2,   /* replaced file, out of the index, still held */
 };
 
-/* The matching slot (out_found=1), else the slot an install must use, or -1
-   when every slot is taken. */
+/* The matching slot (out_found=1), else a free slot, or -1 when every
+   reserved slot is taken. */
 static int bt_cache_probe(const char *path, int *out_found) {
-    int slot = pathidx_probe(&bt_cache_ix, bt_path_hash(path), path, out_found);
-    if (slot < 0 && bt_cache)
-        LOG_WARN(LOG_SUB_BTREE, "bt_cache_probe %s: table full (%d slots), falling back to uncached mapping", path, bt_cache_slots);
-    return slot;
+    return pathidx_probe(&bt_cache_tab.ix, bt_path_hash(path), path, out_found);
 }
 
-/* bt_cache_evict_slot return codes. */
+/* bt_cache_evict_slot return codes (-1: the save failed, entry kept). */
 enum {
-    BT_EVICT_BUSY    = 0,  /* slot held by rwlock holder; try a different one */
-    BT_EVICT_DETACHED = 1, /* slot detached; out_fd/out_map/out_sz filled */
-    BT_EVICT_ABSENT  = 2,  /* no live entry to detach (already evicted/reused) */
+    BT_EVICT_BUSY    = 0,  /* held, or changed while waiting */
+    BT_EVICT_DONE    = 1,
+    BT_EVICT_ABSENT  = 2,  /* nothing in the slot */
 };
 
-/* Detach a slot's resources under bt_cache_lock without doing any syscalls.
-   The caller disposes the returned fd/map AFTER releasing bt_cache_lock via
-   bt_dispose_mapping(). Non-blocking: tries the slot's own rwlock with
-   pthread_rwlock_trywrlock before touching anything. A held rwlock means a
-   long-lived holder is mid-use (e.g. a BtRangeIter, which holds rdlock for
-   its entire lifetime per btree.h) — clearing the slot out from under that
-   holder and then munmap/close-ing its mapping (in bt_dispose_mapping) is a
-   use-after-unmap. Returns 0 on success (slot detached, out params filled),
-   -1 if the slot is currently held (out params left at -1/NULL/0, slot
-   untouched) — callers must treat -1 as "try a different slot". */
-static int bt_cache_evict_slot(int slot, CacheDropReason reason, int wait,
-                               int *out_fd, uint8_t **out_map,
-                               size_t *out_sz) {
+/* Caller holds bt_cache_lock and gets it back held. A blocking lock wait, the
+   save and the unmap all happen with it dropped. A held rwlock means a holder
+   is mid-use (a BtRangeIter keeps the rdlock for its lifetime), so the
+   non-blocking form leaves it alone. An ORPHAN's file was replaced: it is not
+   saved. */
+static int bt_cache_evict_slot(int slot, CacheDropReason reason, int wait) {
     BtCacheEntry *e = &bt_cache[slot];
-    *out_fd = -1; *out_map = NULL; *out_sz = 0;
-    if (e->used != BT_CACHE_LIVE) return BT_EVICT_ABSENT;
+    if (e->used == BT_CACHE_EMPTY) return BT_EVICT_ABSENT;
     char expected_path[PATH_MAX];
     snprintf(expected_path, sizeof(expected_path), "%s", e->path);
-    pthread_mutex_unlock(&bt_cache_lock);
-    int lock_rc = wait ? pthread_rwlock_wrlock(&e->rwlock)
-                       : pthread_rwlock_trywrlock(&e->rwlock);
-    pthread_mutex_lock(&bt_cache_lock);
+    int lock_rc;
+    if (wait) {
+        pthread_mutex_unlock(&bt_cache_lock);
+        lock_rc = pthread_rwlock_wrlock(&e->rwlock);
+        pthread_mutex_lock(&bt_cache_lock);
+    } else {
+        lock_rc = pthread_rwlock_trywrlock(&e->rwlock);
+    }
     if (lock_rc != 0) return BT_EVICT_BUSY;
-    if (e->used != BT_CACHE_LIVE) {
+    int state = e->used;
+    if (state == BT_CACHE_EMPTY) {
         pthread_rwlock_unlock(&e->rwlock);
         return BT_EVICT_ABSENT;
     }
-    if (strcmp(e->path, expected_path) != 0) {
+    if (state == BT_CACHE_LIVE && strcmp(e->path, expected_path) != 0) {
         pthread_rwlock_unlock(&e->rwlock);
         return BT_EVICT_BUSY;
     }
-    if (reason == CACHE_DROP_EVICT && e->map && e->map_size > 0 &&
+    /* The entry stays in place while the table is unlocked: an opener of this
+       file finds it, waits for the entry lock, sees it gone and retries. */
+    pthread_mutex_unlock(&bt_cache_lock);
+    if (state == BT_CACHE_LIVE && reason == CACHE_DROP_EVICT && e->map &&
+        e->map_size > 0 &&
         (bt_test_evict_fail_take(expected_path) ||
          durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
                                 e->map, e->map_size) < 0)) {
         /* msync consumed the writeback error: a later fdatasync of this file
            could report success while dirty pages were lost. Quarantine (every
            later acquire, sync included, now fails) and make the heal flag
-           durable; rare path, so the flag I/O under bt_cache_lock is accepted. */
+           durable. */
         int ferr = errno ? errno : EIO;
         bt_fault(expected_path, "dirty page flush failed", ferr);
         bt_fault_flag(expected_path);
+        pthread_mutex_lock(&bt_cache_lock);
         pthread_rwlock_unlock(&e->rwlock);
         errno = ferr;
         return -1;
     }
-    *out_fd = e->fd;
-    *out_map = e->map;
-    *out_sz = e->map_size;
+    if (e->map) munmap(e->map, e->map_size);
+    if (e->fd >= 0) close(e->fd);
+    pthread_mutex_lock(&bt_cache_lock);
+    /* It may have been made an ORPHAN while the table was unlocked. */
+    state = e->used;
     e->map = NULL;
     e->fd = -1;
     e->map_size = 0;
@@ -852,15 +857,87 @@ static int bt_cache_evict_slot(int slot, CacheDropReason reason, int wait,
     atomic_store_explicit(&e->validated_publish_generation, 0,
                           memory_order_relaxed);
     atomic_store_explicit(&e->used, BT_CACHE_EMPTY, memory_order_relaxed);
-    pathidx_remove(&bt_cache_ix, slot);
+    if (state == BT_CACHE_ORPHAN) pathidx_free_slot(&bt_cache_tab.ix, slot);
+    else                          pathidx_remove(&bt_cache_tab.ix, slot);
     e->path[0] = '\0';
     bt_cache_count--;
     pthread_rwlock_unlock(&e->rwlock);
-    return BT_EVICT_DETACHED;
+    return BT_EVICT_DONE;
 }
 
-/* Flush + unmap + close a detached mapping. Never call with bt_cache_lock
-   held — keeping syscalls out of that lock is the point. */
+static void bt_reclaim_orphan(int slot) {
+    pthread_mutex_lock(&bt_cache_lock);
+    if (bt_cache[slot].used == BT_CACHE_ORPHAN)
+        (void)bt_cache_evict_slot(slot, CACHE_DROP_DISCARD, 0);
+    pthread_mutex_unlock(&bt_cache_lock);
+}
+
+/* Every unlock of an entry goes through here: the last holder of a replaced
+   file closes it. */
+static void bt_entry_unlock(int slot) {
+    pthread_rwlock_unlock(&bt_cache[slot].rwlock);
+    if (bt_cache[slot].used == BT_CACHE_ORPHAN) bt_reclaim_orphan(slot);
+}
+
+/* Take the entry of a replaced file out of the index, so the next opener
+   reads the file now at `path`. Holders keep the old one until they release.
+   Never waits. -1 (errno) if that cannot be told. */
+static int bt_cache_retire_stale(const char *path) {
+    if (!bt_cache) return 0;
+    int orphan = -1, rc = 0, err = 0;
+    pthread_mutex_lock(&bt_cache_lock);
+    int found = 0;
+    int slot = bt_cache_probe(path, &found);
+    if (found) {
+        /* Not fstat of the entry's fd: an eviction may be closing it. */
+        struct stat now;
+        int replaced;
+        if (stat(path, &now) != 0) replaced = errno == ENOENT ? 1 : -1;
+        else replaced = now.st_dev != bt_cache[slot].file_dev ||
+                        now.st_ino != bt_cache[slot].file_ino;
+        if (replaced > 0) {
+            pathidx_detach(&bt_cache_tab.ix, slot);
+            bt_cache[slot].last_access = 0;
+            bt_cache[slot].used = BT_CACHE_ORPHAN;
+            orphan = slot;
+        } else if (replaced < 0) {
+            rc = -1;
+            err = errno;
+        }
+    }
+    pthread_mutex_unlock(&bt_cache_lock);
+    if (orphan >= 0) bt_reclaim_orphan(orphan);
+    errno = err;
+    return rc;
+}
+
+static int bt_in_use(int slot) { return bt_cache[slot].used != BT_CACHE_EMPTY; }
+static uint64_t bt_last_access(int slot) { return bt_cache[slot].last_access; }
+static int bt_try_evict(int slot) {
+    int rc = bt_cache_evict_slot(slot, CACHE_DROP_EVICT, 0);
+    return rc == BT_EVICT_DONE ? 1 : rc < 0 ? -1 : 0;
+}
+static int bt_try_lock(int slot) {
+    return pthread_rwlock_trywrlock(&bt_cache[slot].rwlock);
+}
+static void bt_yield_table(void) {
+    pthread_mutex_unlock(&bt_cache_lock);
+    sched_yield();
+    pthread_mutex_lock(&bt_cache_lock);
+}
+
+static const SlotTabOps g_bt_cache_ops = { bt_in_use, bt_last_access, bt_try_evict,
+    bt_try_lock, bt_yield_table };
+
+static int bt_cache_shed_one(void) {
+    if (!g_db || !bt_cache) return 0;
+    pthread_mutex_lock(&bt_cache_lock);
+    int n = slottab_evict(&bt_cache_tab, &bt_cache_count, 0, 1, &g_bt_cache_ops);
+    pthread_mutex_unlock(&bt_cache_lock);
+    return n > 0;
+}
+
+/* Unmap + close a mapping that never entered the cache. */
 static void bt_dispose_mapping(int fd, uint8_t *map, size_t map_size) {
     if (map) munmap(map, map_size);
     if (fd >= 0) close(fd);
@@ -872,30 +949,23 @@ static void bt_dispose_mapping(int fd, uint8_t *map, size_t map_size) {
    -1 the flush failed (errno), 1 not cached / busy. */
 int btree_test_evict_path(const char *path) {
     int rc = 1;
-    int vic_fd = -1; uint8_t *vic_map = NULL; size_t vic_sz = 0;
     pthread_mutex_lock(&bt_cache_lock);
     for (int i = 0; i < bt_cache_slots; i++) {
         if (bt_cache[i].used != BT_CACHE_LIVE || strcmp(bt_cache[i].path, path) != 0) continue;
-        int d = bt_cache_evict_slot(i, CACHE_DROP_EVICT, 0, &vic_fd, &vic_map, &vic_sz);
-        rc = d == BT_EVICT_DETACHED ? 0 : (d < 0 ? -1 : 1);
+        int d = bt_cache_evict_slot(i, CACHE_DROP_EVICT, 0);
+        rc = d == BT_EVICT_DONE ? 0 : (d < 0 ? -1 : 1);
         break;
     }
     pthread_mutex_unlock(&bt_cache_lock);
-    bt_dispose_mapping(vic_fd, vic_map, vic_sz);
     return rc;
 }
 
 #endif
 
-/* Synchronous wrapper for callers whose teardown is not hot (invalidate).
-   NOTE: still does syscalls under bt_cache_lock at those call sites; they
-   are admin-path only (remove-index). */
+/* Blocking form, for invalidate (admin paths only). */
 static void bt_cache_drop_slot(int slot, CacheDropReason reason) {
-    int fd; uint8_t *map; size_t sz;
-    int rc = bt_cache_evict_slot(slot, reason, 1, &fd, &map, &sz);
-    if (rc == BT_EVICT_DETACHED) {
-        bt_dispose_mapping(fd, map, sz);
-    } else if (rc < 0) {
+    int rc = bt_cache_evict_slot(slot, reason, 1);
+    if (rc < 0) {
         LOG_ERROR(LOG_SUB_BTREE,
                   "bt_cache_drop_slot: required sync failed for slot %d: %s",
                   slot, strerror(errno));
@@ -1033,10 +1103,12 @@ static int bt_grow(BtFile *bt, size_t needed) {
         return -1;
     }
 #ifdef __linux__
-    void *new_map = mremap(bt->map, old_size, new_size, MREMAP_MAYMOVE);
-    if (new_map == MAP_FAILED) return -1;
+    void *new_map;
+    do new_map = mremap(bt->map, old_size, new_size, MREMAP_MAYMOVE);
+    while (new_map == MAP_FAILED && errno == ENOMEM && cache_shed_any());
+    if (new_map == MAP_FAILED) { errno = ENOMEM; return -1; }
 #else
-    void *new_map = mmap(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+    void *new_map = mmap_shed(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                          bt->fd, 0);
     if (new_map == MAP_FAILED) return -1;
     munmap(bt->map, old_size);
@@ -1104,7 +1176,7 @@ static int bt_create_shard_file(const char *path) {
         if (len < 0 || (size_t)len >= sizeof(tmp)) {
             free(img); errno = ENAMETOOLONG; return -1;
         }
-        fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        fd = open_shed(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (fd < 0 && errno != EEXIST) {
             int e = errno;
             LOG_ERROR(LOG_SUB_BTREE, "bt_create_shard_file %s: open temp failed: %s", path, strerror(e));
@@ -1179,7 +1251,7 @@ static int bt_create_shard_file(const char *path) {
    lazily-created shard). */
 static int bt_open_file_ex(const char *path, int writer, int init_temp,
                            int *out_fd, uint8_t **out_map, size_t *out_size) {
-    int fd = open(path, O_RDWR);
+    int fd = open_shed(path, O_RDWR);
     if (fd < 0) {
         /* Logging runs localtime_r/strftime and may clobber errno; the
            reader's ENOENT=absent rule needs it exact. */
@@ -1226,7 +1298,7 @@ static int bt_open_file_ex(const char *path, int writer, int init_temp,
         sz = (size_t)st.st_size;
     }
 
-    uint8_t *map = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *map = mmap_shed(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         int e = errno;
         LOG_ERROR(LOG_SUB_BTREE, "bt_open_file %s: mmap(%zu) failed: %s", path, sz, strerror(e));
@@ -1326,45 +1398,20 @@ int btree_test_reader_pending_count(void) {
    publication returns. Cache entries record the generation at which their
    open inode was validated; the first acquire after a generation change
    compares the cached fd's (st_dev, st_ino) with the current path. A
-   mismatched entry is retired non-blockingly when possible; otherwise that
-   acquire opens the current path uncached. An acquire overlapping
+   mismatched entry leaves the index while its holders finish, and the
+   acquire opens the new file into its own entry. An acquire overlapping
    publication may finish on the old inode, but an acquire beginning after
    publication completes cannot. The only remaining lock order is
    bt_cache_lock -> per-entry rwlock (never the reverse). */
 
-/* Non-blocking cache invalidation for `path`: detaches the entry only if
-   nobody holds it. Returns 1 when detached, 0 when absent/busy, and -1 on a
-   real cleanup error. Never waits on a cache-entry rwlock. */
-static int btree_cache_invalidate_nowait(const char *path) {
-    int rc = 0;
-    pthread_mutex_lock(&bt_cache_lock);
-    if (bt_cache) {
-        int found = 0;
-        int slot = bt_cache_probe(path, &found);
-        if (found && slot >= 0) {
-            int fd = -1;
-            uint8_t *map = NULL;
-            size_t map_size = 0;
-            rc = bt_cache_evict_slot(slot, CACHE_DROP_DISCARD, 0,
-                                     &fd, &map, &map_size);
-            pthread_mutex_unlock(&bt_cache_lock);
-            if (rc == BT_EVICT_DETACHED) bt_dispose_mapping(fd, map, map_size);
-            /* Map internal codes to the documented 1/0/-1 contract. */
-            return rc == BT_EVICT_DETACHED ? 1 : 0;
-        }
-    }
-    pthread_mutex_unlock(&bt_cache_lock);
-    return rc;
-}
 
 /* Acquire a btree handle. writer=0 takes rdlock, writer=1 takes wrlock; a
    writer on an ABSENT shard first creates it atomically
    (bt_create_shard_file, outside the table lock). `init_temp` (private
    mkstemp temps of the bulk/stream builders only, via bt_acquire_init_temp)
-   instead sizes and stamps the 0-size temp file in bt_open_file_ex. On cache pressure we
-   evict the least-recently-used slot; if the cache isn't initialised or
-   eviction can't free a slot, we fall back to an uncached mapping (slot=-1,
-   no rwlock) — MAP_SHARED keeps duplicate mappings byte-coherent, but concurrent uncached writers do not get the cache's rwlock serialization; that accepted cache-pressure hazard is unchanged here. */
+   instead sizes and stamps the 0-size temp file in bt_open_file_ex. Every
+   handle is backed by a cache entry and holds its rwlock; a full cache
+   admits the file anyway (slot = -1 only without a cache, in test fixtures). */
 static int bt_acquire_impl(BtFile *bt, const char *path, int writer,
                            int init_temp) {
     bt->slot = -1;
@@ -1374,7 +1421,7 @@ static int bt_acquire_impl(BtFile *bt, const char *path, int writer,
     bt->map_size = 0;
     bt->reserved = 0;
     bt->flag_heal = 0;
-    int recached_retries = 0;   /* survives the goto: bounds the re-probe loop */
+    int lost = 0;               /* retries caused by other threads */
 
     if (!init_temp && bt_hook_blocked && !bt_tl_suppress && bt_hook_blocked(path)) {
         errno = EUCLEAN;
@@ -1397,12 +1444,9 @@ retry_bt_acquire:
        bt_cache_drop_slot (under bt_cache_lock) to evict our slot and
        reuse it for a different path. We'd then lock the rwlock for the
        right slot but read the wrong file's fd/map. Re-check `used` and
-       `path` under the rwlock; if mismatched, release and re-probe.
-       Bounded retry so a pathologically thrashing cache can't loop forever —
-       past the cap we fall through to the cache-miss path which serves the
-       request via a fresh mapping (correctness preserved; the duplicate
-       MAP_SHARED is coherent and the orphan eventually LRU-evicts). */
-    int retries = 0;
+       `path` under the rwlock; if mismatched, release and re-probe. */
+    if (++lost == 1000)
+        LOG_WARN(LOG_SUB_BTREE, "bt_acquire %s: 1000 retries", path);
     int found = 0;
     int slot = -1;
     pthread_mutex_lock(&bt_cache_lock);
@@ -1413,6 +1457,7 @@ retry_bt_acquire:
         bt_cache[slot].last_access = __atomic_add_fetch(&bt_cache_clock, 1, __ATOMIC_RELAXED);
         pthread_rwlock_t *lock = &bt_cache[slot].rwlock;
         pthread_mutex_unlock(&bt_cache_lock);
+        lockrule_check(LR_BT, path);
 #ifdef TEST_BUILD
         if (writer) {
             bt_test_writer_pending_begin();
@@ -1452,17 +1497,14 @@ retry_bt_acquire:
                 /* A publication completed since this entry was validated. If
                    the cached inode is still the current path's inode, the
                    entry is valid for the new generation; otherwise it is
-                   stale — retire it non-blockingly, or serve this acquire
-                   from a fresh open of the current path. */
-                if (!durability_same_open_inode(e->fd, path)) {
-                    pthread_rwlock_unlock(lock);
-                    if (btree_cache_invalidate_nowait(path) > 0)
-                        goto retry_bt_acquire;
-                    bt->slot = -1;
-                    /* No creation here: a writer on a path that vanished
-                       gets ENOENT (the miss path creates absent shards). */
-                    return bt_open_file_ex(path, writer, init_temp, &bt->fd,
-                                           &bt->map, &bt->map_size);
+                   stale — take it out of the index and open the new file. */
+                int replaced = cache_file_replaced(e->fd, path);
+                if (replaced != 0) {
+                    int err = errno;
+                    bt_entry_unlock(slot);
+                    if (replaced < 0) { errno = err; return -1; }
+                    if (bt_cache_retire_stale(path) != 0) return -1;
+                    goto retry_bt_acquire;
                 }
                 atomic_store_explicit(&e->validated_publish_generation,
                                       current_generation, memory_order_release);
@@ -1473,20 +1515,15 @@ retry_bt_acquire:
             bt->map = e->map;
             bt->map_size = e->map_size;
             bt->reserved = e->reserved;
+            lockrule_add(LR_BT, path);
             return 0;
         }
 
         /* Slot was evicted+reused while we were blocked on the rwlock. */
-        pthread_rwlock_unlock(lock);
-        if (++retries >= 4) {
-            /* Fall through to cache-miss path with the table lock re-acquired. */
-            slot = -1;
-            found = 0;
-            pthread_mutex_lock(&bt_cache_lock);
-            break;
-        }
+        bt_entry_unlock(slot);
         pthread_mutex_lock(&bt_cache_lock);
     }
+    pthread_mutex_unlock(&bt_cache_lock);
 
     __atomic_add_fetch(&g_bt_cache_misses, 1, __ATOMIC_RELAXED);
 
@@ -1499,133 +1536,36 @@ retry_bt_acquire:
        loading the generation at install would falsely bless that old
        inode as current. */
     uint64_t opened_generation = 0;
-    if (!writer) {
-        /* Readers: open+mmap OUTSIDE the table lock so parallel cold-cache
-           index fan-out doesn't serialize on syscalls. Readers never
-           create the file. Writers open+mmap under the lock (install
-           serialisation) but any creation happens before, outside it. */
-        pthread_mutex_unlock(&bt_cache_lock);
-        opened_generation = atomic_load_explicit(&g_bt_publish_generation,
-                                                 memory_order_acquire);
-        if (bt_open_file(path, 0, &fd, &map, &sz) < 0) return -1;
-        pthread_mutex_lock(&bt_cache_lock);
-        int refound = 0;
-        slot = bt_cache_probe(path, &refound);
-        if (refound) {
-            /* Lost the install race: use the cached entry, not a second
-               mapping with no lock. */
-            pthread_mutex_unlock(&bt_cache_lock);
-            bt_dispose_mapping(fd, map, sz);
-            if (++recached_retries > 64) { errno = EAGAIN; return -1; }
-            goto retry_bt_acquire;
-        }
-    } else {
-        if (!init_temp) {
-            /* Cache-miss path only (a hit never reaches here): make sure
-               the shard exists and is fully initialised. The helper stats
-               first, so an existing shard costs one stat and no temp or
-               fsync work. It runs with the table lock RELEASED, so the
-               pre-unlock slot/found are stale: re-probe, and if another
-               thread cached the path meanwhile, unlock (the label
-               re-locks) and take the hit path. */
-            pthread_mutex_unlock(&bt_cache_lock);
-            if (bt_create_shard_file(path) != 0) return -1;
-            pthread_mutex_lock(&bt_cache_lock);
-            int refound_w = 0;
-            slot = bt_cache_probe(path, &refound_w);
-            if (refound_w) {
-                pthread_mutex_unlock(&bt_cache_lock);
-                if (++recached_retries > 64) { errno = EAGAIN; return -1; }
-                goto retry_bt_acquire;
-            }
-        }
-        opened_generation = atomic_load_explicit(&g_bt_publish_generation,
-                                                 memory_order_acquire);
-        if (bt_open_file_ex(path, 1, init_temp, &fd, &map, &sz) < 0) {
-            pthread_mutex_unlock(&bt_cache_lock);
-            return -1;
-        }
+    /* Open with the table unlocked. Readers never create the file. */
+    if (writer && !init_temp && bt_create_shard_file(path) != 0) return -1;
+    opened_generation = atomic_load_explicit(&g_bt_publish_generation,
+                                             memory_order_acquire);
+    if (writer ? bt_open_file_ex(path, 1, init_temp, &fd, &map, &sz) < 0
+               : bt_open_file(path, 0, &fd, &map, &sz) < 0)
+        return -1;
+
+    struct stat opened;
+    if (fstat(fd, &opened) != 0) {
+        int err = errno;
+        bt_dispose_mapping(fd, map, sz);
+        errno = err;
+        return -1;
     }
-
-    int vic_fd = -1; uint8_t *vic_map = NULL; size_t vic_sz = 0;
-
-    /* Evict LRU when over half-full or the probe couldn't find an empty
-       slot. Failed dirty syncs retain their entry and drive selection of a
-       different candidate. */
-    if (slot < 0 || bt_cache_count >= bt_cache_slots / 2) {
-        slot = -1;
-        int evicted = 0;
-        int first_error = 0;
-        int wait_candidate = -1;
-        uint64_t floor_ts = 0;
-        for (int attempt = 0; attempt < bt_cache_slots; attempt++) {
-            int lru = -1;
-            uint64_t oldest = UINT64_MAX;
-            for (int i = 0; i < bt_cache_slots; i++) {
-                if (bt_cache[i].used == BT_CACHE_LIVE && bt_cache[i].last_access >= floor_ts &&
-                    bt_cache[i].last_access < oldest) {
-                    oldest = bt_cache[i].last_access;
-                    lru = i;
-                }
-            }
-            if (lru < 0) break; /* no more candidates at all */
-            int drop_rc = bt_cache_evict_slot(lru, CACHE_DROP_EVICT, 0,
-                                              &vic_fd, &vic_map, &vic_sz);
-            if (drop_rc == BT_EVICT_DETACHED) {
-                evicted = 1;
-                break;
-            }
-            if (drop_rc < 0 && first_error == 0) first_error = errno;
-            if (drop_rc == BT_EVICT_BUSY && wait_candidate < 0) wait_candidate = lru;
-            /* BT_EVICT_ABSENT: already evicted; scan bumped floor_ts above. */
-            floor_ts = oldest + 1;
-        }
-        if (!evicted && writer && wait_candidate >= 0) {
-            int drop_rc = bt_cache_evict_slot(wait_candidate,
-                                              CACHE_DROP_EVICT, 1,
-                                              &vic_fd, &vic_map, &vic_sz);
-            if (drop_rc == BT_EVICT_DETACHED) evicted = 1;
-            else if (drop_rc < 0 && first_error == 0) first_error = errno;
-            else if (drop_rc == BT_EVICT_BUSY) first_error = 0;
-        }
-        if (!evicted && writer && first_error != 0) {
-            pthread_mutex_unlock(&bt_cache_lock);
-            bt_dispose_mapping(vic_fd, vic_map, vic_sz);
-            bt_dispose_mapping(fd, map, sz);
-            errno = first_error;
-            return -1;
-        }
-        if (evicted) {
-            /* Eviction unlocked the table: another thread may have installed
-               this path meanwhile. */
-            int refound = 0;
-            slot = bt_cache_probe(path, &refound);
-            if (refound) {
-                pthread_mutex_unlock(&bt_cache_lock);
-                bt_dispose_mapping(vic_fd, vic_map, vic_sz);
-                bt_dispose_mapping(fd, map, sz);
-                if (++recached_retries > 64) { errno = EAGAIN; return -1; }
-                goto retry_bt_acquire;
-            }
-        }
-    }
-
-    if (slot < 0) {
+    pthread_mutex_lock(&bt_cache_lock);
+    slot = slottab_admit(&bt_cache_tab, bt_path_hash(path), path,
+                         &bt_cache_count, &g_bt_cache_ops, &found);
+    if (found || slot < 0) {
+        /* Installed by another thread, or no slot left to reserve. */
+        int err = errno;
         pthread_mutex_unlock(&bt_cache_lock);
-        bt_dispose_mapping(vic_fd, vic_map, vic_sz);
-        if (writer) {
-            bt_dispose_mapping(fd, map, sz);
-            goto retry_bt_acquire;
-        }
-        /* Cache truly full — read-only callers may serve uncached. */
-        bt->slot = -1;
-        bt->fd = fd;
-        bt->map = map;
-        bt->map_size = sz;
-        return 0;
+        bt_dispose_mapping(fd, map, sz);
+        if (slot < 0) { errno = err; return -1; }
+        goto retry_bt_acquire;
     }
 
     BtCacheEntry *e = &bt_cache[slot];
+    e->file_dev = opened.st_dev;
+    e->file_ino = opened.st_ino;
     strncpy(e->path, path, PATH_MAX - 1);
     e->path[PATH_MAX - 1] = '\0';
     e->fd = fd;
@@ -1642,12 +1582,13 @@ retry_bt_acquire:
        flagged exactly that — kfcache's install already publishes with
        release). */
     atomic_store_explicit(&e->used, BT_CACHE_LIVE, memory_order_release);
-    pathidx_insert(&bt_cache_ix, bt_path_hash(path), slot);
+    slottab_insert(&bt_cache_tab, bt_path_hash(path), slot);
+    bt_cache_slots = bt_cache_tab.used_hi;
     e->last_access = __atomic_add_fetch(&bt_cache_clock, 1, __ATOMIC_RELAXED);
     bt_cache_count++;
     pthread_rwlock_t *lock = &e->rwlock;
+    pthread_rwlock_unlock(lock);
     pthread_mutex_unlock(&bt_cache_lock);
-    bt_dispose_mapping(vic_fd, vic_map, vic_sz);
 
     /* Take the per-entry rwlock AFTER releasing the table mutex — same
        M0-then-M1 ordering as the cache-hit path above, so a per-entry
@@ -1657,6 +1598,7 @@ retry_bt_acquire:
        lock-order inversion against that. Verify-and-retry exactly like the
        hit path handles the resulting window where a concurrent evictor can
        steal this slot before we lock it. */
+    lockrule_check(LR_BT, path);
 #ifdef TEST_BUILD
     if (writer) {
         bt_test_writer_pending_begin();
@@ -1677,7 +1619,7 @@ retry_bt_acquire:
            a reopen of the same pathname. Path equality alone is not an
            ownership check: the evictor owns disposing the original fd/map,
            while this handoff must retry with the slot's current identity. */
-        pthread_rwlock_unlock(lock);
+        bt_entry_unlock(slot);
         goto retry_bt_acquire;
     }
 
@@ -1688,6 +1630,7 @@ retry_bt_acquire:
     /* Same lock-handoff contract as the cache-hit return at btree.c:481 —
        rwlock stays held; bt_release() is the matched unlock.
        coverity[missing_unlock] rwlock handoff to caller is intentional */
+    lockrule_add(LR_BT, path);
     return 0;
 }
 
@@ -1721,7 +1664,8 @@ static void bt_release(BtFile *bt) {
             e->reserved = bt->reserved;
             durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
         }
-        pthread_rwlock_unlock(&bt_cache[bt->slot].rwlock);
+        lockrule_remove(LR_BT, bt_cache[bt->slot].path);
+        bt_entry_unlock(bt->slot);
     } else {
         /* Uncached fallback — manage manually. */
         if (bt->map && bt->map != MAP_FAILED) munmap(bt->map, bt->map_size);
@@ -3793,6 +3737,7 @@ struct BtRangeIter {
     BtFile bt;
     char   path[PATH_MAX];   /* for the self-heal damage hook */
     int    valid;            /* 0 once finished — bt has been released */
+    int    borrowed;         /* bt belongs to another iterator of this walk */
     int    desc;
     /* Bounds */
     char   min_val[BT_MAX_VAL_LEN];
@@ -4092,10 +4037,11 @@ static int iter_next_desc(BtRangeIter *it) {
     }
 }
 
-BtRangeIter *btree_range_iter_open(const char *path,
-                                   const char *min_val, size_t min_len, int min_exclusive,
-                                   const char *max_val, size_t max_len, int max_exclusive,
-                                   int desc) {
+/* `owner` non-NULL: use its already-locked file instead of locking it again. */
+static BtRangeIter *range_iter_open(const char *path, const BtRangeIter *owner,
+                                    const char *min_val, size_t min_len, int min_exclusive,
+                                    const char *max_val, size_t max_len, int max_exclusive,
+                                    int desc) {
 #ifdef TEST_BUILD
     if (bt_test_take_range_open_failure(path)) {
         errno = EIO;
@@ -4108,7 +4054,14 @@ BtRangeIter *btree_range_iter_open(const char *path,
         return NULL;
     }
     snprintf(it->path, sizeof it->path, "%s", path);
-    int acq = bt_acquire_shard_reader(&it->bt, path);
+    int acq;
+    if (owner) {
+        if (strcmp(owner->path, path) != 0) { free(it); errno = EINVAL; return NULL; }
+        acq = owner->valid;
+        if (acq) { it->bt = owner->bt; it->borrowed = 1; }
+    } else {
+        acq = bt_acquire_shard_reader(&it->bt, path);
+    }
     if (acq < 0) { free(it); return NULL; }
     if (acq == 0) {
         /* Absent shard: hand back an exhausted iterator (valid == 0 —
@@ -4139,7 +4092,7 @@ BtRangeIter *btree_range_iter_open(const char *path,
         iter_seek_fwd(it);
         if (bt_tl_damage != damage0) {
             bt_fault(path, "decoder damage at seek", EUCLEAN);
-            bt_release(&it->bt);
+            if (!it->borrowed) bt_release(&it->bt);
             free(it);
             errno = EUCLEAN;
             return NULL;
@@ -4148,6 +4101,14 @@ BtRangeIter *btree_range_iter_open(const char *path,
     /* DESC defers the leaf-list collection to the first next() call so that
        trees the caller never reads from skip the up-front cost. */
     return it;
+}
+
+BtRangeIter *btree_range_iter_open(const char *path,
+                                   const char *min_val, size_t min_len, int min_exclusive,
+                                   const char *max_val, size_t max_len, int max_exclusive,
+                                   int desc) {
+    return range_iter_open(path, NULL, min_val, min_len, min_exclusive,
+                           max_val, max_len, max_exclusive, desc);
 }
 
 /* Fails with EUCLEAN when a page decoder met damage during the call. */
@@ -4173,7 +4134,7 @@ static int btree_range_iter_next_impl(BtRangeIter *it,
 
 void btree_range_iter_close(BtRangeIter *it) {
     if (!it) return;
-    if (it->valid) bt_release(&it->bt);
+    if (it->valid && !it->borrowed) bt_release(&it->bt);
     free(it->desc_leaves);
     free(it->desc_snaps);
     free(it);
@@ -4304,7 +4265,7 @@ static void bt_after_rename(const char *target, void *ctx) {
     (void)ctx;
     atomic_fetch_add_explicit(&g_bt_publish_generation, 1,
                               memory_order_acq_rel);
-    (void)btree_cache_invalidate_nowait(target);
+    (void)bt_cache_retire_stale(target);
 }
 
 static bt_publish_result bt_publish_replace(const char *target,
@@ -4341,7 +4302,7 @@ static int bt_rebuild_temp_path(const char *target, char out[PATH_MAX]) {
     if (parent_dir_copy(target, parent, sizeof(parent)) != 0) return -1;
     int n = snprintf(out, PATH_MAX, "%s/.rebuild-XXXXXX", parent);
     if (n < 0 || n >= PATH_MAX) { errno = ENAMETOOLONG; return -1; }
-    int fd = mkstemp(out);
+    int fd = mkstemp_shed(out);
     if (fd < 0) return -1;
     if (close(fd) != 0) { int e = errno; unlink(out); errno = e; return -1; }
     return 0;
@@ -5230,7 +5191,7 @@ size_t btree_bulk_merge_existing_entries(const char *path) {
     atomic_fetch_add(&g_shard_test_bt_merge_probe_opens, 1);
 #endif
     if (!path) return 0;
-    int fd = open(path, O_RDONLY);
+    int fd = open_shed(path, O_RDONLY);
     if (fd >= 0) {
         size_t prefix = offsetof(BtFileHeader, entry_count) +
                         sizeof(((BtFileHeader *)0)->entry_count);
@@ -5362,7 +5323,7 @@ int btree_bulk_merge(const char *path, BtEntry *new_entries, size_t new_count) {
        Empirical threshold: existing >= 10 * new AND existing > 1000 entries.
        Cheap check via the file header — no full extract. */
     size_t existing_count = 0;
-    int hfd = open(path, O_RDONLY);
+    int hfd = open_shed(path, O_RDONLY);
     if (hfd >= 0) {
         BtFileHeader hdr;
         if (read(hfd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr) &&
@@ -5573,11 +5534,28 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
     int *heap = calloc((size_t)n, sizeof(int));
     BtRangeIter ***slots = malloc((size_t)n * sizeof(BtRangeIter **));
     OrderedRangeResume *resume = calloc((size_t)n, sizeof(OrderedRangeResume));
-    if (!cursors || !heap || !slots || !resume) {
+    /* Cursors grouped by file, ascending file_idx: order[head[f] .. head[f+1]). */
+    int *head = calloc((size_t)n + 1, sizeof(int));
+    int *order = calloc((size_t)n, sizeof(int));
+    if (!cursors || !heap || !slots || !resume || !head || !order) {
         free(cursors); free(heap); free(slots); free(resume);
+        free(head); free(order);
         errno = ENOMEM;
         return -1;
     }
+    for (int s = 0; s < n; s++) {
+        if (ranges[s].file_idx < 0 || ranges[s].file_idx >= n) {
+            free(cursors); free(heap); free(slots); free(resume);
+            free(head); free(order);
+            errno = EINVAL;
+            return -1;
+        }
+        head[ranges[s].file_idx + 1]++;
+    }
+    for (int f = 0; f < n; f++) head[f + 1] += head[f];
+    for (int s = 0; s < n; s++) order[head[ranges[s].file_idx]++] = s;
+    for (int f = n; f > 0; f--) head[f] = head[f - 1];
+    head[0] = 0;
     int walk_rc = 0;
     for (int s = 0; s < n; s++) slots[s] = &cursors[s].iter;
     BtOrderedWalkHandle h = { .slots = slots, .n = n, .released = 0 };
@@ -5588,37 +5566,49 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
         for (int s = 0; s < n; s++) {
             cursors[s].iter = NULL;
             cursors[s].has_entry = 0;
-            if (resume[s].done) continue;
+        }
+        /* Open in file order, each file locked once; further cursors on it
+           borrow the first one's lock. */
+        for (int f = 0; f < n && walk_rc == 0; f++) {
+            const BtRangeIter *owner = NULL;
+            for (int k = head[f]; k < head[f + 1]; k++) {
+                int s = order[k];
+                if (resume[s].done) continue;
 
-            const BtOrderedRangeSpec *r = &ranges[s];
-            const char *open_lo = r->min_val;
-            size_t open_lo_len = r->min_len;
-            int open_lo_excl = r->min_exclusive;
-            const char *open_hi = r->max_val;
-            size_t open_hi_len = r->max_len;
-            int open_hi_excl = r->max_exclusive;
-            if (resume[s].have) {
-                if (desc) { open_hi = resume[s].val; open_hi_len = resume[s].len; open_hi_excl = 0; }
-                else      { open_lo = resume[s].val; open_lo_len = resume[s].len; open_lo_excl = 0; }
+                const BtOrderedRangeSpec *r = &ranges[s];
+                const char *open_lo = r->min_val;
+                size_t open_lo_len = r->min_len;
+                int open_lo_excl = r->min_exclusive;
+                const char *open_hi = r->max_val;
+                size_t open_hi_len = r->max_len;
+                int open_hi_excl = r->max_exclusive;
+                if (resume[s].have) {
+                    if (desc) { open_hi = resume[s].val; open_hi_len = resume[s].len; open_hi_excl = 0; }
+                    else      { open_lo = resume[s].val; open_lo_len = resume[s].len; open_lo_excl = 0; }
+                }
+                cursors[s].tie_id = r->tie_id;
+                errno = 0;
+                cursors[s].iter = range_iter_open(r->path, owner,
+                                                  open_lo, open_lo_len, open_lo_excl,
+                                                  open_hi, open_hi_len, open_hi_excl,
+                                                  desc);
+                if (!cursors[s].iter) {
+                    /* NULL is a failed open (an absent shard yields an
+                       exhausted iterator). Fail closed on the first pass and
+                       on a reopen after a release alike: retiring the cursor
+                       would return a short walk with no error, which is
+                       silent data loss for cursor pagination. errno is kept;
+                       the shared cleanup below closes every open iterator. */
+                    walk_rc = -1;
+                    if (!errno) errno = EIO;
+                    resume[s].done = 1;
+                    break;
+                }
+                if (!owner) owner = cursors[s].iter;
             }
-            cursors[s].tie_id = r->tie_id;
-            errno = 0;
-            cursors[s].iter = btree_range_iter_open(r->path,
-                                                    open_lo, open_lo_len, open_lo_excl,
-                                                    open_hi, open_hi_len, open_hi_excl,
-                                                    desc);
-            if (!cursors[s].iter) {
-                /* NULL is a failed open (an absent shard yields an
-                   exhausted iterator). Fail closed on the first pass and
-                   on a reopen after a release alike: retiring the cursor
-                   would return a short walk with no error, which is silent
-                   data loss for cursor pagination. errno is kept; the
-                   shared cleanup below closes every open iterator. */
-                walk_rc = -1;
-                if (!errno) errno = EIO;
-                resume[s].done = 1;
-                break;
-            }
+        }
+        for (int s = 0; s < n && walk_rc == 0; s++) {
+            if (!cursors[s].iter) continue;
             or_pull(&cursors[s]);
             if (cursors[s].failed) { walk_rc = -1; errno = EUCLEAN; break; }
             if (cursors[s].has_entry) heap[nh++] = s;
@@ -5653,7 +5643,7 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
                 for (int s = 0; s < n; s++)
                     if (cursors[s].iter) btree_range_iter_close(cursors[s].iter);
                 free(cursors); free(heap); free(slots);
-                free(resume);
+                free(resume); free(head); free(order);
                 return 0;       /* callback stop is not a failure */
             }
 
@@ -5686,6 +5676,8 @@ int btree_walk_ordered_ranges(const BtOrderedRangeSpec *ranges,
     free(heap);
     free(slots);
     free(resume);
+    free(head);
+    free(order);
     if (walk_rc != 0) errno = saved_errno;
     return walk_rc;
 }

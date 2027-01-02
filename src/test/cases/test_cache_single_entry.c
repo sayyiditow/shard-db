@@ -91,7 +91,7 @@ static int open_file(Kind k, const char *path, int writer, Handle *h) {
         if (kfcache_acquire(&h->kf, path, 8, writer) != 0) return -1;
         h->slot = h->kf.slot;
     } else if (k == C_SEG) {
-        if (segcache_acquire(&h->seg, path, 1, writer, 1) != 0) return -1;
+        if (segcache_acquire(&h->seg, path, 1, writer) != 0) return -1;
         h->slot = h->seg.slot;
     } else if (k == C_BM) {
         h->bm = bm_open(path, 64, 1, 1, 2, writer);

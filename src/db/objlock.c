@@ -340,7 +340,7 @@ int db_root_lock_acquire(const char *db_root, int *out_fd) {
         fprintf(stderr, "shard-db: DB root lock path is too long\n");
         return -1;
     }
-    int fd = open(lockpath, O_CREAT | O_RDWR, 0644);
+    int fd = open_shed(lockpath, O_CREAT | O_RDWR, 0644);
     if (fd < 0) {
         fprintf(stderr, "shard-db: cannot open DB root lock %s: %s\n",
                 lockpath, strerror(errno));
@@ -441,11 +441,11 @@ static int remove_non_authoritative_dir(const char *path) {
 
 static int copy_regular_file_atomic(const char *src, const char *dst,
                                     const char *tmp) {
-    int in = open(src, O_RDONLY | O_NOFOLLOW);
+    int in = open_shed(src, O_RDONLY | O_NOFOLLOW);
     if (in < 0) return -1;
     struct stat st;
     if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) { close(in); return -1; }
-    int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
+    int out = open_shed(tmp, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0777);
     if (out < 0) { close(in); return -1; }
     char buf[16384];
     int rc = 0;
@@ -483,7 +483,7 @@ static int write_meta(RebuildTxn *txn, const char *dir) {
     if (path_join2(meta, sizeof(meta), dir, "meta") != 0 ||
         path_join2(tmp, sizeof(tmp), dir, "meta.tmp") != 0)
         return -1;
-    FILE *f = fopen(tmp, "w");
+    FILE *f = fopen_shed(tmp, "w");
     if (!f) return -1;
     /* old_layout is a wire constant: every object this binary rebuilds is
        packed, and a 2026.11.2 reader must still see a packed transaction
@@ -517,7 +517,7 @@ static int parse_meta_fields(const char *meta_path, int *out_splits,
                              int *out_layout, int *out_seen_layout) {
     if (!meta_path || !out_splits || !out_streams || !out_indexes ||
         !out_layout || !out_seen_layout) return -1;
-    int fd = open(meta_path, O_RDONLY | O_NOFOLLOW);
+    int fd = open_shed(meta_path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
@@ -1209,7 +1209,7 @@ int rebuild_recovery(const char *db_root) {
         char eff_root[PATH_MAX];
         build_effective_root(eff_root, sizeof(eff_root), dirs_copy[b]);
 
-        DIR *d = opendir(eff_root);
+        DIR *d = opendir_shed(eff_root);
         if (!d) continue;
         struct dirent *e;
         while ((e = readdir(d))) {

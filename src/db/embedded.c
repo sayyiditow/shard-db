@@ -106,7 +106,7 @@ ShardDb *shard_db_open_internal(const char *db_root) {
        is discarded: the caller's db_root is always authoritative, so we
        restore it after the call. */
     {
-        FILE *f = fopen("db.env", "r");
+        FILE *f = fopen_shed("db.env", "r");
         if (f) {
             fclose(f);
             char env_root[PATH_MAX];
@@ -145,9 +145,7 @@ ShardDb *shard_db_open_internal(const char *db_root) {
         }
     }
 
-    if (bt_cache_init(db->btcache_cap) != 0 ||
-        bm_cache_init(db->btcache_cap) != 0 ||
-        slotcask_init(db->fcache_cap, db->fcache_cap) != 0) {
+    if (shard_caches_init() != 0) {
         fprintf(stderr, "shard-db: cannot allocate file caches: %s\n",
                 strerror(errno));
         db_cleanup_before_pools(db);
@@ -240,7 +238,7 @@ int shard_db_version_file_read(const char *db_root, char *out, size_t out_sz) {
     if (!db_root || !out || out_sz < 2) return SHARD_DB_VERSION_FILE_ERROR;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/.version", db_root);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return errno == ENOENT ? SHARD_DB_VERSION_FILE_MISSING
                                    : SHARD_DB_VERSION_FILE_ERROR;
     size_t n = 0;
@@ -269,7 +267,7 @@ int shard_db_version_file_write(const char *db_root, const char *version) {
     char tmp[PATH_MAX];
     snprintf(path, sizeof(path), "%s/.version", db_root);
     snprintf(tmp, sizeof(tmp), "%s/.version.tmp.XXXXXX", db_root);
-    int fd = mkstemp(tmp);
+    int fd = mkstemp_shed(tmp);
     if (fd < 0) return SHARD_DB_VERSION_STAMP_FAILED;
 
     size_t len = strlen(version);
@@ -298,7 +296,7 @@ int shard_db_version_file_write(const char *db_root, const char *version) {
         return SHARD_DB_VERSION_STAMP_FAILED;
     }
 
-    int dfd = open(db_root, O_RDONLY | O_DIRECTORY);
+    int dfd = open_shed(db_root, O_RDONLY | O_DIRECTORY);
     if (dfd < 0) return SHARD_DB_VERSION_STAMP_UNCERTAIN;
     int sync_rc = shard_fsync(dfd);
     int close_rc = close(dfd);
@@ -310,7 +308,7 @@ int shard_db_version_file_write(const char *db_root, const char *version) {
 /* True iff `path` is a directory containing no entries besides "." and
    "..". Returns 1 empty, 0 non-empty, -1 on error. */
 static int dir_is_empty(const char *path) {
-    DIR *d = opendir(path);
+    DIR *d = opendir_shed(path);
     if (!d) return -1;
     int empty = 1;
     int read_errno = 0;
@@ -338,7 +336,7 @@ static int dir_is_empty(const char *path) {
    still empty (a tenant dir pre-created before any create-object has run
    against it); anything else marks the root non-empty. */
 static int db_root_is_filesystem_empty(const char *db_root) {
-    DIR *dir = opendir(db_root);
+    DIR *dir = opendir_shed(db_root);
     if (!dir) return -1;
     int empty = 1;
     int read_errno = 0;
@@ -462,7 +460,7 @@ int startup_read_schema(const char *db_root,
 
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/schema.conf", db_root);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return errno == ENOENT ? 0 : -1;
 
     size_t cap = 0;
@@ -619,7 +617,7 @@ int startup_find_schema(const StartupSchemaEntry *entries, size_t count,
 }
 
 static int startup_readable_file(const char *path) {
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return -1;
     int failed = ferror(f);
     int close_rc = fclose(f);
@@ -692,7 +690,7 @@ int shard_db_validate_before_stamp(const char *db_root) {
            unreadable shard (permissions, corruption) would otherwise
            surface lazily as a partial-object failure on first query
            instead of at startup. */
-        DIR *kfd = opendir(kf_dir);
+        DIR *kfd = opendir_shed(kf_dir);
         if (!kfd) {
             free(entries);
             return -1;
@@ -718,7 +716,7 @@ int shard_db_validate_before_stamp(const char *db_root) {
         }
     }
 
-    DIR *root = opendir(db_root);
+    DIR *root = opendir_shed(db_root);
     if (!root) {
         free(entries);
         return -1;
@@ -737,7 +735,7 @@ int shard_db_validate_before_stamp(const char *db_root) {
         if (!is_valid_dir(de->d_name)) continue;
         char dir_path[PATH_MAX];
         snprintf(dir_path, sizeof(dir_path), "%s/%s", db_root, de->d_name);
-        DIR *tenant = opendir(dir_path);
+        DIR *tenant = opendir_shed(dir_path);
         if (!tenant) {
             failed = 1;
             break;

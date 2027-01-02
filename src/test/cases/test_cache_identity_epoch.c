@@ -35,7 +35,7 @@ static void kf_touch(const char *p, int writer) {
 }
 static void sg_touch(const char *p) {
     SlotcaskSegHandle s;
-    if (segcache_acquire(&s, p, 0, 0, 0) == 0) segcache_release(&s);
+    if (segcache_acquire(&s, p, 0, 0) == 0) segcache_release(&s);
 }
 
 struct swap_ctx { const char *path; };
@@ -67,7 +67,7 @@ static int test_cache_identity_epoch_run(void) {
     SlotcaskSegHandle s;
     ASSERT_EQ_INT(kfcache_acquire(&k, kf_a, 8, 1), 0, "kf install");
     kfcache_release(&k);
-    ASSERT_EQ_INT(segcache_acquire(&s, sg_a, 1, 1, 0), 0, "seg install");
+    ASSERT_EQ_INT(segcache_acquire(&s, sg_a, 1, 1), 0, "seg install");
     segcache_release(&s);
     kf_touch(kf_a, 0); sg_touch(sg_a);          /* first warm hit proves + stamps */
     uint64_t c0 = slotcask_test_identity_stat_count();
@@ -87,7 +87,7 @@ static int test_cache_identity_epoch_run(void) {
     ASSERT_EQ_INT(kfcache_acquire(&k, kf_b, 8, 1), 0, "kf_b install");
     k.hdr->total = 42;
     kfcache_release(&k);
-    ASSERT_EQ_INT(segcache_acquire(&s, sg_b, 1, 1, 0), 0, "sg_b install");
+    ASSERT_EQ_INT(segcache_acquire(&s, sg_b, 1, 1), 0, "sg_b install");
     s.map[0] = 0xAB;
     segcache_release(&s);
     kf_touch(kf_b, 0); sg_touch(sg_b);          /* stamp */
@@ -102,7 +102,7 @@ static int test_cache_identity_epoch_run(void) {
     ASSERT_EQ_INT((int)k.hdr->total, 0,
                   "epoch-bump-evicts: exclusive cycle makes the swapped kf re-proven (fresh file)");
     kfcache_release(&k);
-    ASSERT_EQ_INT(segcache_acquire(&s, sg_b, 1, 1, 0), 0, "sg_b reacquire");
+    ASSERT_EQ_INT(segcache_acquire(&s, sg_b, 1, 1), 0, "sg_b reacquire");
     ASSERT_EQ_INT((int)s.map[0], 0,
                   "epoch-bump-evicts: exclusive cycle makes the swapped segment re-proven");
     segcache_release(&s);
@@ -171,7 +171,7 @@ static int test_cache_identity_epoch_run(void) {
         ASSERT_EQ_INT(kfcache_acquire(&k, p, 8, 1), 0, "kf installed in window");
         k.hdr->total = 3;
         kfcache_release(&k);
-        ASSERT_EQ_INT(segcache_acquire(&s, q, 1, 1, 0), 0, "seg installed in window");
+        ASSERT_EQ_INT(segcache_acquire(&s, q, 1, 1), 0, "seg installed in window");
         s.map[0] = 0xCD;
         segcache_release(&s);
         snprintf(l, sizeof l, "%s.legacy", p); rename(p, l);
@@ -180,7 +180,7 @@ static int test_cache_identity_epoch_run(void) {
         ASSERT_EQ_INT((int)k.hdr->total, 0,
                       "epoch-excl-gate: holder reopening inside its window sees the new kf");
         kfcache_release(&k);
-        ASSERT_EQ_INT(segcache_acquire(&s, q, 1, 1, 0), 0, "holder reopens seg in window");
+        ASSERT_EQ_INT(segcache_acquire(&s, q, 1, 1), 0, "holder reopens seg in window");
         ASSERT_EQ_INT((int)s.map[0], 0,
                       "epoch-excl-gate: holder reopening inside its window sees the new segment");
         segcache_release(&s);

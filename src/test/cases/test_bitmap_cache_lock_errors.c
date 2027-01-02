@@ -19,13 +19,9 @@
  *                                        ordinary cache (40 enum(0,1,2,3)
  *                                        bitmap fields), restart the test
  *                                        daemon with BM_TEST_CACHE_CAP=16,
- *                                        light vacuum must refuse with
- *                                        {"error":"keyfile compaction failed"}
- *                                        + KF_BMFIX_PREPARE_FAILED at the
- *                                        drop-wait EDEADLK trigger, data and
- *                                        bitmap bytes unchanged, and full
- *                                        recovery after an ordinary-capacity
- *                                        restart. Runs under a 150 s work
+ *                                        light vacuum must succeed, leave no
+ *                                        markers and keep every row, also
+ *                                        after an ordinary-capacity restart. Runs under a 150 s work
  *                                        budget (600 s in sanitizer builds)
  *                                        + 30 s cleanup reserve with the
  *                                        fixtures' opt-in startup deadline.
@@ -48,6 +44,7 @@
 #include "test_client.h"
 #include "types.h"
 #include "bitmap.h"
+#include "slottab.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -450,11 +447,12 @@ static int bcl_selfhold_child(void) {
                                 BCL_SELFHOLD_SLOTS, 1, 0, 0, 1);
     int err = errno;
     int unlocks_after = bm_test_entry_unlock_count();
-    BCL_CHECK(bm17 == NULL, 106, "17th writer open returned a handle");
-    BCL_CHECK(err == EDEADLK, 107, "17th open errno != EDEADLK");
+    (void)err;
+    BCL_CHECK(bm17 != NULL, 106, "17th writer open must succeed");
     BCL_CHECK(unlocks_after == unlocks_before, 108,
-              "failed open performed entry unlocks");
-    bcl_stage("open17 refused EDEADLK; verifying retained handles");
+              "the open unlocked an entry it does not hold");
+    BCL_CHECK(bm_close_checked(bm17) == 0, 107, "17th close failed");
+    bcl_stage("open17 succeeded; verifying retained handles");
 
     for (int i = 0; i < BCL_SELFHOLD_FILES - 1; i++) {
         BCL_CHECK(bm_test(held[i], (const uint8_t *)"v", 1, (uint32_t)i) == 1,
@@ -485,7 +483,7 @@ static int test_bitmap_cache_selfhold_run(void) {
     int ran = bcl_run_child("selfhold", bcl_selfhold_child, &r);
     ASSERT_EQ_INT(ran, 1, "selfhold child ran (watchdog infrastructure)");
     ASSERT_EQ_INT(r.timed_out, 0,
-                  "17th writer open fails promptly (no endless eviction retry)");
+                  "17th writer open completes (no wait on a held entry)");
     ASSERT_EQ_INT(r.exit_code, 0, "selfhold child passed all checks");
     ASSERT_EQ_INT(bcl_rmrf(bcl_sh.dir), 0, "selfhold fixture cleanup");
     return t_ctx->failed > 0 ? 1 : 0;
@@ -675,21 +673,9 @@ static int bcl_mx_seed16_selfheld(BitmapShard **held) {
     return 0;
 }
 
-/* S6: hard try error (DROP_TRY) followed by busy candidates; the selected
- * blocking wait really returns EDEADLK (self-held) and reaches the caller.
- * DROP_WAIT consumption stays 0, proving the wait error came from pthread,
- * not the seam; the try error neither masks it nor loops. */
+/* S6: a hard try error followed by self-held candidates: the open takes a
+ * further slot. */
 static int bcl_mx_drop_try_einval_selfhold(void) {
-#if defined(__APPLE__)
-    /* This scenario pins the glibc contract that a blocking wrlock on a
-       self-held entry returns EDEADLK (the drop-try fault's fallback). Apple
-       pthread_rwlock does not reproduce it (it may grant the recursion), so
-       neither the fail path nor a guessed alternative can be asserted here.
-       The daemon's own handling is uniform (any non-EBUSY result fails the
-       acquisition) and the other scenarios still run on macOS. */
-    TAP_DIAG("drop-try-einval-selfhold is Linux-semantics; skipped on Apple");
-    return 0;
-#endif
     BitmapShard *held[16];
     int rc = bcl_mx_seed16_selfheld(held);
     BCL_CHECK(rc == 0, 10 + rc, "self-held seed failed");
@@ -697,19 +683,13 @@ static int bcl_mx_drop_try_einval_selfhold(void) {
 
     int u0 = bm_test_entry_unlock_count();
     bm_test_fail_lock_next(BM_TEST_LOCK_DROP_TRY, EINVAL);
-    errno = 0;
     BitmapShard *bm = bm_open(bcl_mx_path_b, BCL_SELFHOLD_SLOTS, 1, 0, 0, 1);
-    BCL_CHECK(bm == NULL && errno == EDEADLK, 20,
-              "open did not fail with the selected wait's EDEADLK");
+    BCL_CHECK(bm != NULL, 20, "open must succeed despite the failed try");
     BCL_CHECK(bm_test_lock_failure_consumed(BM_TEST_LOCK_DROP_TRY) == 1, 21,
               "try fault not consumed at drop-try");
-    BCL_CHECK(bm_test_lock_failure_consumed(BM_TEST_LOCK_DROP_WAIT) == 0, 22,
-              "wait error must come from pthread, not the seam");
-    BCL_CHECK(bm_test_entry_unlock_count() == u0, 23, "failed open unlocked");
+    BCL_CHECK(bm_test_entry_unlock_count() == u0, 23, "open unlocked an entry");
+    BCL_CHECK(bm_close_checked(bm) == 0, 25, "close of the 17th failed");
     for (int i = 0; i < 16; i++) BCL_CHECK(bm_close_checked(held[i]) == 0, 24, "close failed");
-    BitmapShard *after = bm_open(bcl_mx_path_b, BCL_SELFHOLD_SLOTS, 1, 0, 0, 1);
-    BCL_CHECK(after != NULL, 25, "open after release failed");
-    bm_close(after);
     return 0;
 }
 
@@ -783,15 +763,15 @@ static void bcl_mx_release_holders(BclHolder *h) {
 }
 
 
-/* Arm faults, run a cold 17th writer open against a fully reader-held cache,
- * and expect it to fail with `expect_errno`. site_b < 0 arms only site_a. */
-static int bcl_mx_open_fail_expect(int site_a, int err_a, int site_b, int err_b,
-                                   int expect_errno, int failure_stage) {
+/* A cold 17th writer open against a cache fully reader-held by another
+ * thread succeeds without a blocking wait on any of those entries. A fault
+ * armed on a try is skipped over. */
+static int bcl_mx_open_beside_holders(int try_fault, int failure_stage) {
     BclHolder h;
     memset(&h, 0, sizeof(h));
     pthread_mutex_init(&h.mu, NULL);
     pthread_cond_init(&h.cv, NULL);
-    h.fail_after = failure_stage == 2 ? 4 : 0;
+    h.fail_after = failure_stage == 2 ? 4 : 0;   /* harness self-check */
     int rc = 0, started = 0;
     pthread_t tid;
     BitmapShard *bm = NULL;
@@ -802,16 +782,13 @@ static int bcl_mx_open_fail_expect(int site_a, int err_a, int site_b, int err_b,
     if (failure_stage == 1) { rc = 29; goto cleanup; }
     bm_test_reset_lock_failure();
     int u0 = bm_test_entry_unlock_count();
-    bm_test_fail_lock_next(site_a, err_a);
-    if (site_b >= 0) bm_test_fail_lock_next(site_b, err_b);
-    errno = 0;
+    int w0 = bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT);
+    if (try_fault) bm_test_fail_lock_next(BM_TEST_LOCK_DROP_TRY, EINVAL);
     bm = bm_open(bcl_mx_path_b, BCL_SELFHOLD_SLOTS, 1, 0, 0, 1);
-    int err = errno;
-    BCL_GUARD(bm == NULL && err == expect_errno, 20, "open did not fail with expected errno");
-    BCL_GUARD(bm_test_lock_failure_consumed(site_a) == 1, 21, "site_a fault not consumed");
-    if (site_b >= 0)
-        BCL_GUARD(bm_test_lock_failure_consumed(site_b) == 1, 22, "site_b fault not consumed");
-    BCL_GUARD(bm_test_entry_unlock_count() == u0, 23, "failed open unlocked");
+    BCL_GUARD(bm != NULL, 20, "open beside holders failed");
+    BCL_GUARD(bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT) == w0, 22,
+              "open waited on another file's entry");
+    BCL_GUARD(bm_test_entry_unlock_count() == u0, 23, "open unlocked an entry");
 cleanup:
     if (bm) bm_close(bm);
     bm_test_reset_lock_failure();
@@ -821,32 +798,11 @@ cleanup:
     }
     pthread_cond_destroy(&h.cv);
     pthread_mutex_destroy(&h.mu);
-    if (rc != 0) return rc;
-    for (int i = 0; i < 16; i++) {
-        BitmapShard *s = bm_open(bcl_mx_paths16[i], 0, 0, 0, 0, 0);
-        BCL_CHECK(s != NULL, 26, "cached entry lost after failed open");
-        bm_close(s);
-    }
-    BitmapShard *b = bm_open(bcl_mx_path_b, BCL_SELFHOLD_SLOTS, 1, 0, 0, 1);
-    BCL_CHECK(b != NULL, 27, "cold open after release failed");
-    bm_close(b);
-    return 0;
+    return rc;
 }
 
-static int bcl_mx_combined_edeadlk(void) {
-    /* First try candidate hard-errors (EINVAL); the later candidates are
-     * genuinely busy; the selected blocking wait is injected with EDEADLK.
-     * The blocking error must take precedence. */
-    return bcl_mx_open_fail_expect(BM_TEST_LOCK_DROP_TRY, EINVAL,
-                                   BM_TEST_LOCK_DROP_WAIT, EDEADLK, EDEADLK, 0);
-}
-static int bcl_mx_combined_eagain(void) {
-    return bcl_mx_open_fail_expect(BM_TEST_LOCK_DROP_TRY, EINVAL,
-                                   BM_TEST_LOCK_DROP_WAIT, EAGAIN, EAGAIN, 0);
-}
-static int bcl_mx_wait_edeadlk_only(void) {
-    return bcl_mx_open_fail_expect(BM_TEST_LOCK_DROP_WAIT, EDEADLK, -1, 0, EDEADLK, 0);
-}
+static int bcl_mx_full_no_wait(void) { return bcl_mx_open_beside_holders(0, 0); }
+static int bcl_mx_full_try_error(void) { return bcl_mx_open_beside_holders(1, 0); }
 
 /* S10: checked invalidation must expose the blocking acquisition error. */
 static int bcl_mx_checked_invalidate(void) {
@@ -923,70 +879,6 @@ static int bcl_mx_publish_nowait(void) {
     return 0;
 }
 
-/* Coordinator thread for S12: waits for the main thread's blocking wait to be
- * entered (seam observation), then releases the reader holders. */
-typedef struct {
-    BclHolder *h;
-    int baseline;
-    int observed;
-} BclReleaser;
-
-static void *bcl_releaser_main(void *arg) {
-    BclReleaser *r = arg;
-    g_db = bcl_child_db;
-    for (int i = 0; i < 10000; i++) {
-        if (bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT) > r->baseline) {
-            r->observed = 1;
-            break;
-        }
-        pthread_mutex_lock(&r->h->mu);
-        int released = r->h->release;
-        pthread_mutex_unlock(&r->h->mu);
-        if (released) break;
-        bcl_sleep_ms(1);
-    }
-    bcl_mx_release_holders(r->h);
-    return NULL;
-}
-
-/* S12: real EBUSY try results followed by a real blocking wait that
- * completes when the other thread releases — ordinary contention preserved,
- * never refused. */
-static int bcl_mx_busy_then_wait(void) {
-    BclHolder h;
-    memset(&h, 0, sizeof(h));
-    pthread_mutex_init(&h.mu, NULL);
-    pthread_cond_init(&h.cv, NULL);
-    int rc = 0, started = 0, releaser_started = 0;
-    pthread_t tid, rtid;
-    BitmapShard *bm = NULL;
-    BclReleaser rel = { .h = &h };
-    BCL_GUARD(bcl_child_cache16() == 0, 10, "cap16 cache fixture failed");
-    BCL_GUARD(pthread_create(&tid, NULL, bcl_holder_main, &h) == 0, 11, "holder thread failed");
-    started = 1;
-    BCL_GUARD(bcl_mx_wait_ready(&h) == 0, 12, "holder not ready");
-    bm_test_reset_lock_failure();
-    rel.baseline = bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT);
-    BCL_GUARD(pthread_create(&rtid, NULL, bcl_releaser_main, &rel) == 0, 13,
-              "releaser thread failed");
-    releaser_started = 1;
-    bm = bm_open(bcl_mx_path_b, BCL_SELFHOLD_SLOTS, 1, 0, 0, 1);
-    BCL_GUARD(bm != NULL, 20, "open under real contention failed");
-    BCL_GUARD(pthread_join(rtid, NULL) == 0, 23, "releaser join failed");
-    releaser_started = 0;
-    BCL_GUARD(rel.observed, 21, "blocking wait never entered");
-    BCL_GUARD(bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT) > rel.baseline, 22,
-              "blocking wait observation missing");
-cleanup:
-    if (bm) bm_close(bm);
-    if (started) bcl_mx_release_holders(&h);
-    if (releaser_started && pthread_join(rtid, NULL) != 0) _exit(125);
-    if (started && pthread_join(tid, NULL) != 0) _exit(125);
-    pthread_cond_destroy(&h.cv);
-    pthread_mutex_destroy(&h.mu);
-    return rc;
-}
-
 typedef struct { const char *label; BclChildFn fn; } BclMxScenario;
 
 static const BclMxScenario bcl_mx_scenarios[] = {
@@ -996,12 +888,10 @@ static const BclMxScenario bcl_mx_scenarios[] = {
     { "fill-wr-edeadlk",        bcl_mx_fill_wr },
     { "fill-repeat-bounded",    bcl_mx_fill_repeat },
     { "drop-try-einval-self",   bcl_mx_drop_try_einval_selfhold },
-    { "combined-wait-edeadlk",  bcl_mx_combined_edeadlk },
-    { "combined-wait-eagain",   bcl_mx_combined_eagain },
-    { "wait-edeadlk-only",      bcl_mx_wait_edeadlk_only },
+    { "full-no-wait",           bcl_mx_full_no_wait },
+    { "full-try-error",         bcl_mx_full_try_error },
     { "checked-invalidate",     bcl_mx_checked_invalidate },
     { "publish-nowait",         bcl_mx_publish_nowait },
-    { "busy-then-wait",         bcl_mx_busy_then_wait },
 };
 #define BCL_MX_N ((int)(sizeof(bcl_mx_scenarios) / sizeof(bcl_mx_scenarios[0])))
 
@@ -1177,7 +1067,7 @@ static int bcl_cont_child(void) {
     BCL_CHECK(rc == 0, 22, "hit-writer contention scenario failed");
     bm_cache_shutdown();
 
-    bcl_stage("cold writer waits for other-thread writer");
+    bcl_stage("cold writer ignores other-thread writers");
     BclHolder h;
     BclWaiter w;
     memset(&h, 0, sizeof(h));
@@ -1197,27 +1087,11 @@ static int bcl_cont_child(void) {
     holder_started = 1;
     BCL_GUARD(bcl_mx_wait_ready(&h) == 0, 32, "holder not ready");
     BCL_GUARD(g_bm_cache_count == 16, 33, "saturation cache count wrong");
-    int entered0 = bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT);
     BCL_GUARD(pthread_create(&wtid, NULL, bcl_waiter_main, &w) == 0, 34, "waiter thread failed");
     waiter_started = 1;
     bcl_waiter_go(&w);
-    int entered = 0, stayed = 0;
-    for (int i = 0; i < 10000; i++) {
-        if (bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT) > entered0) { entered = 1; break; }
-        bcl_sleep_ms(1);
-    }
-    BCL_GUARD(entered, 35, "cold writer never entered blocking eviction");
-    pthread_mutex_lock(&w.mu);
-    stayed = !w.done;
-    pthread_mutex_unlock(&w.mu);
-    BCL_GUARD(stayed, 36, "cold writer completed before release");
-    bcl_sleep_ms(100);
-    pthread_mutex_lock(&w.mu);
-    stayed = !w.done;
-    pthread_mutex_unlock(&w.mu);
-    BCL_GUARD(stayed, 37, "cold writer completed while held");
-    bcl_mx_release_holders(&h);
-    BCL_GUARD(bcl_waiter_done_wait(&w) == 0, 38, "cold writer failed after release");
+    BCL_GUARD(bcl_waiter_done_wait(&w) == 0, 36,
+              "cold writer failed or waited on another file");
 cleanup:
     if (holder_started) bcl_mx_release_holders(&h);
     if (holder_started && pthread_join(htid, NULL) != 0) _exit(125);
@@ -2451,116 +2325,6 @@ static int bcl_v_find_target_shard(const char *root, int *out_populated) {
     return target;
 }
 
-/* ─────────────── log checkpoints ─────────────── */
-
-typedef struct {
-    char names[16][64];
-    off_t sizes[16];
-    ino_t inodes[16];
-    int n;
-} BclLogMark;
-
-static void bcl_v_log_mark(const char *base, BclLogMark *m) {
-    m->n = 0;
-    char dir[600];
-    snprintf(dir, sizeof(dir), "%s/logs", base);
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *e;
-    while (m->n < 16 && !bcl_budget_expired() && (e = readdir(d)) != NULL) {
-        size_t len = strlen(e->d_name);
-        if (len < 5 || len >= 64 || strcmp(e->d_name + len - 4, ".log") != 0) continue;
-        struct stat st;
-        char p[700];
-        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
-        if (stat(p, &st) != 0) continue;
-        snprintf(m->names[m->n], sizeof(m->names[m->n]), "%s", e->d_name);
-        m->sizes[m->n] = st.st_size;
-        m->inodes[m->n] = st.st_ino;
-        m->n++;
-    }
-    closedir(d);
-}
-
-/* Scan finite snapshots of the appended regions: files created/rotated after
- * the mark start at offset 0; the saved offset applies only to the same
- * inode whose size has not shrunk. Returns 1 found, 0 not found, -1 on
- * allocation/read failure. */
-static int bcl_v_log_grep_since(const char *base, const BclLogMark *m,
-                                const char *needle, int64_t deadline) {
-    char dir[600];
-    snprintf(dir, sizeof(dir), "%s/logs", base);
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-    struct dirent *e;
-    int result = 0;
-    while (result == 0 && bcl_monotonic_ms() < deadline &&
-           !bcl_budget_expired() && (e = readdir(d)) != NULL) {
-        size_t len = strlen(e->d_name);
-        if (len < 5 || strcmp(e->d_name + len - 4, ".log") != 0) continue;
-        char p[700];
-        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
-        /* Open before stat-ing (CodeQL TOCTOU): st then describes the file
-           actually read, so the saved inode/size mark can never validate a
-           path that has since been replaced. */
-        int lfd = open(p, O_RDONLY);
-        if (lfd < 0) continue;
-        struct stat st;
-        if (fstat(lfd, &st) != 0 || !S_ISREG(st.st_mode)) { close(lfd); continue; }
-        off_t start = 0;
-        for (int i = 0; i < m->n; i++) {
-            if (strcmp(m->names[i], e->d_name) == 0) {
-                if (m->inodes[i] == st.st_ino && st.st_size >= m->sizes[i])
-                    start = m->sizes[i];
-                break;   /* rotated/truncated file: rescan from 0 */
-            }
-        }
-        FILE *f = fdopen(lfd, "r");
-        if (!f) { close(lfd); continue; }
-        size_t cap = 65536, got = 0;
-        char *buf = malloc(cap);
-        int failure = 0;
-        if (!buf || fseek(f, start, SEEK_SET) != 0) failure = 1;
-        size_t nread = 0;
-        while (!failure && bcl_monotonic_ms() < deadline && !bcl_budget_expired() &&
-               (nread = fread(buf + got, 1, cap - got - 1, f)) > 0) {
-            got += nread;
-            if (cap - got - 1 == 0) {
-                if (cap >= 8u << 20) break;   /* finite snapshot cap */
-                size_t ncap = cap * 2;
-                char *nb = realloc(buf, ncap);
-                if (!nb) failure = 1;
-                else { buf = nb; cap = ncap; }
-            }
-        }
-        if (!failure && ferror(f)) failure = 1;
-        fclose(f);   /* single close on every path */
-        if (failure) { free(buf); result = -1; break; }
-        buf[got] = '\0';
-        if (strstr(buf, needle)) result = 1;
-        free(buf);
-    }
-    closedir(d);
-    return result;
-}
-
-/* Monotonic-bounded poll (bounded further by the work budget at call sites). */
-static int bcl_v_log_poll(const char *base, const BclLogMark *m,
-                          const char *needle, int timeout_ms) {
-    if (timeout_ms <= 0 || bcl_budget_expired()) return 0;
-    int64_t deadline = bcl_monotonic_ms() + timeout_ms;
-    if (bcl_budget_anchor && bcl_budget_anchor + bcl_budget_total_ms < deadline)
-        deadline = bcl_budget_anchor + bcl_budget_total_ms;
-    while (bcl_monotonic_ms() < deadline) {
-        int r = bcl_v_log_grep_since(base, m, needle, deadline);
-        if (r != 0) return r;
-        int64_t left = deadline - bcl_monotonic_ms();
-        if (left <= 0) break;
-        bcl_sleep_ms(left < 100 ? (int)left : 100);
-    }
-    return 0;
-}
-
 /* ───────────────────── case 4 runner ───────────────────── */
 
 /* Capture the restart daemon's stderr into a fixture-tree file: the seam
@@ -2707,10 +2471,6 @@ static int test_bitmap_cache_selfhold_vacuum_run(void) {
         if (seam_ok != 1) goto cleanup;
     }
 
-    /* Arm the acquisition-failure diagnostic (bmlock-log observability). */
-    ASSERT_EQ_INT(test_env_ctl_set_bmlock_log(&bcl_v_env, 1), 0,
-                  "arm BMLOCK acquisition diagnostic");
-
     BCL_BUDGET_GATE("target identification");
     /* Identify the vacuum target shard; snapshot before triggering. */
     {
@@ -2727,91 +2487,43 @@ static int test_bitmap_cache_selfhold_vacuum_run(void) {
                  target, populated);
     }
 
-    char acquire_needle[1400], prepare_needle[1400], expected_path[1024];
-    bcl_v_bm_path(expected_path, sizeof(expected_path), bcl_v_root, 0, bcl_v_target_shard);
-    int acq_len = snprintf(acquire_needle, sizeof(acquire_needle),
-                          "BMLOCK-ACQUIRE-FAIL site=drop-wait error=%d path=%s",
-                          EDEADLK, expected_path);
-    bcl_v_kf_path(expected_path, sizeof(expected_path), bcl_v_root, bcl_v_target_shard);
-    int prep_len = snprintf(prepare_needle, sizeof(prepare_needle),
-                           "KF_BMFIX_PREPARE_FAILED path=%s", expected_path);
-    if (acq_len < 0 || (size_t)acq_len >= sizeof(acquire_needle) ||
-        prep_len < 0 || (size_t)prep_len >= sizeof(prepare_needle)) {
-        ASSERT_TRUE(0, "diagnostic path formatting"); goto cleanup;
-    }
-    /* Phase 2 — light vacuum on the tiny-capacity daemon. */
+    /* Phase 2 — light vacuum on the tiny-capacity daemon: more bitmaps are
+       open at once than the cache's normal size, and it succeeds. */
     {
         BCL_BUDGET_GATE("vacuum trigger");
-        BclLogMark mark2;
-        bcl_v_log_mark(bcl_v_base, &mark2);   /* immediately before the trigger */
         BclChildResult vr;
         int vran = bcl_run_child("vacuum-request", bcl_v_vacuum_child, &vr);
-        int vacuum_failed = 0;
-        if (vran != 1 || vr.timed_out || vr.exit_code != 0) {
-            /* Base red: the request failed to return within its bound. The
-             * red is only valid AT the trigger — require the acquisition-
-             * failure diagnostic (drop-wait + EDEADLK) in the marked window. */
-            int poll_ms = 5000;
-            if (bcl_budget_anchor && bcl_work_remaining_ms() < poll_ms)
-                poll_ms = (int)bcl_work_remaining_ms();
-            int diag_ok = bcl_v_log_poll(bcl_v_base, &mark2, acquire_needle, poll_ms);
-            ASSERT_EQ_INT(diag_ok, 1,
-                          "red is at the trigger: drop-wait EDEADLK acquisition reached");
-            vacuum_failed = 1;
-            ASSERT_TRUE(0, "light vacuum refused promptly with keyfile compaction failed");
-        } else {
-            /* Exact refusal, validated in the child by strict parsing. */
-            ASSERT_TRUE(strstr(vr.stages, "VACUUM-REFUSED-EXACT") != NULL,
-                        "vacuum response is exactly the keyfile compaction error");
-            /* Correlation: the acquisition-failure diagnostic names the site
-             * and errno (EDEADLK formatted from the constant, not hardcoded);
-             * KF_BMFIX_PREPARE_FAILED names the abandoned rebuild. */
-            int poll_ms = 5000;
-            if (bcl_budget_anchor && bcl_work_remaining_ms() < poll_ms)
-                poll_ms = (int)bcl_work_remaining_ms();
-            int diag_ok = 1;
-#if !defined(__APPLE__)
-            /* Apple's pthread_rwlock does not reproduce glibc's self-held
-               blocking-wrlock EDEADLK (it may grant the recursion), so the
-               drop-wait acquisition diagnostic is Linux-semantics; the rest
-               of the case still runs there. */
-            diag_ok = bcl_v_log_poll(bcl_v_base, &mark2, acquire_needle, poll_ms);
-            ASSERT_EQ_INT(diag_ok, 1,
-                          "drop-wait acquisition diagnostic logged (EDEADLK)");
-#else
-            TAP_DIAG("drop-wait EDEADLK diagnostic is Linux-semantics; not asserted on Apple");
-#endif
-            int prep_ok = bcl_v_log_poll(bcl_v_base, &mark2, prepare_needle, poll_ms);
-            ASSERT_EQ_INT(prep_ok, 1, "KF_BMFIX_PREPARE_FAILED logged (resplit abandoned)");
-            if (strstr(vr.stages, "VACUUM-REFUSED-EXACT") == NULL ||
-                diag_ok != 1 || prep_ok != 1) vacuum_failed = 1;
-        }
-        if (vacuum_failed) goto cleanup;
+        int ok = vran == 1 && !vr.timed_out && vr.exit_code == 0 &&
+                 strstr(vr.stages, "VACUUM-OK-EXACT") != NULL;
+        ASSERT_TRUE(ok, "light vacuum succeeds at tiny capacity");
+        if (!ok) goto cleanup;
     }
 
-    BCL_BUDGET_GATE("post-refusal checks");
-    /* Phase 3 — after refusal: nothing published, everything intact. */
+    BCL_BUDGET_GATE("post-vacuum checks");
+    /* Phase 3 — rebuilt, no leftovers, same rows. */
     {
         char obj_dir_chk[PATH_MAX];
         snprintf(obj_dir_chk, sizeof(obj_dir_chk), "%s/%s/%s",
                  bcl_v_root, BCL_V_DIR, BCL_V_OBJECT);
         ASSERT_EQ_INT(bcl_indexes_clean_of_txn_artifacts(obj_dir_chk), 0,
-                      "no bmfix markers or remap temporaries after refusal");
+                      "no bmfix markers or remap temporaries after vacuum");
     }
     {
         BclSnapshot snap2;
         int snapshot_rc = bcl_v_snapshot(bcl_v_root, bcl_v_target_shard, &snap2);
-        ASSERT_EQ_INT(snapshot_rc, 0, "post-refusal snapshot (target shard)");
+        ASSERT_EQ_INT(snapshot_rc, 0, "post-vacuum snapshot (target shard)");
         if (snapshot_rc != 0) { bcl_v_snapshot_free(&snap2); goto cleanup; }
-        ASSERT_TRUE(bcl_v_snapshots_equal(&snap1, &snap2),
-                    "keyfile identity + bitmap bytes unchanged after refusal");
+        ASSERT_TRUE(!bcl_v_snapshots_equal(&snap1, &snap2),
+                    "target shard rebuilt by vacuum");
         bcl_v_snapshot_free(&snap2);
     }
+    /* Same row membership; physical tombstones are now gone. */
+    bcl_v_oracle_shared.expected_deleted = 0;
     {
         BclChildResult r;
         int ran = bcl_run_child("vacuum-oracle", bcl_v_oracle_child, &r);
         int ok = ran == 1 && !r.timed_out && r.exit_code == 0;
-        ASSERT_TRUE(ok, "post-refusal oracles (live300/deleted100, per-field, per-key, exists)");
+        ASSERT_TRUE(ok, "post-vacuum oracles (live300/deleted0, per-field, per-key, exists)");
         if (!ok) goto cleanup;
     }
 
@@ -2837,31 +2549,12 @@ static int test_bitmap_cache_selfhold_vacuum_run(void) {
         ASSERT_TRUE(seam_absent,
                     "no seam diagnostic after the test setting was removed");
     }
-    BCL_BUDGET_GATE("pre-success oracles");
+    BCL_BUDGET_GATE("post-restart oracles");
     {
         BclChildResult r;
-        int ran = bcl_run_child("pre-vacuum-oracle", bcl_v_oracle_child, &r);
+        int ran = bcl_run_child("post-restart-oracle", bcl_v_oracle_child, &r);
         int ok = ran == 1 && !r.timed_out && r.exit_code == 0;
-        ASSERT_TRUE(ok, "pre-success oracles at ordinary capacity (live300/deleted100)");
-        if (!ok) goto cleanup;
-    }
-    BCL_BUDGET_GATE("successful vacuum");
-    {
-        BclChildResult r;
-        int ran = bcl_run_child("vacuum-success", bcl_v_vacuum_child, &r);
-        int ok = ran == 1 && !r.timed_out && r.exit_code == 0 &&
-                 strstr(r.stages, "VACUUM-OK-EXACT") != NULL;
-        ASSERT_TRUE(ok, "light vacuum succeeds at ordinary capacity");
-        if (!ok) goto cleanup;
-    }
-    /* Same row membership; physical tombstones are now gone. */
-    bcl_v_oracle_shared.expected_deleted = 0;
-    BCL_BUDGET_GATE("post-vacuum oracles");
-    {
-        BclChildResult r;
-        int ran = bcl_run_child("post-vacuum-oracle", bcl_v_oracle_child, &r);
-        int ok = ran == 1 && !r.timed_out && r.exit_code == 0;
-        ASSERT_TRUE(ok, "post-vacuum oracles (live300/deleted0)");
+        ASSERT_TRUE(ok, "oracles at ordinary capacity (live300/deleted0)");
         if (!ok) goto cleanup;
     }
     BCL_BUDGET_GATE("CRUD steps");
@@ -3160,7 +2853,14 @@ static int bcl_v_env_remove(const char *base, const char *prefix) {
 }
 
 TEST_REGISTER("test-bitmap-cache-selfhold", test_bitmap_cache_selfhold_run)
-TEST_REGISTER("test-bitmap-cache-lock-errors", test_bitmap_cache_lock_errors_run)
+/* These cases hold several bitmaps out of order on purpose. */
+static int bitmap_cache_lock_errors_unchecked(void) {
+    lockrule_test_enable(0);
+    int rc = test_bitmap_cache_lock_errors_run();
+    lockrule_test_enable(1);
+    return rc;
+}
+TEST_REGISTER("test-bitmap-cache-lock-errors", bitmap_cache_lock_errors_unchecked)
 TEST_REGISTER("test-bitmap-cache-contention", test_bitmap_cache_contention_run)
 TEST_REGISTER("test-bitmap-cache-selfhold-vacuum", test_bitmap_cache_selfhold_vacuum_run)
 TEST_REGISTER("test-bitmap-cache-fixture-watchdog", test_bitmap_cache_fixture_watchdog_run)
@@ -3179,8 +2879,7 @@ static int bcl_harness_cleanup_child(void) {
               5, "GET row containing an error must fail");
     bcl_buf_free(&record);
     for (int stage = 1; stage <= 2; stage++) {
-        int rc = bcl_mx_open_fail_expect(BM_TEST_LOCK_DROP_WAIT, EDEADLK,
-                                       -1, 0, EDEADLK, stage);
+        int rc = bcl_mx_open_beside_holders(0, stage);
         BCL_CHECK(rc == (stage == 1 ? 29 : 12), 2, "forced failure not reached");
         /* The helper has joined its holder before its stack expires. Every
            cache entry must now be exclusively acquirable by this thread. */

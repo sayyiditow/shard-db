@@ -1,7 +1,7 @@
 <!--
   GENERATED FILE — do not hand-edit.
   Source: https://github.com/sayyiditow/dev-standards/blob/54decd6/CORE-PROCESS.md
-  Synced: 2026-11-25
+  Synced: 2027-01-02
   To update: edit CORE-PROCESS.md in dev-standards, then re-run sync.sh against this repo.
 -->
 
@@ -183,6 +183,14 @@ A plan whose factual claims about the code are turned into diagnostic tasks
 with a halt condition (see 1b) lets the executor catch loud errors cheaply;
 that does not replace review of silent-damage risks.
 
+**Validate fixes before applying them.** This applies to plan findings here
+and to diff findings in step 4. Before implementing a fix for a blocker or
+major, or for a minor that changes behaviour, send the proposed fix to the
+reviewer. For each one the reviewer states whether it fully fixes the
+finding, what new failure it could introduce, and whether there is a simpler
+way. Implement only what passes that check. Wording and comment fixes are
+exempt. This does not replace the review of the finished fix.
+
 #### 1d. Ready for approval
 
 Present the plan only when all of these hold:
@@ -232,7 +240,9 @@ into the plan itself that a plan-aware reviewer would wave through.
 Apply the **Review lenses** above to the diff, and additionally check
 correctness against the plan's stated invariants and edge cases. Report
 every finding, ranked by severity. Fix and re-review rather than merge
-with known issues outstanding.
+with known issues outstanding; validate each proposed fix with the reviewer
+first (1c, "Validate fixes before applying them"), and only then implement it
+and run the suite.
 
 ### 5. Merge
 

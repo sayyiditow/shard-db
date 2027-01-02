@@ -15,9 +15,12 @@
  */
 
 #define _GNU_SOURCE
+#include "slottab.h"
+static int bm_cache_shed_one(void);
 #include "types.h"
 #include "bitmap.h"
 #ifdef TEST_BUILD
+#include <sched.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include "log.h"
@@ -128,6 +131,12 @@ void bm_test_fail_sync_next(int errno_value) {
 }
 /* Next dirty-flush in bm_cache_drop_slot fails with this errno. */
 static _Atomic int g_bm_test_fail_flush_errno;
+static _Atomic(void (*)(void)) g_bm_test_flush_hook;
+
+void bm_test_set_flush_hook(void (*fn)(void)) {
+    atomic_store(&g_bm_test_flush_hook, fn);
+}
+
 void bm_test_fail_flush_next(int errno_value) {
     atomic_store_explicit(&g_bm_test_fail_flush_errno, errno_value, memory_order_release);
 }
@@ -348,6 +357,16 @@ static int bm_entry_lock_call(int site,
     return op(lock);
 }
 
+static void bm_entry_init(void *entry) {
+    BmCacheEntry *e = entry;
+    rwlock_init_writer_preferring(&e->rwlock);
+    e->fd = -1;
+}
+
+static void bm_entry_destroy(void *entry) {
+    pthread_rwlock_destroy(&((BmCacheEntry *)entry)->rwlock);
+}
+
 int bm_cache_init(int cap) {
     if (g_bm_cache) return 0;
 #ifdef TEST_BUILD
@@ -357,22 +376,14 @@ int bm_cache_init(int cap) {
     if (bm_test_cache_cap_override) cap = bm_test_cache_cap_override;
 #endif
     if (cap < 16) cap = 16;
-    g_bm_cache_slots = bm_next_pow2(cap * 2);
-    g_bm_cache = calloc((size_t)g_bm_cache_slots, sizeof(BmCacheEntry));
-    if (!g_bm_cache ||
-        pathidx_init(&g_bm_cache_ix, g_bm_cache_slots, g_bm_cache_slots,
-                     g_bm_cache[0].path, sizeof(BmCacheEntry)) != 0) {
-        free(g_bm_cache);
-        g_bm_cache = NULL;
-        g_bm_cache_slots = 0;
-        errno = ENOMEM;
+    int n = bm_next_pow2(cap * 2);
+    if (slottab_init(&g_bm_cache_tab, n, sizeof(BmCacheEntry),
+                     offsetof(BmCacheEntry, path), bm_entry_init) != 0)
         return -1;
-    }
+    g_bm_cache = (BmCacheEntry *)g_bm_cache_tab.base;
+    g_bm_cache_slots = n;
     g_bm_cache_count = 0;
-    for (int i = 0; i < g_bm_cache_slots; i++) {
-        rwlock_init_writer_preferring(&g_bm_cache[i].rwlock);
-        g_bm_cache[i].fd = -1;
-    }
+    slottab_register_shed(bm_cache_shed_one);
 #ifdef TEST_BUILD
     if (bm_test_cache_cap_override)
         LOG_WARN(LOG_SUB_BITMAP,
@@ -393,10 +404,8 @@ void bm_cache_shutdown(void) {
             if (e->map && e->map_size > 0) msync(e->map, e->map_size, MS_SYNC);
             if (e->map) munmap(e->map, e->map_size);
             if (e->fd >= 0) close(e->fd);
-            pthread_rwlock_destroy(&e->rwlock);
         }
-        pathidx_destroy(&g_bm_cache_ix);
-        free(g_bm_cache);
+        slottab_destroy(&g_bm_cache_tab, bm_entry_destroy);
         g_bm_cache = NULL;
         g_bm_cache_slots = 0;
         g_bm_cache_count = 0;
@@ -411,17 +420,19 @@ static uint32_t bm_path_hash(const char *s) {
 }
 
 static int bm_cache_probe(const char *path, int *out_found) {
-    return pathidx_probe(&g_bm_cache_ix, bm_path_hash(path), path, out_found);
+    return pathidx_probe(&g_bm_cache_tab.ix, bm_path_hash(path), path, out_found);
 }
 
-/* Caller holds g_bm_cache_lock. The entry lock is acquired without holding
-   the table mutex, then identity is rechecked after the mutex is restored. */
-static int bm_cache_drop_slot(int slot, int wait) {
+/* Caller holds g_bm_cache_lock and gets it back held. A blocking lock wait,
+   the save and the unmap all happen with it dropped. DISCARD is only for an
+   entry whose file was replaced (checked here under the write lock): nothing
+   of it is saved. 1 = gone, 0 = busy or not droppable, -1 = failed. */
+static int bm_cache_drop_slot(int slot, CacheDropReason reason, int wait) {
     BmCacheEntry *e = &g_bm_cache[slot];
     if (!e->used) return 1;
     char expected_path[PATH_MAX];
     snprintf(expected_path, sizeof(expected_path), "%s", e->path);
-    pthread_mutex_unlock(&g_bm_cache_lock);
+    if (wait) pthread_mutex_unlock(&g_bm_cache_lock);
     int lock_rc = bm_entry_lock_call(wait ? BM_TEST_LOCK_DROP_WAIT
                                           : BM_TEST_LOCK_DROP_TRY,
                                      wait ? pthread_rwlock_wrlock
@@ -430,7 +441,7 @@ static int bm_cache_drop_slot(int slot, int wait) {
     if (lock_rc != 0)
         bm_test_lock_diag(wait ? BM_TEST_LOCK_DROP_WAIT : BM_TEST_LOCK_DROP_TRY,
                           lock_rc, expected_path);
-    pthread_mutex_lock(&g_bm_cache_lock);
+    if (wait) pthread_mutex_lock(&g_bm_cache_lock);
     if (lock_rc != 0) {
         /* Only a nonblocking EBUSY is ordinary contention. Every other
            pthread result — including a blocking wait's EDEADLK (the calling
@@ -450,26 +461,39 @@ static int bm_cache_drop_slot(int slot, int wait) {
         pthread_rwlock_unlock(&e->rwlock);
         return 0;
     }
+    if (reason == CACHE_DROP_DISCARD &&
+        cache_file_replaced(e->fd, expected_path) != 1) {
+        bm_test_note_entry_unlock();
+        pthread_rwlock_unlock(&e->rwlock);
+        return 0;
+    }
+    /* The entry stays indexed while the table is unlocked: an opener of this
+       file finds it, waits for the entry lock, sees it gone and retries. */
+    pthread_mutex_unlock(&g_bm_cache_lock);
     int flush_failed = 0, ferr = 0;
+    if (reason == CACHE_DROP_EVICT) {
 #ifdef TEST_BUILD
-    {
+        void (*hook)(void) = atomic_exchange(&g_bm_test_flush_hook, NULL);
+        if (hook) hook();
         int te = atomic_exchange_explicit(&g_bm_test_fail_flush_errno, 0, memory_order_acq_rel);
         if (te) { flush_failed = 1; ferr = te; }
-    }
 #endif
-    if (!flush_failed && e->map && e->map_size > 0 &&
-        durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
-                               e->map, e->map_size) < 0) {
-        flush_failed = 1;
-        ferr = errno;
+        if (!flush_failed && e->map && e->map_size > 0 &&
+            durability_flush_dirty(&e->dirty, &e->dirty_since_ms,
+                                   e->map, e->map_size) < 0) {
+            flush_failed = 1;
+            ferr = errno;
+        }
     }
-    if (flush_failed) {
+    /* A failed save of a file that has since been replaced loses nothing. */
+    if (flush_failed && cache_file_replaced(e->fd, expected_path) != 1) {
         bm_fault(expected_path, "dirty bitmap flush failed", ferr);
         /* msync consumed the writeback error, so a later bm_sync of this
            file can report success while dirty pages were lost: record the
            damage durably now (the healer's own evidence write may be far off
            when the object is already in backoff). */
         if (bm_hook_ensure) (void)bm_hook_ensure(expected_path);
+        pthread_mutex_lock(&g_bm_cache_lock);
         bm_test_note_entry_unlock();
         pthread_rwlock_unlock(&e->rwlock);
         errno = ferr;
@@ -479,15 +503,18 @@ static int bm_cache_drop_slot(int slot, int wait) {
        complete entry so a later invalidation can safely retry teardown. */
     if (e->map && munmap(e->map, e->map_size) != 0) {
         int saved_errno = errno;
+        pthread_mutex_lock(&g_bm_cache_lock);
         bm_test_note_entry_unlock();
         pthread_rwlock_unlock(&e->rwlock);
         errno = saved_errno;
         return -1;
     }
+    int close_errno = 0;
+    if (e->fd >= 0 && close(e->fd) != 0) close_errno = errno;
+    pthread_mutex_lock(&g_bm_cache_lock);
     e->map = NULL;
     e->map_size = 0;
-    int saved_errno = 0;
-    if (e->fd >= 0 && close(e->fd) != 0) saved_errno = errno;
+    int saved_errno = close_errno;
     e->fd = -1;
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
@@ -495,7 +522,7 @@ static int bm_cache_drop_slot(int slot, int wait) {
                           memory_order_relaxed);
     atomic_store_explicit(&e->used, 0, memory_order_relaxed);
     /* Before any error return below: the entry is gone either way. */
-    pathidx_remove(&g_bm_cache_ix, slot);
+    pathidx_remove(&g_bm_cache_tab.ix, slot);
     e->path[0] = '\0';
     g_bm_cache_count--;
     bm_test_note_entry_unlock();
@@ -517,7 +544,7 @@ int bm_cache_flush_all(void) {
     pthread_mutex_lock(&g_bm_cache_lock);
     for (int i = 0; g_bm_cache && i < g_bm_cache_slots; i++) {
         if (!g_bm_cache[i].used) continue;
-        if (bm_cache_drop_slot(i, 1) < 0) bad = 1;
+        if (bm_cache_drop_slot(i, CACHE_DROP_EVICT, 1) < 0) bad = 1;
     }
     pthread_mutex_unlock(&g_bm_cache_lock);
     return bad ? -1 : 0;
@@ -530,9 +557,9 @@ int bm_cache_invalidate_checked(const char *path) {
     int found = 0;
     int slot = bm_cache_probe(path, &found);
     if (found && slot >= 0) {
-        /* Structural discard after the path has been unlinked/recreated;
-           identity is rechecked after taking the entry wrlock. */
-        rc = bm_cache_drop_slot(slot, 1);
+        /* After an unlink or ahead of a rename; identity is rechecked after
+           taking the entry wrlock. */
+        rc = bm_cache_drop_slot(slot, CACHE_DROP_EVICT, 1);
     }
     /* Propagate the helper's -1 and exact errno across mutex cleanup. */
     int saved_errno = errno;
@@ -558,15 +585,14 @@ void bm_cache_invalidate(const char *path) {
    publication returns. Cache entries record the generation at which their
    open inode was validated; the first acquire after a generation change
    compares the cached fd's (st_dev, st_ino) with the current path. A
-   mismatched entry is retired non-blockingly; while it stays busy the
-   acquire retries admission under a bounded budget and then fails with
-   EBUSY — it never maps the current path uncached. An acquire overlapping
+   mismatched entry leaves the index while its holders finish, and the
+   acquire opens the new file into its own entry. An acquire overlapping
    publication may finish on the old inode, but an acquire beginning after
    publication completes cannot. The only remaining lock order is
    g_bm_cache_lock -> per-entry rwlock (never the reverse). */
 
-/* Non-blocking cache invalidation for `path`: detaches the entry only if
-   nobody holds it. Returns 1 when detached, 0 when absent/busy, and -1 on a
+/* Non-blocking discard of a replaced file's entry: only if nobody holds it.
+   Returns 1 when detached, 0 when absent/busy, and -1 on a
    real cleanup error. Never waits on a cache-entry rwlock. */
 static int bm_cache_invalidate_nowait(const char *path) {
     if (!g_bm_cache) return 0;
@@ -574,7 +600,7 @@ static int bm_cache_invalidate_nowait(const char *path) {
     int found = 0;
     int slot = bm_cache_probe(path, &found);
     if (found && slot >= 0) {
-        int rc = bm_cache_drop_slot(slot, 0);
+        int rc = bm_cache_drop_slot(slot, CACHE_DROP_DISCARD, 0);
         /* Propagate the helper's -1 and exact errno across mutex cleanup. */
         int saved_errno = errno;
         pthread_mutex_unlock(&g_bm_cache_lock);
@@ -691,7 +717,7 @@ static int bm_publish(BitmapShard *bm, const char *tmp_path) {
     if (bm_test_publish_fails_at(1)) { errno = EMFILE; nfd = -1; }
     else
 #endif
-    nfd = open(tmp_path, O_RDWR);
+    nfd = open_shed(tmp_path, O_RDWR);
     if (nfd < 0) { saved = errno; unlink(tmp_path); errno = saved; return -1; }
     if (fstat(nfd, &st) != 0) {
         saved = errno;
@@ -707,7 +733,7 @@ static int bm_publish(BitmapShard *bm, const char *tmp_path) {
     if (bm_test_publish_fails_at(2)) { errno = ENOMEM; m = MAP_FAILED; }
     else
 #endif
-    m = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, nfd, 0);
+    m = mmap_shed(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, nfd, 0);
     if (m == MAP_FAILED) {
         saved = errno;
         close(nfd); unlink(tmp_path); errno = saved;
@@ -909,7 +935,7 @@ static int bm_write_initial(const char *path, uint32_t slots, int bool_fastpath,
                             uint32_t max_values) {
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fd = open_shed(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
 
     struct BmHeader hdr = {0};
@@ -973,7 +999,7 @@ static int bm_write_initial(const char *path, uint32_t slots, int bool_fastpath,
 static int bm_file_open_mmap(const char *path,
                              int *out_fd, uint8_t **out_map, size_t *out_size,
                              struct BmHeader *out_hdr) {
-    int fd = open(path, O_RDWR);
+    int fd = open_shed(path, O_RDWR);
     if (fd < 0) return -1;
     int saved;
     struct stat st;
@@ -989,7 +1015,7 @@ static int bm_file_open_mmap(const char *path,
         errno = EUCLEAN;
         return -1;
     }
-    uint8_t *map = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE,
+    uint8_t *map = mmap_shed(NULL, st.st_size, PROT_READ | PROT_WRITE,
                         MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) {
         saved = errno;
@@ -1012,16 +1038,6 @@ static int bm_file_open_mmap(const char *path,
     *out_map = map;
     *out_size = (size_t)st.st_size;
     return 0;
-}
-
-/* Bounded admission retrying: an initial attempt plus this many retries,
- * 2 ms apart, shared by stale-entry retirement and cache-saturation paths.
- * Bounds admission churn only — ordinary blocking lock waits stay unbounded. */
-#define BM_OPEN_ADMISSION_RETRIES 4
-
-static void bm_admission_backoff(void) {
-    struct timespec ts = { 0, 2 * 1000 * 1000L };
-    nanosleep(&ts, NULL);
 }
 
 static int bm_stat(const char *path, struct stat *st) {
@@ -1052,6 +1068,31 @@ static BitmapShard *bm_open_uncached(const char *path, int writer) {
         memcpy(bm->mmap_ptr, &bm->hdr, sizeof(struct BmHeader));
     }
     return bm;
+}
+
+static int bm_in_use(int slot) { return g_bm_cache[slot].used != 0; }
+static uint64_t bm_last_access(int slot) { return g_bm_cache[slot].last_access; }
+static int bm_try_evict(int slot) {
+    return bm_cache_drop_slot(slot, CACHE_DROP_EVICT, 0);
+}
+static int bm_try_lock(int slot) {
+    return pthread_rwlock_trywrlock(&g_bm_cache[slot].rwlock);
+}
+static void bm_yield_table(void) {
+    pthread_mutex_unlock(&g_bm_cache_lock);
+    sched_yield();
+    pthread_mutex_lock(&g_bm_cache_lock);
+}
+
+static const SlotTabOps g_bm_cache_ops = { bm_in_use, bm_last_access, bm_try_evict,
+    bm_try_lock, bm_yield_table };
+
+static int bm_cache_shed_one(void) {
+    if (!g_db || !g_bm_cache) return 0;
+    pthread_mutex_lock(&g_bm_cache_lock);
+    int n = slottab_evict(&g_bm_cache_tab, &g_bm_cache_count, 0, 1, &g_bm_cache_ops);
+    pthread_mutex_unlock(&g_bm_cache_lock);
+    return n > 0;
 }
 
 static BitmapShard *bm_open_impl(const char *path, uint32_t slots, int create,
@@ -1087,13 +1128,12 @@ static BitmapShard *bm_open_impl(const char *path, uint32_t slots, int create,
     if (!g_bm_cache) return bm_open_uncached(path, writer);
 
     /* Cached path — mirror bt_acquire's verify-and-retry pattern. With an
-       initialized cache every returned handle is cache-backed: stale
-       retirements and cache-saturation retry admission under a shared
-       bounded budget instead of returning uncached mappings that an
-       in-place rebuild could remap. */
-    int admission_retries = 0;
+       initialized cache every returned handle is cache-backed: an uncached
+       mapping could be remapped by an in-place rebuild. */
+    int lost = 0;   /* retries caused by other threads */
 retry_bm_acquire:;
-    int retries = 0;
+    if (++lost == 1000)
+        LOG_WARN(LOG_SUB_BITMAP, "bm_open %s: 1000 retries", path);
     int found = 0;
     int slot = -1;
     pthread_mutex_lock(&g_bm_cache_lock);
@@ -1106,6 +1146,7 @@ retry_bm_acquire:;
         pthread_rwlock_t *lock = &g_bm_cache[slot].rwlock;
         pthread_mutex_unlock(&g_bm_cache_lock);
 
+        lockrule_check(LR_BM, path);
         int hit_rc = bm_entry_lock_call(writer ? BM_TEST_LOCK_HIT_WR
                                                : BM_TEST_LOCK_HIT_RD,
                                         writer ? pthread_rwlock_wrlock
@@ -1131,22 +1172,22 @@ retry_bm_acquire:;
             uint64_t validated_generation = atomic_load_explicit(
                 &e->validated_publish_generation, memory_order_acquire);
             if (validated_generation != current_generation) {
-                if (!durability_same_open_inode(e->fd, path)) {
-                    /* Stale target: retire it non-blockingly and restart
-                       cached acquisition under the shared admission budget.
-                       A retirement error fails the open with its exact
-                       errno; a busy or already-gone entry consumes a retry.
-                       The new inode is never mapped directly. */
+                int replaced = cache_file_replaced(e->fd, path);
+                if (replaced != 0) {
+                    /* Stale target: wait for its holders, discard it and
+                       start over. The new file is never mapped directly. */
+                    int err = errno;
                     bm_test_note_entry_unlock();
                     pthread_rwlock_unlock(lock);
-                    int inv_rc = bm_cache_invalidate_nowait(path);
-                    if (inv_rc < 0)
-                        return NULL;
-                    if (++admission_retries > BM_OPEN_ADMISSION_RETRIES) {
-                        errno = EBUSY;
-                        return NULL;
-                    }
-                    bm_admission_backoff();
+                    if (replaced < 0) { errno = err; return NULL; }
+                    pthread_mutex_lock(&g_bm_cache_lock);
+                    int still = 0, inv_rc = 0;
+                    slot = bm_cache_probe(path, &still);
+                    if (still)
+                        inv_rc = bm_cache_drop_slot(slot, CACHE_DROP_DISCARD, 1);
+                    err = errno;
+                    pthread_mutex_unlock(&g_bm_cache_lock);
+                    if (inv_rc < 0) { errno = err; return NULL; }
                     goto retry_bm_acquire;
                 }
                 atomic_store_explicit(&e->validated_publish_generation,
@@ -1198,13 +1239,9 @@ retry_bm_acquire:;
         /* Slot was evicted+reused while we were blocked on the rwlock. */
         bm_test_note_entry_unlock();
         pthread_rwlock_unlock(lock);
-        if (++retries >= 4) {
-            slot = -1; found = 0;
-            pthread_mutex_lock(&g_bm_cache_lock);
-            break;
-        }
         pthread_mutex_lock(&g_bm_cache_lock);
     }
+    pthread_mutex_unlock(&g_bm_cache_lock);
 
     /* Cache-miss path: load from disk + install into the slot. Capture the
        publication generation immediately before opening the pathname — not
@@ -1214,98 +1251,25 @@ retry_bm_acquire:;
     int fd; uint8_t *map; size_t sz; struct BmHeader hdr;
     uint64_t opened_generation = atomic_load_explicit(
         &g_bm_publish_generation, memory_order_acquire);
-    if (bm_file_open_mmap(path, &fd, &map, &sz, &hdr) != 0) {
-        pthread_mutex_unlock(&g_bm_cache_lock);
+    if (bm_file_open_mmap(path, &fd, &map, &sz, &hdr) != 0)
         return NULL;
-    }
-
-    if (slot < 0 || g_bm_cache_count >= g_bm_cache_slots / 2) {
-        slot = -1;
-        int evicted = 0;
-        int first_error = 0;
-        int wait_candidate = -1;
-        uint64_t floor_ts = 0;
-        for (int attempt = 0; attempt < g_bm_cache_slots; attempt++) {
-            int lru = -1;
-            uint64_t oldest = UINT64_MAX;
-            for (int i = 0; i < g_bm_cache_slots; i++) {
-                if (g_bm_cache[i].used &&
-                    g_bm_cache[i].last_access >= floor_ts &&
-                    g_bm_cache[i].last_access < oldest) {
-                    oldest = g_bm_cache[i].last_access;
-                    lru = i;
-                }
-            }
-            if (lru < 0) break;
-            int drop_rc = bm_cache_drop_slot(lru, 0);
-            if (drop_rc > 0) {
-                evicted = 1;
-                break;
-            }
-            if (drop_rc < 0 && first_error == 0) first_error = errno;
-            if (drop_rc == 0 && wait_candidate < 0) wait_candidate = lru;
-            floor_ts = oldest + 1;
-        }
-        if (!evicted && writer && wait_candidate >= 0) {
-            int drop_rc = bm_cache_drop_slot(wait_candidate, 1);
-            if (drop_rc > 0) {
-                evicted = 1;
-            } else if (drop_rc < 0) {
-                /* A selected blocking-wait failure overrides any earlier try
-                   error and is returned promptly — never retried. */
-                first_error = errno;
-            }
-            /* drop_rc == 0 (identity changed under the lock): retain any
-               earlier try error; only when no error exists does the changed
-               identity retry. */
-        }
-        if (!evicted && first_error != 0) {
-            /* Readers and writers alike: a returned acquisition error with
-               no successful eviction fails the open with that exact error
-               (the selected writer wait's error took precedence above). */
-            int saved_error = first_error;
-            pthread_mutex_unlock(&g_bm_cache_lock);
-            munmap(map, sz);
-            close(fd);
-            errno = saved_error;
-            return NULL;
-        }
-        if (evicted) {
-            /* Eviction unlocked the table: another thread may have installed
-               this path meanwhile. */
-            int refound = 0;
-            slot = bm_cache_probe(path, &refound);
-            if (refound) {
-                pthread_mutex_unlock(&g_bm_cache_lock);
-                munmap(map, sz);
-                close(fd);
-                if (++admission_retries > BM_OPEN_ADMISSION_RETRIES) {
-                    errno = EBUSY;
-                    return NULL;
-                }
-                bm_admission_backoff();
-                goto retry_bm_acquire;
-            }
-        }
-    }
-
-    if (slot < 0) {
-        /* Saturated with no error: dispose the private mapping and retry
-           admission under the shared budget; never fall back to an uncached
-           handle. */
-        pthread_mutex_unlock(&g_bm_cache_lock);
-        munmap(map, sz);
-        close(fd);
-        if (++admission_retries > BM_OPEN_ADMISSION_RETRIES) {
-            errno = EBUSY;
-            return NULL;
-        }
-        bm_admission_backoff();
-        goto retry_bm_acquire;
-    }
 
     BitmapShard *bm = calloc(1, sizeof(*bm));
-    if (!bm) { munmap(map, sz); close(fd); pthread_mutex_unlock(&g_bm_cache_lock); return NULL; }
+    if (!bm) { munmap(map, sz); close(fd); errno = ENOMEM; return NULL; }
+
+    pthread_mutex_lock(&g_bm_cache_lock);
+    slot = slottab_admit(&g_bm_cache_tab, bm_path_hash(path), path,
+                         &g_bm_cache_count, &g_bm_cache_ops, &found);
+    if (found || slot < 0) {
+        /* Installed by another thread, or no slot left to reserve. */
+        int err = errno;
+        pthread_mutex_unlock(&g_bm_cache_lock);
+        free(bm);
+        munmap(map, sz);
+        close(fd);
+        if (slot < 0) { errno = err; return NULL; }
+        goto retry_bm_acquire;
+    }
 
     BmCacheEntry *e = &g_bm_cache[slot];
     strncpy(e->path, path, PATH_MAX - 1);
@@ -1319,10 +1283,12 @@ retry_bm_acquire:;
     atomic_store_explicit(&e->validated_publish_generation,
                           opened_generation, memory_order_release);
     atomic_store_explicit(&e->used, 1, memory_order_relaxed);
-    pathidx_insert(&g_bm_cache_ix, bm_path_hash(path), slot);
+    slottab_insert(&g_bm_cache_tab, bm_path_hash(path), slot);
+    g_bm_cache_slots = g_bm_cache_tab.used_hi;
     e->last_access = __atomic_add_fetch(&g_bm_cache_clock, 1, __ATOMIC_RELAXED);
     g_bm_cache_count++;
     pthread_rwlock_t *lock = &e->rwlock;
+    pthread_rwlock_unlock(lock);
     pthread_mutex_unlock(&g_bm_cache_lock);
 
     /* Take the per-entry rwlock AFTER releasing the table mutex — same
@@ -1333,6 +1299,7 @@ retry_bm_acquire:;
        against that. Verify-and-retry exactly like the hit path handles the
        resulting window where a concurrent evictor can steal this slot
        before we lock it. */
+    lockrule_check(LR_BM, path);
     int fill_rc = bm_entry_lock_call(writer ? BM_TEST_LOCK_FILL_WR
                                             : BM_TEST_LOCK_FILL_RD,
                                      writer ? pthread_rwlock_wrlock
@@ -1348,18 +1315,13 @@ retry_bm_acquire:;
         errno = fill_rc;
         return NULL;
     }
-    if (!e->used || strcmp(e->path, path) != 0) {
-        /* Stolen by a concurrent evictor; they now own disposing our
-           fd/map (the installed resources stay cache-owned). Retry under
-           the shared admission budget. */
+    if (!e->used || strcmp(e->path, path) != 0 || e->fd != fd ||
+        e->map != map || e->map_size != sz) {
+        /* Evicted meanwhile (the evictor disposed of this fd and map), maybe
+           refilled with another mapping of the file. Retry. */
         bm_test_note_entry_unlock();
         pthread_rwlock_unlock(lock);
         free(bm);
-        if (++admission_retries > BM_OPEN_ADMISSION_RETRIES) {
-            errno = EBUSY;
-            return NULL;
-        }
-        bm_admission_backoff();
         goto retry_bm_acquire;
     }
 
@@ -1368,7 +1330,7 @@ retry_bm_acquire:;
     bm->fd = fd;
     bm->mmap_ptr = map;
     bm->mmap_size = sz;
-    bm->hdr = hdr;
+    memcpy(&bm->hdr, map, sizeof(struct BmHeader));   /* may be remapped in place */
     snprintf(bm->path, sizeof(bm->path), "%s", path);
 #ifdef TEST_BUILD
     if (writer) bm_lock_order_trace(bm->path, '+');
@@ -1391,7 +1353,10 @@ BitmapShard *bm_open(const char *path, uint32_t slots, int create,
        The removed global publication gate used to wrap this; cache
        visibility is now enforced by the publication generation + inode
        validation described above bm_open_impl. */
-    return bm_open_impl(path, slots, create, bool_fastpath, max_values, writer);
+    BitmapShard *bm = bm_open_impl(path, slots, create, bool_fastpath,
+                                   max_values, writer);
+    if (bm && bm->slot >= 0) lockrule_add(LR_BM, path);
+    return bm;
 }
 
 BitmapShard *bm_open_private(const char *path, uint32_t slots,
@@ -1464,6 +1429,7 @@ int bm_close_checked(BitmapShard *bm) {
         if (bm->writer) bm_lock_order_trace(bm->path, '-');
 #endif
         bm_test_note_entry_unlock();
+        lockrule_remove(LR_BM, bm->path);
         int rc = pthread_rwlock_unlock(&g_bm_cache[bm->slot].rwlock);
         if (rc != 0) saved_errno = rc;
     } else {
@@ -1549,7 +1515,7 @@ static int bm_dict_add(BitmapShard *bm, const uint8_t *value, size_t vlen) {
 
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s.tmp", bm->path);
-    int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fd = open_shed(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
     if (bm_reserve_blocks(fd, total) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
 
@@ -1810,7 +1776,7 @@ int bm_grow(BitmapShard *bm, uint32_t new_slots) {
 
     char tmp[1024];
     snprintf(tmp, sizeof(tmp), "%s.tmp", bm->path);
-    int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fd = open_shed(tmp, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
     if (bm_reserve_blocks(fd, total) != 0) { int e = errno; close(fd); unlink(tmp); errno = e; return -1; }
 
@@ -1877,7 +1843,7 @@ int bm_slotmap_prepare(BitmapShard *bm, uint32_t new_slots,
     int fd = -1;
     uint8_t *obuf = malloc(nhdr.stride);
     if (!obuf) { saved = ENOMEM; goto fail; }
-    fd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    fd = open_shed(tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { saved = errno; goto fail; }
     if (ftruncate(fd, (off_t)total) != 0) { saved = errno; goto fail; }
     if (pwrite(fd, &nhdr, sizeof(nhdr), 0) != (ssize_t)sizeof(nhdr)) {
@@ -1940,7 +1906,7 @@ int bm_slotmap_stage(BitmapShard *bm, const char *tmp_path, BmSlotmapStage *st) 
     }
     st->src = NULL;
     st->len = 0;
-    int tfd = open(tmp_path, O_RDONLY);
+    int tfd = open_shed(tmp_path, O_RDONLY);
     if (tfd < 0) return -1;
     struct stat ts;
     if (fstat(tfd, &ts) != 0 || ts.st_size < (off_t)sizeof(struct BmHeader)) {
@@ -1950,7 +1916,7 @@ int bm_slotmap_stage(BitmapShard *bm, const char *tmp_path, BmSlotmapStage *st) 
         return -1;
     }
     size_t len = (size_t)ts.st_size;
-    void *src = mmap(NULL, len, PROT_READ, MAP_SHARED, tfd, 0);
+    void *src = mmap_shed(NULL, len, PROT_READ, MAP_SHARED, tfd, 0);
     int saved = errno;
     close(tfd);
     if (src == MAP_FAILED) { errno = saved; return -1; }
@@ -1989,7 +1955,7 @@ int bm_slotmap_stage(BitmapShard *bm, const char *tmp_path, BmSlotmapStage *st) 
         }
         /* Map the larger window before dropping the old one so a failure
            leaves the handle and the cache entry exactly as they were. */
-        void *nm = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, bm->fd, 0);
+        void *nm = mmap_shed(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, bm->fd, 0);
         if (nm == MAP_FAILED) {
             saved = errno;
             munmap(src, len);
@@ -2081,7 +2047,7 @@ int bm_file_is_corrupt(const char *path) {
        pread (header, then the header+dictionary prefix) rather than mapping
        the file: a concurrent truncation can then only shorten a read, never
        fault. */
-    int fd = open(path, O_RDONLY);
+    int fd = open_shed(path, O_RDONLY);
     if (fd < 0) return 0;
     struct stat st;
     struct BmHeader h;
@@ -2116,6 +2082,8 @@ int bm_handle_cached(const BitmapShard *bm) {
 }
 
 #ifdef TEST_BUILD
+const void *bm_test_map(const BitmapShard *bm) { return bm->mmap_ptr; }
+
 int bm_test_handle_fd(const BitmapShard *bm) { return bm ? bm->fd : -1; }
 
 /* Test-only damage helper for corruption-retirement regressions. Takes the

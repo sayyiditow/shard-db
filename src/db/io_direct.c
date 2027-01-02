@@ -264,7 +264,7 @@ int od_seek_data_trusted(int fd, const char *path) {
     /* mkstemp creates the file 0600 (glibc >= 2.0.7, musl, macOS) and it is
        unlinked at once; no umask change (process-global, racy across threads). */
     /* coverity[secure_temp] */
-    int pfd = mkstemp(tmpl);
+    int pfd = mkstemp_shed(tmpl);
     if (pfd < 0) return 0;
     (void)unlink(tmpl);
 
@@ -461,7 +461,7 @@ done:
 #define OD_MINCORE_SAMPLES 8
 static int file_is_resident(const char *path, int threshold_pct)
 {
-    int fd = open(path, O_RDONLY);
+    int fd = open_shed(path, O_RDONLY);
     if (fd < 0) return 0;
 
     struct stat st;
@@ -513,21 +513,21 @@ int od_open(const char *path)
        Threshold 80%: tolerates a few evicted pages at the edges of a large
        file without wrongly forcing O_DIRECT. */
     if (file_is_resident(path, 80))
-        return open(path, O_RDONLY);
+        return open_shed(path, O_RDONLY);
 #endif
 
 #if defined(__APPLE__)
-    fd = open(path, O_RDONLY);
+    fd = open_shed(path, O_RDONLY);
     if (fd < 0) return -1;
     (void)fcntl(fd, F_NOCACHE, 1);   /* best-effort; ignore failures */
     return fd;
 
 #elif defined(O_DIRECT) && O_DIRECT != 0
-    fd = open(path, O_RDONLY | O_DIRECT);
+    fd = open_shed(path, O_RDONLY | O_DIRECT);
     if (fd >= 0) return fd;
     /* EINVAL — filesystem doesn't support O_DIRECT (tmpfs, overlayfs …).
        Fall back to buffered + fadvise. */
-    fd = open(path, O_RDONLY);
+    fd = open_shed(path, O_RDONLY);
     if (fd < 0) return -1;
 #  ifdef POSIX_FADV_SEQUENTIAL
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL); /* best-effort; ignore failures */
@@ -536,7 +536,7 @@ int od_open(const char *path)
     return fd;
 
 #else
-    fd = open(path, O_RDONLY);
+    fd = open_shed(path, O_RDONLY);
     if (fd < 0) return -1;
 #  ifdef POSIX_FADV_SEQUENTIAL
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL); /* best-effort; ignore failures */

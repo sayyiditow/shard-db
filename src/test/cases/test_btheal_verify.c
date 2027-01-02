@@ -448,7 +448,7 @@ static int ow_count_cb(const char *v, size_t vl, const uint8_t h[16], BtOrderedW
 static int test_ordered_walk_damage(void) {
     ASSERT_EQ_INT(setup("ordwalk"), 0, "tmp dir");
     ASSERT_EQ_INT(build(2500), 0, "build");
-    BtOrderedRangeSpec spec = { .path = g_path, .min_val = NULL, .min_len = 0,
+    BtOrderedRangeSpec spec = { .file_idx = 0, .path = g_path, .min_val = NULL, .min_len = 0,
                                 .max_val = NULL, .max_len = 0, .tie_id = 0 };
     int n = 0;
     ASSERT_EQ_INT(btree_walk_ordered_ranges(&spec, 1, 0, ow_count_cb, &n), 0, "clean walk succeeds");

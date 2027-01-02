@@ -23,7 +23,7 @@ char *typed_schema_fields_json(const char *root,const char *object,
     if(ts&&(ts->nfields<0||ts->nfields>MAX_FIELDS)){errno=EILSEQ;return NULL;}
     char path[PATH_MAX];int pn=snprintf(path,sizeof(path),"%s/%s/fields.conf",root,object);
     if(pn<0||(size_t)pn>=sizeof(path)){errno=ENAMETOOLONG;return NULL;}
-    FILE *source=fopen(path,"r");
+    FILE *source=fopen_shed(path,"r");
     if(!source){
         if(errno==ENOENT&&(!ts||!ts->nfields)){
             char *empty=malloc(3);if(empty)memcpy(empty,"[]",3);return empty;
@@ -272,7 +272,7 @@ int typed_field_lines_parse(const char *json,char (**lines)[MAX_FIELD_DEF],int *
 char *typed_schema_indexes_json(const char *root,const char *object,size_t budget){
     char path[PATH_MAX];int n=snprintf(path,sizeof(path),"%s/%s/indexes/index.conf",root,object);
     if(n<0||(size_t)n>=sizeof(path)){errno=ENAMETOOLONG;return NULL;}
-    FILE *source=fopen(path,"r");
+    FILE *source=fopen_shed(path,"r");
     if(!source){if(errno!=ENOENT)return NULL;char *empty=malloc(3);if(empty)memcpy(empty,"[]",3);return empty;}
     FILE *out=tmpfile();if(!out){int e=errno;fclose(source);errno=e;return NULL;}
     int error=fputc('[',out)==EOF?EIO:0,printed=0,lineno=0;char *text=NULL;

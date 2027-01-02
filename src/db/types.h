@@ -739,6 +739,10 @@ struct IoJob;
 struct IoJob *parallel_io_start(void *(*fn)(void *), void *arg);
 void parallel_io_finish(struct IoJob *j);
 void parallel_for(void *(*fn)(void *), void *args, int n, size_t stride);
+/* For callers that hold a keyfile lock or writer gate. Its tasks take only
+   segment, btree and bitmap locks, and never wait on a pool. */
+void parallel_for_locked(void *(*fn)(void *), void *args, int n, size_t stride);
+int  parallel_in_lock_pool(void);
 /* Scoped inline dispatch (conditional-writes F2): while the depth is > 0
    on this thread, parallel_for and parallel_for_io run all sub-tasks
    inline on the calling thread — used while a slotcask writer reservation
@@ -2141,6 +2145,7 @@ void log_shutdown(void);
    on the stack). All daemon thread spawns should go through this. Returns
    pthread_create's rc. */
 int db_thread_create(pthread_t *tid, void *(*fn)(void *), void *arg);
+int shard_caches_init(void);
 
 /* match / criteria / CAS */
 int match_criterion(const char *val_str, const SearchCriterion *c);

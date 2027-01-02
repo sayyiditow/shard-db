@@ -3,7 +3,7 @@
  * Thirteen independent cases:
  *   test-bitmap-open-saturation        — a saturated cap16 cache must never
  *                                        hand back an uncached handle: the
- *                                        17th reader open fails NULL/EBUSY,
+ *                                        17th reader open succeeds cached,
  *                                        release-then-retry succeeds cached,
  *                                        and the no-cache fixtures keep
  *                                        their reader fallback / writer
@@ -1433,29 +1433,11 @@ static int bmf_saturation_child(void) {
 
     char path17[PATH_MAX];
     snprintf(path17, sizeof(path17), "%s/sat16.bm", base);
-    errno = 0;
     BitmapShard *bm17 = bm_open(path17, 0, 0, 0, 0, 0);
-    if (bm17 != NULL) {
-        int cached = bm_handle_cached(bm17);
-        bm_close(bm17);
-        BMF_CHECK(cached == 1, 6, "17th open must not be uncached");
-        BMF_CHECK(0, 7, "17th open must fail under a saturated cache");
-    }
-    BMF_CHECK(errno == EBUSY, 8, "saturation failure must report EBUSY");
-    bmf_stage("17th-rejected");
-
-    /* Release the most recently opened handle: the retry reuses its cache
-       slot (and that slot's rwlock) while held[0..14] stay held — the same
-       relative order they were taken in. Releasing held[0] instead makes
-       TSan see the reused slot lock re-taken after locks it preceded (a
-       lock-order false positive: one thread, readers only). */
-    bm_close(held[15]);
-    held[15] = NULL;
-    bm17 = bm_open(path17, 0, 0, 0, 0, 0);
-    BMF_CHECK(bm17 != NULL, 9, "retry after release must succeed");
-    BMF_CHECK(bm_handle_cached(bm17) == 1, 10, "post-release retry must be cached");
+    BMF_CHECK(bm17 != NULL, 6, "17th open succeeds while 16 are held");
+    BMF_CHECK(bm_handle_cached(bm17) == 1, 7, "17th open must be cached");
     BMF_CHECK(bm_test(bm17, (const uint8_t *)"v", 1, 3) == 1, 11,
-              "retry handle must read the file's data");
+              "17th handle must read the file's data");
     bm_close(bm17);
     bmf_stage("retry-cached-ok");
 
@@ -1579,7 +1561,6 @@ static int test_bitmap_open_saturation_run(void) {
     }
     ASSERT_EQ_INT(0, r.exit_code, "child exits 0");
     ASSERT_TRUE(strstr(r.stages, "seeded16-held") != NULL, "strstr(r.stages, 'seeded16-held') != NULL");
-    ASSERT_TRUE(strstr(r.stages, "17th-rejected") != NULL, "strstr(r.stages, '17th-rejected') != NULL");
     ASSERT_TRUE(strstr(r.stages, "retry-cached-ok") != NULL, "strstr(r.stages, 'retry-cached-ok') != NULL");
 
     if (bmf_run_child("nocache-reader", bmf_nocache_reader_child, &r) != 1 ||
@@ -1678,6 +1659,35 @@ static int bmf_publish_replacement(const char *base, const char *target,
     return 0;
 }
 
+/* Writer that blocks on the stale entry's hit-wr acquisition behind the
+ * holder, then validates and closes its own handle in this thread. */
+typedef struct {
+    const char *path;
+    int         writer;
+    pthread_t   tid;
+    atomic_int  done;
+    int         got;        /* 1 = handle returned */
+    int         cached;
+    int         reads_new;
+    int         err;
+} BmfStaleWriter;
+
+static void *bmf_stale_writer_main(void *arg) {
+    BmfStaleWriter *w = (BmfStaleWriter *)arg;
+    g_db = bmf_child_db;
+    errno = 0;
+    BitmapShard *wm = bm_open(w->path, 0, 0, 0, 0, w->writer);
+    w->err = errno;
+    if (wm) {
+        w->got = 1;
+        w->cached = bm_handle_cached(wm);
+        w->reads_new = bm_test(wm, (const uint8_t *)"new", 3, 0) == 1;
+        bm_close(wm);
+    }
+    atomic_store(&w->done, 1);
+    return NULL;
+}
+
 static int bmf_stale_reader_child(void) {
     char tmpl[128];
     snprintf(tmpl, sizeof(tmpl), "/tmp/shard-db-bmf-stale-%d-XXXXXX", getpid());
@@ -1697,59 +1707,31 @@ static int bmf_stale_reader_child(void) {
               "publication must succeed");
     bmf_stage("published");
 
-    errno = 0;
-    BitmapShard *rm = bm_open(target, 0, 0, 0, 0, 0);
-    if (rm != NULL) {
-        int cached = bm_handle_cached(rm);
-        bm_close(rm);
-        BMF_CHECK(cached == 1, 6, "busy stale entry must not yield an uncached handle");
-        BMF_CHECK(0, 7, "reacquire must fail while the old entry is busy");
-    }
-    BMF_CHECK(errno == EBUSY, 8, "stale-busy reacquire must report EBUSY");
-    BMF_CHECK(atomic_load(&h.holding) == 1, 9,
-              "the hold must still be live after the failed acquire");
-    bmf_stage("reacquire-bounded");
-
+    /* A reader of a replaced file waits for the old holder. */
+    int baseline = bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT);
+    BmfStaleWriter w;
+    memset(&w, 0, sizeof(w));
+    w.path = target;
+    atomic_init(&w.done, 0);
+    BMF_CHECK(db_thread_create(&w.tid, bmf_stale_writer_main, &w) == 0, 6,
+              "reader thread start");
+    for (int i = 0; i < 5000 &&
+         bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT) <= baseline; i++)
+        bmf_sleep_ms(2);
+    int entered = bm_test_lock_entered(BM_TEST_LOCK_DROP_WAIT) > baseline;
+    bmf_sleep_ms(200);
+    int early = atomic_load(&w.done);
     bmf_holder_release(&h);
-    rm = bm_open(target, 0, 0, 0, 0, 0);
-    BMF_CHECK(rm != NULL, 10, "post-release retry must succeed");
-    BMF_CHECK(bm_handle_cached(rm) == 1, 11, "post-release retry must be cached");
-    BMF_CHECK(bm_test(rm, (const uint8_t *)"new", 3, 0) == 1, 12,
-              "retry must serve the new inode's content");
-    if (rm) bm_close(rm);
+    pthread_join(w.tid, NULL);
+    BMF_CHECK(entered, 7, "the wait for the old holder must be observable");
+    BMF_CHECK(!early, 8, "no handle while the old entry is held");
+    BMF_CHECK(w.got == 1 && w.cached == 1, 9, "reader ends with a cached handle");
+    BMF_CHECK(w.reads_new == 1, 12, "reader handle must serve the new inode");
     bmf_stage("retry-new-inode");
 
     bmf_child_cache_teardown();
     bmf_rmtree_flat(base);
     return 0;
-}
-
-/* Writer that blocks on the stale entry's hit-wr acquisition behind the
- * holder, then validates and closes its own handle in this thread. */
-typedef struct {
-    const char *path;
-    pthread_t   tid;
-    atomic_int  done;
-    int         got;        /* 1 = handle returned */
-    int         cached;
-    int         reads_new;
-    int         err;
-} BmfStaleWriter;
-
-static void *bmf_stale_writer_main(void *arg) {
-    BmfStaleWriter *w = (BmfStaleWriter *)arg;
-    g_db = bmf_child_db;
-    errno = 0;
-    BitmapShard *wm = bm_open(w->path, 0, 0, 0, 0, 1);
-    w->err = errno;
-    if (wm) {
-        w->got = 1;
-        w->cached = bm_handle_cached(wm);
-        w->reads_new = bm_test(wm, (const uint8_t *)"new", 3, 0) == 1;
-        bm_close(wm);
-    }
-    atomic_store(&w->done, 1);
-    return NULL;
 }
 
 static int bmf_stale_writer_child(void) {
@@ -1778,6 +1760,7 @@ static int bmf_stale_writer_child(void) {
     BmfStaleWriter w;
     memset(&w, 0, sizeof(w));
     w.path = target;
+    w.writer = 1;
     atomic_init(&w.done, 0);
     BMF_CHECK(db_thread_create(&w.tid, bmf_stale_writer_main, &w) == 0, 6,
               "writer thread start");
@@ -1815,9 +1798,9 @@ static int bmf_stale_droptry_child(void) {
 
     BMF_CHECK(bmf_publish_replacement(base, target, "new") == 0, 5,
               "publication must succeed");
-    BMF_CHECK(bm_test_lock_failure_consumed(BM_TEST_LOCK_DROP_TRY) == 0, 6,
-              "no DROP_TRY fault may be consumed during publication");
-    bm_test_fail_lock_next(BM_TEST_LOCK_DROP_TRY, EINVAL);
+    BMF_CHECK(bm_test_lock_failure_consumed(BM_TEST_LOCK_DROP_WAIT) == 0, 6,
+              "no DROP_WAIT fault may be consumed during publication");
+    bm_test_fail_lock_next(BM_TEST_LOCK_DROP_WAIT, EINVAL);
     bmf_stage("fault-armed");
 
     errno = 0;
@@ -1828,8 +1811,8 @@ static int bmf_stale_droptry_child(void) {
         BMF_CHECK(cached == 1, 7, "no uncached handle may be returned");
         BMF_CHECK(0, 8, "injected retirement failure must fail the open");
     }
-    BMF_CHECK(errno == EINVAL, 9, "injected DROP_TRY error must surface exactly");
-    BMF_CHECK(bm_test_lock_failure_consumed(BM_TEST_LOCK_DROP_TRY) == 1, 10,
+    BMF_CHECK(errno == EINVAL, 9, "injected DROP_WAIT error must surface exactly");
+    BMF_CHECK(bm_test_lock_failure_consumed(BM_TEST_LOCK_DROP_WAIT) == 1, 10,
               "the fault must be consumed exactly once");
     BMF_CHECK(atomic_load(&h.holding) == 1, 11, "hold stays live");
     bmf_stage("fault-consumed");
@@ -1864,8 +1847,7 @@ static int test_bitmap_open_stale_publication_run(void) {
         if (i == 0) {
             ASSERT_TRUE(strstr(r.stages, "holder-live") != NULL, "strstr(r.stages, 'holder-live') != NULL");
             ASSERT_TRUE(strstr(r.stages, "published") != NULL, "strstr(r.stages, 'published') != NULL");
-            ASSERT_TRUE(strstr(r.stages, "reacquire-bounded") != NULL, "strstr(r.stages, 'reacquire-bounded') != NULL");
-            ASSERT_TRUE(strstr(r.stages, "retry-new-inode") != NULL, "strstr(r.stages, 'retry-new-inode') != NULL");
+            ASSERT_TRUE(strstr(r.stages, "retry-new-inode") != NULL, "reader reached the new file");
         }
         if (i == 2) {
             ASSERT_TRUE(strstr(r.stages, "fault-armed") != NULL, "strstr(r.stages, 'fault-armed') != NULL");

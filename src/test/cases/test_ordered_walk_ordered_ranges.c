@@ -91,9 +91,9 @@ static int test_range_merged_asc(void) {
 
     BtOrderedRangeSpec ranges[2] = {
         { .path = path_a, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0, .file_idx = 0 },
         { .path = path_b, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1, .file_idx = 1 },
     };
 
     CollectCtx ctx = {0};
@@ -137,9 +137,9 @@ static int test_range_merged_desc(void) {
 
     BtOrderedRangeSpec ranges[2] = {
         { .path = path_a, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0, .file_idx = 0 },
         { .path = path_b, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1, .file_idx = 1 },
     };
 
     CollectCtx ctx = {0};
@@ -181,9 +181,9 @@ static int test_range_different_bounds(void) {
     /* Range B: [06, 10] inclusive — should get 06, 07, 08, 09, 10 */
     BtOrderedRangeSpec ranges[2] = {
         { .path = path_a, .min_val = "03", .min_len = 2, .min_exclusive = 1,
-          .max_val = "07", .max_len = 2, .max_exclusive = 1, .tie_id = 0 },
+          .max_val = "07", .max_len = 2, .max_exclusive = 1, .tie_id = 0, .file_idx = 0 },
         { .path = path_b, .min_val = "06", .min_len = 2, .min_exclusive = 0,
-          .max_val = "10", .max_len = 2, .max_exclusive = 0, .tie_id = 1 },
+          .max_val = "10", .max_len = 2, .max_exclusive = 0, .tie_id = 1, .file_idx = 1 },
     };
 
     CollectCtx ctx = {0};
@@ -222,9 +222,9 @@ static int test_range_early_stop(void) {
 
     BtOrderedRangeSpec ranges[2] = {
         { .path = path_a, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0, .file_idx = 0 },
         { .path = path_b, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1, .file_idx = 1 },
     };
 
     CollectCtx ctx = {0};
@@ -284,9 +284,9 @@ static int test_range_release_resume(void) {
 
     BtOrderedRangeSpec ranges[2] = {
         { .path = path_a, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0, .file_idx = 0 },
         { .path = path_b, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1, .file_idx = 1 },
     };
 
     CollectCtx collect = {0};
@@ -368,9 +368,9 @@ static int test_range_failed_reopen_fails_walk(void) {
 
     BtOrderedRangeSpec ranges[2] = {
         { .path = path_a, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 0, .file_idx = 0 },
         { .path = path_b, .min_val = "", .min_len = 0, .min_exclusive = 0,
-          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1 },
+          .max_val = "\xff", .max_len = 1, .max_exclusive = 0, .tie_id = 1, .file_idx = 1 },
     };
 
     FailedReopenCtx ctx = {0};

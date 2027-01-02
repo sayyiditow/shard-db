@@ -108,7 +108,7 @@ static int cached(int seg, const char *path) {
 static int fail_eviction_save(int seg, const char *path) {
     if (seg) {
         SlotcaskSegHandle h;
-        CHECK(segcache_acquire(&h, path, 0, 0, 1) == 0, 30);
+        CHECK(segcache_acquire(&h, path, 0, 0) == 0, 30);
         atomic_store(&g_db->segcache[h.slot].dirty, 1);
         segcache_release(&h);
     } else {
@@ -124,7 +124,7 @@ static int fail_eviction_save(int seg, const char *path) {
         snprintf(p, sizeof(p), "%s/other%02d", g_root, i);
         if (seg) {
             SlotcaskSegHandle h;
-            CHECK(segcache_acquire(&h, p, 1, 0, 1) == 0, 32);
+            CHECK(segcache_acquire(&h, p, 1, 0) == 0, 32);
             segcache_release(&h);
         } else {
             SlotcaskKfHandle h;

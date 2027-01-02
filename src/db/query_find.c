@@ -165,6 +165,142 @@ int scan_shards_v2_o_direct(SlotcaskDb *db, scan_callback cb, void *ctx) {
     return 0;
 }
 
+/* ── scan for joins: copy a chunk of rows, release, then visit ── */
+
+#ifdef TEST_BUILD
+static void (*g_join_chunk_hook)(void *);
+static void *g_join_chunk_ctx;
+
+void shard_db_test_set_join_chunk_hook(void (*fn)(void *), void *ctx) {
+    g_join_chunk_hook = fn;
+    g_join_chunk_ctx = ctx;
+}
+#endif
+
+typedef struct { size_t off; uint32_t vlen; uint16_t klen; uint8_t hdr2; uint8_t hash[16]; } JoinRow;
+
+typedef struct {
+    JoinRow *rows;
+    size_t n;
+    uint8_t *data;
+    size_t len, cap;
+    int error;
+} JoinChunk;
+
+static int join_copy_cb(size_t idx, const uint8_t hash[16], const void *key,
+                        size_t klen, const void *value, size_t vlen,
+                        uint8_t hdr2, void *raw) {
+    (void)idx;
+    JoinChunk *c = raw;
+    size_t need = klen + vlen;
+    if (need > c->cap - c->len) {
+        size_t cap = c->cap ? c->cap : 4096;
+        while (need > cap - c->len) cap *= 2;
+        uint8_t *nd = realloc(c->data, cap);
+        if (!nd) { c->error = ENOMEM; return 1; }
+        c->data = nd;
+        c->cap = cap;
+    }
+    JoinRow *r = &c->rows[c->n++];
+    r->off = c->len;
+    r->klen = (uint16_t)klen;
+    r->vlen = (uint32_t)vlen;
+    r->hdr2 = hdr2;
+    memcpy(r->hash, hash, 16);
+    /* Key and value stay contiguous: the visitor derives one from the other. */
+    memcpy(c->data + c->len, key, klen);
+    memcpy(c->data + c->len + klen, value, vlen);
+    c->len += need;
+    return 0;
+}
+
+typedef struct {
+    SlotcaskDb *db;
+    int kf_shard_id;
+    size_t chunk;
+    V2ScanWrap *wrap;
+    int *stop_flag;
+    FILE *parent_out;
+    int scan_errno;
+} JoinScanArg;
+
+static void *join_scan_worker(void *raw) {
+    JoinScanArg *a = raw;
+    g_out = a->parent_out ? a->parent_out : stdout;
+    if (__atomic_load_n(a->stop_flag, __ATOMIC_ACQUIRE)) return NULL;
+    uint8_t (*hashes)[16] = NULL;
+    size_t nh = 0;
+    JoinChunk c = {0};
+    if (slotcask_kf_shard_live_hashes(a->db, a->kf_shard_id, &hashes, &nh) != 0)
+        goto failed;
+    if (nh == 0) return NULL;
+    c.rows = malloc(a->chunk * sizeof(*c.rows));
+    if (!c.rows) { errno = ENOMEM; goto failed; }
+    for (size_t at = 0; at < nh; at += a->chunk) {
+        if (__atomic_load_n(a->stop_flag, __ATOMIC_ACQUIRE)) break;
+        size_t n = nh - at < a->chunk ? nh - at : a->chunk;
+        c.n = 0;
+        c.len = 0;
+        if (slotcask_kf_shard_fetch_checked(a->db, a->kf_shard_id,
+                (const uint8_t (*)[16])(hashes + at), n, join_copy_cb, &c) != 0)
+            goto failed;
+        if (c.error) { errno = c.error; goto failed; }
+#ifdef TEST_BUILD
+        if (g_join_chunk_hook) g_join_chunk_hook(g_join_chunk_ctx);
+#endif
+        /* No handle is held here, so the visitor may look up other records. */
+        for (size_t i = 0; i < c.n; i++) {
+            const JoinRow *r = &c.rows[i];
+            if (v2_scan_wrap_cb(r->hash, c.data + r->off, r->klen,
+                                c.data + r->off + r->klen, r->vlen, r->hdr2,
+                                a->wrap) != 0) {
+                __atomic_store_n(a->stop_flag, 1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    }
+    goto done;
+failed:
+    a->scan_errno = errno ? errno : EIO;
+    __atomic_store_n(a->stop_flag, 1, __ATOMIC_RELEASE);
+done:
+    free(c.rows);
+    free(c.data);
+    free(hashes);
+    return NULL;
+}
+
+int scan_shards_v2_join(SlotcaskDb *db, scan_callback cb, void *ctx) {
+    if (!db || db->num_shards <= 0) return 0;
+
+    V2ScanWrap wrap = { cb, ctx };
+    int stop_flag = 0;
+    int workers = parallel_io_pool_size();
+    if (workers > db->num_shards) workers = db->num_shards;
+    if (workers < 1) workers = 1;
+    /* The copied rows of all workers stay within about an eighth of the query
+       budget (one row per worker at the least). The shard's list of record
+       hashes comes on top. */
+    size_t chunk = g_query_buffer_max_bytes / 8 / (size_t)workers /
+                   (size_t)(db->slot_size > 0 ? db->slot_size : 1);
+    if (chunk < 1) chunk = 1;
+    if (chunk > 1024) chunk = 1024;
+
+    JoinScanArg *args = calloc((size_t)db->num_shards, sizeof(*args));
+    if (!args) { errno = ENOMEM; return -1; }
+    for (int s = 0; s < db->num_shards; s++)
+        args[s] = (JoinScanArg){ .db = db, .kf_shard_id = s, .chunk = chunk,
+                                 .wrap = &wrap, .stop_flag = &stop_flag,
+                                 .parent_out = g_out };
+    parallel_for_io(join_scan_worker, args, db->num_shards, sizeof(*args));
+    int scan_errno = 0;
+    for (int s = 0; s < db->num_shards && !scan_errno; s++)
+        scan_errno = args[s].scan_errno;
+    free(args);
+    if (scan_errno) { errno = scan_errno; return -1; }
+    return 0;
+}
+
 /* ── inline-match scan dispatcher (zero-callback, direct match_typed) ── */
 
 /* Match callback for the Kf-driven inline-match scan. The value pointer
@@ -637,7 +773,7 @@ int packed_read_decl_lines(const char *obj_dir, char ***lines_out, size_t *n_out
     *n_out = 0;
     char path[PATH_MAX];
     if (snprintf(path, sizeof(path), "%s/fields.conf", obj_dir) >= (int)sizeof(path)) return -1;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return -1;
     char **v = calloc(MAX_FIELDS, sizeof(char *));
     size_t n = 0;
@@ -1164,6 +1300,8 @@ static void rebuild_insert_fail_text(V2RebuildCtx *ctx, int e) {
 #define REBUILD_BATCH_TOTAL_BYTES   ((size_t)32 << 20)
 #define REBUILD_BATCH_MAX_RECORDS   ((size_t)4096)
 #define REBUILD_BATCH_MIN_RECORDS   ((size_t)32)
+#define REBUILD_FLUSH_SHARD 1
+#define REBUILD_FLUSH_ALL   2
 
 typedef struct {
     size_t   key_off, val_off;
@@ -1190,6 +1328,8 @@ struct RebuildBatch {
     size_t            total_bytes;
     int               failed;
     uint64_t          inserted;
+    int               pending;        /* REBUILD_FLUSH_*, set while walking */
+    size_t            pending_shard;
 };
 
 static size_t rebuild_batch_cap_for(size_t nshards) {
@@ -1310,6 +1450,16 @@ static int rebuild_batch_flush_all(V2RebuildCtx *ctx) {
     return 0;
 }
 
+static int rebuild_paced_flush(void *raw) {
+    V2RebuildCtx *ctx = raw;
+    RebuildBatch *b = ctx->batch;
+    int what = b->pending;
+    b->pending = 0;
+    if (what == REBUILD_FLUSH_SHARD)
+        return rebuild_batch_flush_shard(ctx, b->pending_shard);
+    return rebuild_batch_flush_all(ctx);
+}
+
 static int rebuild_batch_add(V2RebuildCtx *ctx, const void *key, size_t klen,
                              const void *value, size_t vlen, uint8_t hdr2) {
     RebuildBatch *b = ctx->batch;
@@ -1330,10 +1480,6 @@ static int rebuild_batch_add(V2RebuildCtx *ctx, const void *key, size_t klen,
     compute_hash_raw((const char *)key, klen, hash);
     int shard = compute_record_shard(hash, b->db->num_shards);
     size_t need = klen + (size_t)vlen;
-    if (b->total_bytes > 0 &&
-        b->total_bytes + need > REBUILD_BATCH_TOTAL_BYTES) {
-        if (rebuild_batch_flush_all(ctx) != 0) return -1;
-    }
     RebuildShardBatch *sb = &b->shards[shard];
     if (sb->n >= sb->qcap) {
         size_t ncap = sb->qcap ? sb->qcap * 2 : 16;
@@ -1383,11 +1529,17 @@ static int rebuild_batch_add(V2RebuildCtx *ctx, const void *key, size_t klen,
     sb->n++;
     sb->dlen += need;
     b->total_bytes += need;
-    if (sb->n >= b->per_shard_cap ||
-        b->total_bytes >= REBUILD_BATCH_TOTAL_BYTES) {
-        if (rebuild_batch_flush_shard(ctx, (size_t)shard) != 0) return -1;
+    /* The write-out runs later, with no handle on the old files held. */
+    if (b->total_bytes > REBUILD_BATCH_TOTAL_BYTES) {
+        b->pending = REBUILD_FLUSH_ALL;
+    } else if (sb->n >= b->per_shard_cap ||
+               b->total_bytes >= REBUILD_BATCH_TOTAL_BYTES) {
+        b->pending = REBUILD_FLUSH_SHARD;
+        b->pending_shard = (size_t)shard;
+    } else {
+        return 0;
     }
-    return 0;
+    return 2;
 }
 
 /* v2_rebuild_walk_cb's slot_changed branch for packed objects. */
@@ -1408,9 +1560,9 @@ static int packed_rebuild_walk(V2RebuildCtx *ctx, const void *key, size_t klen,
     uint8_t new_hdr2 = typed_schema_hdr2(ctx->new_ts);
     int qrc = rebuild_batch_add(ctx, key, klen, out, outlen, new_hdr2);
     free(out);
-    if (qrc != 0) return 1;
+    if (qrc < 0) return 1;
     ctx->live_count++;
-    return 0;
+    return qrc;
 }
 
 /* Read-only walk used by edit-field's pre-flight and dry_run. */
@@ -1533,9 +1685,10 @@ int v2_rebuild_walk_cb(const uint8_t hash16[16],
         /* Layout unchanged (e.g., splits-only resplit/compact with no
            tombstoned fields). Re-insert the record bytes verbatim — the
            generation flag travels with the record in byte 19. */
-        if (rebuild_batch_add(ctx, key, klen, value, vlen, hdr2) != 0) return 1;
+        int qrc = rebuild_batch_add(ctx, key, klen, value, vlen, hdr2);
+        if (qrc < 0) return 1;
         ctx->live_count++;
-        return 0;
+        return qrc;
     }
 
     return packed_rebuild_walk(ctx, key, klen, value, vlen, hdr2);
@@ -1548,7 +1701,7 @@ void rebuild_test_pause(const char *obj_dir, const char *phase) {
     int n = snprintf(marker, sizeof(marker), "%s/.rebuild-test-%s.active",
                      obj_dir, phase);
     if (n < 0 || n >= (int)sizeof(marker)) return;
-    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open_shed(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) close(fd);
     int remaining = g_rebuild_test_pause_ms;
     while (remaining > 0) {
@@ -1587,7 +1740,7 @@ static int rebuild_bitmap_indexes(const char *db_root, const char *object,
     char ic_path[PATH_MAX];
     if (snprintf(ic_path, sizeof(ic_path), "%s/%s/indexes/index.conf",
                  db_root, object) >= (int)sizeof(ic_path)) return -1;
-    FILE *ic = fopen(ic_path, "r");
+    FILE *ic = fopen_shed(ic_path, "r");
     if (!ic) return errno == ENOENT ? 0 : -1;
     size_t cap = (size_t)MAX_FIELDS * 520 + 8;
     char *json = malloc(cap);
@@ -1648,7 +1801,7 @@ static int rebuild_bitmap_indexes(const char *db_root, const char *object,
         }
         snprintf(json + pos, cap - pos, "]");
         FILE *saved_out = g_out;
-        FILE *devnull = fopen("/dev/null", "w");
+        FILE *devnull = fopen_shed("/dev/null", "w");
         if (!devnull) {   /* never let the helper's own reply reach the client */
             free(json);
             return -1;
@@ -1844,7 +1997,12 @@ int rebuild_object_v2(const char *db_root, const char *object,
         failure = "Failed to allocate rebuild batch state";
         goto txn_fail;
     }
-    slotcask_walk_live(&legacy_db, v2_rebuild_walk_cb, &walk_ctx);
+    if (slotcask_walk_live_paced(&legacy_db, v2_rebuild_walk_cb,
+                                 rebuild_paced_flush, &walk_ctx) != 0 &&
+        !walk_ctx.error) {
+        rebuild_insert_fail_text(&walk_ctx, errno);
+        walk_ctx.error = 1;
+    }
     if (!walk_ctx.error && rebuild_batch_flush_all(&walk_ctx) != 0)
         walk_ctx.error = 1;
     if (!walk_ctx.error && rebuild_batch.inserted != walk_ctx.live_count) {
@@ -1888,8 +2046,8 @@ int rebuild_object_v2(const char *db_root, const char *object,
         snprintf(fpath,     sizeof(fpath),     "%s/fields.conf", obj_dir);
         snprintf(fpath_new, sizeof(fpath_new), "%s/fields.conf.new", obj_dir);
 
-        FILE *fin = fopen(fpath, "r");
-        FILE *fout = fopen(fpath_new, "w");
+        FILE *fin = fopen_shed(fpath, "r");
+        FILE *fout = fopen_shed(fpath_new, "w");
         if (!fin || !fout) {
             if (fin) fclose(fin);
             if (fout) fclose(fout);
@@ -2590,7 +2748,7 @@ static int open_upload_tmp(const char *dest, char *tmp_out, size_t tmp_cap) {
             n = snprintf(tmp_out, tmp_cap, ".upload-tmp.%d.%llu",
                          (int)getpid(), (unsigned long long)nonce);
         if (n < 0 || (size_t)n >= tmp_cap) { errno = ENAMETOOLONG; return -1; }
-        int fd = open(tmp_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        int fd = open_shed(tmp_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
         if (fd >= 0) return fd;
         if (errno != EEXIST) return -1;
     }
@@ -2605,7 +2763,7 @@ int cmd_put_file(const char *db_root, const char *object, const char *src) {
        syscalls. The fd binds us to a specific inode for the rest of the
        function. O_NONBLOCK keeps a FIFO source from wedging the worker; it
        is cleared once fstat has confirmed a regular file. */
-    int sfd = open(src, O_RDONLY | O_NONBLOCK);
+    int sfd = open_shed(src, O_RDONLY | O_NONBLOCK);
     if (sfd < 0) {
         if (errno == ENOENT)
             OUT_ERR_ESC("{\"error\":\"source file not found: %s\"}\n", src);
@@ -2840,7 +2998,7 @@ int cmd_get_file_b64(const char *db_root, const char *object, const char *filena
         return 1;
     }
 
-    int fd = open(dest, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    int fd = open_shed(dest, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) {
         /* O_NOFOLLOW: a symlink placed in files/ is not followed. ELOOP is
            reported as a non-regular file; anything else keeps the historical
@@ -3014,7 +3172,7 @@ int cmd_list_files(const char *db_root, const char *object,
     char files_dir[PATH_MAX];
     snprintf(files_dir, sizeof(files_dir), "%s/%s/files", db_root, object);
 
-    DIR *d1 = opendir(files_dir);
+    DIR *d1 = opendir_shed(files_dir);
     if (!d1) {
         /* No files dir = no files. Not an error. */
         OUT("{\"files\":[],\"total\":0,\"offset\":%d,\"limit\":%d}\n", offset, limit);

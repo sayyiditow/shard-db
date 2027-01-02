@@ -34,6 +34,7 @@
  */
 
 #include "types.h"
+#include "slottab.h"
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
@@ -244,6 +245,109 @@ int parallel_pool_size(void) { return g_pool_running ? g_pool_nthreads : 0; }
    the same function inline when there is a single task. */
 int parallel_in_pool_worker(void) { return t_in_pool_worker != 0; }
 
+/* Lock-holder pool. A thread that holds a keyfile lock or writer gate must not
+   wait on the shared pools: their workers can be blocked on that very lock.
+   Tasks given to parallel_for_locked take only segment, btree and bitmap locks,
+   never a keyfile, writer gate or object lock, and never wait on a pool. */
+#define LOCK_QUEUE_CAP 8192
+static PoolTask   g_lk_queue[LOCK_QUEUE_CAP];
+static int        g_lk_q_head = 0, g_lk_q_tail = 0, g_lk_q_count = 0;
+static pthread_mutex_t g_lk_q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_lk_q_not_empty = PTHREAD_COND_INITIALIZER;
+static pthread_t *g_lk_threads = NULL;
+static int        g_lk_nthreads = 0;
+static _Atomic int g_lk_running = 0;
+static __thread int t_in_lock_pool = 0;
+
+int parallel_in_lock_pool(void) { return t_in_lock_pool != 0; }
+
+static void *lock_pool_worker(void *arg) {
+    (void)arg;
+    t_in_lock_pool = 1;
+    lockrule_lock_pool_thread();
+    while (1) {
+        pthread_mutex_lock(&g_lk_q_lock);
+        while (g_lk_q_count == 0 && g_lk_running)
+            pthread_cond_wait(&g_lk_q_not_empty, &g_lk_q_lock);
+        if (g_lk_q_count == 0) { pthread_mutex_unlock(&g_lk_q_lock); return NULL; }
+        PoolTask t = g_lk_queue[g_lk_q_head];
+        g_lk_q_head = (g_lk_q_head + 1) % LOCK_QUEUE_CAP;
+        g_lk_q_count--;
+        pthread_mutex_unlock(&g_lk_q_lock);
+        g_db = t.db ? t.db : g_shard_db_instance;
+        t_in_pool_worker = 1;
+        run_task_finish(t);
+        t_in_pool_worker = 0;
+    }
+}
+
+static void lock_pool_init(int nthreads) {
+    if (g_lk_running) return;
+    g_lk_threads = malloc((size_t)nthreads * sizeof(pthread_t));
+    if (!g_lk_threads) return;          /* submits then run inline */
+    g_lk_nthreads = nthreads;
+    g_lk_running = 1;
+    for (int i = 0; i < nthreads; i++)
+        db_thread_create(&g_lk_threads[i], lock_pool_worker, NULL);
+}
+
+static void lock_pool_shutdown(void) {
+    if (!g_lk_running) return;
+    pthread_mutex_lock(&g_lk_q_lock);
+    g_lk_running = 0;
+    pthread_cond_broadcast(&g_lk_q_not_empty);
+    pthread_mutex_unlock(&g_lk_q_lock);
+    for (int i = 0; i < g_lk_nthreads; i++)
+        pthread_join(g_lk_threads[i], NULL);
+    free(g_lk_threads);
+    g_lk_threads = NULL;
+    g_lk_nthreads = 0;
+}
+
+void parallel_for_locked(void *(*fn)(void *), void *args, int n, size_t stride) {
+    if (n <= 0) return;
+    if (!g_lk_running || n == 1 || t_in_pool_worker || t_parallel_inline_depth) {
+        for (int i = 0; i < n; i++) fn((char *)args + (size_t)i * stride);
+        return;
+    }
+    lockrule_queue_locked();
+
+    PoolGroup group;
+    pthread_mutex_init(&group.mu, NULL);
+    pthread_cond_init(&group.cv, NULL);
+    atomic_init(&group.remaining, n);
+    atomic_init(&group.finishing, 0);
+
+    int queued = 0;
+    pthread_mutex_lock(&g_lk_q_lock);
+    while (queued < n && g_lk_q_count < LOCK_QUEUE_CAP) {
+        g_lk_queue[g_lk_q_tail] =
+            (PoolTask){ fn, (char *)args + (size_t)queued * stride, &group, g_db };
+        g_lk_q_tail = (g_lk_q_tail + 1) % LOCK_QUEUE_CAP;
+        g_lk_q_count++;
+        queued++;
+        pthread_cond_signal(&g_lk_q_not_empty);
+    }
+    pthread_mutex_unlock(&g_lk_q_lock);
+
+    /* Full queue: never wait for space while holding locks. */
+    int was = t_in_pool_worker;
+    t_in_pool_worker = 1;
+    for (int i = queued; i < n; i++)
+        run_task_finish((PoolTask){ fn, (char *)args + (size_t)i * stride,
+                                    &group, g_db });
+    t_in_pool_worker = was;
+
+    pthread_mutex_lock(&group.mu);
+    while (atomic_load_explicit(&group.remaining, memory_order_acquire) > 0)
+        pthread_cond_wait(&group.cv, &group.mu);
+    pthread_mutex_unlock(&group.mu);
+    while (atomic_load_explicit(&group.finishing, memory_order_acquire) > 0)
+        sched_yield();
+    pthread_mutex_destroy(&group.mu);
+    pthread_cond_destroy(&group.cv);
+}
+
 static void enqueue_locked(PoolTask t) {
     while (g_q_count >= POOL_QUEUE_CAP)
         pthread_cond_wait(&g_q_not_full, &g_q_lock);
@@ -269,6 +373,7 @@ void parallel_for(void *(*fn)(void *), void *args, int n, size_t stride) {
         for (int i = 0; i < n; i++) fn((char *)args + (size_t)i * stride);
         return;
     }
+    lockrule_queue();
 
     PoolGroup group;
     pthread_mutex_init(&group.mu, NULL);
@@ -440,10 +545,12 @@ void parallel_io_pool_init(int nthreads) {
     g_io_running = 1;
     for (int i = 0; i < nthreads; i++)
         db_thread_create(&g_io_pool_threads[i], io_pool_worker, NULL);
+    lock_pool_init(nthreads);
 }
 
 void parallel_io_pool_shutdown(void) {
     if (!g_io_running) return;
+    lock_pool_shutdown();
     pthread_mutex_lock(&g_io_q_lock);
     g_io_running = 0;
     pthread_cond_broadcast(&g_io_q_not_empty);
@@ -472,6 +579,7 @@ void parallel_for_io(void *(*fn)(void *), void *args, int n, size_t stride) {
         for (int i = 0; i < n; i++) fn((char *)args + (size_t)i * stride);
         return;
     }
+    lockrule_queue();
 
     PoolGroup group;
     pthread_mutex_init(&group.mu, NULL);

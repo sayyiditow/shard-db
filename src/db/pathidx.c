@@ -19,10 +19,10 @@ static void pathidx_die(const char *what, int slot) {
     abort();
 }
 
-int pathidx_init(PathIdx *ix, int buckets, int max, const char *path0,
-                 size_t stride) {
+int pathidx_init(PathIdx *ix, int buckets, int max, int home,
+                 const char *path0, size_t stride) {
     memset(ix, 0, sizeof(*ix));
-    if (buckets < 1 || max < 1) { errno = EINVAL; return -1; }
+    if (buckets < 1 || max < 1 || home < 1 || home > max) { errno = EINVAL; return -1; }
     uint32_t n = 1;
     while (n < (uint32_t)buckets) n <<= 1;
     ix->head = malloc((size_t)n * sizeof(*ix->head));
@@ -44,6 +44,7 @@ int pathidx_init(PathIdx *ix, int buckets, int max, const char *path0,
     }
     ix->free_head = 0;
     ix->max = max;
+    ix->home = home;
     ix->mask = n - 1;
     ix->path0 = path0;
     ix->stride = stride;
@@ -70,7 +71,7 @@ int pathidx_probe(const PathIdx *ix, uint32_t hash, const char *path,
             return s;
         }
     }
-    int home = (int)(hash % (uint32_t)ix->max);
+    int home = (int)(hash % (uint32_t)ix->home);
     return ix->next[home] == PI_UNUSED ? home : ix->free_head;
 }
 

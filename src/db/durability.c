@@ -1,3 +1,4 @@
+#include "slottab.h"
 #include "types.h"
 
 #include <errno.h>
@@ -261,7 +262,7 @@ int durability_fsync(int fd) {
 /* fsync a regular file by path (open O_RDONLY, durability_fsync, close).
    Preserves the first errno across the close(). */
 int fsync_file_path(const char *path) {
-    int fd = open(path, O_RDONLY);
+    int fd = open_shed(path, O_RDONLY);
     if (fd < 0) return -1;
     int rc = durability_fsync(fd);
     int saved_errno = errno;
@@ -275,7 +276,7 @@ int fsync_file_path(const char *path) {
 int fsync_parent_dir(const char *path) {
     char parent[PATH_MAX];
     if (parent_dir_copy(path, parent, sizeof(parent)) != 0) return -1;
-    int fd = open(parent, O_DIRECTORY | O_RDONLY);
+    int fd = open_shed(parent, O_DIRECTORY | O_RDONLY);
     if (fd < 0) return -1;
     int rc = durability_fsync(fd);
     int saved_errno = errno;
@@ -309,7 +310,7 @@ void durability_test_pause(const char *data_dir, const char *phase) {
     int n = snprintf(marker, sizeof(marker), "%s/.durability-test-%s.active",
                      data_dir, phase);
     if (n < 0 || n >= (int)sizeof(marker)) return;
-    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open_shed(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) close(fd);
     int remaining = g_durability_test_pause_ms;
     while (remaining > 0) {

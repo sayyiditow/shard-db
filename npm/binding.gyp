@@ -30,6 +30,7 @@
         "../src/db/io_direct.c",
         "../src/db/bitmap.c",
         "../src/db/pathidx.c",
+        "../src/db/slottab.c",
         "../src/db/agg_exact.c",
         "../src/db/decimal_order.c",
         "../src/db/decnum.c",

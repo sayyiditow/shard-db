@@ -150,6 +150,24 @@ extern _Atomic int g_shard_test_count_gap_hit;
    test_control.c, which installs the hook that talks to the runner. */
 typedef void (*shard_db_test_count_gap_fn)(void *ctx);
 void shard_db_test_set_count_gap_hook(shard_db_test_count_gap_fn fn, void *ctx);
+
+/* query.c: fail the next index leaf-scan allocation. */
+extern _Atomic int g_shard_test_fail_od_alloc;
+
+/* query_find.c: runs after each chunk of a scan-driven join is fetched, with
+   no handle held. */
+void shard_db_test_set_join_chunk_hook(void (*fn)(void *), void *ctx);
+
+/* slotcask.c, slotcask_walk_live_paced: the hook runs while the walk holds no
+   handle; the flag makes the next walk go without its address list. */
+void shard_db_test_set_walk_pause_hook(void (*fn)(void *), void *ctx);
+extern _Atomic int g_shard_test_fail_walk_list;
+
+/* slotcask.c: runs once between the next lookup's resolve and fetch steps. */
+void shard_db_test_set_resolve_gap_hook(void (*fn)(void *), void *ctx);
+
+/* slotcask.c: reused slots whose unused rest was returned to the pool. */
+extern _Atomic int g_shard_test_leftover_splits;
 /* site 1 = after pass-1 with the probe reader held (INSTALL kind 1);
    site 2 = after the probe reader is released, before the pass-2 batch
    fetch (INSTALL kind 4). g_shard_test_count_gap holds the armed site. */

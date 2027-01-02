@@ -2826,7 +2826,7 @@ int typed_bulk_update_matched(const char *root,const char *object,const Schema *
  * A short read is a request failure; the full buffer lives through execute. */
 int typed_bulk_read_source(const char *path,char **out,size_t *length){
     *out=NULL;*length=0;
-    int fd=path?open(path,O_RDONLY):dup(STDIN_FILENO);if(fd<0)return -1;
+    int fd=path?open_shed(path,O_RDONLY):dup(STDIN_FILENO);if(fd<0)return -1;
     size_t limit=g_query_buffer_max_bytes,capacity=limit/4<16384?limit/4:16384;
     if(capacity<2){close(fd);return bulk_fail(ENOMEM);}
     char *data=malloc(capacity);if(!data){close(fd);return -1;}
@@ -2867,7 +2867,7 @@ int typed_bulk_update_source_ex(const char *root,const char *object,
     const char *input,int is_file,const char *if_json,const char *if_by_key,int dry){
     if(!input){errno=EINVAL;OUT("{\"error\":\"invalid packed update source\"}\n");return 1;}
     if(!is_file)return typed_bulk_update_command_ex(root,object,sc,ts,borrowed,input,strlen(input),0,0,if_json,if_by_key,dry);
-    int fd=open(input,O_RDONLY);char *data=NULL;size_t len=0;int saved=0;
+    int fd=open_shed(input,O_RDONLY);char *data=NULL;size_t len=0;int saved=0;
     if(fd<0)goto failed;
     struct stat st;
     if(fstat(fd,&st)||st.st_size<=0||(uintmax_t)st.st_size>SIZE_MAX-1){

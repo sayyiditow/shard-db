@@ -73,6 +73,7 @@ static int test_planner_materialization_guard(void) {
         "\"order_by\":\"score\",\"order\":\"asc\",\"limit\":3,\"cursor\":null}", &resp);
     ASSERT_CONTAINS(resp, "\"rows\":", "broad AND find still returns rows (walk path)");
     free(resp); resp=NULL;
+    set_ordered_find_keyset_max_for_test(100000);  /* later cases run here */
 
     tc_close(tc); test_env_stop(&env);
     return 0;

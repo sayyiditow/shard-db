@@ -393,6 +393,10 @@ typedef struct {
     size_t max_len;
     int max_exclusive;
     int tie_id;
+    /* In [0, range_count); equal exactly when `path` is equal. Every pass
+       locks files in ascending file_idx, which must be the order every other
+       holder of several index files uses (ascending shard). */
+    int file_idx;
 } BtOrderedRangeSpec;
 
 typedef int (*bt_ordered_result_cb)(const char *value, size_t vlen,

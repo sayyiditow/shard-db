@@ -134,11 +134,9 @@ bm_publish_result bm_publish_replace(const char *target, const char *tmp_path);
    candidate is write-held by this thread); ordinary contention on another
    thread's candidate still waits and succeeds on release.
    With an initialized cache every returned handle is cache-backed (it holds
-   its entry's rwlock, so an in-place rebuild remap excludes it): a stale
-   entry that cannot be retired, or a cache saturated with busy entries,
-   retries admission a bounded number of times and then fails with EBUSY
-   instead of returning an uncached mapping. That bound covers admission
-   retrying only; an individual lock acquisition still blocks normally.
+   its entry's rwlock, so an in-place rebuild remap excludes it). A stale
+   entry is discarded once its holders leave, and a full cache takes a further
+   slot; an open never fails as busy.
    A file whose header does not describe it (short file, bad magic, invalid
    stride/body bounds) fails with EUCLEAN; open/fstat/mmap failures keep
    their real syscall errno. Only an uninitialized cache (test fixtures)
@@ -171,6 +169,8 @@ void bm_test_fail_reset(void);
 void bm_test_fail_sync_next(int errno_value);
 /* The next dirty flush in the cache drop/eviction path fails with errno_value. */
 void bm_test_fail_flush_next(int errno_value);
+/* Runs once, before the next eviction save, with no table mutex held. */
+void bm_test_set_flush_hook(void (*fn)(void));
 /* The next existence check in bm_open fails with errno_value. */
 void bm_test_fail_stat_next(int errno_value);
 /* The next bm_slotmap_apply on a path containing path_substr (empty = any)
@@ -185,6 +185,7 @@ void bm_test_fail_falloc_next(int errno_value);
 void bm_test_fail_falloc_sticky(int errno_value);
 /* fd currently backing a handle (-1 for NULL). */
 int  bm_test_handle_fd(const BitmapShard *bm);
+const void *bm_test_map(const BitmapShard *bm);
 /* Test-only corruption helper (TEST_BUILD builds only): open the normal
  * writer handle for `path` and rewrite only the mapped header's n_values
  * so the described body extends past the file, then msync + close. The

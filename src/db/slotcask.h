@@ -191,7 +191,7 @@ void segcache_shutdown(void);
    because each caller owns a unique reserved offset, and rdlock still
    serialises against eviction (which takes wrlock). */
 int  segcache_acquire(SlotcaskSegHandle *h, const char *path,
-                      int create, int writer, int must_cache);
+                      int create, int writer);
 void segcache_release(SlotcaskSegHandle *h);
 
 /* Fast-path acquire for read-only callers that hold a SlotRef.
@@ -602,7 +602,14 @@ typedef struct __attribute__((packed)) {
     uint8_t  sid;          /* stream id */
     uint16_t fid;          /* file id */
     uint32_t off;          /* byte offset in segment file */
+    uint8_t  moved;        /* set by the fetch: rewritten since resolve */
 } SlotcaskResolvedRec;
+
+/* Whether a record that was rewritten between a lookup and its fetch is still
+   wanted. Returns nonzero to deliver it. Called from IO pool threads. */
+typedef int (*SlotcaskMatchFn)(const uint8_t hash16[16],
+                               const void *value, size_t vlen, uint8_t hdr2,
+                               void *arg);
 
 /* ============================================================ Public CRUD */
 
@@ -1433,6 +1440,10 @@ typedef int (*SlotcaskIndexedScanCb)(size_t idx, const uint8_t hash16[16],
 int slotcask_kf_shard_fetch_checked(SlotcaskDb *db, int kf_shard,
     const uint8_t (*hashes)[16], size_t n, SlotcaskIndexedScanCb cb, void *ctx);
 size_t slotcask_kf_shard_fetch_bytes_per_hash(void);
+/* Hashes of every live record in one kf shard, in segment order, copied under
+   the shard's read lock. The caller frees *hashes (NULL when there are none). */
+int slotcask_kf_shard_live_hashes(SlotcaskDb *db, int kf_shard,
+                                  uint8_t (**hashes)[16], size_t *n);
 /* Bytes per record the exists/not-exists lookup allocates beyond SlotcaskBulkRec. */
 size_t slotcask_bulk_lookup_bytes_per_rec(void);
 
@@ -1483,6 +1494,12 @@ int slotcask_lookup_by_hash_checked(SlotcaskDb *db,const uint8_t hash[16],Slotca
    internally; cb may run on multiple threads — caller's ctx is responsible
    for its own synchronization. */
 int slotcask_walk_live(SlotcaskDb *db, SlotcaskScanCb cb, void *ctx);
+/* For a rebuild, whose old files do not change: like the walk above, but `cb`
+   may return 2 to have `flush` run with no keyfile or segment held before the
+   walk goes on. 1 stops the walk. Returns -1 with errno when a handle cannot be
+   taken or `flush` fails. */
+int slotcask_walk_live_paced(SlotcaskDb *db, SlotcaskScanCb cb,
+                             int (*flush)(void *ctx), void *ctx);
 
 /* Same as slotcask_walk_one_shard but the callback also receives the
    kf slot index. Used by the bitmap-index reindex path which needs to
@@ -1548,6 +1565,16 @@ int slotcask_lookup_by_hash_try(SlotcaskDb *db, const uint8_t hash16[16],
                                 SlotcaskScanCb cb, void *ctx);
 
 /* ============================================================ Two-phase bulk fetch */
+
+/* The bulk fetches below follow a record that was rewritten since it was
+   looked up only through these forms, and deliver it if `match` accepts its
+   new value. The plain forms leave such a record out. */
+int slotcask_bulk_fetch_resolved_match(SlotcaskDb *db,
+        SlotcaskResolvedRec *recs, size_t n, void *ctx, SlotcaskScanCb cb,
+        SlotcaskMatchFn match, void *match_arg);
+int slotcask_bulk_resolve_and_fetch_match(SlotcaskDb *db,
+        const uint8_t (*hashes)[16], size_t n, void *ctx, SlotcaskScanCb cb,
+        SlotcaskMatchFn match, void *match_arg);
 
 /* Fetch records from pre-resolved locations.
    Partitions input by KF shard and revalidates each record's KF entry

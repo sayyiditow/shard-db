@@ -76,6 +76,9 @@ static inline void agg_test_bm_timeout_tick(QueryDeadline *dl) { (void)dl; }
 static int agg_scan_cb(const SlotHeader *hdr, const uint8_t *block, void *raw_ctx);
 static void agg_note_error(void*,int);
 
+static CriteriaNode *agg_filter_of(const void *agg_ctx);
+static FieldSchema *agg_fs_of(const void *agg_ctx);
+
 /* Run the aggregate pipeline over records keyed by an OR index-union KeySet.
    Tree-match is performed by agg_scan_cb itself (it checks ctx->tree), so
    both Shape C (pure OR) and hybrid (AND + OR) reach the correct records. */
@@ -181,7 +184,8 @@ static void keyset_emit_agg(const char *db_root, const char *object,
         cb_ctx.agg_ctx = agg_ctx;
         cb_ctx.dl = dl;
         pthread_mutex_init(&cb_ctx.lock, NULL);
-        slotcask_bulk_resolve_and_fetch(sdb, hashes, n, &cb_ctx, keyset_emit_agg_cb);
+        query_fetch_filtered(sdb, hashes, n, &cb_ctx, keyset_emit_agg_cb,
+                agg_filter_of(agg_ctx), agg_fs_of(agg_ctx));
         pthread_mutex_destroy(&cb_ctx.lock);
     } else {
         agg_note_error(agg_ctx, EIO);   /* registry miss: records unverifiable */
@@ -1362,6 +1366,7 @@ typedef struct {
     uint8_t    spec_is_num[MAX_AGG_SPECS];
     AggNumSpec group_nums[MAX_FIELDS];
     uint8_t    group_is_num[MAX_FIELDS];   /* numeric-class group field (D5; bool is text) */
+    CriteriaNode *filter;  /* the whole filter, even when tree is cleared */
 } AggCtx;
 static void agg_note_predicate_error(void *ctx,int error){((AggCtx*)ctx)->predicate_error=error;}
 static void agg_note_error(void *ctx,int error){((AggCtx*)ctx)->agg_error=error;}
@@ -2148,6 +2153,8 @@ static void flush_wfc_batch(SlotcaskDb *sdb, WfcArg *w,
                              uint8_t (*batch)[16], int bn,
                              WfcBatchCtx *bc) {
     if (sdb) {
+        /* Plain fetch: the walk stops at its first match, so a record that
+           moved ahead must not supply a value. */
         slotcask_bulk_resolve_and_fetch(sdb, batch, (size_t)bn, bc, wfc_batch_cb);
     } else {
         for (int i = 0; i < bn; i++) {
@@ -2926,6 +2933,13 @@ static AggBucket *agg_find_or_create(AggCtx *ctx, char **vals, int nvals,
     return b;
 }
 
+static CriteriaNode *agg_filter_of(const void *agg_ctx) {
+    return ((const AggCtx *)agg_ctx)->filter;
+}
+static FieldSchema *agg_fs_of(const void *agg_ctx) {
+    return ((const AggCtx *)agg_ctx)->fs;
+}
+
 static int agg_scan_cb(const SlotHeader *hdr, const uint8_t *block, void *raw_ctx) {
     AggCtx *ctx = (AggCtx *)raw_ctx;
     if (ctx->budget_exceeded || ctx->agg_error) return 1;
@@ -3615,6 +3629,7 @@ static AggBucket **agg_collect(AggCtx *ctx, int *out_count) {
 static void agg_ctx_clone_shared(AggCtx *dst, const AggCtx *src) {
     memset(dst, 0, sizeof(*dst));
     dst->tree = src->tree;
+    dst->filter = src->filter;
     dst->fs = src->fs;
     dst->shared_buffer_bytes = src->shared_buffer_bytes;
     memcpy(dst->group_fields, src->group_fields, sizeof(src->group_fields));
@@ -3834,8 +3849,9 @@ static void *shard_agg_worker(void *arg) {
        two-phase model resolves all KF shards internally (no pre-grouping
        needed) and parallelizes segment reads across unique segment files. */
     pthread_mutex_init(&sa->lock, NULL);
-    slotcask_bulk_resolve_and_fetch(sdb, hashes, (size_t)sa->entry_count,
-                                     sa, agg_batch_cb);
+    query_fetch_filtered(sdb, hashes, (size_t)sa->entry_count,
+                                     sa, agg_batch_cb,
+                sa->local.filter, sa->local.fs);
     pthread_mutex_destroy(&sa->lock);
 
     free(hashes);
@@ -4250,6 +4266,7 @@ static int agg_run_plan(AggCtx *ctx, CriteriaNode *tree,
                         const char *db_root, const char *object,
                         const Schema *sch) {
     ctx->tree = tree;
+    ctx->filter = tree;
 
     char data_dir[PATH_MAX];
     snprintf(data_dir, sizeof(data_dir), "%s/%s/data", db_root, object);
@@ -5527,6 +5544,7 @@ static int cmd_aggregate_do(const char *db_root, const char *object,
                  "(aggregate)");
     }
     ctx.tree = tree;
+    ctx.filter = tree;
     ctx.fs = &fs;
     ctx.specs = specs;
     ctx.nspecs = nspecs;

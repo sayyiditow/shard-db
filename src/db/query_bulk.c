@@ -2318,7 +2318,7 @@ int cmd_bulk_update_delimited_ex(const char *db_root, const char *object,
                                const char *filepath, char delimiter, int dry) {
     if (!filepath) { OUT("{\"error\":\"file is required\"}\n"); return 1; }
 
-    int ifd = open(filepath, O_RDONLY);
+    int ifd = open_shed(filepath, O_RDONLY);
     if (ifd < 0) { OUT("{\"error\":\"Cannot open file\"}\n"); return 1; }
     struct stat st;
     if (fstat(ifd, &st) < 0) { close(ifd); OUT("{\"error\":\"Cannot stat file\"}\n"); return 1; }

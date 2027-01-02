@@ -15,7 +15,7 @@ static uint32_t weak_hash(const char *p) { return (uint32_t)atoi(p + 1) % 7u; }
 static int run_ops(int max, int buckets, int ops) {
     Ent *e = calloc((size_t)max, sizeof(*e));
     PathIdx ix;
-    if (!e || pathidx_init(&ix, buckets, max, e[0].path, sizeof(*e)) != 0) {
+    if (!e || pathidx_init(&ix, buckets, max, max, e[0].path, sizeof(*e)) != 0) {
         free(e);
         return -1;
     }

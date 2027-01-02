@@ -253,8 +253,8 @@ Marker replay re-inserts a window's index entries but cannot restore what an int
 
 Two LRU caches sit between the engine and disk:
 
-- **kfcache** — path-keyed cache of mmap'd keyfile shards. Capacity from `FCACHE_MAX` (default 4096 entries). Each entry holds `(fd, mmap, header, slot_array, capacity, rwlock)`. Readers take rdlock; writers (inserts, updates, deletes, resplit) take wrlock. Per-entry locks mean a write to one shard blocks only that one shard — every other shard remains fully concurrent.
-- **segcache** — path-keyed cache of mmap'd segment files. Same model; capacity `FCACHE_MAX`. Routine record writes take rdlock (each writer owns a unique reserved offset, so they don't conflict on bytes); eviction and recovery take wrlock.
+- **kfcache** — path-keyed cache of mmap'd keyfile shards. Normal size `FCACHE_MAX` (default 4096 entries). The caches close idle files to stay at their normal size, and exceed it while more files are in use at once; each open file costs a file handle and a memory map. Each entry holds `(fd, mmap, header, slot_array, capacity, rwlock)`. Readers take rdlock; writers (inserts, updates, deletes, resplit) take wrlock. Per-entry locks mean a write to one shard blocks only that one shard — every other shard remains fully concurrent.
+- **segcache** — path-keyed cache of mmap'd segment files. Same model; normal size `FCACHE_MAX`. Routine record writes take rdlock (each writer owns a unique reserved offset, so they don't conflict on bytes); eviction and recovery take wrlock.
 
 All caches keep at most one entry per file. Both caches LRU-evict once half-full. mmap regions are `MAP_SHARED` so writes hit the page cache directly and become visible to other readers as soon as the atomic store lands.
 

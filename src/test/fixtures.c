@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -105,18 +106,26 @@ static int try_reserve_port(int port) {
     return 1;
 }
 
+/* Below the ranges the OS hands to outgoing connections (Linux from 32768,
+   macOS from 49152). A port from port 0 comes out of that range, and another
+   case's client connection can take it before the daemon binds. */
+#define TEST_PORT_BASE 20000
+#define TEST_PORT_SPAN 12000
+
 int test_pick_port(void) {
-    for (int attempt = 0; attempt < 20; attempt++) {
+    static atomic_uint next;
+    for (int attempt = 0; attempt < 200; attempt++) {
+        unsigned n = atomic_fetch_add(&next, 1);
+        int port = TEST_PORT_BASE +
+                   (int)(((unsigned)getpid() * 97u + n) % TEST_PORT_SPAN);
         int s = socket(AF_INET, SOCK_STREAM, 0);
         if (s < 0) return -1;
-        struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = 0,
-                                    .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-        if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(s); return -1; }
-        socklen_t len = sizeof(addr);
-        if (getsockname(s, (struct sockaddr *)&addr, &len) < 0) { close(s); return -1; }
-        int port = ntohs(addr.sin_port);
+        struct sockaddr_in addr = { .sin_family = AF_INET,
+                                    .sin_port = htons((uint16_t)port),
+                                    .sin_addr.s_addr = htonl(INADDR_ANY) };
+        int in_use = bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0;
         close(s);
-        if (try_reserve_port(port)) return port;
+        if (!in_use && try_reserve_port(port)) return port;
     }
     return -1;
 }
