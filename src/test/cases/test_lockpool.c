@@ -65,10 +65,10 @@ static int finishes_with_pool_busy(ShardDb *db, const char *req, int io,
     atomic_store(&g_release, 0);
     atomic_store(&g_done, 0);
     pthread_t filler, writer;
-    pthread_create(&filler, NULL, fill_pool, &n);
+    db_thread_create(&filler, fill_pool, &n);
     for (int i = 0; i < 5000 && atomic_load(&g_blocked) < n; i++) usleep(1000);
     Req r = { .db = db, .req = req };
-    pthread_create(&writer, NULL, run_query, &r);
+    db_thread_create(&writer, run_query, &r);   /* queries need 8 MB */
     for (int i = 0; i < 5000 && !atomic_load(&g_done); i++) usleep(1000);
     int done = atomic_load(&g_done);
     atomic_store(&g_release, 1);

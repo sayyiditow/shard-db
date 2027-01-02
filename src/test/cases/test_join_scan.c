@@ -99,7 +99,7 @@ static void update_between(void *p) {
     Between *b = p;
     if (__atomic_fetch_add(&b->fired, 1, __ATOMIC_SEQ_CST)) return;
     pthread_t t;
-    pthread_create(&t, NULL, update_d8, b->db);
+    db_thread_create(&t, update_d8, b->db);   /* requests need 8 MB */
     pthread_join(t, NULL);
 }
 

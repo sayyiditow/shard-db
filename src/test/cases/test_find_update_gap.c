@@ -38,10 +38,11 @@ static void *run_gap(void *raw) {
     return NULL;
 }
 
-/* On its own thread: a request sets per-thread output state. */
+/* On its own thread: a request sets per-thread output state, and needs the
+   daemon's 8 MB stack (macOS threads default to 512 KB). */
 static void in_gap(void *raw) {
     pthread_t t;
-    pthread_create(&t, NULL, run_gap, raw);
+    db_thread_create(&t, run_gap, raw);
     pthread_join(t, NULL);
 }
 
