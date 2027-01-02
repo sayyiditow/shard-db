@@ -7,7 +7,12 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-typedef struct ReadPart {struct ReadPart *next;char *data;size_t len;} ReadPart;
+#ifdef TEST_BUILD
+#define READ_BUF_ALLOC_NOTE() atomic_fetch_add(&g_shard_test_read_buf_allocs,1)
+#else
+#define READ_BUF_ALLOC_NOTE() ((void)0)
+#endif
+typedef struct {size_t at;char *data;size_t len;} ReadSplice;
 /* Key rejected by the request-key decoder (bad escape, NUL, control byte).
  * Darwin has no EKEYREJECTED; the value only needs to be distinct from the
  * other codes read_error maps. */
@@ -16,7 +21,10 @@ typedef struct ReadPart {struct ReadPart *next;char *data;size_t len;} ReadPart;
 #endif
 typedef struct {
     const FieldSchema *fs;const Schema *schema;const TypedReadOptions *options;
-    ReadPart *head,*tail;size_t retained,count;int error,rows,dict,csv,found;
+    char *buf;size_t len,cap;int borrowed;ReadSplice *splices;size_t nsplices;
+    size_t charged; /* bytes of `retained` that pay for `buf` */
+    size_t basis;   /* removed ReadPart design's charge for the output so far */
+    size_t retained,count;int error,rows,dict,csv,found;
     int64_t skip;uint64_t began;const void *key;size_t keylen;
     const char *wire;size_t wirelen;
     char *selection;
@@ -24,6 +32,16 @@ typedef struct {
     SlotcaskCursorPos after,last;int has_after;
     char msg[128];
 } ReadCommand;
+static void read_note_uncharged(const ReadCommand *c,size_t bufcharge){
+#ifdef TEST_BUILD
+    size_t held=c->borrowed?0:c->cap;
+    size_t un=held>bufcharge?held-bufcharge:0;
+    size_t cur=atomic_load(&g_shard_test_read_uncharged_max);
+    while(un>cur&&!atomic_compare_exchange_weak(&g_shard_test_read_uncharged_max,&cur,un)){}
+#else
+    (void)c;(void)bufcharge;
+#endif
+}
 static int read_error(FILE *out,int code,const char *msg){
     if(!out){errno=code;return -1;}
     if(msg&&msg[0]){
@@ -50,29 +68,93 @@ static int read_error(FILE *out,int code,const char *msg){
     errno=code;return -1;
 }
 static void read_free(ReadCommand *c){
-    while(c->head){ReadPart *p=c->head;c->head=p->next;free(p->data);free(p);}
-    free(c->selection);c->selection=NULL;c->tail=NULL;c->retained=0;
+    if(!c->borrowed)free(c->buf);
+    for(size_t i=0;i<c->nsplices;i++)free(c->splices[i].data);
+    free(c->splices);free(c->selection);c->selection=NULL;
+    c->buf=NULL;c->len=c->cap=0;c->borrowed=0;c->splices=NULL;c->nsplices=0;c->retained=0;
+    c->charged=c->basis=0;
 }
 static size_t read_available(ReadCommand *c){
     size_t max=c->options->budget;
-    if(c->retained>=max||max-c->retained<=sizeof(ReadPart)){c->error=ENOBUFS;return 0;}
-    return max-c->retained-sizeof(ReadPart);
+    return max>c->retained?max-c->retained:(c->error=ENOBUFS,0);
+}
+/* removed design on 64-bit: sizeof(ReadPart)=24 + NUL per fragment (on 32-bit
+ * builds this overstates base's per-fragment charge by 12 bytes) */
+#define READ_FRAGMENT_CHARGE 25
+static size_t read_basis_add(size_t b,size_t n){if(b>SIZE_MAX-READ_FRAGMENT_CHARGE||n>SIZE_MAX-READ_FRAGMENT_CHARGE-b)return SIZE_MAX;return b+n+READ_FRAGMENT_CHARGE;}
+static size_t read_room(const ReadCommand *c){
+    return c->options->budget>c->retained?c->options->budget-c->retained:0;
+}
+/* Charging invariant: `retained` (also charged by slotcask_walk_live_after_checked
+ * through &c.retained, and the seed of get-multi's ReadMemory) includes `charged`,
+ * the cost of `buf`: a heap buffer is charged its full capacity (charged == cap),
+ * the borrowed stack buffer only the bytes reserved in it. Spare capacity is
+ * capped so that charged <= basis, the removed per-fragment design's charge for
+ * the same output: memory held is always charged, and no later admission check
+ * sees less room than it did before this buffer existed. */
+static int read_reserve(ReadCommand *c,size_t n){
+    if(n>SIZE_MAX-c->len){c->error=EOVERFLOW;return -1;}
+    size_t need=c->len+n,room=read_room(c);
+    if(c->borrowed&&need<=c->cap){
+        if(need>c->charged){
+            size_t add=need-c->charged;
+            if(add>room){c->error=ENOBUFS;return -1;}
+            c->retained+=add;c->charged=need;
+        }
+        return 0;
+    }
+    if(need<=c->cap)return 0;                 /* heap capacity is already charged */
+    size_t min_extra=need-c->charged;         /* need > cap >= charged */
+    if(min_extra>room){c->error=ENOBUFS;return -1;}
+    size_t newcap=c->cap?(c->cap>SIZE_MAX/2?SIZE_MAX:c->cap*2):256;
+    size_t basis=read_basis_add(c->basis,n);  /* basis once this fragment lands */
+    if(newcap>basis)newcap=basis;
+    if(newcap>c->charged+room)newcap=c->charged+room;   /* charged+room <= budget */
+    if(newcap<need)newcap=need;
+    char *p;
+    if(c->borrowed){
+        p=malloc(newcap);
+        if(p){memcpy(p,c->buf,c->len);c->borrowed=0;}
+    }else p=realloc(c->buf,newcap);
+    if(!p){c->error=ENOMEM;return -1;}
+    READ_BUF_ALLOC_NOTE();
+    c->retained+=newcap-c->charged;c->charged=newcap;
+    c->buf=p;c->cap=newcap;
+    read_note_uncharged(c,c->charged);
+    return 0;
+}
+static int read_append(ReadCommand *c,const void *p,size_t n){
+    if(!n)return 0;
+    if(read_reserve(c,n))return -1;
+    memcpy(c->buf+c->len,p,n);c->len+=n;c->basis=read_basis_add(c->basis,n);return 0;
 }
 static int read_owned_size(ReadCommand *c,char *data,size_t n,size_t allocation){
     if(!data){c->error=errno?errno:EIO;return -1;}
-    if(n==SIZE_MAX||n+1>allocation||allocation>read_available(c)){free(data);c->error=ENOBUFS;return -1;}
-    ReadPart *p=malloc(sizeof(*p));if(!p){free(data);c->error=ENOMEM;return -1;}
-    *p=(ReadPart){.data=data,.len=n};if(c->tail)c->tail->next=p;else c->head=p;
-    c->tail=p;c->retained+=sizeof(*p)+allocation;return 0;
+    if(n==SIZE_MAX||n+1>allocation){free(data);c->error=ENOBUFS;return -1;}
+    if(!c->buf&&!c->cap&&!c->len&&!c->borrowed&&!c->nsplices){
+        if(allocation>read_room(c)){free(data);c->error=ENOBUFS;return -1;}
+        c->buf=data;c->len=n;c->cap=allocation;c->charged=allocation;c->retained+=allocation;
+        c->basis=read_basis_add(c->basis,n);read_note_uncharged(c,c->charged);return 0;
+    }
+    /* The rendered string is held while it is copied: charge it for that window,
+     * but never more than base still had left, so the window cannot refuse what
+     * base answered. */
+    if(allocation>read_room(c)){free(data);c->error=ENOBUFS;return -1;}   /* base's own check */
+    size_t need=c->len+n,w=0;
+    if(need>c->cap){                       /* growth needed: charge the window, capped */
+        size_t lim=c->basis>SIZE_MAX-READ_FRAGMENT_CHARGE-allocation?SIZE_MAX:
+                   c->basis+READ_FRAGMENT_CHARGE-1+allocation;   /* base's charge after this fragment */
+        w=allocation;
+        if(lim>=need&&lim-need<w)w=lim-need;
+    }
+    c->retained+=w;int rc=read_append(c,data,n);c->retained-=w;free(data);return rc;
 }
 static int read_owned(ReadCommand *c,char *data,size_t n){
     if(n==SIZE_MAX){free(data);c->error=EOVERFLOW;return -1;}
     return read_owned_size(c,data,n,n+1);
 }
 static int read_literal(ReadCommand *c,const char *text){
-    size_t n=strlen(text);if(n+1>read_available(c)){c->error=ENOBUFS;return -1;}
-    char *p=malloc(n+1);if(!p){c->error=ENOMEM;return -1;}
-    memcpy(p,text,n+1);return read_owned(c,p,n);
+    return read_append(c,text,strlen(text));
 }
 static int read_quote(ReadCommand *c,const char *s,size_t n){
     size_t need=2;
@@ -80,19 +162,27 @@ static int read_quote(ReadCommand *c,const char *s,size_t n){
         unsigned char v=(unsigned char)s[i];size_t k=v=='"'||v=='\\'||v=='\b'||v=='\f'||v=='\n'||v=='\r'||v=='\t'?2:v<32?6:1;
         if(need>SIZE_MAX-k){c->error=EOVERFLOW;return -1;}need+=k;
     }
-    if(need==SIZE_MAX||need+1>read_available(c)){c->error=ENOBUFS;return -1;}
-    char *p=malloc(need+1);if(!p){c->error=ENOMEM;return -1;}
-    p[0]='"';int written=json_escape_into(p+1,need-1,s,n);
-    if(written<0||(size_t)written!=need-2){free(p);c->error=EILSEQ;return -1;}
-    p[need-1]='"';p[need]=0;return read_owned(c,p,need);
+    if(need==SIZE_MAX){c->error=ENOBUFS;return -1;}
+    if(read_reserve(c,need))return -1;
+    c->buf[c->len]='"';
+    int written=json_escape_into(c->buf+c->len+1,need-2,s,n);
+    if(written<0||(size_t)written!=need-2){c->error=EILSEQ;return -1;}
+    c->buf[c->len+need-1]='"';c->len+=need;c->basis=read_basis_add(c->basis,need);return 0;
 }
 static int read_deadline(ReadCommand *c){
     if(c->options->timeout_ms&&now_ms_coarse()-c->began>=c->options->timeout_ms){c->error=ETIMEDOUT;return -1;}return 0;
 }
 static int read_finish(ReadCommand *c,FILE *out){
     if(c->error){int code=c->error;char msg[128];memcpy(msg,c->msg,sizeof(msg));read_free(c);return read_error(out,code,msg);}
-    for(ReadPart *p=c->head;p;p=p->next)if(fwrite(p->data,1,p->len,out)!=p->len||ferror(out)){
-        read_free(c);errno=EIO;return -1;}
+    size_t pos=0;int ok=1;
+    for(size_t i=0;ok&&i<c->nsplices;i++){
+        const ReadSplice *sp=&c->splices[i];
+        if(sp->at>pos&&(fwrite(c->buf+pos,1,sp->at-pos,out)!=sp->at-pos||ferror(out)))ok=0;
+        if(ok&&sp->len&&(fwrite(sp->data,1,sp->len,out)!=sp->len||ferror(out)))ok=0;
+        pos=sp->at;
+    }
+    if(ok&&c->len>pos&&(fwrite(c->buf+pos,1,c->len-pos,out)!=c->len-pos||ferror(out)))ok=0;
+    if(!ok){read_free(c);errno=EIO;return -1;}
     read_free(c);if(fflush(out)||ferror(out)){errno=EIO;return -1;}return 0;
 }
 static int read_live_field_index(const TypedSchema *ts,const char *name,size_t len){
@@ -344,6 +434,8 @@ typedef struct {size_t limit;_Atomic size_t used;} ReadMemory;
 #ifdef TEST_BUILD
 _Atomic size_t g_shard_test_get_multi_match_steps;
 _Atomic size_t g_shard_test_read_core_charge;
+_Atomic size_t g_shard_test_read_buf_allocs;
+_Atomic size_t g_shard_test_read_uncharged_max;
 #endif
 static int batch_take(ReadMemory *m,size_t n){
     size_t used=atomic_load(&m->used);
@@ -354,7 +446,7 @@ static int batch_take(ReadMemory *m,size_t n){
 static void batch_release(ReadMemory *m,size_t n){atomic_fetch_sub(&m->used,n);}
 typedef struct {
     char *wire;size_t wirelen,wirecharge,klen;uint8_t binary[16],hash[16];
-    int shard,found;ReadPart *head,*tail;size_t retained;
+    int shard,found;char *text;size_t textlen,charge;
 } ReadEntry;
 typedef struct {
     SlotcaskDb *db;ReadCommand *parent;ReadMemory *memory;
@@ -362,8 +454,7 @@ typedef struct {
 } ReadShard;
 static const void *batch_key(const ReadEntry *e,const Schema *sc){return sc->auto_key==AK_NONE?(const void*)e->wire:(const void*)e->binary;}
 static void batch_parts_free(ReadEntry *e){
-    while(e->head){ReadPart *p=e->head;e->head=p->next;free(p->data);free(p);}
-    e->tail=NULL;e->retained=0;
+    free(e->text);e->text=NULL;e->textlen=e->charge=0;
 }
 static uint32_t batch_u32(const uint8_t *p){return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3];}
 static int batch_schema_ok(const TypedSchema *ts){return pkr_schema_validate(&ts->packed)==DEC_OK&&ts->packed.nfields==(uint32_t)ts->nfields;}
@@ -431,7 +522,7 @@ static int batch_fetch_indexed(size_t idx,const uint8_t hash[16],const void *key
     options.budget=reserve;
     if(!read_deadline(&row))read_lookup(hash,key,klen,value,len,flags,&row);
     if(row.error){w->error=row.error;read_free(&row);batch_release(w->memory,reserve);return 1;}
-    e->found=row.found;e->head=row.head;e->tail=row.tail;e->retained=row.retained;
+    e->found=row.found;e->text=row.buf;e->textlen=row.len;e->charge=row.retained;row.buf=NULL;
     batch_release(w->memory,reserve-row.retained);
     return 0;
 }
@@ -553,8 +644,20 @@ static int read_keys_json(ReadCommand *c,SlotcaskDb *db){
     free(workers);workers=NULL;free(ordered);ordered=NULL;free(counts);counts=NULL;free(starts);starts=NULL;free(fill);fill=NULL;
     if(c->error)goto done;
     size_t metadata=capacity*sizeof(*entries),results=0;
-    for(size_t i=0;i<count;i++){metadata+=entries[i].wirecharge;results+=entries[i].retained;}
+    for(size_t i=0;i<count;i++){metadata+=entries[i].wirecharge;results+=entries[i].charge;}
     c->retained+=metadata+results;
+    if(c->options->kind==TYPED_READ_GET_MULTI){
+        size_t nfound=0;
+        for(size_t i=0;i<count;i++)if(entries[i].found&&entries[i].textlen)nfound++;
+        if(nfound){
+            if(nfound>SIZE_MAX/sizeof(ReadSplice)||
+               nfound*sizeof(ReadSplice)>read_room(c)){c->error=ENOBUFS;goto done;}
+            c->splices=calloc(nfound,sizeof(ReadSplice));
+            if(!c->splices){c->error=ENOMEM;goto done;}
+            READ_BUF_ALLOC_NOTE();
+            c->retained+=nfound*sizeof(ReadSplice);
+        }
+    }
     for(size_t i=0;i<count&&!c->error;i++){
         ReadEntry *e=&entries[i];
         if(c->options->kind!=TYPED_READ_NOT_EXISTS){
@@ -568,9 +671,10 @@ static int read_keys_json(ReadCommand *c,SlotcaskDb *db){
         }
         if(c->options->kind==TYPED_READ_GET_MULTI){
             if(e->found){
-                if(c->tail)c->tail->next=e->head;else c->head=e->head;
-                if(e->tail)c->tail=e->tail;
-                e->head=e->tail=NULL;
+                if(e->textlen){
+                    c->splices[c->nsplices++]=(ReadSplice){.at=c->len,.data=e->text,.len=e->textlen};
+                    e->text=NULL;
+                }else{free(e->text);e->text=NULL;}
             }else if(c->csv){
                 char separator[2]={c->options->delimiter,0};
                 /* The first separator was emitted with the missing key. */
@@ -776,7 +880,9 @@ int typed_query_emit_row(FILE *out,const char *wire,size_t wirelen,
        (nproj&&!proj)||(njoins&&(!joins||!jrefs))){errno=EINVAL;return -1;}
     for(int i=0;i<njoins;i++)if(joins[i].proj_count<0||joins[i].proj_count>MAX_FIELDS){errno=EINVAL;return -1;}
     TypedReadOptions options={.budget=budget,.delimiter=csv};
+    char stackbuf[4096];
     ReadCommand c={.fs=fs,.options=&options};int rc=0;
+    c.buf=stackbuf;c.cap=sizeof(stackbuf);c.borrowed=1;
     if(comma&&!csv)rc=read_literal(&c,",");
     if(!rc&&csv)rc=read_csv_key(&c,wire,wirelen);
     else if(!rc&&(rows||njoins))rc=read_literal(&c,"[")||read_quote(&c,wire,wirelen);
@@ -828,10 +934,8 @@ int typed_query_emit_row(FILE *out,const char *wire,size_t wirelen,
     }
     if(!rc)rc=read_literal(&c,csv?"\n":rows||njoins?"]":dict?"":"}");
     if(rc||c.error){int code=c.error?c.error:errno?errno:EILSEQ;read_free(&c);errno=code;return -1;}
-    for(ReadPart *p=c.head;p;p=p->next){
-        if(fwrite(p->data,1,p->len,out)!=p->len||ferror(out)){
-            read_free(&c);errno=EIO;return -1;
-        }
+    if(c.len&&(fwrite(c.buf,1,c.len,out)!=c.len||ferror(out))){
+        read_free(&c);errno=EIO;return -1;
     }
     read_free(&c);return 0;
 }
@@ -843,16 +947,15 @@ int typed_query_columns_into(const uint8_t *raw,size_t len,uint8_t flags,
     if(out&&cap)out[0]=0;
     if(!out||!cap||!fs||!fs->ts){errno=EINVAL;return -1;}
     TypedReadOptions options={.budget=g_query_buffer_max_bytes};
+    char stackbuf[4096];
     ReadCommand c={.fs=fs,.options=&options};
+    c.buf=stackbuf;c.cap=sizeof(stackbuf);c.borrowed=1;
     if(query_columns(&c,raw,len,flags,names,count,0,1)){
         int error=c.error?c.error:errno;read_free(&c);errno=error?error:EILSEQ;return -1;
     }
-    size_t total=0;
-    for(ReadPart *p=c.head;p;p=p->next){
-        if(p->len>cap-1-total){read_free(&c);errno=ENOBUFS;return -1;}
-        total+=p->len;
-    }
-    if(total>INT_MAX){read_free(&c);errno=EOVERFLOW;return -1;}
-    size_t at=0;for(ReadPart *p=c.head;p;p=p->next){memcpy(out+at,p->data,p->len);at+=p->len;}
+    if(c.len>cap-1){read_free(&c);errno=ENOBUFS;return -1;}
+    if(c.len>INT_MAX){read_free(&c);errno=EOVERFLOW;return -1;}
+    size_t at=c.len;
+    if(at)memcpy(out,c.buf,at);
     out[at]=0;read_free(&c);return (int)at;
 }
