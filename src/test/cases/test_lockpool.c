@@ -80,8 +80,12 @@ static int finishes_with_pool_busy(ShardDb *db, const char *req, int io,
 
 static int test_lockpool_cpu_busy_run(void) {
     ShardDb *db = test_get_process_db();
-    if (parallel_pool_size() == 0) parallel_pool_init(4);
-    if (parallel_io_pool_size() == 0) parallel_io_pool_init(4);
+    /* Stop only what this case started: later cases in the same process
+       expect to find no pools (and fork). */
+    int own_cpu = parallel_pool_size() == 0;
+    if (own_cpu) parallel_pool_init(4);
+    int own_io = parallel_io_pool_size() == 0;
+    if (own_io) parallel_io_pool_init(4);
     ASSERT_TRUE(query_ok(db, "{\"mode\":\"create-object\",\"dir\":\"default\","
         "\"object\":\"lpcpu\",\"splits\":4,\"max_key\":16,"
         "\"fields\":[\"a:varchar:16\",\"b:varchar:16\"],"
@@ -96,14 +100,20 @@ static int test_lockpool_cpu_busy_run(void) {
         sizeof(reply)), "indexed update completes with every CPU worker busy");
     ASSERT_TRUE(strstr(reply, "\"error\"") == NULL, reply);
     query_ok(db, "{\"mode\":\"drop-object\",\"dir\":\"default\",\"object\":\"lpcpu\"}");
+    if (own_cpu) parallel_pool_shutdown();
+    if (own_io) parallel_io_pool_shutdown();
     return t_ctx->failed;
 }
 TEST_REGISTER("test-lockpool-cpu-busy", test_lockpool_cpu_busy_run)
 
 static int test_lockpool_io_busy_run(void) {
     ShardDb *db = test_get_process_db();
-    if (parallel_pool_size() == 0) parallel_pool_init(4);
-    if (parallel_io_pool_size() == 0) parallel_io_pool_init(4);
+    /* Stop only what this case started: later cases in the same process
+       expect to find no pools (and fork). */
+    int own_cpu = parallel_pool_size() == 0;
+    if (own_cpu) parallel_pool_init(4);
+    int own_io = parallel_io_pool_size() == 0;
+    if (own_io) parallel_io_pool_init(4);
     ASSERT_TRUE(query_ok(db, "{\"mode\":\"create-object\",\"dir\":\"default\","
         "\"object\":\"lpio\",\"splits\":4,\"max_key\":16,"
         "\"fields\":[\"a:varchar:16\"]}"), "create");
@@ -134,6 +144,8 @@ static int test_lockpool_io_busy_run(void) {
                 "one-shard bulk write completes with every IO worker busy");
     ASSERT_TRUE(strstr(reply, "\"error\"") == NULL, reply);
     query_ok(db, "{\"mode\":\"drop-object\",\"dir\":\"default\",\"object\":\"lpio\"}");
+    if (own_cpu) parallel_pool_shutdown();
+    if (own_io) parallel_io_pool_shutdown();
     return t_ctx->failed;
 }
 TEST_REGISTER("test-lockpool-io-busy", test_lockpool_io_busy_run)

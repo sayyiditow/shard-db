@@ -114,8 +114,12 @@ static void check_leaf_scan(ShardDb *db) {
 
 static int test_find_update_gap_run(void) {
     ShardDb *db = test_get_process_db();
-    if (parallel_pool_size() == 0) parallel_pool_init(4);
-    if (parallel_io_pool_size() == 0) parallel_io_pool_init(4);
+    /* Stop only what this case started: later cases in the same process
+       expect to find no pools (and fork). */
+    int own_cpu = parallel_pool_size() == 0;
+    if (own_cpu) parallel_pool_init(4);
+    int own_io = parallel_io_pool_size() == 0;
+    if (own_io) parallel_io_pool_init(4);
     char req[512], reply[4096];
     ASSERT_TRUE(run_req(db, "{\"mode\":\"create-object\",\"dir\":\"default\","
         "\"object\":\"fug\",\"splits\":4,\"max_key\":16,"
@@ -190,6 +194,8 @@ static int test_find_update_gap_run(void) {
     run_req(db, "{\"mode\":\"drop-object\",\"dir\":\"default\",\"object\":\"fug\"}", NULL, 0);
     check_min(db);
     check_leaf_scan(db);
+    if (own_cpu) parallel_pool_shutdown();
+    if (own_io) parallel_io_pool_shutdown();
     return t_ctx->failed;
 }
 TEST_REGISTER("test-find-update-gap", test_find_update_gap_run)

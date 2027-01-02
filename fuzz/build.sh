@@ -30,12 +30,14 @@ fi
 echo "==> fuzz_json"
 clang $CFLAGS $INC -o "$OUT/fuzz_json" \
     fuzz/fuzz_json.c \
-    src/db/util.c
+    fuzz/log_stub.c \
+    src/db/util.c src/db/slottab.c src/db/pathidx.c
 
 echo "==> fuzz_b64"
 clang $CFLAGS $INC -o "$OUT/fuzz_b64" \
     fuzz/fuzz_b64.c \
-    src/db/util.c
+    fuzz/log_stub.c \
+    src/db/util.c src/db/slottab.c src/db/pathidx.c
 
 # fuzz_criteria pulls in parse_criteria_tree from query.c. query.c brings
 # a long transitive dep tree (storage, btree, index, server globals, ...)

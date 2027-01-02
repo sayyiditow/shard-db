@@ -37,8 +37,12 @@ static int run_req(ShardDb *db, const char *req, unsigned *rows) {
 
 static int test_find_empty_value_run(void) {
     ShardDb *db = test_get_process_db();
-    if (parallel_pool_size() == 0) parallel_pool_init(4);
-    if (parallel_io_pool_size() == 0) parallel_io_pool_init(4);
+    /* Stop only what this case started: later cases in the same process
+       expect to find no pools (and fork). */
+    int own_cpu = parallel_pool_size() == 0;
+    if (own_cpu) parallel_pool_init(4);
+    int own_io = parallel_io_pool_size() == 0;
+    if (own_io) parallel_io_pool_init(4);
     static const char *const obj[2] = { "fev_idx", "fev_plain" };
     static const char *const rows[] = {
         "\"s\":\"\",\"n\":0", "\"s\":\"\",\"n\":1", "\"s\":\"\",\"n\":2",
@@ -101,6 +105,8 @@ static int test_find_empty_value_run(void) {
             "\"object\":\"%s\"}", obj[o]);
         run_req(db, req, NULL);
     }
+    if (own_cpu) parallel_pool_shutdown();
+    if (own_io) parallel_io_pool_shutdown();
     return t_ctx->failed;
 }
 TEST_REGISTER("test-find-empty-value", test_find_empty_value_run)

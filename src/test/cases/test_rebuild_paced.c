@@ -89,8 +89,12 @@ static int load(ShardDb *db) {
 
 static int test_rebuild_paced_run(void) {
     ShardDb *db = test_get_process_db();
-    if (parallel_pool_size() == 0) parallel_pool_init(4);
-    if (parallel_io_pool_size() == 0) parallel_io_pool_init(4);
+    /* Stop only what this case started: later cases in the same process
+       expect to find no pools (and fork). */
+    int own_cpu = parallel_pool_size() == 0;
+    if (own_cpu) parallel_pool_init(4);
+    int own_io = parallel_io_pool_size() == 0;
+    if (own_io) parallel_io_pool_init(4);
     ASSERT_TRUE(load(db), "load");
     static const char *const ops[] = {
         "{\"mode\":\"vacuum\",\"dir\":\"default\",\"object\":\"rbp\",\"compact\":true}",
@@ -111,6 +115,8 @@ static int test_rebuild_paced_run(void) {
     shard_db_test_set_walk_pause_hook(NULL, NULL);
     ASSERT_EQ_INT(atomic_load(&g_shard_test_fail_walk_list), 0, "fallback walk used");
     req_ok(db, "{\"mode\":\"drop-object\",\"dir\":\"default\",\"object\":\"rbp\"}");
+    if (own_cpu) parallel_pool_shutdown();
+    if (own_io) parallel_io_pool_shutdown();
     return t_ctx->failed;
 }
 TEST_REGISTER("test-rebuild-paced", test_rebuild_paced_run)

@@ -274,7 +274,17 @@ static int evict_past_busy(Kind k) {
     return rc;
 }
 
-static pthread_barrier_t g_bar;
+/* Two threads meet here (pthread_barrier_t is not on macOS). */
+static pthread_mutex_t g_bar_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_bar_cond = PTHREAD_COND_INITIALIZER;
+static int g_bar_waiting;
+
+static void meet(void) {
+    pthread_mutex_lock(&g_bar_lock);
+    if (++g_bar_waiting == 2) pthread_cond_broadcast(&g_bar_cond);
+    while (g_bar_waiting < 2) pthread_cond_wait(&g_bar_cond, &g_bar_lock);
+    pthread_mutex_unlock(&g_bar_lock);
+}
 
 static void *window_thread(void *arg) {
     Opener *o = arg;
@@ -287,7 +297,7 @@ static void *window_thread(void *arg) {
         file_path(p, sizeof(p), C_BM, base + i);
         if (open_file(C_BM, p, 1, &h[i]) != 0) o->rc = -1;
     }
-    pthread_barrier_wait(&g_bar);
+    meet();
     char p[300];
     file_path(p, sizeof(p), C_BM, base + 8);
     if (open_file(C_BM, p, 1, &h[8]) != 0) o->rc = -1;
@@ -301,7 +311,7 @@ static int bm_two_windows(Kind unused) {
     (void)unused;
     child_caches();
     if (create_files(C_BM, 0, 18) != 0) return 2;
-    pthread_barrier_init(&g_bar, NULL, 2);
+    g_bar_waiting = 0;
     Opener o[2] = { { .db = g_db, .rc = 0 }, { .db = g_db, .rc = 9 } };
     pthread_t t[2];
     for (int i = 0; i < 2; i++)

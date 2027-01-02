@@ -105,8 +105,12 @@ static void update_between(void *p) {
 
 static int test_join_scan_run(void) {
     ShardDb *db = test_get_process_db();
-    if (parallel_pool_size() == 0) parallel_pool_init(4);
-    if (parallel_io_pool_size() == 0) parallel_io_pool_init(4);
+    /* Stop only what this case started: later cases in the same process
+       expect to find no pools (and fork). */
+    int own_cpu = parallel_pool_size() == 0;
+    if (own_cpu) parallel_pool_init(4);
+    int own_io = parallel_io_pool_size() == 0;
+    if (own_io) parallel_io_pool_init(4);
     char req[1024];
     static const char *const obj[2] = { "js_d", "js_t" };
     for (int o = 0; o < 2; o++) {
@@ -175,6 +179,8 @@ static int test_join_scan_run(void) {
             "\"object\":\"%s\"}", obj[o]);
         req_ok(db, req);
     }
+    if (own_cpu) parallel_pool_shutdown();
+    if (own_io) parallel_io_pool_shutdown();
     return t_ctx->failed;
 }
 TEST_REGISTER("test-join-scan", test_join_scan_run)
