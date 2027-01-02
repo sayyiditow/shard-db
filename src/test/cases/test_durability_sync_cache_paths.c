@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "test_runner.h"
+#include "slottab.h"
 #include "test_assert.h"
 #include "types.h"
 #include "slotcask.h"
@@ -47,6 +48,7 @@ static int create_kf_reader_fixture(const char *path) {
 }
 
 static void run_bitmap_holder_child(const char *dir) {
+    lockrule_test_enable(0);   /* holds files out of order on purpose */
     bm_cache_shutdown();
     bm_cache_init(16);
 
@@ -191,12 +193,13 @@ static int test_durability_cache_paths_run(void) {
     snprintf(paths[18], sizeof(paths[18]), "%s/18.kf", dir);
     SlotcaskKfHandle failed_replacement;
     errno = 0;
-    ASSERT_EQ_INT(kfcache_acquire(&failed_replacement, paths[18], 8, 1), -1,
-                  "writer returns after every dirty victim fails sync");
-    ASSERT_EQ_INT(errno, EIO,
-                  "all-victim sync failure preserves underlying EIO");
-    ASSERT_TRUE(failed_replacement.slot < 0 && failed_replacement.hdr == NULL,
-                "failed writer never receives an untracked mapping");
+    ASSERT_EQ_INT(kfcache_acquire(&failed_replacement, paths[18], 8, 1), 0,
+                  "writer succeeds although every dirty victim fails sync");
+    ASSERT_TRUE(failed_replacement.slot >= 0,
+                "writer gets a tracked entry from a further slot");
+    kfcache_release(&failed_replacement);
+    ASSERT_TRUE(find_kf_slot(paths[0]) >= 0,
+                "entries with a failed sync stay cached");
     durability_test_msync_counts(&succeeded, &failed);
     ASSERT_EQ_INT(failed, expected_failures,
                   "writer tries each distinct dirty victim before failing");
@@ -230,22 +233,20 @@ static int test_durability_cache_paths_run(void) {
     ASSERT_EQ_INT(pthread_create(&writer_tid, NULL, blocked_kf_writer,
                                  &writer_ctx),
                   0, "start required-cache writer under full contention");
-    usleep(100000);
+    for (int i = 0; i < 3000 &&
+         !atomic_load_explicit(&writer_ctx.done, memory_order_acquire); i++)
+        usleep(1000);
     ASSERT_EQ_INT(atomic_load_explicit(&writer_ctx.done, memory_order_acquire),
-                  0, "required-cache writer remains blocked while all slots are held");
+                  1, "writer is not delayed by held entries of other files");
 
     snprintf(paths[20], sizeof(paths[20]), "%s/20.kf", dir);
     ASSERT_EQ_INT(create_kf_reader_fixture(paths[20]), 0,
                   "create read-only uncached-fallback fixture");
-    /* Readers never receive an unlocked private mapping (kf window stores are
-       pwrite, not atomic): with every slot held a reader waits a bounded time
-       and then fails loudly with EBUSY. */
     SlotcaskKfHandle reader;
-    errno = 0;
-    ASSERT_EQ_INT(kfcache_acquire(&reader, paths[20], 8, 0), -1,
-                  "reader fails (bounded) while every cache slot is held");
-    ASSERT_EQ_INT(errno, EBUSY,
-                  "reader reports EBUSY instead of serving an uncached mapping");
+    ASSERT_EQ_INT(kfcache_acquire(&reader, paths[20], 8, 0), 0,
+                  "reader succeeds while every cache slot is held");
+    ASSERT_TRUE(reader.slot >= 0, "reader gets a cached, locked entry");
+    kfcache_release(&reader);
 
     for (int i = 0; i < held_count; i++) {
         pthread_rwlock_unlock(&g_kfcache[held_slots[i]].rwlock);
@@ -266,12 +267,12 @@ static int test_durability_cache_paths_run(void) {
     char identity_seg[PATH_MAX];
     snprintf(identity_seg, sizeof(identity_seg), "%s/identity.dat", dir);
     SlotcaskSegHandle identity_seed;
-    ASSERT_EQ_INT(segcache_acquire(&identity_seed, identity_seg, 1, 0, 1), 0,
+    ASSERT_EQ_INT(segcache_acquire(&identity_seed, identity_seg, 1, 0), 0,
                   "seed tracked segment for identity-race retry test");
     segcache_release(&identity_seed);
     segcache_test_force_identity_mismatches(5);
     SlotcaskSegHandle identity_retry;
-    ASSERT_EQ_INT(segcache_acquire(&identity_retry, identity_seg, 0, 0, 1), 0,
+    ASSERT_EQ_INT(segcache_acquire(&identity_retry, identity_seg, 0, 0), 0,
                   "segment must-cache acquire survives five identity races");
     ASSERT_TRUE(identity_retry.slot >= 0,
                 "identity-race retry eventually returns tracked segment slot");
@@ -312,7 +313,7 @@ static int test_durability_cache_paths_run(void) {
     snprintf(disabled_seg, sizeof(disabled_seg), "%s/disabled.dat", dir);
     SlotcaskSegHandle disabled_sh;
     errno = 0;
-    ASSERT_EQ_INT(segcache_acquire(&disabled_sh, disabled_seg, 1, 0, 1), -1,
+    ASSERT_EQ_INT(segcache_acquire(&disabled_sh, disabled_seg, 1, 0), -1,
                   "segment must-cache writer fails when cache is disabled");
     ASSERT_EQ_INT(errno, ENODEV,
                   "disabled segment must-cache writer reports ENODEV");

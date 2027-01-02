@@ -15,19 +15,20 @@ typedef struct {
     int32_t  *free_prev;
     int32_t   free_head; /* -1 none */
     int       max;       /* slots available */
+    int       home;      /* home slots: hash % home */
     uint32_t  mask;      /* bucket count - 1 */
     const char *path0;   /* &entries[0].path */
     size_t      stride;  /* sizeof(entries[0]) */
 } PathIdx;
 
 /* 0, or -1 with errno and *ix zeroed. */
-int pathidx_init(PathIdx *ix, int buckets, int max, const char *path0,
-                 size_t stride);
+int pathidx_init(PathIdx *ix, int buckets, int max, int home,
+                 const char *path0, size_t stride);
 void pathidx_destroy(PathIdx *ix);   /* frees and zeroes *ix */
 
 /* Found: the slot, *found = 1. Else *found = 0 and a free slot for the path
    (not yet taken), or -1 when there is none or *ix is zeroed. The path's home
-   slot (hash % max) is offered when free, so a file that is dropped and
+   slot (hash % home) is offered when free, so a file that is dropped and
    reopened normally keeps its slot, and with it its entry lock. */
 int pathidx_probe(const PathIdx *ix, uint32_t hash, const char *path,
                   int *found);

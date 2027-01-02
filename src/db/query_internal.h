@@ -1,6 +1,7 @@
 #ifndef QUERY_INTERNAL_H
 #define QUERY_INTERNAL_H
 #include "types.h"
+#include "slotcask.h"
 #include <pthread.h>
 
 /* Reply text for an indexed-path failure given its errno. ENOBUFS (a query
@@ -444,6 +445,9 @@ int scan_shards_v2_o_direct_match_checked(SlotcaskDb *db,
                                    QueryDeadline *dl,
                                    int64_t *out_count);
 int scan_shards_v2_streaming(SlotcaskDb *db, scan_callback cb, void *ctx);
+/* Like the scan above, but `cb` runs with no keyfile or segment held, so it may
+   look up other records. */
+int scan_shards_v2_join(SlotcaskDb *db, scan_callback cb, void *ctx);
 
 /* query_find.c — row output (used by query.c find/keys paths) */
 void emit_rows_columns(const char **proj_fields, int proj_count,
@@ -799,5 +803,14 @@ int order_walk_bounds_checked(CriteriaNode *,FieldSchema *,const char *,OrderWal
 #define ITER_STEP(it, v, l, h, ONERR) \
     ({ int _r = btree_range_iter_next((it), (v), (l), (h)); \
        if (_r < 0) { ONERR; } _r == 1; })
+
+/* Bulk fetch for a query: a record rewritten since the lookup found it is
+   delivered only if it still matches the query's whole filter. */
+int query_fetch_filtered(SlotcaskDb *db, const uint8_t (*hashes)[16], size_t n,
+                         void *ctx, SlotcaskScanCb cb,
+                         CriteriaNode *filter, FieldSchema *fs);
+int query_fetch_resolved_filtered(SlotcaskDb *db, SlotcaskResolvedRec *recs,
+                                  size_t n, void *ctx, SlotcaskScanCb cb,
+                                  CriteriaNode *filter, FieldSchema *fs);
 
 #endif

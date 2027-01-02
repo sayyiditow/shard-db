@@ -15,10 +15,14 @@
  * engine can keep many of them resident.
  */
 #define _GNU_SOURCE
+#include "slottab.h"
+static int kfcache_shed_one(void);
+static int segcache_shed_one(void);
 #include "slotcask.h"
 #include "btheal.h"
 #include "types.h"        /* compute_record_shard — single byte-order source */
 
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -443,25 +447,27 @@ static void seg_path_for(char out[PATH_MAX], const char *data_dir,
 /* ============================================================ kfcache */
 /* KfCacheEntry moved to shard_db_internal.h; g_kfcache* moved to ShardDb struct */
 
+static void kfcache_entry_init(void *entry) {
+    KfCacheEntry *e = entry;
+    rwlock_init_writer_preferring(&e->rwlock);
+    e->fd = -1;
+}
+
+static void kfcache_entry_destroy(void *entry) {
+    pthread_rwlock_destroy(&((KfCacheEntry *)entry)->rwlock);
+}
+
 int kfcache_init(int cap) {
     if (g_kfcache) return 0;
     if (cap < 16) cap = 16;
-    g_kfcache_slots = next_pow2(cap * 2);
-    g_kfcache = calloc(g_kfcache_slots, sizeof(KfCacheEntry));
-    if (!g_kfcache ||
-        pathidx_init(&g_kfcache_ix, g_kfcache_slots, g_kfcache_slots, g_kfcache[0].path,
-                     sizeof(KfCacheEntry)) != 0) {
-        free(g_kfcache);
-        g_kfcache = NULL;
-        g_kfcache_slots = 0;
-        errno = ENOMEM;
+    int n = next_pow2(cap * 2);
+    if (slottab_init(&g_kfcache_tab, n, sizeof(KfCacheEntry), offsetof(KfCacheEntry, path),
+                     kfcache_entry_init) != 0)
         return -1;
-    }
+    g_kfcache = (KfCacheEntry *)g_kfcache_tab.base;
+    g_kfcache_slots = n;
     g_kfcache_count = 0;
-    for (int i = 0; i < g_kfcache_slots; i++) {
-        rwlock_init_writer_preferring(&g_kfcache[i].rwlock);
-        g_kfcache[i].fd = -1;
-    }
+    slottab_register_shed(kfcache_shed_one);
     return 0;
 }
 
@@ -474,10 +480,8 @@ void kfcache_shutdown(void) {
             if (e->base && e->map_size > 0) msync(e->base, e->map_size, MS_SYNC);
             if (e->base) munmap(e->base, e->map_size);
             if (e->fd >= 0) close(e->fd);
-            pthread_rwlock_destroy(&e->rwlock);
         }
-        pathidx_destroy(&g_kfcache_ix);
-        free(g_kfcache);
+        slottab_destroy(&g_kfcache_tab, kfcache_entry_destroy);
         g_kfcache = NULL;
         g_kfcache_slots = 0;
         g_kfcache_count = 0;
@@ -486,7 +490,7 @@ void kfcache_shutdown(void) {
 }
 
 static int kfcache_probe(const char *path, int *out_found) {
-    return pathidx_probe(&g_kfcache_ix, path_hash(path), path, out_found);
+    return pathidx_probe(&g_kfcache_tab.ix, path_hash(path), path, out_found);
 }
 
 #ifdef TEST_BUILD
@@ -614,14 +618,14 @@ int slotcask_sync_failed_under(const char *dir) {
 
 #ifdef TEST_BUILD
 int slotcask_test_record_sync_failed(const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open_shed(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     sync_failed_record(path, fd, EIO);
     close(fd);
     return 0;
 }
 int slotcask_test_uncached_sync_end(const char *path, int rc) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open_shed(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -2;
     errno = EIO;
     int out = seg_uncached_sync_end(path, fd, rc);
@@ -685,10 +689,14 @@ static int kfcache_drop_slot(int slot, CacheDropReason reason, int wait) {
        bookkeeping, not live e->base access. Without this, LRU eviction
        or a stale-entry drop can munmap out from under a concurrent
        reader, producing a SEGV. */
-    pthread_mutex_unlock(&g_kfcache_lock);
-    int lock_rc = wait ? pthread_rwlock_wrlock(&e->rwlock)
-                       : pthread_rwlock_trywrlock(&e->rwlock);
-    pthread_mutex_lock(&g_kfcache_lock);
+    int lock_rc;
+    if (wait) {
+        pthread_mutex_unlock(&g_kfcache_lock);
+        lock_rc = pthread_rwlock_wrlock(&e->rwlock);
+        pthread_mutex_lock(&g_kfcache_lock);
+    } else {
+        lock_rc = pthread_rwlock_trywrlock(&e->rwlock);
+    }
     if (lock_rc != 0) return 0;
     if (!e->used ||
         atomic_load_explicit(&e->gen, memory_order_acquire) != expected_gen ||
@@ -701,6 +709,9 @@ static int kfcache_drop_slot(int slot, CacheDropReason reason, int wait) {
         errno = EIO;
         return -1;
     }
+    /* The entry stays indexed while the table is unlocked: an opener of this
+       file finds it, waits for the entry lock, sees it gone and retries. */
+    pthread_mutex_unlock(&g_kfcache_lock);
     if (reason == CACHE_DROP_EVICT && e->base && e->map_size > 0 &&
         atomic_load_explicit(&e->dirty, memory_order_acquire)) {
         int rc = kf_sync_begin(e);
@@ -711,6 +722,7 @@ static int kfcache_drop_slot(int slot, CacheDropReason reason, int wait) {
         }
         if (rc < 0) {
             int err = errno;
+            pthread_mutex_lock(&g_kfcache_lock);
             pthread_rwlock_unlock(&e->rwlock);
             errno = err;
             return -1;
@@ -718,6 +730,7 @@ static int kfcache_drop_slot(int slot, CacheDropReason reason, int wait) {
     }
     if (e->base) munmap(e->base, e->map_size);
     if (e->fd >= 0) close(e->fd);
+    pthread_mutex_lock(&g_kfcache_lock);
     e->base = NULL;
     e->fd = -1;
     e->map_size = 0;
@@ -725,7 +738,7 @@ static int kfcache_drop_slot(int slot, CacheDropReason reason, int wait) {
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&e->used, 0, memory_order_relaxed);
-    pathidx_remove(&g_kfcache_ix, slot);
+    pathidx_remove(&g_kfcache_tab.ix, slot);
     e->path[0] = '\0';
     /* Increment gen under g_kfcache_lock (caller always holds it).
        Any SlotRef pointing at this slot will fail its gen check after
@@ -786,7 +799,7 @@ static int kfcache_invalidate_slot_if_prefix(int slot, const char *prefix,
             atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
             atomic_fetch_add_explicit(&e->gen, 1, memory_order_release);
             atomic_store_explicit(&e->used, 0, memory_order_release);
-            pathidx_remove(&g_kfcache_ix, slot);
+            pathidx_remove(&g_kfcache_tab.ix, slot);
             __sync_fetch_and_sub(&g_kfcache_count, 1);
         pthread_mutex_unlock(&g_kfcache_lock);
         pthread_rwlock_unlock(&e->rwlock);
@@ -803,7 +816,10 @@ static int kfcache_invalidate_slot_if_prefix(int slot, const char *prefix,
 static void kfcache_invalidate_prefix(const char *prefix) {
     if (!g_kfcache || !prefix || !prefix[0]) return;
     size_t pl = strlen(prefix);
-    for (int i = 0; i < g_kfcache_slots; i++) {
+    pthread_mutex_lock(&g_kfcache_lock);
+    int slots = g_kfcache_slots;
+    pthread_mutex_unlock(&g_kfcache_lock);
+    for (int i = 0; i < slots; i++) {
         if (kfcache_invalidate_slot_if_prefix(i, prefix, pl) &&
             g_db && g_kfcache_test_hold_ms > 0)
             break;
@@ -910,14 +926,14 @@ static int kf_open_file(const char *path, size_t slots_capacity, int writer,
            pattern had a TOCTOU window (Coverity CID 1693847) where a
            concurrent creator between the two calls would leave us
            treating an existing file as fresh and zeroing its header. */
-        fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+        fd = open_shed(path, O_RDWR | O_CREAT | O_EXCL, 0644);
         if (fd >= 0) {
             created_fresh = 1;
         } else if (errno == EEXIST) {
-            fd = open(path, O_RDWR);
+            fd = open_shed(path, O_RDWR);
         }
     } else {
-        fd = open(path, O_RDWR);
+        fd = open_shed(path, O_RDWR);
     }
     if (fd < 0) return -1;
 
@@ -976,7 +992,7 @@ static int kf_open_file(const char *path, size_t slots_capacity, int writer,
         want = (size_t)st.st_size;
     }
 
-    void *m = mmap(NULL, want, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *m = mmap_shed(NULL, want, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return -1; }
     SHARD_MADV_HUGEPAGE(m, want);  /* THP hint for kf mmap */
 
@@ -1037,7 +1053,6 @@ static inline void kf_handle_from_entry(SlotcaskKfHandle *h, KfCacheEntry *e) {
 }
 
 /* Populate handle's hdr/map/capacity from a freshly-opened uncached mmap. */
-#define KF_READER_RETRY_MAX 256   /* x ~200us: ~50 ms before a reader gives up on a full cache */
 
 static inline void kf_handle_from_uncached(SlotcaskKfHandle *h,
                                             int fd, uint8_t *base, size_t sz) {
@@ -1113,6 +1128,31 @@ static int identity_warm_ok(_Atomic uint64_t *stamp, const char *path,
     return 0;
 }
 
+static int kfcache_in_use(int slot) { return g_kfcache[slot].used != 0; }
+static uint64_t kfcache_last_access(int slot) { return g_kfcache[slot].last_access; }
+static int kfcache_try_evict(int slot) {
+    return kfcache_drop_slot(slot, CACHE_DROP_EVICT, 0);
+}
+static int kfcache_try_lock(int slot) {
+    return pthread_rwlock_trywrlock(&g_kfcache[slot].rwlock);
+}
+static void kfcache_yield_table(void) {
+    pthread_mutex_unlock(&g_kfcache_lock);
+    sched_yield();
+    pthread_mutex_lock(&g_kfcache_lock);
+}
+
+static const SlotTabOps g_kfcache_ops = { kfcache_in_use, kfcache_last_access, kfcache_try_evict,
+    kfcache_try_lock, kfcache_yield_table };
+
+static int kfcache_shed_one(void) {
+    if (!g_db || !g_kfcache) return 0;
+    pthread_mutex_lock(&g_kfcache_lock);
+    int n = slottab_evict(&g_kfcache_tab, &g_kfcache_count, 0, 1, &g_kfcache_ops);
+    pthread_mutex_unlock(&g_kfcache_lock);
+    return n > 0;
+}
+
 static int kfcache_acquire_ex(SlotcaskKfHandle *h, const char *path,
                               size_t slots_capacity, int writer,
                               int nonblocking) {
@@ -1136,16 +1176,13 @@ static int kfcache_acquire_ex(SlotcaskKfHandle *h, const char *path,
     if (!g_db && g_shard_db_instance) g_db = g_shard_db_instance;
     if (!g_db) { errno = ENODEV; return -1; }
 
-    /* Readers never serve an uncached private mapping while a cache could
-       exist: a writer can install the cached entry at any moment and
-       pwrite into the same file, and an unlocked reader may then see a
-       torn entry (pwrite is not an atomic store). They retry through the
-       cache instead, bounded so a cache exhausted by held entries fails
-       loudly (EBUSY) rather than spinning or serving unlocked. */
-    int kf_reader_retries = 0;
+    /* With a cache every handle is a cached, locked entry: a writer pwrites
+       into the file, so an unlocked private mapping could read a torn entry. */
+    int lost = 0;   /* retries caused by other threads */
 retry_kfcache_acquire:
     if (!g_kfcache) {
         if (nonblocking) { errno = EBUSY; return -1; }
+        if (!nonblocking) lockrule_check(LR_KF, path);
         if (writer) {
             errno = ENODEV;
             return -1;
@@ -1157,8 +1194,9 @@ retry_kfcache_acquire:
         return 0;
     }
 
+    if (++lost == 1000)
+        LOG_WARN(LOG_SUB_SLOTCASK, "kfcache acquire of %s: 1000 retries", path);
     /* Verify-and-retry on cache hit (mirrors bt_acquire). */
-    int retries = 0;
     int found = 0, slot = -1;
     pthread_mutex_lock(&g_kfcache_lock);
     while (1) {
@@ -1168,6 +1206,7 @@ retry_kfcache_acquire:
             __atomic_add_fetch(&g_kfcache_clock, 1, __ATOMIC_RELAXED);
         pthread_rwlock_t *lock = &g_kfcache[slot].rwlock;
         pthread_mutex_unlock(&g_kfcache_lock);
+        if (!nonblocking) lockrule_check(LR_KF, path);
         if (writer) {
             pthread_rwlock_wrlock(lock);
         } else if (nonblocking) {
@@ -1202,17 +1241,10 @@ retry_kfcache_acquire:
             if (g_kfcache[slot].used && strcmp(g_kfcache[slot].path, path) == 0) {
                 kfcache_drop_slot(slot, CACHE_DROP_DISCARD, 1);
             }
-            if (++retries >= 4) break;
             continue;
         }
         pthread_rwlock_unlock(lock);
         if (nonblocking) { errno = EBUSY; return -1; }
-        if (++retries >= 4) {
-            /* slot/found get re-set by the kfcache_probe call below
-               in the install path (Coverity CID 1693833). */
-            pthread_mutex_lock(&g_kfcache_lock);
-            break;
-        }
         pthread_mutex_lock(&g_kfcache_lock);
     }
 
@@ -1280,123 +1312,15 @@ retry_kfcache_acquire:
     identity_test_pre_install();
     pthread_mutex_lock(&g_kfcache_lock);
 
-    /* Re-probe — another thread may have installed it while we were opening,
-       or while an eviction below had the table unlocked. */
-kf_install_probe:
-    slot = kfcache_probe(path, &found);
-    if (found) {
-        g_kfcache[slot].last_access =
-            __atomic_add_fetch(&g_kfcache_clock, 1, __ATOMIC_RELAXED);
-        pthread_rwlock_t *lock = &g_kfcache[slot].rwlock;
-        pthread_mutex_unlock(&g_kfcache_lock);
-        /* The cache entry has been published. Release the in-flight
-           admission slot before taking the entry lock so the cleanup
-           handler never acquires g_kfcache_lock while this rwlock is held. */
-        kf_open_inflight_release(&kf_inflight_slot);
-        /* nonblocking is unreachable here: the miss-path gate above
-           (line ~524) already returns -1 for nonblocking before
-           kf_open_file() is ever called, so nonblocking is always 0
-           by this point (Coverity CID 1700136, occurrence 1 of 2). */
-        if (writer) {
-            pthread_rwlock_wrlock(lock);
-        } else {
-            pthread_rwlock_rdlock(lock);
-        }
-        KfCacheEntry *e = &g_kfcache[slot];
-        int matched = e->used && strcmp(e->path, path) == 0;
-        if (matched) {
-            struct stat pst;
-            IDENTITY_STAT_COUNT();
-            if (stat(path, &pst) == 0 &&
-                pst.st_dev == e->file_dev && pst.st_ino == e->file_ino) {
-                /* Genuinely valid — lost the install race. Discard our
-                   own open; use the cached entry. */
-                munmap(base, sz);
-                close(fd);
-                h->slot = slot;
-                kf_handle_from_entry(h, e);
-                /* coverity[missing_unlock] intentional: returning with the
-                   per-slot rwlock held; caller releases via kfcache_release. */
-                return 0;
-            }
-        }
-        pthread_rwlock_unlock(lock);
-        if (matched) {
-            /* The racing installer's entry is itself stale (same
-               rebuild-rename race, one level deeper). Evict it so it
-               can't alias stale data for the next caller. */
-            pthread_mutex_lock(&g_kfcache_lock);
-            if (g_kfcache[slot].used && strcmp(g_kfcache[slot].path, path) == 0) {
-                kfcache_drop_slot(slot, CACHE_DROP_DISCARD, 1);
-            }
-            pthread_mutex_unlock(&g_kfcache_lock);
-        }
-        /* Slot was evicted under us, or was just evicted above for
-           staleness. Our own fd/base/sz (opened moments ago) are
-           current — serve them uncached this once instead of opening
-           a third time. */
-        munmap(base, sz);
-        close(fd);
-        if (!writer && ++kf_reader_retries > KF_READER_RETRY_MAX) {
-            errno = EBUSY;
-            return -1;
-        }
-        goto retry_kfcache_acquire;
-    }
-
-    /* Evict LRU if half-full or no empty slot. A failed dirty sync leaves
-       that candidate installed; continue to another distinct victim. */
-    if (slot < 0 || __atomic_load_n(&g_kfcache_count, __ATOMIC_RELAXED) >= g_kfcache_slots / 2) {
-        slot = -1;
-        int first_error = 0;
-        int wait_candidate = -1;
-        uint64_t floor_ts = 0;
-        for (int attempt = 0; attempt < g_kfcache_slots; attempt++) {
-            int lru = -1;
-            uint64_t oldest = UINT64_MAX;
-            for (int i = 0; i < g_kfcache_slots; i++) {
-                if (g_kfcache[i].used &&
-                    g_kfcache[i].last_access >= floor_ts &&
-                    g_kfcache[i].last_access < oldest) {
-                    oldest = g_kfcache[i].last_access;
-                    lru = i;
-                }
-            }
-            if (lru < 0) break;
-            int drop_rc = kfcache_drop_slot(lru, CACHE_DROP_EVICT, 0);
-            if (drop_rc > 0) goto kf_install_probe;
-            if (drop_rc < 0 && first_error == 0) first_error = errno;
-            if (drop_rc == 0 && wait_candidate < 0) wait_candidate = lru;
-            floor_ts = oldest + 1;
-        }
-        if (slot < 0 && writer && wait_candidate >= 0) {
-            int drop_rc = kfcache_drop_slot(wait_candidate, CACHE_DROP_EVICT, 1);
-            if (drop_rc > 0) goto kf_install_probe;
-            if (drop_rc < 0 && first_error == 0) first_error = errno;
-            else if (drop_rc == 0) first_error = 0;
-        }
-        if (slot < 0 && writer && first_error != 0) {
-            pthread_mutex_unlock(&g_kfcache_lock);
-            munmap(base, sz);
-            close(fd);
-            errno = first_error;
-            return -1;
-        }
-    }
-
-    if (slot < 0) {
+    slot = slottab_admit(&g_kfcache_tab, path_hash(path), path,
+                         &g_kfcache_count, &g_kfcache_ops, &found);
+    if (found || slot < 0) {
+        /* Installed by another thread, or no slot left to reserve. */
+        int err = errno;
         pthread_mutex_unlock(&g_kfcache_lock);
         munmap(base, sz);
         close(fd);
-        /* Cache truly full. Writers wait for a slot; readers wait a bounded
-           time, then fail with EBUSY (never an unlocked private mapping). */
-        if (!writer) {
-            if (++kf_reader_retries > KF_READER_RETRY_MAX) {
-                errno = EBUSY;
-                return -1;
-            }
-            usleep(200);
-        }
+        if (slot < 0) { errno = err; return -1; }
         goto retry_kfcache_acquire;
     }
 
@@ -1416,7 +1340,8 @@ kf_install_probe:
     atomic_store_explicit(&e->sync_failed, sync_failed_fd(e->fd),
                           memory_order_relaxed);
     atomic_store_explicit(&e->used, 1, memory_order_release);
-    pathidx_insert(&g_kfcache_ix, path_hash(path), slot);
+    slottab_insert(&g_kfcache_tab, path_hash(path), slot);
+    g_kfcache_slots = g_kfcache_tab.used_hi;
     e->last_access = __atomic_add_fetch(&g_kfcache_clock, 1, __ATOMIC_RELAXED);
     e->file_dev = dev;
     e->file_ino = ino;
@@ -1427,6 +1352,7 @@ kf_install_probe:
        the table mutex. An evictor that wins this race closes the just-opened
        mapping; identity verification detects that and retries safely. */
     pthread_rwlock_t *lock = &e->rwlock;
+    pthread_rwlock_unlock(lock);
     pthread_mutex_unlock(&g_kfcache_lock);
     /* The cache entry is now visible to other openers. Release the in-flight
        admission slot before taking the entry lock so the cleanup handler
@@ -1435,6 +1361,7 @@ kf_install_probe:
     /* nonblocking is unreachable here for the same reason as the re-probe
        branch above: the miss-path gate already returned -1 for nonblocking
        before we ever reached the open+install code (CID 1700136, 2 of 2). */
+    if (!nonblocking) lockrule_check(LR_KF, path);
     if (writer) {
         pthread_rwlock_wrlock(lock);
     } else {
@@ -1444,8 +1371,7 @@ kf_install_probe:
     if (!e->used || strcmp(e->path, path) != 0 || e->file_dev != dev ||
         e->file_ino != ino) {
         pthread_rwlock_unlock(lock);
-        kf_open_inflight_release(&kf_inflight_slot);
-        return kfcache_acquire_ex(h, path, slots_capacity, writer, nonblocking);
+        goto retry_kfcache_acquire;
     }
 
     h->slot = slot;
@@ -1478,6 +1404,7 @@ void kfcache_release(SlotcaskKfHandle *h) {
         if (h->writer) {
             durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
         }
+        lockrule_remove(LR_KF, e->path);
         pthread_rwlock_unlock(&g_kfcache[h->slot].rwlock);
     } else if (h->hdr) {
         /* Uncached fallback. */
@@ -1495,7 +1422,9 @@ void kfcache_release(SlotcaskKfHandle *h) {
 
 int kfcache_acquire(SlotcaskKfHandle *h, const char *path,
                     size_t slots_capacity, int writer) {
-    return kfcache_acquire_ex(h, path, slots_capacity, writer, 0);
+    int rc = kfcache_acquire_ex(h, path, slots_capacity, writer, 0);
+    if (rc == 0 && h->slot >= 0) lockrule_add(LR_KF, path);
+    return rc;
 }
 
 /* Non-blocking reader acquire for callers that must not block while
@@ -1505,7 +1434,9 @@ int kfcache_acquire(SlotcaskKfHandle *h, const char *path,
    a different errno for a genuine I/O/OOM failure. */
 int kfcache_try_acquire_rd(SlotcaskKfHandle *h, const char *path,
                            size_t slots_capacity) {
-    return kfcache_acquire_ex(h, path, slots_capacity, 0, 1);
+    int rc = kfcache_acquire_ex(h, path, slots_capacity, 0, 1);
+    if (rc == 0 && h->slot >= 0) lockrule_add(LR_KF, path);
+    return rc;
 }
 
 /* ── Marker file helpers (durability write-ordering intent) ── */
@@ -1710,6 +1641,7 @@ static void writer_gate_lock(SlotcaskDb *db, int kf_shard) {
         return;
     }
 #ifdef TEST_BUILD
+    lockrule_gate_wait();
     if (pthread_mutex_trylock(&db->writer_gates[kf_shard]) != 0) {
         SHARD_TEST_PHASE_PAUSE(SHARD_TEST_PHASE_GATE_WAIT);
         pthread_mutex_lock(&db->writer_gates[kf_shard]);
@@ -1719,6 +1651,7 @@ static void writer_gate_lock(SlotcaskDb *db, int kf_shard) {
 #endif
 #ifdef TEST_BUILD
     t_writer_gates_held++;
+    lockrule_gate_held(1);
     long cur = atomic_load(&g_shard_test_gate_held_max);
     while (t_writer_gates_held > cur &&
            !atomic_compare_exchange_weak(&g_shard_test_gate_held_max, &cur,
@@ -1734,6 +1667,7 @@ static void writer_gate_unlock(SlotcaskDb *db, int kf_shard) {
     }
 #ifdef TEST_BUILD
     t_writer_gates_held--;
+    lockrule_gate_held(-1);
 #endif
     pthread_mutex_unlock(&db->writer_gates[kf_shard]);
 }
@@ -1743,7 +1677,7 @@ static void writer_gate_unlock(SlotcaskDb *db, int kf_shard) {
    which durably publish the <obj>/data/kf directory before clearing the
    repair markers. */
 int fsync_dir(const char *dir_path) {
-    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY);
+    int dfd = open_shed(dir_path, O_RDONLY | O_DIRECTORY);
     if (dfd < 0) return -1;
     int rc = shard_fsync(dfd);
     close(dfd);
@@ -1801,7 +1735,7 @@ static int marker_publish_file_atomic(const char *kf_dir,
                                  sizeof(tmp_path), final_path,
                                  sizeof(final_path)) != 0)
         return -1;
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    fd = open_shed(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0) return -1;
     while (left) {
         ssize_t nw = write(fd, p, left);
@@ -1924,7 +1858,7 @@ static uint32_t marker_slot_checksum(const MarkerSlotHdr *h,
 static int marker_slot_read_valid(const char *path, MarkerSlotHdr *out_hdr,
                                   uint8_t **out_body) {
     if (out_body) *out_body = NULL;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    int fd = open_shed(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? 1 : -1;
     struct stat st;
     MarkerSlotHdr h;
@@ -2006,9 +1940,9 @@ static int marker_slot_publish(const char *kf_dir, int kf_shard,
     if (len == 0 || sizeof(MarkerSlotHdr) + len > KMSL_MAX_SIZE) return 2;
     if (marker_slot_path(kf_dir, kf_shard, path) != 0) return 2;
     size_t need = sizeof(MarkerSlotHdr) + len;
-    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open_shed(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0 && errno == ENOENT) {
-        fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+        fd = open_shed(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
         if (fd >= 0) {
             /* Safe against a concurrent publisher only because every publish
                on a shard runs under that shard's writer gate/kf handle. */
@@ -2024,7 +1958,7 @@ static int marker_slot_publish(const char *kf_dir, int kf_shard,
                 return 2;
             }
         } else if (errno == EEXIST) {
-            fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+            fd = open_shed(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         }
     }
     if (fd < 0) return 2;
@@ -2102,7 +2036,7 @@ static int marker_slot_publish(const char *kf_dir, int kf_shard,
 /* Retire the active intent: zero the header (state 0, bad magic) and make
    that durable. Idempotent; a missing slot file is already clear. */
 static int marker_slot_clear(const char *path) {
-    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open_shed(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return errno == ENOENT ? 0 : -1;
     MarkerSlotHdr z;
     memset(&z, 0, sizeof(z));
@@ -2224,7 +2158,7 @@ static int kfm2_read_batch_marker(const char *path,
         free(buf);
         return rc;
     }
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    fd = open_shed(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return errno == ENOENT ? 1 : -1;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size < (off_t)sizeof(BatchMarkerHeader))
@@ -2297,7 +2231,7 @@ int kf_batch_marker_corrupt_first_kf_slot_for_test(
     slot.kf_slot = bad_kf_slot;
     slot.checksum = 0;
     slot.checksum = XXH32(&slot, offsetof(KfMarkerSlot, checksum), 0);
-    int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open_shed(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
     ssize_t nw;
     do { nw = pwrite(fd, &slot, sizeof(slot),
@@ -2656,6 +2590,7 @@ static int kfcache_acquire_direct_ex(SlotcaskKfHandle *h, SlotRef *ref,
                     return -1;
                 }
             } else {
+                lockrule_check(LR_KF, path);
                 pthread_rwlock_rdlock(&e->rwlock);
             }
             if (atomic_load_explicit(&e->used, memory_order_acquire) &&
@@ -2664,6 +2599,7 @@ static int kfcache_acquire_direct_ex(SlotcaskKfHandle *h, SlotRef *ref,
                 h->slot = s;
                 h->writer = 0;
                 kf_handle_from_entry(h, e);
+                lockrule_add(LR_KF, path);
                 return 0;
             }
             /* Identity check failed (concurrent eviction between gen-check
@@ -2674,6 +2610,7 @@ static int kfcache_acquire_direct_ex(SlotcaskKfHandle *h, SlotRef *ref,
 
     /* Slow path: standard kfcache_acquire, then refresh the SlotRef. */
     int rc = kfcache_acquire_ex(h, path, slots_capacity, 0, nonblocking);
+    if (rc == 0 && h->slot >= 0) lockrule_add(LR_KF, path);
     if (rc == 0 && ref && h->slot >= 0) {
         ref->slot = h->slot;
         ref->gen  = atomic_load_explicit(&g_kfcache[h->slot].gen,
@@ -2774,25 +2711,27 @@ void slotcask_test_set_seg_max_bytes(size_t bytes) {
 }
 #endif
 
+static void segcache_entry_init(void *entry) {
+    SegCacheEntry *e = entry;
+    rwlock_init_writer_preferring(&e->rwlock);
+    e->fd = -1;
+}
+
+static void segcache_entry_destroy(void *entry) {
+    pthread_rwlock_destroy(&((SegCacheEntry *)entry)->rwlock);
+}
+
 int segcache_init(int cap) {
     if (g_segcache) return 0;
     if (cap < 16) cap = 16;
-    g_segcache_slots = next_pow2(cap * 2);
-    g_segcache = calloc(g_segcache_slots, sizeof(SegCacheEntry));
-    if (!g_segcache ||
-        pathidx_init(&g_segcache_ix, g_segcache_slots, g_segcache_slots, g_segcache[0].path,
-                     sizeof(SegCacheEntry)) != 0) {
-        free(g_segcache);
-        g_segcache = NULL;
-        g_segcache_slots = 0;
-        errno = ENOMEM;
+    int n = next_pow2(cap * 2);
+    if (slottab_init(&g_segcache_tab, n, sizeof(SegCacheEntry), offsetof(SegCacheEntry, path),
+                     segcache_entry_init) != 0)
         return -1;
-    }
+    g_segcache = (SegCacheEntry *)g_segcache_tab.base;
+    g_segcache_slots = n;
     g_segcache_count = 0;
-    for (int i = 0; i < g_segcache_slots; i++) {
-        rwlock_init_writer_preferring(&g_segcache[i].rwlock);
-        g_segcache[i].fd = -1;
-    }
+    slottab_register_shed(segcache_shed_one);
     return 0;
 }
 
@@ -2805,12 +2744,10 @@ void segcache_shutdown(void) {
             if (e->map && e->map_size > 0) msync(e->map, e->map_size, MS_SYNC);
             if (e->map) munmap(e->map, e->map_size);
             if (e->fd >= 0) close(e->fd);
-            pthread_rwlock_destroy(&e->rwlock);
             pthread_mutex_destroy(&e->sync_mu);
             pthread_cond_destroy(&e->sync_cv);
         }
-        pathidx_destroy(&g_segcache_ix);
-        free(g_segcache);
+        slottab_destroy(&g_segcache_tab, segcache_entry_destroy);
         g_segcache = NULL;
         g_segcache_slots = 0;
         g_segcache_count = 0;
@@ -2876,7 +2813,7 @@ static int seg_sync_begin(SegCacheEntry *e) {
 }
 
 static int segcache_probe(const char *path, int *out_found) {
-    return pathidx_probe(&g_segcache_ix, path_hash(path), path, out_found);
+    return pathidx_probe(&g_segcache_tab.ix, path_hash(path), path, out_found);
 }
 
 /* Mirrors kfcache_invalidate_prefix -- drop every cached segment under a
@@ -2911,10 +2848,14 @@ static int segcache_drop_slot(int slot, CacheDropReason reason, int wait) {
        this slot's rwlock from an earlier segcache_acquire() before
        munmapping under it — the caller only holds g_segcache_lock, which
        guards slot-table bookkeeping, not live e->map access. */
-    pthread_mutex_unlock(&g_segcache_lock);
-    int lock_rc = wait ? pthread_rwlock_wrlock(&e->rwlock)
-                       : pthread_rwlock_trywrlock(&e->rwlock);
-    pthread_mutex_lock(&g_segcache_lock);
+    int lock_rc;
+    if (wait) {
+        pthread_mutex_unlock(&g_segcache_lock);
+        lock_rc = pthread_rwlock_wrlock(&e->rwlock);
+        pthread_mutex_lock(&g_segcache_lock);
+    } else {
+        lock_rc = pthread_rwlock_trywrlock(&e->rwlock);
+    }
     if (lock_rc != 0) return 0;
     if (!e->used ||
         atomic_load_explicit(&e->gen, memory_order_acquire) != expected_gen ||
@@ -2927,6 +2868,9 @@ static int segcache_drop_slot(int slot, CacheDropReason reason, int wait) {
         errno = EIO;
         return -1;
     }
+    /* The entry stays indexed while the table is unlocked: an opener of this
+       file finds it, waits for the entry lock, sees it gone and retries. */
+    pthread_mutex_unlock(&g_segcache_lock);
     if (reason == CACHE_DROP_EVICT && e->map && e->map_size > 0 &&
         atomic_load_explicit(&e->dirty, memory_order_acquire)) {
         int rc = seg_sync_begin(e);
@@ -2937,6 +2881,7 @@ static int segcache_drop_slot(int slot, CacheDropReason reason, int wait) {
         }
         if (rc < 0) {
             int err = errno;
+            pthread_mutex_lock(&g_segcache_lock);
             pthread_rwlock_unlock(&e->rwlock);
             errno = err;
             return -1;
@@ -2944,13 +2889,14 @@ static int segcache_drop_slot(int slot, CacheDropReason reason, int wait) {
     }
     if (e->map) munmap(e->map, e->map_size);
     if (e->fd >= 0) close(e->fd);
+    pthread_mutex_lock(&g_segcache_lock);
     e->map = NULL;
     e->fd = -1;
     e->map_size = 0;
     atomic_store_explicit(&e->dirty, 0, memory_order_relaxed);
     atomic_store_explicit(&e->dirty_since_ms, 0, memory_order_relaxed);
     e->used = 0;
-    pathidx_remove(&g_segcache_ix, slot);
+    pathidx_remove(&g_segcache_tab.ix, slot);
     e->path[0] = '\0';
     /* Increment gen under g_segcache_lock (caller always holds it).
        Any SlotRef pointing at this slot will fail its gen check, forcing
@@ -2973,7 +2919,7 @@ static int seg_create_open(const char *path) {
     snprintf(dir, sizeof(dir), "%s", path);
     char *slash = strrchr(dir, '/');
     if (slash) { *slash = 0; mkdirp_local(dir); }
-    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    int fd = open_shed(path, O_RDWR | O_CREAT, 0644);
     if (fd < 0) return -1;
     /* I3: a freshly created segment file's directory entry must be
        durable before any marker can reference the file. Creation is
@@ -3002,7 +2948,7 @@ static int seg_create_open(const char *path) {
 static int seg_open_file(const char *path, int create,
                          int *out_fd, uint8_t **out_map, size_t *out_size,
                          dev_t *out_dev, ino_t *out_ino) {
-    int fd = create ? seg_create_open(path) : open(path, O_RDWR);
+    int fd = create ? seg_create_open(path) : open_shed(path, O_RDWR);
     if (fd < 0) return -1;
 
     size_t seg_max = slotcask_seg_max_bytes();
@@ -3014,7 +2960,7 @@ static int seg_open_file(const char *path, int create,
             close(fd); return -1;
         }
     }
-    void *m = mmap(NULL, seg_max, PROT_READ | PROT_WRITE,
+    void *m = mmap_shed(NULL, seg_max, PROT_READ | PROT_WRITE,
                    MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return -1; }
     /* Transparent huge pages hint — segments are 128 MB sparse files
@@ -3030,8 +2976,33 @@ static int seg_open_file(const char *path, int create,
     return 0;
 }
 
-int segcache_acquire(SlotcaskSegHandle *h, const char *path,
-                     int create, int writer, int must_cache) {
+static int segcache_in_use(int slot) { return g_segcache[slot].used != 0; }
+static uint64_t segcache_last_access(int slot) { return g_segcache[slot].last_access; }
+static int segcache_try_evict(int slot) {
+    return segcache_drop_slot(slot, CACHE_DROP_EVICT, 0);
+}
+static int segcache_try_lock(int slot) {
+    return pthread_rwlock_trywrlock(&g_segcache[slot].rwlock);
+}
+static void segcache_yield_table(void) {
+    pthread_mutex_unlock(&g_segcache_lock);
+    sched_yield();
+    pthread_mutex_lock(&g_segcache_lock);
+}
+
+static const SlotTabOps g_segcache_ops = { segcache_in_use, segcache_last_access, segcache_try_evict,
+    segcache_try_lock, segcache_yield_table };
+
+static int segcache_shed_one(void) {
+    if (!g_db || !g_segcache) return 0;
+    pthread_mutex_lock(&g_segcache_lock);
+    int n = slottab_evict(&g_segcache_tab, &g_segcache_count, 0, 1, &g_segcache_ops);
+    pthread_mutex_unlock(&g_segcache_lock);
+    return n > 0;
+}
+
+static int segcache_acquire_impl(SlotcaskSegHandle *h, const char *path,
+                                 int create, int writer) {
     h->slot = -1;
     h->writer = writer;
     h->fd = -1;
@@ -3044,18 +3015,21 @@ int segcache_acquire(SlotcaskSegHandle *h, const char *path,
     if (!g_db && g_shard_db_instance) g_db = g_shard_db_instance;
     if (!g_db) { errno = ENODEV; return -1; }
 
+    int lost = 0;   /* retries caused by other threads */
 retry_segcache_acquire:
     if (!g_segcache) {
-        if (must_cache) {
+        /* Without a cache there is no lock: read-only private mapping. */
+        if (create || writer) {
             errno = ENODEV;
             return -1;
         }
         dev_t dev; ino_t ino;
-        if (seg_open_file(path, create, &h->fd, &h->map, &h->map_size, &dev, &ino) < 0) return -1;
+        if (seg_open_file(path, 0, &h->fd, &h->map, &h->map_size, &dev, &ino) < 0) return -1;
         return 0;
     }
 
-    int retries = 0;
+    if (++lost == 1000)
+        LOG_WARN(LOG_SUB_SLOTCASK, "segcache acquire of %s: 1000 retries", path);
     int found = 0, slot = -1;
     pthread_mutex_lock(&g_segcache_lock);
     while (1) {
@@ -3065,6 +3039,7 @@ retry_segcache_acquire:
             __atomic_add_fetch(&g_segcache_clock, 1, __ATOMIC_RELAXED);
         pthread_rwlock_t *lock = &g_segcache[slot].rwlock;
         pthread_mutex_unlock(&g_segcache_lock);
+        lockrule_check(LR_SEG, path);
         if (writer) pthread_rwlock_wrlock(lock);
         else        pthread_rwlock_rdlock(lock);
 
@@ -3076,10 +3051,6 @@ retry_segcache_acquire:
         SegCacheEntry *e = &g_segcache[slot];
         if (segcache_test_consume_identity_mismatch()) {
             pthread_rwlock_unlock(lock);
-            if (++retries >= 4) {
-                pthread_mutex_lock(&g_segcache_lock);
-                break;
-            }
             pthread_mutex_lock(&g_segcache_lock);
             continue;
         }
@@ -3102,16 +3073,9 @@ retry_segcache_acquire:
             if (g_segcache[slot].used && strcmp(g_segcache[slot].path, path) == 0) {
                 segcache_drop_slot(slot, CACHE_DROP_DISCARD, 1);
             }
-            if (++retries >= 4) break;
             continue;
         }
         pthread_rwlock_unlock(lock);
-        if (++retries >= 4) {
-            /* slot/found get re-set by the segcache_probe call below
-               in the install path (Coverity CID 1693845). */
-            pthread_mutex_lock(&g_segcache_lock);
-            break;
-        }
         pthread_mutex_lock(&g_segcache_lock);
     }
 
@@ -3124,109 +3088,15 @@ retry_segcache_acquire:
     identity_test_pre_install();
     pthread_mutex_lock(&g_segcache_lock);
 
-    /* Probe again after every eviction: it unlocks the table. */
-seg_install_probe:
-    slot = segcache_probe(path, &found);
-    if (found) {
-        g_segcache[slot].last_access =
-            __atomic_add_fetch(&g_segcache_clock, 1, __ATOMIC_RELAXED);
-        pthread_rwlock_t *lock = &g_segcache[slot].rwlock;
+    slot = slottab_admit(&g_segcache_tab, path_hash(path), path,
+                         &g_segcache_count, &g_segcache_ops, &found);
+    if (found || slot < 0) {
+        int err = errno;
         pthread_mutex_unlock(&g_segcache_lock);
-        if (writer) pthread_rwlock_wrlock(lock);
-        else        pthread_rwlock_rdlock(lock);
-        SegCacheEntry *e = &g_segcache[slot];
-        int matched = !segcache_test_consume_identity_mismatch() &&
-                      e->used && strcmp(e->path, path) == 0;
-        if (matched) {
-            struct stat pst;
-            IDENTITY_STAT_COUNT();
-            if (stat(path, &pst) == 0 &&
-                pst.st_dev == e->file_dev && pst.st_ino == e->file_ino) {
-                munmap(map, sz);
-                close(fd);
-                h->slot = slot;
-                h->fd = e->fd;
-                h->map = e->map;
-                h->map_size = e->map_size;
-                /* coverity[missing_unlock] intentional: returning with the
-                   per-slot rwlock held; caller releases via segcache_release. */
-                return 0;
-            }
-        }
-        pthread_rwlock_unlock(lock);
-        if (matched) {
-            pthread_mutex_lock(&g_segcache_lock);
-            if (g_segcache[slot].used && strcmp(g_segcache[slot].path, path) == 0) {
-                segcache_drop_slot(slot, CACHE_DROP_DISCARD, 1);
-            }
-            pthread_mutex_unlock(&g_segcache_lock);
-        }
-        h->slot = -1;
-        h->fd = fd;
-        h->map = map;
-        h->map_size = sz;
-        if (must_cache) {
-            munmap(map, sz);
-            close(fd);
-            h->fd = -1;
-            h->map = NULL;
-            h->map_size = 0;
-            goto retry_segcache_acquire;
-        }
-        return 0;
-    }
-
-    if (slot < 0 || g_segcache_count >= g_segcache_slots / 2) {
-        slot = -1;
-        int first_error = 0;
-        int wait_candidate = -1;
-        uint64_t floor_ts = 0;
-        for (int attempt = 0; attempt < g_segcache_slots; attempt++) {
-            int lru = -1;
-            uint64_t oldest = UINT64_MAX;
-            for (int i = 0; i < g_segcache_slots; i++) {
-                if (g_segcache[i].used &&
-                    g_segcache[i].last_access >= floor_ts &&
-                    g_segcache[i].last_access < oldest) {
-                    oldest = g_segcache[i].last_access;
-                    lru = i;
-                }
-            }
-            if (lru < 0) break;
-            int drop_rc = segcache_drop_slot(lru, CACHE_DROP_EVICT, 0);
-            if (drop_rc > 0) goto seg_install_probe;
-            if (drop_rc < 0 && first_error == 0) first_error = errno;
-            if (drop_rc == 0 && wait_candidate < 0) wait_candidate = lru;
-            floor_ts = oldest + 1;
-        }
-        if (slot < 0 && must_cache && wait_candidate >= 0) {
-            int drop_rc = segcache_drop_slot(wait_candidate,
-                                             CACHE_DROP_EVICT, 1);
-            if (drop_rc > 0) goto seg_install_probe;
-            if (drop_rc < 0 && first_error == 0) first_error = errno;
-            else if (drop_rc == 0) first_error = 0;
-        }
-        if (slot < 0 && must_cache && first_error != 0) {
-            pthread_mutex_unlock(&g_segcache_lock);
-            munmap(map, sz);
-            close(fd);
-            errno = first_error;
-            return -1;
-        }
-    }
-
-    if (slot < 0) {
-        pthread_mutex_unlock(&g_segcache_lock);
-        if (must_cache) {
-            munmap(map, sz);
-            close(fd);
-            goto retry_segcache_acquire;
-        }
-        h->slot = -1;
-        h->fd = fd;
-        h->map = map;
-        h->map_size = sz;
-        return 0;
+        munmap(map, sz);
+        close(fd);
+        if (slot < 0) { errno = err; return -1; }
+        goto retry_segcache_acquire;
     }
 
     SegCacheEntry *e = &g_segcache[slot];
@@ -3243,7 +3113,8 @@ seg_install_probe:
     atomic_store_explicit(&e->sync_failed, sync_failed_fd(e->fd),
                           memory_order_relaxed);
     e->used = 1;
-    pathidx_insert(&g_segcache_ix, path_hash(path), slot);
+    slottab_insert(&g_segcache_tab, path_hash(path), slot);
+    g_segcache_slots = g_segcache_tab.used_hi;
     e->last_access = __atomic_add_fetch(&g_segcache_clock, 1, __ATOMIC_RELAXED);
     e->file_dev = dev;
     e->file_ino = ino;
@@ -3251,15 +3122,20 @@ seg_install_probe:
     g_segcache_count++;
 
     pthread_rwlock_t *lock = &e->rwlock;
+    pthread_rwlock_unlock(lock);
     pthread_mutex_unlock(&g_segcache_lock);
+    lockrule_check(LR_SEG, path);
     if (writer) pthread_rwlock_wrlock(lock);
     else        pthread_rwlock_rdlock(lock);
 
+    /* The entry may have been evicted and refilled for this file meanwhile:
+       the handle must be the entry's mapping, not the one opened above. */
     if (segcache_test_consume_identity_mismatch() ||
         !e->used || strcmp(e->path, path) != 0 || e->file_dev != dev ||
-        e->file_ino != ino) {
+        e->file_ino != ino || e->fd != fd || e->map != map ||
+        e->map_size != sz) {
         pthread_rwlock_unlock(lock);
-        return segcache_acquire(h, path, create, writer, must_cache);
+        goto retry_segcache_acquire;
     }
 
     h->slot = slot;
@@ -3269,8 +3145,16 @@ seg_install_probe:
     return 0;
 }
 
+int segcache_acquire(SlotcaskSegHandle *h, const char *path,
+                     int create, int writer) {
+    int rc = segcache_acquire_impl(h, path, create, writer);
+    if (rc == 0 && h->slot >= 0) lockrule_add(LR_SEG, path);
+    return rc;
+}
+
 void segcache_release(SlotcaskSegHandle *h) {
     if (h->slot >= 0) {
+        lockrule_remove(LR_SEG, g_segcache[h->slot].path);
         pthread_rwlock_unlock(&g_segcache[h->slot].rwlock);
     } else if (h->map) {
         munmap(h->map, h->map_size);
@@ -3313,6 +3197,17 @@ static SlotRef *seg_ref_for(SlotcaskDb *db, int stream_id, uint32_t file_id) {
     return result;
 }
 
+/* For callers that modify or sync bytes through the handle: an uncached
+   mapping has no lock and no dirty flag. */
+static int segcache_acquire_cached(SlotcaskSegHandle *h, const char *path,
+                                   int create, int writer) {
+    if (segcache_acquire(h, path, create, writer) != 0) return -1;
+    if (h->slot >= 0) return 0;
+    segcache_release(h);
+    errno = ENODEV;
+    return -1;
+}
+
 /* Fast-path segcache acquire for read-only callers that hold a SlotRef.
  *
  * Warm hit (common case):
@@ -3338,6 +3233,7 @@ int segcache_acquire_direct(SlotcaskSegHandle *h, SlotRef *ref,
         SegCacheEntry *e = &g_segcache[s];
         uint64_t cur_gen = atomic_load_explicit(&e->gen, memory_order_acquire);
         if (cur_gen == ref->gen) {
+            lockrule_check(LR_SEG, path);
             pthread_rwlock_rdlock(&e->rwlock);
             if (atomic_load_explicit(&e->used, memory_order_acquire) &&
                 strcmp(e->path, path) == 0) {
@@ -3347,6 +3243,7 @@ int segcache_acquire_direct(SlotcaskSegHandle *h, SlotRef *ref,
                 h->fd = e->fd;
                 h->map = e->map;
                 h->map_size = e->map_size;
+                lockrule_add(LR_SEG, path);
                 return 0;
             }
             pthread_rwlock_unlock(&e->rwlock);
@@ -3354,7 +3251,7 @@ int segcache_acquire_direct(SlotcaskSegHandle *h, SlotRef *ref,
     }
 
     /* Slow path. */
-    int rc = segcache_acquire(h, path, 0, 0, 0);
+    int rc = segcache_acquire(h, path, 0, 0);
     if (rc == 0 && ref && h->slot >= 0) {
         ref->slot = h->slot;
         ref->gen  = atomic_load_explicit(&g_segcache[h->slot].gen,
@@ -3516,7 +3413,7 @@ static int verify_stored_key(const char *data_dir, uint8_t stream_id,
     char path[PATH_MAX];
     seg_path_for(path, data_dir, stream_id, file_id);
     SlotcaskSegHandle h;
-    if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+    if (segcache_acquire(&h, path, 0, 0) != 0) return -1;
     if (!seg_rec_extent_ok(h.map, h.map_size, offset)) {
         segcache_release(&h);
         errno = EILSEQ;
@@ -3723,7 +3620,7 @@ static int kf_bmfix_prepare(KfBmFix *fix, const char *kf_path, const KfRemapCtx 
     if (sp != 0) { errno = EINVAL; return -1; }
     int n = snprintf(fix->indexes_dir, sizeof(fix->indexes_dir), "%s/indexes", objdir);
     if (n < 0 || (size_t)n >= sizeof(fix->indexes_dir)) { errno = ENAMETOOLONG; return -1; }
-    DIR *d = opendir(fix->indexes_dir);
+    DIR *d = opendir_shed(fix->indexes_dir);
     if (!d) return errno == ENOENT ? 0 : -1;
 
     /* Collect this shard's bitmap files, then lock them in canonical order. */
@@ -3850,7 +3747,7 @@ static int kf_bmfix_prepare(KfBmFix *fix, const char *kf_path, const KfRemapCtx 
         if (fix->skipped > 0) fix->keep_marker = 1;
         snprintf(fix->marker, sizeof(fix->marker), "%s/.bmfix-%03x", fix->indexes_dir, shard);
         /* O_EXCL creates the marker atomically: no check-then-create window. */
-        int fd = open(fix->marker, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        int fd = open_shed(fix->marker, O_WRONLY | O_CREAT | O_EXCL, 0644);
         if (fd < 0 && errno == EEXIST) {
             fix->marker_preexisting = 1;   /* an earlier unconfirmed commit: keep it durable and in place */
         } else {
@@ -3943,7 +3840,7 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
     /* === Phase A: open + reserve + mmap new file === */
     char new_path[PATH_MAX];
     snprintf(new_path, sizeof(new_path), "%s.new", e->path);
-    int new_fd = open(new_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int new_fd = open_shed(new_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (new_fd < 0) return -1;
     int new_alloc = kf_alloc_file(new_fd, new_size);
     if (new_alloc < 0) {
@@ -3956,7 +3853,7 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
        With ~3,150 pages and uneven write order, that page-fault tax adds
        up to 50-100 ms per resplit. MAP_POPULATE consolidates it into one
        up-front cost the kernel can batch. */
-    uint8_t *new_base = mmap(NULL, new_size, PROT_READ | PROT_WRITE,
+    uint8_t *new_base = mmap_shed(NULL, new_size, PROT_READ | PROT_WRITE,
                               MAP_SHARED | MAP_POPULATE, new_fd, 0);
     if (new_base == MAP_FAILED) {
         close(new_fd); unlink(new_path); return -1;
@@ -4074,7 +3971,7 @@ static int kfcache_resplit_locked(SlotcaskKfHandle *kh, size_t new_cap) {
     if (slash) {
         *slash = '\0';
         kf_dir_synced = 0;
-        int dfd = open(parent, O_RDONLY | O_DIRECTORY);
+        int dfd = open_shed(parent, O_RDONLY | O_DIRECTORY);
         if (dfd >= 0) { kf_dir_synced = shard_fsync(dfd) == 0; close(dfd); }
 #ifdef TEST_BUILD
         if (kf_bmfix_fault(SHARD_TEST_BMFIX_KF_DIRSYNC)) kf_dir_synced = 0;
@@ -4413,7 +4310,7 @@ static void *slotcask_pool_rebuild_worker(void *raw) {
         char path[PATH_MAX];
         seg_path_for(path, a->db->data_dir, e->stream_id, e->file_id);
         SlotcaskSegHandle h;
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) continue;
+        if (segcache_acquire(&h, path, 0, 0) != 0) continue;
         size_t rec_size;
         uint8_t flag;
         uint16_t klen;
@@ -5379,7 +5276,7 @@ static int marker_record_read_live(const char *data_dir, uint8_t stream_id,
     if (!data_dir || !out) { errno = EINVAL; return -1; }
     memset(out, 0, sizeof(*out));
     seg_path_for(path, data_dir, stream_id, file_id);
-    if (segcache_acquire(&handle, path, 0, 0, 0) != 0) return -1;
+    if (segcache_acquire(&handle, path, 0, 0) != 0) return -1;
     if (!seg_rec_extent_ok(handle.map, handle.map_size, offset)) {
         segcache_release(&handle);
         errno = EILSEQ;
@@ -5449,7 +5346,7 @@ static int marker_record_tombstoned(const char *data_dir, uint8_t stream_id,
     int rc;
 
     seg_path_for(path, data_dir, stream_id, file_id);
-    if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+    if (segcache_acquire(&h, path, 0, 0) != 0) return -1;
     if ((size_t)offset + 19 > h.map_size) {
         segcache_release(&h);
         errno = EILSEQ;
@@ -5473,7 +5370,7 @@ static int seg_peek_flag(const char *data_dir, uint8_t stream_id,
     int rc;
 
     seg_path_for(path, data_dir, stream_id, file_id);
-    if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+    if (segcache_acquire(&h, path, 0, 0) != 0) return -1;
     if ((size_t)offset + 19 > h.map_size) {
         segcache_release(&h);
         errno = EILSEQ;
@@ -5929,7 +5826,7 @@ out:
 int clean_flag_write(const char *data_dir) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/.shard-db.clean", data_dir);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open_shed(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
     int sync_rc0 = shard_fsync(fd);
     int close_rc0 = close(fd);
@@ -5938,7 +5835,7 @@ int clean_flag_write(const char *data_dir) {
         (void)fsync_dir(data_dir);
         return -1;
     }
-    fd = open(data_dir, O_RDONLY | O_DIRECTORY);
+    fd = open_shed(data_dir, O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
         (void)unlink(path);
         (void)fsync_dir(data_dir);
@@ -5965,7 +5862,7 @@ int clean_flag_remove(const char *data_dir) {
     snprintf(path, sizeof(path), "%s/.shard-db.clean", data_dir);
     if (unlink(path) != 0 && errno != ENOENT) return -1;
     /* Fsync dir after unlink, including the no-op ENOENT case. */
-    int fd = open(data_dir, O_RDONLY | O_DIRECTORY);
+    int fd = open_shed(data_dir, O_RDONLY | O_DIRECTORY);
     if (fd < 0) return -1;
     int sync_rc = shard_fsync(fd);
     int close_rc = close(fd);
@@ -6079,7 +5976,7 @@ static int marker_refs_scan(const char *kf_dir, int wanted_shard,
     int rc = -1;
     *out_refs = NULL;
     *out_n = 0;
-    d = opendir(kf_dir);
+    d = opendir_shed(kf_dir);
     if (!d) return errno == ENOENT ? 0 : -1;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -6215,7 +6112,7 @@ static int marker_make_durable(const char *kf_dir, int kf_shard) {
     int rc = 0;
     int saved = 0;
     if (marker_slot_path(kf_dir, kf_shard, slot_path) == 0) {
-        int fd = open(slot_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        int fd = open_shed(slot_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if (fd >= 0) {
             if (shard_fdatasync(fd) != 0) { rc = -1; saved = errno; }
             close(fd);
@@ -6580,33 +6477,6 @@ static int pool_has_free(SlotcaskStream *p) {
     return n != 0;
 }
 
-/* A free-pool slot popped by pool_try_pop_batch_for_size() may be larger
-   than the record about to be written into it (coarse bucket matching, see
-   the comment above) — never let the excess be silently folded into that
-   record's zero-padding, or every reader that recomputes stride from the
-   record's own header (24+klen+vlen) will under-advance and misalign
-   against genuinely live data past it. Zero the excess in place and
-   return it to the pool as its own independent, correctly-capacitied
-   entry so the invariant "on-disk footprint == header-computed size"
-   holds for every record unconditionally. */
-static int pool_split_leftover(SlotcaskDb *db, uint8_t stream_id,
-                                uint16_t file_id, uint32_t offset,
-                                uint32_t len) {
-    if (len == 0) return 0;
-    char path[PATH_MAX];
-    seg_path_for(path, db->data_dir, stream_id, file_id);
-    SlotcaskSegHandle h;
-    if (segcache_acquire(&h, path, 0, 0, 1) != 0) return -1;
-    memset(h.map + offset, 0, len);
-    if (h.slot >= 0) {
-        SegCacheEntry *e = &g_segcache[h.slot];
-        durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
-    }
-    segcache_release(&h);
-    return pool_push_free_cap(&db->streams[stream_id], file_id, offset, len,
-                              db->slot_size);
-}
-
 /* ============================================================ Append path */
 
 /* Segment pre-extension (docs/plans/2026-12-26-segment-preextend.md).
@@ -6654,7 +6524,7 @@ static int seg_ext_zero_write(SlotcaskDb *db, int stream_id, uint32_t fid,
     seg_path_for(path, db->data_dir, stream_id, fid);
     /* Only the first claim of a file (from == 0) may create it; a later claim
        never recreates a file that compaction removed after a rotation. */
-    int fd = from == 0 ? seg_create_open(path) : open(path, O_RDWR);
+    int fd = from == 0 ? seg_create_open(path) : open_shed(path, O_RDWR);
     if (fd < 0) return errno ? errno : EIO;
     int err = 0;
     size_t o = from;
@@ -6988,26 +6858,21 @@ static inline int slotcask_tombstone_mark(SlotcaskDb *db, uint8_t stream_id,
     char path[PATH_MAX];
     seg_path_for(path, db->data_dir, stream_id, file_id);
     SlotcaskSegHandle h;
-    if (segcache_acquire(&h, path, 0, 0, 1) != 0) return -1;
+    if (segcache_acquire_cached(&h, path, 0, 0) != 0) return -1;
     if ((size_t)offset + 19 > h.map_size) {   /* never let pwrite grow a segment */
         segcache_release(&h);
         errno = EILSEQ;
         return -1;
     }
-    if (h.fd < 0 || seg_flag_pwrite(h.fd, (size_t)offset + 18, 2) != 0) {
-        int err = h.fd < 0 ? EBADF : (errno ? errno : EIO);
-        if (h.slot >= 0) {
-            SegCacheEntry *e = &g_segcache[h.slot];
-            durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
-        }
+    SegCacheEntry *e = &g_segcache[h.slot];
+    if (seg_flag_pwrite(h.fd, (size_t)offset + 18, 2) != 0) {
+        int err = errno ? errno : EIO;
+        durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
         segcache_release(&h);
         errno = err;
         return -1;
     }
-    if (h.slot >= 0) {
-        SegCacheEntry *e = &g_segcache[h.slot];
-        durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
-    }
+    durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
     segcache_release(&h);
     return 0;
 }
@@ -7024,29 +6889,25 @@ static int seg_write_flag_durable(const char *data_dir, uint8_t stream_id,
     int rc = -1;
 
     seg_path_for(path, data_dir, stream_id, file_id);
-    if (segcache_acquire(&h, path, 0, 0, 1) != 0) return -1;
+    if (segcache_acquire_cached(&h, path, 0, 0) != 0) return -1;
     if ((size_t)offset + 19 > h.map_size) {
         segcache_release(&h);
         errno = EILSEQ;
         return -1;
     }
-    if (h.fd < 0 || seg_flag_pwrite(h.fd, (size_t)offset + 18, flag) != 0) {
-        int err = h.fd < 0 ? EBADF : (errno ? errno : EIO);
+    if (seg_flag_pwrite(h.fd, (size_t)offset + 18, flag) != 0) {
+        int err = errno ? errno : EIO;
         segcache_release(&h);
         errno = err;
         return -1;
     }
-    if (h.slot >= 0) {
-        SegCacheEntry *entry = &g_segcache[h.slot];
-        durability_mark_dirty(&entry->dirty, &entry->dirty_since_ms);
-    }
+    SegCacheEntry *entry = &g_segcache[h.slot];
+    durability_mark_dirty(&entry->dirty, &entry->dirty_since_ms);
     {
-        SegCacheEntry *entry = h.slot >= 0 ? &g_segcache[h.slot] : NULL;
-        int src = entry ? seg_sync_begin(entry) : 0;
+        int src = seg_sync_begin(entry);
         if (src == 0) {
             src = durability_sync_mapped_range(h.map, offset + 18, 1, h.fd);
-            if (entry) seg_sync_end(entry, src);
-            else src = seg_uncached_sync_end(path, h.fd, src);
+            seg_sync_end(entry, src);
         }
         if (src == 0) rc = 0;
     }
@@ -7207,7 +7068,7 @@ enum StreamSegmentState {
 };
 
 static int stream_segment_state(const char *stream_dir) {
-    DIR *dir = opendir(stream_dir);
+    DIR *dir = opendir_shed(stream_dir);
     if (!dir) return STREAM_SEGMENTS_ERROR;
     int has = 0;
     int saved_errno = 0;
@@ -7311,7 +7172,7 @@ static int seg_resync_graves_wide(const char *path, const uint8_t *map,
         fd = -1;
     } else
 #endif
-    fd = open(path, O_RDONLY | O_CLOEXEC);
+    fd = open_shed(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;                           /* errno set by open */
     if (fstat(fd, &st) != 0) {
         int e = errno;
@@ -7349,7 +7210,7 @@ static int recover_one_stream(SlotcaskDb *db, int sid) {
     if (!g_db) { errno = ENODEV; return -1; }
     char dir[PATH_MAX];
     stream_dir_for(dir, db->data_dir, sid);
-    DIR *d = opendir(dir);
+    DIR *d = opendir_shed(dir);
     if (!d) {
         if (errno == ENOENT) return 0;
         return -1;
@@ -7403,7 +7264,7 @@ static int recover_one_stream(SlotcaskDb *db, int sid) {
            insert doesn't take a cold segcache miss and locate the reserve
            frontier. Free-pool reconstruction is KF-driven after this walk. */
         SlotcaskSegHandle h;
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) { free(ids); return -1; }
+        if (segcache_acquire(&h, path, 0, 0) != 0) { free(ids); return -1; }
         size_t pos = 0;
         size_t lim = h.map_size;
         while (pos + 24 <= lim) {
@@ -7672,7 +7533,7 @@ int slotcask_open(SlotcaskDb *db, const char *data_dir,
         char path[PATH_MAX];
         seg_path_for(path, data_dir, i, 0);
         SlotcaskSegHandle h;
-        if (segcache_acquire(&h, path, 1, 1, 0) != 0) {
+        if (segcache_acquire(&h, path, 1, 1) != 0) {
             free(segment_states);
             free(open_args);
             goto fail;
@@ -7823,7 +7684,7 @@ int slotcask_sum_kf_totals(SlotcaskDb *db,
          */
         int hdr_ok = 0;
         SlotcaskKfHeader h;
-        int fd = open(kf_path, O_RDONLY);
+        int fd = open_shed(kf_path, O_RDONLY);
         if (fd >= 0) {
             uint8_t raw[SLOTCASK_KF_HDR_SIZE], prev[SLOTCASK_KF_HDR_SIZE];
             size_t got = 0;
@@ -8103,16 +7964,8 @@ static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
         char path[PATH_MAX];
         seg_path_for(path, db->data_dir, locs[i].sid, locs[i].fid);
         SlotcaskSegHandle h;
-        /* must_cache=0 on purpose: a full segcache must not make this
-           (finalize A and the barrier's T store, under the kf wrlock
-           and writer gate) block on
-           another thread's slot lock. An uncached handle (slot -1) has no
-           dirty flag for the barrier's sync pass to see, so that case
-           syncs the touched range itself before returning (a latency
-           cost under the kf wrlock and writer gate, only when the cache
-           has no room — accepted over blocking on a slot lock). */
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
-        size_t lo = locs[i].off, hi = locs[j - 1].off + 1;
+        if (segcache_acquire_cached(&h, path, 0, 0) != 0) return -1;
+        size_t hi = locs[j - 1].off + 1;
         if (hi + 18 > h.map_size) {
             segcache_release(&h);
             errno = EINVAL;
@@ -8129,7 +7982,7 @@ static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
                keeps the 1-byte write. A run only ever spans records named by
                this call, so no other writer's bytes are rewritten. */
             size_t m = k + 1, span = 0;
-            if (h.fd >= 0 && m < j) {
+            if (m < j) {
                 size_t first = seg_rec_span(h.map, h.map_size, locs[k].off);
                 size_t end = first ? locs[k].off + first : 0;
                 while (first && m < j && locs[m].off == end &&
@@ -8161,16 +8014,13 @@ static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
                 prc = seg_pwrite_full(h.fd, runbuf, span, locs[k].off);
             } else {
                 m = k + 1;
-                prc = h.fd < 0 ? (errno = EBADF, -1)
-                               : seg_flag_pwrite(h.fd, locs[k].off + 18, flag);
+                prc = seg_flag_pwrite(h.fd, locs[k].off + 18, flag);
             }
         run_done:
             if (prc != 0) {
-                int err = h.fd < 0 ? EBADF : (errno ? errno : EIO);
-                if (h.slot >= 0) {
-                    SegCacheEntry *e = &g_segcache[h.slot];
-                    durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
-                }
+                int err = errno ? errno : EIO;
+                SegCacheEntry *e = &g_segcache[h.slot];
+                durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
                 free(runbuf);
                 segcache_release(&h);
                 errno = err;
@@ -8179,17 +8029,8 @@ static int bulk_seg_apply_flags(SlotcaskDb *db, const SegLoc *locs,
             k = m;
         }
         free(runbuf);
-        if (h.slot >= 0) {
-            SegCacheEntry *e = &g_segcache[h.slot];
-            durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
-        } else if (seg_uncached_sync_end(path, h.fd,
-                       durability_sync_mapped_range(h.map, lo, hi + 18 - lo,
-                                                    h.fd)) != 0) {
-            int err = errno ? errno : EIO;
-            segcache_release(&h);
-            errno = err;
-            return -1;
-        }
+        SegCacheEntry *e = &g_segcache[h.slot];
+        durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
         segcache_release(&h);
         i = j;
     }
@@ -8480,6 +8321,10 @@ oom:
 /* Task 4's P wave — reserve + write staged via seg_record_emit_pending
    (flag left at 0). The window coordinator's A step activates these once
    the marker is durable. */
+#ifdef TEST_BUILD
+_Atomic int g_shard_test_leftover_splits;
+#endif
+
 static void bulk_phase3_stage_pending(SlotcaskDb *db,
                                       SlotcaskBulkRec *recs, SlotcaskBulkState *st,
                                       int *stream_counts, int **stream_idx) {
@@ -8539,6 +8384,10 @@ static void bulk_phase3_stage_pending(SlotcaskDb *db,
                     empty_streak++;
                 }
             }
+            /* Rest of a larger reused slot, zeroed through this run's
+               handle below: a second acquire could need the file already
+               held. */
+            uint32_t rest_off = 0, rest_len = 0;
             if (pick >= 0) {
                 SlotcaskFreeSlot fs = cache[pick];
                 cache[pick] = cache[ncache - 1];
@@ -8547,10 +8396,10 @@ static void bulk_phase3_stage_pending(SlotcaskDb *db,
                 st[i].target_off = fs.offset;
                 st[i].got_pool = 1;
                 r->slot_capacity = (uint32_t)rec_size;
-                if (fs.capacity > (uint32_t)rec_size)
-                    pool_split_leftover(db, (uint8_t)s, fs.file_id,
-                                        fs.offset + (uint32_t)rec_size,
-                                        fs.capacity - (uint32_t)rec_size);
+                if (fs.capacity > (uint32_t)rec_size) {
+                    rest_off = fs.offset + (uint32_t)rec_size;
+                    rest_len = fs.capacity - (uint32_t)rec_size;
+                }
             } else {
                 uint32_t fid = 0, off = 0;
                 r->stage_errno = 0;
@@ -8594,7 +8443,7 @@ static void bulk_phase3_stage_pending(SlotcaskDb *db,
                 cur_attempted = 1;
                 char path[PATH_MAX];
                 seg_path_for(path, db->data_dir, (uint8_t)s, cur_fid);
-                cur_acquired = segcache_acquire(&h, path, 1, 0, 1) == 0;
+                cur_acquired = segcache_acquire(&h, path, 1, 0) == 0;
                 have_handle = cur_acquired;
             }
             if (!cur_acquired) {
@@ -8603,9 +8452,20 @@ static void bulk_phase3_stage_pending(SlotcaskDb *db,
                 if (st[i].got_pool)
                     pool_push_free_cap(pool, st[i].target_fid,
                                        st[i].target_off,
-                                       r->slot_capacity, db->slot_size);
+                                       r->slot_capacity + rest_len,
+                                       db->slot_size);
                 r->status = -1;
                 continue;
+            }
+            if (rest_len) {
+                /* A sequential scan advances by each record's own size, so
+                   the rest must read as empty and be its own free slot. */
+                memset(h.map + rest_off, 0, rest_len);
+#ifdef TEST_BUILD
+                atomic_fetch_add(&g_shard_test_leftover_splits, 1);
+#endif
+                pool_push_free_cap(pool, cur_fid, rest_off, rest_len,
+                                   db->slot_size);
             }
             seg_record_emit_pending(h.map + st[i].target_off, (int)rec_size,
                                     st[i].hash, r->key, r->klen,
@@ -8736,7 +8596,7 @@ static void bulk_stage_fallback_batch(SlotcaskDb *db, SlotcaskBulkRec *recs,
             char path[PATH_MAX];
             seg_path_for(path, db->data_dir, (uint8_t)s, fid);
             SlotcaskSegHandle h;
-            if (segcache_acquire(&h, path, 1, 0, 1) != 0) {
+            if (segcache_acquire(&h, path, 1, 0) != 0) {
                 for (int k = j; k < jend; k++) {
                     int i = run[k].i;
                     recs[i].status = -1;
@@ -8757,8 +8617,8 @@ static void bulk_stage_fallback_batch(SlotcaskDb *db, SlotcaskBulkRec *recs,
                                                      recs[i].vlen),
                     st[i].hash, recs[i].key, recs[i].klen, recs[i].value,
                     recs[i].vlen, recs[i].hdr2);
-                /* Same invariant pool_split_leftover enforces on the P
-                   wave: a reused slot larger than the record must not
+                /* Same invariant the P wave enforces when it reuses a larger slot
+                   a reused slot larger than the record must not
                    leave stale bytes past the record header, or readers
                    that stride by header size misparse what follows. */
                 if (cap > (uint32_t)slotcask_record_size_varlen(recs[i].klen,
@@ -8775,13 +8635,12 @@ static void bulk_stage_fallback_batch(SlotcaskDb *db, SlotcaskBulkRec *recs,
                 uint32_t lo = (uint32_t)(run[j].key & 0xffffffffu);
                 int last = run[jend - 1].i;
                 uint32_t hi = st[last].target_off + run[jend - 1].cap;
-                SegCacheEntry *se = h.slot >= 0 ? &g_segcache[h.slot] : NULL;
-                int rc = se ? seg_sync_begin(se) : 0;
+                SegCacheEntry *se = &g_segcache[h.slot];
+                int rc = seg_sync_begin(se);
                 if (rc == 0) {
                     rc = durability_sync_mapped_range(h.map, lo, hi - lo,
                                                       h.fd);
-                    if (se) seg_sync_end(se, rc);
-                    else rc = seg_uncached_sync_end(path, h.fd, rc);
+                    seg_sync_end(se, rc);
                 }
                 if (rc != 0) {
                     for (int k = j; k < jend; k++) {
@@ -8834,7 +8693,7 @@ static int bulk_read_old_values(SlotcaskDb *db, SlotcaskBulkRec *recs,
         char path[PATH_MAX];
         seg_path_for(path, db->data_dir, sid, fid);
         SlotcaskSegHandle h;
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) {
+        if (segcache_acquire(&h, path, 0, 0) != 0) {
             for (int j = k; j < run_end; j++) recs[idx[j]].status = -1;
             k = run_end;
             continue;
@@ -9009,7 +8868,7 @@ static int bulk_plan_window_locked(BulkMutationTxn *txn,
             seg_path_for(path, txn->db->data_dir, (uint8_t)(g >> 40),
                          (uint16_t)((g >> 24) & 0xffffu));
             SlotcaskSegHandle h;
-            if (segcache_acquire(&h, path, 0, 0, 0) != 0) {
+            if (segcache_acquire(&h, path, 0, 0) != 0) {
                 /* I/O error, not "not found": fail the affected records
                    (status=-1) unless another file already verified them. */
                 for (int k = j; k < jend; k++) {
@@ -9439,7 +9298,7 @@ int slotcask_test_seg_dirty(SlotcaskDb *db, uint8_t sid, uint16_t fid) {
     char path[PATH_MAX];
     seg_path_for(path, db->data_dir, sid, fid);
     SlotcaskSegHandle h;
-    if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+    if (segcache_acquire(&h, path, 0, 0) != 0) return -1;
     int dirty = 0;
     if (h.slot >= 0)
         dirty = atomic_load_explicit(&g_segcache[h.slot].dirty,
@@ -9464,14 +9323,14 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
         char path[PATH_MAX];
         seg_path_for(path, db->data_dir, locs[i].sid, locs[i].fid);
         SlotcaskSegHandle h;
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
-        SegCacheEntry *e = h.slot >= 0 ? &g_segcache[h.slot] : NULL;
+        if (segcache_acquire_cached(&h, path, 0, 0) != 0) return -1;
+        SegCacheEntry *e = &g_segcache[h.slot];
         for (size_t k = i; k < j; k++) {
             if (store)
                 __atomic_store_n(&h.map[locs[k].off + 18], flag,
                                  __ATOMIC_RELEASE);
         }
-        if (store && e)
+        if (store)
             durability_mark_dirty(&e->dirty, &e->dirty_since_ms);
         /* B2 coalescing: concurrent pipelines (and concurrent requests)
            sync the same shared stream files. Serialize per file and skip
@@ -9482,28 +9341,26 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
            bytes. Our own flag stores mark dirty before the claim, so a
            group never skips its own bytes. */
         int skip = 0;
-        if (e) {
-            pthread_mutex_lock(&e->sync_mu);
-            /* Wait out any in-flight sync BEFORE trusting a clean flag: a
-               concurrent claimer clears dirty first and only then does its
-               IO, so a clean flag with a sync in flight does not yet mean
-               our bytes are durable (and a failed IO restores dirty=1). */
-            while (e->sync_in_flight)
-                pthread_cond_wait(&e->sync_cv, &e->sync_mu);
-            if (atomic_load(&e->sync_failed) || sync_failed_fd(e->fd)) {
-                pthread_mutex_unlock(&e->sync_mu);
-                segcache_release(&h);
-                errno = EIO;
-                return -1;
-            }
-            if (!atomic_load_explicit(&e->dirty, memory_order_acquire)) {
-                skip = 1;
-            } else {
-                e->sync_in_flight = 1;
-                atomic_store_explicit(&e->dirty, 0, memory_order_release);
-            }
+        pthread_mutex_lock(&e->sync_mu);
+        /* Wait out any in-flight sync BEFORE trusting a clean flag: a
+           concurrent claimer clears dirty first and only then does its
+           IO, so a clean flag with a sync in flight does not yet mean
+           our bytes are durable (and a failed IO restores dirty=1). */
+        while (e->sync_in_flight)
+            pthread_cond_wait(&e->sync_cv, &e->sync_mu);
+        if (atomic_load(&e->sync_failed) || sync_failed_fd(e->fd)) {
             pthread_mutex_unlock(&e->sync_mu);
+            segcache_release(&h);
+            errno = EIO;
+            return -1;
         }
+        if (!atomic_load_explicit(&e->dirty, memory_order_acquire)) {
+            skip = 1;
+        } else {
+            e->sync_in_flight = 1;
+            atomic_store_explicit(&e->dirty, 0, memory_order_release);
+        }
+        pthread_mutex_unlock(&e->sync_mu);
         if (!skip) {
             size_t lo = locs[i].off, hi = locs[j - 1].off + 1;
 #ifndef __linux__
@@ -9515,7 +9372,7 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
             lo = 0;
             hi = h.map_size;
 #endif
-            int rc, injected = e ? seg_sync_injected(e) : 0;
+            int rc, injected = seg_sync_injected(e);
             if (injected) {
                 errno = injected;
                 rc = -1;
@@ -9526,14 +9383,9 @@ static int bulk_seg_sync_one_group(SlotcaskDb *db, const SegLoc *locs,
             if (rc == 0 && a_pass)
                 atomic_fetch_add(&g_slotcask_test_seg_sync_a_pass, 1);
 #endif
-            if (e) {
-                if (rc != 0)
-                    atomic_store_explicit(&e->dirty, 1,
-                                          memory_order_release);
-                seg_sync_end(e, rc);
-            } else {
-                rc = seg_uncached_sync_end(path, h.fd, rc);
-            }
+            if (rc != 0)
+                atomic_store_explicit(&e->dirty, 1, memory_order_release);
+            seg_sync_end(e, rc);
             if (rc != 0) {
                 segcache_release(&h);
                 return -1;
@@ -9607,7 +9459,7 @@ static int bulk_seg_apply_and_sync(SlotcaskDb *db, const SegLoc *locs,
                                        .rc = 0, .err = 0 };
         i = j;
     }
-    parallel_for_io(bulk_seg_sync_group_worker, works, (int)ngroups,
+    parallel_for_locked(bulk_seg_sync_group_worker, works, (int)ngroups,
                     sizeof(*works));
     int rc = 0, saved_err = 0;
     for (size_t g = 0; g < ngroups; g++) {
@@ -10208,7 +10060,7 @@ static int bulk_tombstone_old_payloads_locked(BulkMutationTxn *txn,
         SlotcaskSegHandle h;
         int dead;
         seg_path_for(path, txn->db->data_dir, locs[i].sid, locs[i].fid);
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) { free(locs); return -1; }
+        if (segcache_acquire(&h, path, 0, 0) != 0) { free(locs); return -1; }
         dead = __atomic_load_n(&h.map[locs[i].off + 18], __ATOMIC_ACQUIRE) == 2;
         segcache_release(&h);
         if (dead) continue;                  /* idempotent re-run */
@@ -10266,7 +10118,7 @@ static void bulk_reclaim_old_payloads_locked(BulkMutationTxn *txn,
         SlotcaskSegHandle h;
         seg_path_for(path, txn->db->data_dir, e->slot.old_stream_id,
                     e->slot.old_file_id);
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) continue;
+        if (segcache_acquire(&h, path, 0, 0) != 0) continue;
         if (!seg_rec_extent_ok(h.map, h.map_size, e->slot.old_offset)) {
             segcache_release(&h);   /* damaged old record: do not pool its bytes */
             continue;
@@ -13710,6 +13562,8 @@ typedef struct {
     SlotcaskScanCb       cb;
     void                *ctx;
     int                  error;   /* errno of the first damaged record, 0 = none */
+    SlotcaskMatchFn match;      /* NULL: leave a rewritten record out */
+    void *match_arg;
 } KfRevalFetchArg;
 
 /* qsort comparison: order a shard slice by segment location. A single
@@ -13729,8 +13583,8 @@ static int compare_sid_fid_off(const void *a, const void *b) {
    Checked mode additionally turns an invalid keyfile flag (EUCLEAN), a
    bad stream id, an oversize or hash-mismatched segment record (EILSEQ)
    into fa->error; an unreadable keyfile shard sets the acquire errno and
-   still retires the partition's records. Records that were merely
-   repointed or tombstoned since resolve are skipped in both modes. */
+   still retires the partition's records. A record rewritten
+   since resolve is read at its new place; one tombstoned since is skipped. */
 static inline __attribute__((always_inline)) void
 kf_reval_fetch_impl(KfRevalFetchArg *fa, const int checked) {
     char kf_path[PATH_MAX];
@@ -13753,9 +13607,15 @@ kf_reval_fetch_impl(KfRevalFetchArg *fa, const int checked) {
         int rc = kf_lookup_no_verify_impl(&kh, r->hash, &flag, &sid, &fid,
                                           &off, &slot, checked);
         if (checked && rc == -2) { fa->error = EUCLEAN; break; }
-        if (rc != 0 || flag != 1 || sid != r->sid || fid != r->fid ||
-            off != r->off)
-            r->sid = 0xFF;  /* repointed or gone since resolve */
+        if (rc != 0 || flag != 1) {
+            r->sid = 0xFF;  /* gone since resolve */
+            continue;
+        }
+        /* Rewritten since resolve: read it where it is now. */
+        r->moved = sid != r->sid || fid != r->fid || off != r->off;
+        r->sid = sid;
+        r->fid = fid;
+        r->off = off;
     }
     if (checked && fa->error) { kfcache_release(&kh); return; }
 
@@ -13789,7 +13649,7 @@ kf_reval_fetch_impl(KfRevalFetchArg *fa, const int checked) {
             seg_path_for(seg_path, fa->db->data_dir,
                          fa->recs[fa->start + run_start].sid,
                          fa->recs[fa->start + run_start].fid);
-            if (segcache_acquire(&h, seg_path, 0, 0, 0) == 0) {
+            if (segcache_acquire(&h, seg_path, 0, 0) == 0) {
                 for (size_t j = run_start; j <= i; j++) {
                     const SlotcaskResolvedRec *r =
                         &fa->recs[fa->start + j];
@@ -13817,6 +13677,10 @@ kf_reval_fetch_impl(KfRevalFetchArg *fa, const int checked) {
                     } else if (!seg_rec_live_with_hash(rec, r->hash)) continue;
                     uint16_t klen = seg_rec_klen(rec);
                     uint32_t vlen = seg_rec_vlen(rec);
+                    if (r->moved &&
+                        (!fa->match || !fa->match(r->hash, rec + 24 + klen, vlen,
+                                                  rec[19], fa->match_arg)))
+                        continue;
                     if (fa->cb(r->hash, rec + 24, klen,
                                rec + 24 + klen, vlen, rec[19], fa->ctx) != 0)
                         break;
@@ -13854,7 +13718,8 @@ static void *checked_reval_fetch_worker(void *arg) {
  * global ordering. */
 static inline __attribute__((always_inline)) int
 bulk_fetch_resolved_impl(SlotcaskDb *db, SlotcaskResolvedRec *recs, size_t n,
-                         void *ctx, SlotcaskScanCb cb, const int checked) {
+                         void *ctx, SlotcaskScanCb cb, const int checked,
+                         SlotcaskMatchFn match, void *match_arg) {
     if (n == 0 || !cb) return 0;
 
     /* Partition in place by KF shard: single pass with an index-keyed
@@ -13904,6 +13769,8 @@ bulk_fetch_resolved_impl(SlotcaskDb *db, SlotcaskResolvedRec *recs, size_t n,
             fargs[fi].count = part_count[s];
             fargs[fi].kf_shard = s;
             fargs[fi].cb = cb;
+            fargs[fi].match = match;
+            fargs[fi].match_arg = match_arg;
             fargs[fi].ctx = ctx;
             fi++;
         }
@@ -13926,12 +13793,18 @@ bulk_fetch_resolved_impl(SlotcaskDb *db, SlotcaskResolvedRec *recs, size_t n,
     return 0;
 }
 
+int slotcask_bulk_fetch_resolved_match(SlotcaskDb *db,
+        SlotcaskResolvedRec *recs, size_t n, void *ctx, SlotcaskScanCb cb,
+        SlotcaskMatchFn match, void *match_arg) {
+    return bulk_fetch_resolved_impl(db, recs, n, ctx, cb, 0, match, match_arg);
+}
+
 int slotcask_bulk_fetch_resolved(SlotcaskDb *db,
                                   SlotcaskResolvedRec *recs,
                                   size_t n,
                                   void *ctx,
                                   SlotcaskScanCb cb) {
-    return bulk_fetch_resolved_impl(db, recs, n, ctx, cb, 0);
+    return bulk_fetch_resolved_impl(db, recs, n, ctx, cb, 0, NULL, NULL);
 }
 
 int slotcask_bulk_fetch_resolved_checked(SlotcaskDb *db,
@@ -13939,8 +13812,25 @@ int slotcask_bulk_fetch_resolved_checked(SlotcaskDb *db,
                                   size_t n,
                                   void *ctx,
                                   SlotcaskScanCb cb) {
-    return bulk_fetch_resolved_impl(db, recs, n, ctx, cb, 1);
+    return bulk_fetch_resolved_impl(db, recs, n, ctx, cb, 1, NULL, NULL);
 }
+
+#ifdef TEST_BUILD
+static _Atomic(void (*)(void *)) g_resolve_gap_fn;
+static void *g_resolve_gap_ctx;
+
+void shard_db_test_set_resolve_gap_hook(void (*fn)(void *), void *ctx) {
+    g_resolve_gap_ctx = ctx;
+    atomic_store(&g_resolve_gap_fn, fn);
+}
+
+static void resolve_gap(void) {
+    void (*fn)(void *) = atomic_exchange(&g_resolve_gap_fn, NULL);
+    if (fn) fn(g_resolve_gap_ctx);
+}
+#else
+#define resolve_gap() ((void)0)
+#endif
 
 /* Combined resolve + fetch. */
 int slotcask_bulk_resolve_and_fetch(SlotcaskDb *db,
@@ -13951,7 +13841,24 @@ int slotcask_bulk_resolve_and_fetch(SlotcaskDb *db,
     size_t resolved_n = 0;
     SlotcaskResolvedRec *resolved = slotcask_bulk_resolve_hashes(db, hashes, n, &resolved_n);
     if (!resolved || resolved_n == 0) { free(resolved); return 0; }
+    resolve_gap();
     int rc = slotcask_bulk_fetch_resolved(db, resolved, resolved_n, ctx, cb);
+    free(resolved);
+    return rc;
+}
+
+int slotcask_bulk_resolve_and_fetch_match(SlotcaskDb *db,
+                                     const uint8_t (*hashes)[16],
+                                     size_t n,
+                                     void *ctx,
+                                     SlotcaskScanCb cb,
+        SlotcaskMatchFn match, void *match_arg) {
+    size_t resolved_n = 0;
+    SlotcaskResolvedRec *resolved = slotcask_bulk_resolve_hashes(db, hashes, n, &resolved_n);
+    if (!resolved || resolved_n == 0) { free(resolved); return 0; }
+    resolve_gap();
+    int rc = slotcask_bulk_fetch_resolved_match(db, resolved, resolved_n, ctx, cb,
+                                               match, match_arg);
     free(resolved);
     return rc;
 }
@@ -14435,7 +14342,7 @@ int slotcask_walk_live_strict(SlotcaskDb *db, SlotcaskScanCb cb, void *ctx) {
             char seg_path[PATH_MAX];
             seg_path_for(seg_path, db->data_dir, entry->stream_id, entry->file_id);
             SlotcaskSegHandle sh = { .slot = -1, .fd = -1 };
-            if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) {
+            if (segcache_acquire(&sh, seg_path, 0, 0) != 0) {
                 result = -1;
                 break;
             }
@@ -14553,7 +14460,7 @@ int slotcask_validate_live_refs(SlotcaskDb *db, uint64_t *out_invalid) {
                     char seg_path[PATH_MAX];
                     seg_path_for(seg_path, db->data_dir, entry->stream_id,
                                  entry->file_id);
-                    if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0)
+                    if (segcache_acquire(&sh, seg_path, 0, 0) != 0)
                         bad = 1;
                     else if (!validate_live_ref_at(db, &sh, entry))
                         bad = 1;
@@ -14576,7 +14483,7 @@ int slotcask_validate_live_refs(SlotcaskDb *db, uint64_t *out_invalid) {
                 sh.slot = -1; sh.fd = -1; sh.map = NULL; sh.map_size = 0;
                 char seg_path[PATH_MAX];
                 seg_path_for(seg_path, db->data_dir, r->sid, r->fid);
-                seg_ok = (segcache_acquire(&sh, seg_path, 0, 0, 0) == 0);
+                seg_ok = (segcache_acquire(&sh, seg_path, 0, 0) == 0);
                 held_sid = (int)r->sid;
                 held_fid = (int)r->fid;
             }
@@ -14676,7 +14583,7 @@ static int walk_one_shard_inner(SlotcaskDb *db, int kf_shard_id,
             char seg_path[PATH_MAX];
             seg_path_for(seg_path, db->data_dir, e->stream_id, e->file_id);
             SlotcaskSegHandle sh;
-            if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) continue;
+            if (segcache_acquire(&sh, seg_path, 0, 0) != 0) continue;
             const uint8_t *rec = sh.map + e->offset;
             if (seg_rec_live_with_hash(rec, e->hash)) {
                 uint16_t klen = seg_rec_klen(rec);
@@ -14779,7 +14686,7 @@ done_collect:
             sh.slot = -1; sh.fd = -1;
             char seg_path[PATH_MAX];
             seg_path_for(seg_path, db->data_dir, r->sid, r->fid);
-            if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) {
+            if (segcache_acquire(&sh, seg_path, 0, 0) != 0) {
                 held_sid = held_fid = -1;
                 continue;
             }
@@ -14937,6 +14844,140 @@ static int kf_live_addr_cmp(const void *a, const void *b) {
     return 0;
 }
 
+#ifdef TEST_BUILD
+static void (*g_walk_pause_fn)(void *);
+static void *g_walk_pause_ctx;
+_Atomic int g_shard_test_fail_walk_list;   /* one-shot */
+
+void shard_db_test_set_walk_pause_hook(void (*fn)(void *), void *ctx) {
+    g_walk_pause_fn = fn;
+    g_walk_pause_ctx = ctx;
+}
+#endif
+
+/* One kf shard of a paced walk. Returns 0 done, 1 stopped by cb, -1 error. */
+static int walk_shard_paced(SlotcaskDb *db, int kf_shard, SlotcaskScanCb cb,
+                            int (*flush)(void *), void *ctx) {
+    SlotcaskKfHandle kh;
+    if (kf_shard_acquire(&kh, db, kf_shard, 0) != 0) return -1;
+
+    /* The shard's addresses in segment order; without memory for the list,
+       walk the slots themselves. Both stay valid across a pause because the
+       old files do not change. */
+    KfLiveAddress *live = NULL;
+    size_t nlive = 0;
+    int listed = collect_live_kf_addresses_locked(db, &kh, &live, &nlive) == 0;
+#ifdef TEST_BUILD
+    if (atomic_exchange(&g_shard_test_fail_walk_list, 0)) {
+        free(live);
+        live = NULL;
+        listed = 0;
+    }
+#endif
+    if (listed && nlive > 0) qsort(live, nlive, sizeof(*live), kf_live_addr_cmp);
+
+    SlotcaskSegHandle sh;
+    int held = 0, held_sid = 0, held_fid = 0, rc = 0, err = 0;
+    size_t count = listed ? nlive : kh.capacity;
+    for (size_t i = 0; i < count; i++) {
+        KfLiveAddress a;
+        if (listed) {
+            a = live[i];
+        } else {
+            const SlotcaskKfEntry *e = &kh.map[i];
+            if (__atomic_load_n(&e->flag, __ATOMIC_ACQUIRE) != 1) continue;
+            memcpy(a.hash, e->hash, 16);
+            a.stream_id = e->stream_id;
+            a.file_id = e->file_id;
+            a.offset = e->offset;
+        }
+        if (!held || held_sid != a.stream_id || held_fid != a.file_id) {
+            if (held) segcache_release(&sh);
+            held = 0;
+            char path[PATH_MAX];
+            seg_path_for(path, db->data_dir, a.stream_id, a.file_id);
+            if (segcache_acquire(&sh, path, 0, 0) != 0) {
+                rc = -1;
+                err = errno ? errno : EIO;
+                break;
+            }
+            held = 1;
+            held_sid = a.stream_id;
+            held_fid = a.file_id;
+        }
+        if (!seg_rec_extent_ok(sh.map, sh.map_size, a.offset)) {
+            rc = -1;
+            err = EILSEQ;
+            break;
+        }
+        const uint8_t *rec = sh.map + a.offset;
+        if (!seg_rec_live_with_hash(rec, a.hash)) continue;
+        uint16_t klen = seg_rec_klen(rec);
+        uint32_t vlen = seg_rec_vlen(rec);
+        int r = cb(a.hash, rec + 24, klen, rec + 24 + klen, vlen, rec[19], ctx);
+        if (r == 0) continue;
+        if (r != 2) { rc = 1; break; }
+
+        /* Write out with nothing held, then take the shard again. */
+        segcache_release(&sh);
+        held = 0;
+        kfcache_release(&kh);
+#ifdef TEST_BUILD
+        if (g_walk_pause_fn) g_walk_pause_fn(g_walk_pause_ctx);
+#endif
+        if (flush(ctx) != 0) {
+            err = errno ? errno : EIO;
+            free(live);
+            errno = err;
+            return -1;
+        }
+        if (kf_shard_acquire(&kh, db, kf_shard, 0) != 0) {
+            err = errno ? errno : EIO;
+            free(live);
+            errno = err;
+            return -1;
+        }
+    }
+    if (held) segcache_release(&sh);
+    kfcache_release(&kh);
+    free(live);
+    if (rc < 0) errno = err;
+    return rc;
+}
+
+int slotcask_walk_live_paced(SlotcaskDb *db, SlotcaskScanCb cb,
+                             int (*flush)(void *ctx), void *ctx) {
+    if (!db || !cb || !flush) { errno = EINVAL; return -1; }
+    for (int s = 0; s < db->num_shards; s++) {
+        int rc = walk_shard_paced(db, s, cb, flush, ctx);
+        if (rc < 0) return -1;
+        if (rc == 1) break;
+    }
+    return 0;
+}
+
+int slotcask_kf_shard_live_hashes(SlotcaskDb *db, int kf_shard,
+                                  uint8_t (**hashes)[16], size_t *n) {
+    SlotcaskKfHandle kh;
+    KfLiveAddress *live = NULL;
+    size_t nlive = 0;
+    *hashes = NULL;
+    *n = 0;
+    if (kf_shard_acquire(&kh, db, kf_shard, 0) != 0) return -1;
+    int rc = collect_live_kf_addresses_locked(db, &kh, &live, &nlive);
+    kfcache_release(&kh);
+    if (rc != 0) { errno = ENOMEM; return -1; }
+    if (nlive == 0) { free(live); return 0; }
+    qsort(live, nlive, sizeof(*live), kf_live_addr_cmp);   /* segment order */
+    uint8_t (*v)[16] = malloc(nlive * sizeof(*v));
+    if (!v) { free(live); errno = ENOMEM; return -1; }
+    for (size_t i = 0; i < nlive; i++) memcpy(v[i], live[i].hash, 16);
+    free(live);
+    *hashes = v;
+    *n = nlive;
+    return 0;
+}
+
 /* Accepts a segment record only when its header hash matches the live Kf
    address that named it; anything else (torn/stale/reused slot) is skipped.
    Runs entirely under the shard read handle plus one segcache handle per
@@ -14960,7 +15001,7 @@ static int fetch_live_addresses_grouped_locked(SlotcaskDb *db,
         char path[PATH_MAX];
         seg_path_for(path, db->data_dir, live[i].stream_id, live[i].file_id);
         SlotcaskSegHandle h;
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+        if (segcache_acquire(&h, path, 0, 0) != 0) return -1;
         for (size_t k = i; k < j; k++) {
             if (!seg_rec_extent_ok(h.map, h.map_size, live[k].offset)) {
                 segcache_release(&h);
@@ -15066,7 +15107,7 @@ int slotcask_walk_one_shard_slots_locked(SlotcaskDb *db, int kf_shard_id,
         char path[PATH_MAX];
         seg_path_for(path, db->data_dir, e->stream_id, e->file_id);
         SlotcaskSegHandle h;
-        if (segcache_acquire(&h, path, 0, 0, 0) != 0) continue;
+        if (segcache_acquire(&h, path, 0, 0) != 0) continue;
         const uint8_t *base = (const uint8_t *)h.map + (size_t)e->offset;
         if ((size_t)e->offset + 24 > h.map_size) { segcache_release(&h); continue; }
         uint16_t klen_be = (uint16_t)base[16] | ((uint16_t)base[17] << 8);
@@ -15134,7 +15175,7 @@ static int slotcask_lookup_scan_kf(SlotcaskDb *db, const uint8_t hash16[16],
         char seg_path[PATH_MAX];
         seg_path_for(seg_path, db->data_dir, e->stream_id, e->file_id);
         SlotcaskSegHandle sh;
-        if (segcache_acquire(&sh, seg_path, 0, 0, 0) != 0) continue;
+        if (segcache_acquire(&sh, seg_path, 0, 0) != 0) continue;
         if (!seg_rec_extent_ok(sh.map, sh.map_size, e->offset)) {
             segcache_release(&sh);
             errno = EILSEQ;
@@ -15175,7 +15216,7 @@ int slotcask_guard_lookup(SlotcaskDb *db, const uint8_t hash16[16],
         char segpath[PATH_MAX];
         seg_path_for(segpath, db->data_dir, e->stream_id, e->file_id);
         SlotcaskSegHandle sh = { .slot = -1, .fd = -1 };
-        if (segcache_acquire(&sh, segpath, 0, 0, 0) != 0) { rc = -1; break; }
+        if (segcache_acquire(&sh, segpath, 0, 0) != 0) { rc = -1; break; }
         if (e->offset > sh.map_size || sh.map_size - e->offset < 24) rc = -1;
         else {
             const uint8_t *rec = sh.map + e->offset;
@@ -15281,7 +15322,7 @@ static int seg_stat_one_varlen(SlotcaskDb *db, int stream_id, uint32_t file_id,
     char path[PATH_MAX];
     seg_path_for(path, db->data_dir, stream_id, file_id);
     SlotcaskSegHandle h;
-    if (segcache_acquire(&h, path, 0, 0, 0) != 0) return -1;
+    if (segcache_acquire(&h, path, 0, 0) != 0) return -1;
 
     size_t file_size = h.map_size;
     uint32_t live = 0, total = 0;
@@ -15585,7 +15626,7 @@ static void varlen_compact_lookup(VarlenCompactCtx *c) {
 static void varlen_compact_copy(VarlenCompactCtx *c) {
     CompactRecipient *r = c->rcp;
     SlotcaskSegHandle rh;
-    if (segcache_acquire(&rh, c->recipient_path, 0, 0, 0) != 0) {
+    if (segcache_acquire_cached(&rh, c->recipient_path, 0, 0) != 0) {
         varlen_compact_fail(c, errno);
         return;
     }
@@ -15660,16 +15701,15 @@ static void varlen_compact_copy(VarlenCompactCtx *c) {
         if (end > hi) hi = end;
     }
     if (c->rc == 0 && hi > 0) {
-        SegCacheEntry *se = rh.slot >= 0 ? &g_segcache[rh.slot] : NULL;
-        int src = se ? seg_sync_begin(se) : 0;
+        SegCacheEntry *se = &g_segcache[rh.slot];
+        int src = seg_sync_begin(se);
         if (src == 0) {
             src = (durability_msync_range(rh.map, lo, hi - lo) != 0
 #ifndef __linux__
                    || shard_fdatasync(rh.fd) != 0  /* msync alone does not reach the drive on macOS */
 #endif
                    ) ? -1 : 0;
-            if (se) seg_sync_end(se, src);
-            else src = seg_uncached_sync_end(c->recipient_path, rh.fd, src);
+            seg_sync_end(se, src);
         }
         if (src != 0) varlen_compact_fail(c, errno);
     }
@@ -15719,16 +15759,14 @@ static void varlen_compact_repoint(VarlenCompactCtx *c) {
    kept and the vacuum fails either way. */
 static void varlen_compact_retire_copies(VarlenCompactCtx *c) {
     SlotcaskSegHandle rh;
-    if (segcache_acquire(&rh, c->recipient_path, 0, 0, 0) != 0) return;
+    if (segcache_acquire_cached(&rh, c->recipient_path, 0, 0) != 0) return;
     for (size_t i = 0; i < c->nitems; i++) {
         const CompactItem *it = &c->items[i];
         if (!it->emitted || it->attempted) continue;
         rh.map[it->target_off + 18] = 2;
-        SegCacheEntry *se = rh.slot >= 0 ? &g_segcache[rh.slot] : NULL;
-        if (se && seg_sync_begin(se) != 0) continue;
-        int src = durability_msync_range(rh.map, it->target_off, 24);
-        if (se) seg_sync_end(se, src);
-        else (void)seg_uncached_sync_end(c->recipient_path, rh.fd, src);
+        SegCacheEntry *se = &g_segcache[rh.slot];
+        if (seg_sync_begin(se) != 0) continue;
+        seg_sync_end(se, durability_msync_range(rh.map, it->target_off, 24));
     }
     segcache_release(&rh);
 }
@@ -15857,7 +15895,7 @@ static int compact_free_visit(size_t off, size_t rec_size, uint8_t flag,
 static int compact_collect_free(SlotcaskDb *db, const char *recipient_path,
                                 CompactRecipient *out) {
     SlotcaskSegHandle rh;
-    if (segcache_acquire(&rh, recipient_path, 0, 0, 0) != 0) return -1;
+    if (segcache_acquire(&rh, recipient_path, 0, 0) != 0) return -1;
     CompactFreeList l = {0};
     int rc = compact_walk_records(db, recipient_path, rh.map, rh.map_size,
                                   compact_free_visit, &l);
@@ -15943,12 +15981,12 @@ static int compact_retire_stale_copies(SlotcaskDb *db, int stream_id,
                                        uint32_t donor_fid) {
     char path[PATH_MAX];
     seg_path_for(path, db->data_dir, stream_id, donor_fid);
-    int fd = open(path, O_RDWR | O_CLOEXEC);
+    int fd = open_shed(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return -1; }
     size_t size = (size_t)st.st_size;
-    uint8_t *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *map = mmap_shed(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) { int e = errno; close(fd); errno = e; return -1; }
     CompactStale c = { db, stream_id, donor_fid, map };
     int rc = compact_walk_records(db, path, map, size, compact_stale_visit, &c);
@@ -15991,11 +16029,11 @@ static int compact_migrate_records_varlen(SlotcaskDb *db, int stream_id,
         rcp->valid = 1;
     }
 
-    int dfd = open(donor_path, O_RDONLY | O_CLOEXEC);
+    int dfd = open_shed(donor_path, O_RDONLY | O_CLOEXEC);
     if (dfd < 0) return -1;
     struct stat dst;
     if (fstat(dfd, &dst) != 0) { int e = errno; close(dfd); errno = e; return -1; }
-    void *dmap = mmap(NULL, (size_t)dst.st_size, PROT_READ, MAP_SHARED, dfd, 0);
+    void *dmap = mmap_shed(NULL, (size_t)dst.st_size, PROT_READ, MAP_SHARED, dfd, 0);
     int map_err = errno;
     close(dfd);
     if (dmap == MAP_FAILED) { errno = map_err; return -1; }
@@ -16122,7 +16160,7 @@ static int compact_drop_seg_file(SlotcaskDb *db, int stream_id,
     int dir_rc = 0;
     if (slash) {
         *slash = '\0';
-        int dfd = open(parent, O_RDONLY | O_DIRECTORY);
+        int dfd = open_shed(parent, O_RDONLY | O_DIRECTORY);
         if (dfd < 0 || shard_fsync(dfd) != 0) dir_rc = -1;
         if (dfd >= 0) close(dfd);
     }
@@ -16143,7 +16181,7 @@ static int compact_one_stream(SlotcaskDb *db, int stream_id) {
     uint32_t active = p->active_file_id;
     pthread_mutex_unlock(&p->rotation_lock);
 
-    DIR *dh = opendir(dir);
+    DIR *dh = opendir_shed(dir);
     if (!dh) return -1;
 
     SegStat *files = NULL;
@@ -16342,7 +16380,7 @@ int slotcask_bmfix_marked_shards(const char *data_dir, int splits,
     char idx[PATH_MAX];
     int n = snprintf(idx, sizeof(idx), "%s/indexes", data_dir);
     if (n < 0 || (size_t)n >= sizeof(idx)) return -1;
-    DIR *d = opendir(idx);
+    DIR *d = opendir_shed(idx);
     if (!d) return errno == ENOENT ? 0 : -1;
     int found = 0;
     int scan_ok = 1;
@@ -16417,7 +16455,7 @@ int slotcask_bmfix_heal_marker_write(const char *data_dir, int shard) {
 #ifdef TEST_BUILD
     if (test_heal_marker_fails(p)) { errno = EIO; return -1; }
 #endif
-    int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    int fd = open_shed(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
     if (fsync(fd) != 0) { int e = errno; close(fd); errno = e; return -1; }
     close(fd);
@@ -16461,7 +16499,7 @@ int slotcask_bmfix_disabled_write(const char *data_dir) {
     if (n < 0 || (size_t)n >= sizeof(p)) return -1;
     n = snprintf(idx, sizeof(idx), "%s/indexes", data_dir);
     if (n < 0 || (size_t)n >= sizeof(idx)) return -1;
-    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open_shed(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
     int rc = 0;
     if (shard_fsync(fd) != 0 && rc == 0) rc = -1;
@@ -16507,7 +16545,7 @@ int slotcask_bmfix_object_disabled(const char *eff_root, const char *object) {
 }
 
 static int bmfix_unlink_remaps(const char *idx) {
-    DIR *d = opendir(idx);
+    DIR *d = opendir_shed(idx);
     if (!d) return errno == ENOENT ? 0 : -1;
     int rc = 0;
     struct dirent *de;
@@ -16516,7 +16554,7 @@ static int bmfix_unlink_remaps(const char *idx) {
         char fdir[PATH_MAX];
         int n = snprintf(fdir, sizeof(fdir), "%s/%s", idx, de->d_name);
         if (n < 0 || (size_t)n >= sizeof(fdir)) { rc = -1; continue; }
-        DIR *fd = opendir(fdir);
+        DIR *fd = opendir_shed(fdir);
         if (!fd) continue;                         /* not a field directory */
         struct dirent *fe;
         while ((fe = readdir(fd)) != NULL) {
@@ -16547,7 +16585,7 @@ int slotcask_bmfix_clear(const char *data_dir) {
     char idx[PATH_MAX];
     int n = snprintf(idx, sizeof(idx), "%s/indexes", data_dir);
     if (n < 0 || (size_t)n >= sizeof(idx)) return -1;
-    DIR *d = opendir(idx);
+    DIR *d = opendir_shed(idx);
     if (!d) return errno == ENOENT ? 0 : -1;
     int rc = 0;
     struct dirent *de;
@@ -16577,7 +16615,7 @@ int slotcask_bmfix_clear_covered(const char *data_dir, int splits,
     char idx[PATH_MAX];
     int n = snprintf(idx, sizeof(idx), "%s/indexes", data_dir);
     if (n < 0 || (size_t)n >= sizeof(idx) || !covered || splits <= 0) return -1;
-    DIR *d = opendir(idx);
+    DIR *d = opendir_shed(idx);
     if (!d) return errno == ENOENT ? 0 : -1;
     int rc = 0;
     struct dirent *de;
@@ -16636,7 +16674,7 @@ static int compact_has_bitmaps(const char *data_dir) {
     char idx[PATH_MAX];
     int n = snprintf(idx, sizeof(idx), "%s/indexes", data_dir);
     if (n < 0 || (size_t)n >= sizeof(idx)) return 1;
-    DIR *d = opendir(idx);
+    DIR *d = opendir_shed(idx);
     if (!d) return errno != ENOENT;
     int found = 0;
     struct dirent *de;
@@ -16645,7 +16683,7 @@ static int compact_has_bitmaps(const char *data_dir) {
         char fdir[PATH_MAX];
         n = snprintf(fdir, sizeof(fdir), "%s/%s", idx, de->d_name);
         if (n < 0 || (size_t)n >= sizeof(fdir)) { found = 1; break; }
-        DIR *f = opendir(fdir);
+        DIR *f = opendir_shed(fdir);
         if (!f) { if (errno != ENOTDIR) found = 1; continue; }
         struct dirent *fe;
         while (!found && (errno = 0, fe = readdir(f)) != NULL) {
@@ -16717,7 +16755,7 @@ static int slotcask_emit_checked(SlotcaskDb *db,const SlotcaskKfEntry *entry,
     if(entry->stream_id>=db->num_streams){errno=EUCLEAN;return -1;}
     char path[PATH_MAX];seg_path_for(path,db->data_dir,entry->stream_id,entry->file_id);
     SlotcaskSegHandle segment={.slot=-1,.fd=-1};
-    if(segcache_acquire(&segment,path,0,0,0))return -1;
+    if(segcache_acquire(&segment,path,0,0))return -1;
     int rc=0;
     if(entry->offset>segment.map_size||segment.map_size-entry->offset<24){errno=EUCLEAN;rc=-1;}
     else{
@@ -16966,6 +17004,7 @@ int slotcask_bulk_resolve_and_fetch_checked(SlotcaskDb *db,const uint8_t (*hashe
     size_t count=0;errno=0;
     SlotcaskResolvedRec *resolved=slotcask_bulk_resolve_hashes_checked(db,hashes,n,&count);
     if(!resolved){int error=errno;return error?-1:0;}
+    resolve_gap();
     int rc=slotcask_bulk_fetch_resolved_checked(db,resolved,count,ctx,cb);int error=errno;
     free(resolved);errno=error;return rc;
 }
@@ -17034,7 +17073,7 @@ int slotcask_kf_shard_fetch_checked(SlotcaskDb *db, int kf_shard,
             char seg_path[PATH_MAX];
             SlotcaskSegHandle h;
             seg_path_for(seg_path, db->data_dir, hits[i].sid, hits[i].fid);
-            if (segcache_acquire(&h, seg_path, 0, 0, 0) != 0) {
+            if (segcache_acquire(&h, seg_path, 0, 0) != 0) {
                 error = errno ? errno : EIO;
                 break;
             }

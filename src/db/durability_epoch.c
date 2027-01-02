@@ -16,6 +16,7 @@
    path never coalesce into each other's rounds. Table full / path too
    long → plain uncoalesced sync, which is always correct. */
 
+#include "slottab.h"
 #include "types.h"
 
 #include <errno.h>
@@ -337,7 +338,7 @@ static int durepo_raw_fdatasync_file(const char *path, void *ctx) {
         return -1;
     }
 #endif
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open_shed(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) return 0;   /* nothing was ever written */
         return -1;
@@ -354,7 +355,7 @@ static int durepo_raw_fsync_dir(const char *path, void *ctx) {
 #ifdef TEST_BUILD
     durepo_test_count(1);
 #endif
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = open_shed(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return -1;
     int rc = shard_fsync(fd);
     int saved = errno;

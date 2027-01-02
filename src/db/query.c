@@ -1012,6 +1012,10 @@ static void *btree_od_shard_worker(void *raw)
 
 /* Fan out btree_leaf_scan_o_direct across index_splits_for(splits) shards,
  * mirroring the parallel_for pattern of shard_walk_dispatch in index.c. */
+#ifdef TEST_BUILD
+_Atomic int g_shard_test_fail_od_alloc;   /* one-shot */
+#endif
+
 static int btree_idx_full_leaf_scan_o_direct(
         const char *db_root, const char *object,
         const char *field, int splits,
@@ -1019,14 +1023,17 @@ static int btree_idx_full_leaf_scan_o_direct(
 {
     int idx_n = index_splits_for(splits);
     BtreeOdShardArg *args = malloc((size_t)idx_n * sizeof(BtreeOdShardArg));
+#ifdef TEST_BUILD
+    if (atomic_exchange(&g_shard_test_fail_od_alloc, 0)) {
+        free(args);
+        args = NULL;
+    }
+#endif
     if (!args) {
-        /* OOM fallback: original mmap path. */
-        if (btree_idx_range(db_root, object, field, splits,
-                            "", 0, "\xff\xff\xff\xff", 4, cb, ctx) != 0) {
-            if (!errno) errno = EIO;
-            return -1;
-        }
-        return 0;
+        /* No mmap fallback: it would run callbacks, which fetch records,
+           under an index lock. */
+        errno = ENOMEM;
+        return -1;
     }
     for (int s = 0; s < idx_n; s++) {
         build_idx_path(args[s].idx_path, sizeof(args[s].idx_path),
@@ -1423,6 +1430,43 @@ typedef struct {
     size_t        *local;
 } CountBatchCbCtx;
 
+/* Followed records one search remembers; past this they are left out. */
+#define MOVED_SEEN_MAX 512
+
+typedef struct {
+    CriteriaNode *filter;
+    FieldSchema  *fs;
+    KeySet       *seen;   /* NULL: the walk cannot meet a record twice */
+} MovedMatch;
+
+static int moved_match(const uint8_t hash16[16], const void *value, size_t vlen,
+                       uint8_t hdr2, void *arg) {
+    const MovedMatch *m = arg;
+    int matched = 0;
+    /* An unreadable row is delivered so the callback reports it. */
+    if (criteria_match_tree_checked(value, vlen, m->filter, m->fs, hdr2, &matched))
+        return 1;
+    if (!matched || !m->seen) return matched;
+    return keyset_size(m->seen) < MOVED_SEEN_MAX &&
+           keyset_insert(m->seen, hash16) == 1;
+}
+
+int query_fetch_filtered(SlotcaskDb *db, const uint8_t (*hashes)[16], size_t n,
+                         void *ctx, SlotcaskScanCb cb,
+                         CriteriaNode *filter, FieldSchema *fs) {
+    MovedMatch m = { filter, fs, NULL };
+    return slotcask_bulk_resolve_and_fetch_match(db, hashes, n, ctx, cb,
+                                                 moved_match, &m);
+}
+
+int query_fetch_resolved_filtered(SlotcaskDb *db, SlotcaskResolvedRec *recs,
+                                  size_t n, void *ctx, SlotcaskScanCb cb,
+                                  CriteriaNode *filter, FieldSchema *fs) {
+    MovedMatch m = { filter, fs, NULL };
+    return slotcask_bulk_fetch_resolved_match(db, recs, n, ctx, cb,
+                                              moved_match, &m);
+}
+
 static int count_batch_cb(const uint8_t hash[16],
                            const void *key, size_t klen,
                            const void *value, size_t vlen,
@@ -1635,14 +1679,16 @@ static void *shard_count_worker(void *arg) {
             CountBatchCbCtx cb_ctx = { sc, &local };
             if (resolved) {
                 /* Bitmap path: already have resolved locations, skip KF re-probe */
-                slotcask_bulk_fetch_resolved(sdb, resolved,
+                query_fetch_resolved_filtered(sdb, resolved,
                                               (size_t)n_need_fetch,
-                                              &cb_ctx, count_batch_cb);
+                                              &cb_ctx, count_batch_cb,
+                sc->tree, sc->fs);
             } else {
                 /* Non-bitmap path: use combined resolve+fetch */
-                slotcask_bulk_resolve_and_fetch(sdb, fetch_hashes,
+                query_fetch_filtered(sdb, fetch_hashes,
                                                   (size_t)n_need_fetch,
-                                                  &cb_ctx, count_batch_cb);
+                                                  &cb_ctx, count_batch_cb,
+                sc->tree, sc->fs);
             }
         }
     }
@@ -1753,7 +1799,8 @@ static int keyset_emit_find(const char *db_root, const char *object,
                             const char **proj_fields, int proj_count,
                             FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
                             JoinSpec *joins, int njoins, QueryDeadline *dl,
-                            FindEnvelope *env);
+                            FindEnvelope *env,
+                            CriteriaNode *filter);
 
 /* Orchestrate: collect hashes from B+ tree, group by shard, process */
 static int idx_find_parallel(const char *db_root, const char *object, const Schema *sch,
@@ -1799,7 +1846,7 @@ static int idx_find_parallel(const char *db_root, const char *object, const Sche
                               tree, excluded, offset, limit,
                               proj_fields, proj_count, fs,
                               rows_fmt, dict_fmt, csv_delim,
-                              joins, njoins, dl, env);
+                              joins, njoins, dl, env, tree);
     keyset_free(ks);
     collect_ctx_destroy(&cc);
     return rc;
@@ -1961,12 +2008,6 @@ static int batch_buf_collect_hash(BatchFetchBuf *b, const uint8_t hash16[16]) {
     }
 }
 
-static int batch_buf_collect_cb(const char *val, size_t vlen,
-                                 const uint8_t *hash16, void *ctx) {
-    (void)val; (void)vlen;
-    return batch_buf_collect_hash((BatchFetchBuf *)ctx, hash16);
-}
-
 static void batch_buf_destroy(BatchFetchBuf *b) {
     batch_buf_flush(b);
     pthread_cond_destroy(&b->flush_done);
@@ -2010,6 +2051,10 @@ typedef struct {
     volatile int  *stop;           /* may be NULL */
     SlotcaskScanCb record_cb;      /* runs OUTSIDE any bt lock */
     void          *record_ctx;
+    CriteriaNode  *filter_tree;    /* for records rewritten before the fetch */
+    FieldSchema   *fs;
+    int            follow;         /* return records rewritten before the fetch */
+    KeySet        *seen;           /* those returned; NULL if none can recur */
     chunk_filter_cb filter;        /* NULL = every entry passes */
     void          *fctx;
     int           walk_err;        /* set once (atomic CAS): btree_range_iter_open
@@ -2110,6 +2155,7 @@ static void *chunk_walk_worker(void *raw) {
             memcpy(last_hash, h, BT_HASH_SIZE);
             have_last = 1;
 
+            if (sh->seen && keyset_contains(sh->seen, h)) continue;
             if (sh->filter && !sh->filter(v, vl, sh->fctx)) continue;
 
             memcpy(batch[bn], h, 16);
@@ -2119,8 +2165,14 @@ static void *chunk_walk_worker(void *raw) {
 
         if (bn > 0) {
             /* No bt lock is held here — blocking on kfcache is safe. */
-            slotcask_bulk_resolve_and_fetch(sh->sdb, batch, bn,
-                                            sh->record_ctx, sh->record_cb);
+            if (sh->follow) {
+                MovedMatch m = { sh->filter_tree, sh->fs, sh->seen };
+                slotcask_bulk_resolve_and_fetch_match(sh->sdb, batch, bn,
+                    sh->record_ctx, sh->record_cb, moved_match, &m);
+            } else {
+                slotcask_bulk_resolve_and_fetch(sh->sdb, batch, bn,
+                    sh->record_ctx, sh->record_cb);
+            }
             bn = 0;
         }
         if (exhausted) break;
@@ -2418,8 +2470,9 @@ static void bm_defer_drain_if_armed(bt_result_cb cb, SlotcaskDb *sdb) {
 #ifdef TEST_BUILD
     bm_defer_gate_park();   /* parks with NO handles held on this build */
 #endif
-    slotcask_bulk_resolve_and_fetch(sdb, t->hashes, t->n,
-                                    sc->bfb.record_ctx, sc->bfb.record_cb);
+    query_fetch_filtered(sdb, t->hashes, t->n,
+                                    sc->bfb.record_ctx, sc->bfb.record_cb,
+                sc->tree, sc->fs);
     free(t->hashes);
     t->hashes = NULL; t->n = 0; t->cap = 0; t->sc = NULL;
 }
@@ -2470,30 +2523,27 @@ static int chunked_stream_dispatch(const TypedSchema *literal_schema,ChunkShared
     switch (pc->op) {
         case OP_EQUAL:
             if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(pc),strlen(search_criterion_value(pc)),buf1,sizeof(buf1),&len1)<0){return -1;}
-            if (len1 == 0) return 0;
+            /* A zero-length bound is the present empty value (NULL would be
+               unbounded), so an empty value stays on this path. */
+            if (len1 == 0) CHUNK_GO(buf1, 0, 0, buf1, 0, 0);
             memcpy(buf2, buf1, len1);
             memset(buf2 + len1, 0xff, 4);
             CHUNK_GO(buf1, len1, 0, buf2, len1 + 4, 0);
         case OP_GREATER_EQ:
             if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(pc),strlen(search_criterion_value(pc)),buf1,sizeof(buf1),&len1)<0){return -1;}
-            if (len1 == 0) return 0;
             CHUNK_GO(buf1, len1, 0, CHUNK_HI_SENTINEL, 4, 0);
         case OP_GREATER:
             if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(pc),strlen(search_criterion_value(pc)),buf1,sizeof(buf1),&len1)<0){return -1;}
-            if (len1 == 0) return 0;
             CHUNK_GO(buf1, len1, 1, CHUNK_HI_SENTINEL, 4, 0);
         case OP_LESS_EQ:
             if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(pc),strlen(search_criterion_value(pc)),buf1,sizeof(buf1),&len1)<0){return -1;}
-            if (len1 == 0) return 0;
             CHUNK_GO("", 0, 0, buf1, len1, 0);
         case OP_LESS:
             if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(pc),strlen(search_criterion_value(pc)),buf1,sizeof(buf1),&len1)<0){return -1;}
-            if (len1 == 0) return 0;
             CHUNK_GO("", 0, 0, buf1, len1, 1);
         case OP_BETWEEN:
             if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(pc),strlen(search_criterion_value(pc)),buf1,sizeof(buf1),&len1)<0){return -1;}
             if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value2(pc),strlen(search_criterion_value2(pc)),buf2,sizeof(buf2),&len2)<0){return -1;}
-            if (len1 == 0 || len2 == 0) return 0;
             CHUNK_GO(buf1, len1, pc->min_exclusive,
                      buf2, len2, pc->max_exclusive);
         case OP_IN:
@@ -2539,7 +2589,6 @@ static int chunked_stream_dispatch(const TypedSchema *literal_schema,ChunkShared
             } else {
                 if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(pc),strlen(search_criterion_value(pc)),buf1,sizeof(buf1),&plen)<0){return -1;}
             }
-            if (plen == 0) return 0;
             memcpy(buf2, buf1, plen);
             memset(buf2 + plen, 0xff, 4);
             CHUNK_GO(buf1, plen, 0, buf2, plen + 4, 0);
@@ -2557,7 +2606,7 @@ static int chunked_stream_dispatch(const TypedSchema *literal_schema,ChunkShared
                                         &preflen, &literal_complete) == 0) {
                     if (literal_complete) {
                         if(encode_criterion_value_checked(literal_schema,tf,prefix,preflen,buf1,sizeof(buf1),&len1)<0){return -1;}
-                        if (len1 == 0) return 0;
+                        if (len1 == 0) CHUNK_GO(buf1, 0, 0, buf1, 0, 0);
                         memcpy(buf2, buf1, len1);
                         memset(buf2 + len1, 0xff, 4);
                         CHUNK_GO(buf1, len1, 0, buf2, len1 + 4, 0);
@@ -2581,7 +2630,6 @@ static int chunked_stream_dispatch(const TypedSchema *literal_schema,ChunkShared
                 CHUNK_GO(inv, 1, 0, buf2, 5, 0);
             }
             if(encode_criterion_value_checked(literal_schema,tf,search_criterion_value(pc),strlen(search_criterion_value(pc)),buf1,sizeof(buf1),&len1)<0){return -1;}
-            if (len1 == 0) return 0;
             if (chunk_walk_fanout(sh, db_root, object, field, splits,
                                   "", 0, 0, (const char *)buf1, len1, 1) != 0) {
                 errno = EIO;
@@ -2613,6 +2661,10 @@ static int idx_find_streaming(const char *db_root, const char *object,
                                  .slot_size = sch->slot_size,
                                  .streams = sch->streams };
     SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &sinfo);
+    if (!sdb) {
+        if (!errno) errno = EIO;
+        return -1;
+    }
 
     StreamFindCtx sc = {0};
     sc.db_root = db_root;
@@ -2651,7 +2703,7 @@ static int idx_find_streaming(const char *db_root, const char *object,
     sc.bfb.record_cb = stream_find_record_cb;
     sc.bfb.record_ctx = &sc;
 
-    if (sdb && field_index_type(db_root, object, primary_crit->field)
+    if (field_index_type(db_root, object, primary_crit->field)
                == IT_BTREE &&
         !(btheal_kinds_eff(db_root, object) & BTHEAL_K_BTREE)) {
         /* Lock-safe executor: per-worker chunked walkers close their own
@@ -2663,6 +2715,10 @@ static int idx_find_streaming(const char *db_root, const char *object,
         sh.sdb = sdb;
         sh.stop = &sc.stop;
         sh.record_cb = stream_find_record_cb;
+        sh.filter_tree = tree;
+        sh.fs = fs;
+        sh.seen = keyset_new(MOVED_SEEN_MAX);
+        sh.follow = sh.seen != NULL;
         sh.record_ctx = &sc;
         sh.filter = stream_primary_filter;
         sh.fctx = &sc;
@@ -2672,6 +2728,7 @@ static int idx_find_streaming(const char *db_root, const char *object,
                                              primary_crit->field,
                                              sch->splits, primary_crit,
                                              sc.tf);
+        keyset_free(sh.seen);
         if(driven<0)sc.predicate_error=errno?errno:EILSEQ;
         else if (!driven) {
             if(btree_dispatch_schema_checked(fs?fs->ts:NULL,db_root, object, primary_crit->field, sch->splits,
@@ -3129,7 +3186,7 @@ static int find_via_composite_prefix(const char *db_root,const char *object,
             ranges[i]=(BtOrderedRangeSpec){.path=storage[i].path,.min_val=(const char*)storage[i].lo,
                 .min_len=storage[i].lo_len,.min_exclusive=le,
                 .max_val=hl?(const char*)storage[i].hi:NULL,.max_len=hl?storage[i].hi_len:0,
-                .max_exclusive=he,.tie_id=v};
+                .max_exclusive=he,.tie_id=v,.file_idx=shard};
         }
     }
     CompositePrefixCtx ctx={0};ctx.db_root=db_root;ctx.object=object;ctx.sch=sch;ctx.fs=fs;
@@ -3233,6 +3290,11 @@ static int find_via_composite_key(const char *db_root, const char *object,
                                  .slot_size = sch->slot_size,
                                  .streams = sch->streams };
     SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &sinfo);
+    if (!sdb) {
+        if (!errno) errno = EIO;
+        t_find_rows_emitted = 0;
+        return -1;
+    }
 
     CompositePrefixCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -3249,36 +3311,30 @@ static int find_via_composite_key(const char *db_root, const char *object,
     if (batch_buf_init(&bfb, sdb, sch->slot_size, limit) == 0) {
         bfb.record_cb = composite_prefix_record_cb;
         bfb.record_ctx = &ctx;
-        if (sdb) {
-            /* Lock-safe chunked walk of the exact-key prefix range
-             * ([encoded_key, encoded_key ++ 0xff×4)) — same executor as
-             * idx_find_streaming's btree path (AB-BA fix). Falls back to
-             * the inline-flush search when no slotcask handle exists. */
-            ChunkShared sh = {0};
-            sh.sdb = sdb;
-            sh.stop = NULL;
-            sh.record_cb = composite_prefix_record_cb;
-            sh.record_ctx = &ctx;
-            sh.filter = NULL;   /* exact-prefix leaf entries all match */
-            sh.fctx = NULL;
-            sh.cap = chunk_cap_for(bfb.pending_cap,
-                                   index_splits_for(sch->splits));
-            uint8_t hi[1024 + 4];
-            memcpy(hi, key, klen);
-            memset(hi + klen, 0xff, 4);
-            if (chunk_walk_fanout(&sh, db_root, object, composite_field,
-                                  sch->splits, (const char *)key, klen, 0,
-                                  (const char *)hi, klen + 4, 0) != 0) {
-                if (!ctx.predicate_error)
-                ctx.predicate_error = errno ? errno : EIO;   /* fail closed:
-                                          the exact prefix walk lost a shard */
-            }
-        } else {
-            if (btree_idx_search(db_root, object, composite_field, sch->splits,
-                                 (const char *)key, klen, batch_buf_collect_cb,
-                                 &bfb) != 0)
-                ctx.predicate_error = EIO;   /* fail closed, as the fanout
-                                                branch above does */
+        /* Lock-safe chunked walk of the exact-key prefix range
+         * ([encoded_key, encoded_key ++ 0xff×4)) — same executor as
+         * idx_find_streaming's btree path (AB-BA fix). */
+        ChunkShared sh = {0};
+        sh.sdb = sdb;
+        sh.stop = NULL;
+        sh.record_cb = composite_prefix_record_cb;
+        sh.filter_tree = tree;
+        sh.fs = fs;
+        sh.follow = 1;   /* a match keeps its composite key */
+        sh.record_ctx = &ctx;
+        sh.filter = NULL;   /* exact-prefix leaf entries all match */
+        sh.fctx = NULL;
+        sh.cap = chunk_cap_for(bfb.pending_cap,
+                               index_splits_for(sch->splits));
+        uint8_t hi[1024 + 4];
+        memcpy(hi, key, klen);
+        memset(hi + klen, 0xff, 4);
+        if (chunk_walk_fanout(&sh, db_root, object, composite_field,
+                              sch->splits, (const char *)key, klen, 0,
+                              (const char *)hi, klen + 4, 0) != 0) {
+            if (!ctx.predicate_error)
+            ctx.predicate_error = errno ? errno : EIO;   /* fail closed:
+                                      the exact prefix walk lost a shard */
         }
         batch_buf_destroy(&bfb);
     } else {
@@ -5570,7 +5626,7 @@ static int find_via_trigram_starts_with(const char *db_root, const char *object,
                               tree, excluded, offset, limit,
                               proj_fields, proj_count,
                               fs, 0 /*rows_fmt*/, dict_fmt, 0 /*csv_delim*/,
-                              NULL /*joins*/, 0 /*njoins*/, dl, env);
+                              NULL /*joins*/, 0 /*njoins*/, dl, env, tree);
     keyset_free(ks);
     return rc;
 }
@@ -6459,7 +6515,8 @@ static int keyset_emit_find(const char *db_root, const char *object,
                             const char **proj_fields, int proj_count,
                             FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
                             JoinSpec *joins, int njoins, QueryDeadline *dl,
-                            FindEnvelope *env) {
+                            FindEnvelope *env,
+                            CriteriaNode *filter) {
     KEF_STAT_ADD(calls, 1);
     int need_rematch = (tree_for_rematch != NULL);
     CriteriaNode *tree = tree_for_rematch;
@@ -6509,8 +6566,9 @@ static int keyset_emit_find(const char *db_root, const char *object,
         if (KEF_SEAM(KEF_SEAM_FETCH)) { errno = EIO; frc = -1; }
         else {
             errno = 0;
-            frc = slotcask_bulk_resolve_and_fetch(sdb, (const uint8_t (*)[16])bt->hashes,
-                                                  bt->n, bt, kef_batch_cb);
+            frc = query_fetch_filtered(sdb, (const uint8_t (*)[16])bt->hashes,
+                                                  bt->n, bt, kef_batch_cb,
+                filter, fs);
         }
         int ferr = errno;
         if (KEF_SEAM(KEF_SEAM_TIMEOUT) && dl)
@@ -6619,7 +6677,8 @@ static int keyset_emit_find_reference(const char *db_root, const char *object,
                             const char **proj_fields, int proj_count,
                             FieldSchema *fs, int rows_fmt, int dict_fmt, char csv_delim,
                             JoinSpec *joins, int njoins, QueryDeadline *dl,
-                            FindEnvelope *env) {
+                            FindEnvelope *env,
+                            CriteriaNode *filter) {
     int need_rematch = (tree_for_rematch != NULL);
     CriteriaNode *tree = tree_for_rematch;
     (void)tree;  /* used only when need_rematch */
@@ -6683,8 +6742,9 @@ static int keyset_emit_find_reference(const char *db_root, const char *object,
         while (processed < n_fetch) {
             size_t batch = n_fetch - processed;
             if (batch > KEF_REF_BATCH) batch = KEF_REF_BATCH;
-            slotcask_bulk_resolve_and_fetch(sdb, hashes + processed,
-                                             batch, &fctx, kef_ref_fetch_cb);
+            query_fetch_filtered(sdb, hashes + processed,
+                                             batch, &fctx, kef_ref_fetch_cb,
+                filter, fs);
             processed += batch;
         }
     }
@@ -6795,9 +6855,9 @@ int keyset_emit_find_for_test(const char *eff_root, const char *object, KeySet *
     }
     int rc = use_reference
         ? keyset_emit_find_reference(eff_root, object, &sch, ks, tree, &excluded, offset, limit,
-                                     NULL, 0, &fs, rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl, NULL)
+                                     NULL, 0, &fs, rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl, NULL, tree)
         : keyset_emit_find(eff_root, object, &sch, ks, tree, &excluded, offset, limit,
-                           NULL, 0, &fs, rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl, NULL);
+                           NULL, 0, &fs, rows_fmt, dict_fmt, csv_delim, joins, njoins, &dl, NULL, tree);
     int e = errno;
     g_out = saved;
     objlock_rdunlock(eff_root, object);
@@ -6854,7 +6914,7 @@ static int keyset_find_from_or(const char *db_root, const char *object,
                               need_rematch ? tree : NULL,
                               excluded, offset, limit,
                               proj_fields, proj_count, fs, rows_fmt, dict_fmt, csv_delim,
-                              joins, njoins, dl, env);
+                              joins, njoins, dl, env, tree);
     keyset_free(ks);
     return rc;
 }
@@ -6941,7 +7001,7 @@ static int keyset_find_from_intersect(const char *db_root, const char *object,
                               need_rematch ? tree : NULL,
                               excluded, offset, limit,
                               proj_fields, proj_count, fs, rows_fmt, dict_fmt, csv_delim,
-                              joins, njoins, dl, env);
+                              joins, njoins, dl, env, tree);
     keyset_free(ks);
     return rc;
 }
@@ -7078,8 +7138,9 @@ static size_t keyset_count_from_or(const char *db_root, const char *object,
         while (processed < n_hashes) {
             size_t batch_n = n_hashes - processed;
             if (batch_n > CB_BATCH) batch_n = CB_BATCH;
-            slotcask_bulk_resolve_and_fetch(sdb, hashes + processed,
-                                             batch_n, &cb_ctx, or_count_batch_cb);
+            query_fetch_filtered(sdb, hashes + processed,
+                                             batch_n, &cb_ctx, or_count_batch_cb,
+                cb_ctx.tree, cb_ctx.fs);
             processed += batch_n;
         }
 #undef CB_BATCH
@@ -9088,7 +9149,8 @@ static void *cursor_fetch_worker(void *arg) {
        and parallelizes segment reads across unique segment files. The callback
        fires for each found record while the segcache handle is held. */
     pthread_mutex_init(&ctx->lock, NULL);
-    if(slotcask_bulk_resolve_and_fetch(sdb,hashes,(size_t)ctx->entry_count,ctx,cursor_fetch_cb)<0&&
+    if(query_fetch_filtered(sdb,hashes,(size_t)ctx->entry_count,ctx,cursor_fetch_cb,
+                ctx->tree, ctx->fs)<0&&
        !ctx->predicate_error)ctx->predicate_error=errno?errno:EIO;
     pthread_mutex_destroy(&ctx->lock);
 
@@ -9493,13 +9555,15 @@ static size_t find_via_fetch_sort(const char *db_root, const char *object,
             memcpy(batch[batch_n], prefilter_ks->keys[b], 16);
             batch_n++;
             if (batch_n == FS_BATCH) {
-                if(slotcask_bulk_resolve_and_fetch(sdb,batch,FS_BATCH,&fc,fetch_sort_batch_cb)<0&&
+                if(query_fetch_filtered(sdb,batch,FS_BATCH,&fc,fetch_sort_batch_cb,
+                fc.tree, fc.fs)<0&&
                    !fc.predicate_error)fc.predicate_error=errno?errno:EIO;
                 batch_n = 0;
             }
         }
         if (batch_n > 0) {
-            if(slotcask_bulk_resolve_and_fetch(sdb,batch,(size_t)batch_n,&fc,fetch_sort_batch_cb)<0&&
+            if(query_fetch_filtered(sdb,batch,(size_t)batch_n,&fc,fetch_sort_batch_cb,
+                fc.tree, fc.fs)<0&&
                !fc.predicate_error)fc.predicate_error=errno?errno:EIO;
         }
         keyset_free(prefilter_ks);
@@ -10853,7 +10917,8 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                                 .passed = passed, .n_kept = &n_kept,
                                 .sort_owned_bytes=&sort_owned_bytes,.sort_overflow_budget=g_query_buffer_max_bytes,
                             };
-                            if(slotcask_bulk_resolve_and_fetch(sdb,hashes,n_pre,&d2_ctx,d2_batch_cb)<0)
+                            if(query_fetch_filtered(sdb,hashes,n_pre,&d2_ctx,d2_batch_cb,
+                d2_ctx.tree, d2_ctx.fs)<0)
                                 sort_error=errno?errno:EIO;
                             for(size_t pi=0;pi<n_pre;pi++)if(passed[pi]<0)sort_error=-passed[pi];
                             if (!sort_error && n_kept > 0) {
@@ -11594,7 +11659,8 @@ static int cmd_find_do_impl(const char *db_root, const char *object,
                                 .passed = passed, .n_kept = &n_kept,
                                 .sort_owned_bytes=&sort_owned_bytes,.sort_overflow_budget=g_query_buffer_max_bytes,
                             };
-                            if(slotcask_bulk_resolve_and_fetch(sdb,hashes,n_pre,&d2_ctx,d2_batch_cb)<0)
+                            if(query_fetch_filtered(sdb,hashes,n_pre,&d2_ctx,d2_batch_cb,
+                d2_ctx.tree, d2_ctx.fs)<0)
                                 sort_error=errno?errno:EIO;
                             for(size_t pi=0;pi<n_pre;pi++)if(passed[pi]<0)sort_error=-passed[pi];
                         }
@@ -11884,7 +11950,7 @@ find_ordered_fallback: ;
                                        &excluded, offset, limit,
                                        proj_fields, proj_count, pfs,
                                        rows_fmt, dict_fmt, csv_delim,
-                                       joins, njoins, &dl, env);
+                                       joins, njoins, &dl, env, tree);
         }
         prepared_find_destroy(&prep);
         if (prc < 0) { free_excluded(&excluded); free_joins(joins, njoins); return -1; }
@@ -11915,7 +11981,18 @@ find_ordered_fallback: ;
                               PTHREAD_MUTEX_INITIALIZER, 0, env };
         int use_streaming = (limit > 0 && limit <= 1000) &&
                             !has_order;   /* ordered shapes use ordered-collect */
-        if (use_streaming) {
+        if (njoins > 0) {
+            /* The join looks up other records, so the driver scan must not
+               call it with its own keyfile or segment held. */
+            SlotcaskSchemaInfo info = {
+                .splits = sch.splits, .slot_size = sch.slot_size,
+                .streams = sch.streams,
+            };
+            SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
+            if ((!sdb || scan_shards_v2_join(sdb, adv_search_cb, &rctx) != 0) &&
+                !rctx.predicate_error)
+                rctx.predicate_error = errno ? errno : EIO;
+        } else if (use_streaming) {
             SlotcaskSchemaInfo info = {
                 .splits = sch.splits, .slot_size = sch.slot_size,
                 .streams = sch.streams,
@@ -12119,7 +12196,7 @@ find_ordered_fallback: ;
                                       proj_fields, proj_count,
                                       (driver_fs.ts || driver_fs.nfields > 0) ? &driver_fs : NULL,
                                       rows_fmt, dict_fmt, csv_delim,
-                                      joins, njoins, &dl, env);
+                                      joins, njoins, &dl, env, tree);
                 keyset_free(tg_ks);
             } else if (errno && !dl.timed_out) {
                 /* Hard build failure (unreadable trigram shard, OOM): not an
@@ -12226,7 +12303,18 @@ find_ordered_fallback: ;
            collects refs the limit will never read. Same threshold + form
            as cmd_keys; see scan_shards_v2_streaming. */
         int use_streaming = (limit > 0 && limit <= 1000);
-        if (use_streaming) {
+        if (njoins > 0) {
+            /* The join looks up other records, so the driver scan must not
+               call it with its own keyfile or segment held. */
+            SlotcaskSchemaInfo info = {
+                .splits = sch.splits, .slot_size = sch.slot_size,
+                .streams = sch.streams,
+            };
+            SlotcaskDb *sdb SDB_REG_REF = slotcask_registry_get(db_root, object, &info);
+            if ((!sdb || scan_shards_v2_join(sdb, adv_search_cb, &ctx) != 0) &&
+                !ctx.predicate_error)
+                ctx.predicate_error = errno ? errno : EIO;
+        } else if (use_streaming) {
             SlotcaskSchemaInfo info = {
                 .splits = sch.splits, .slot_size = sch.slot_size,
                 .streams = sch.streams,
@@ -12445,7 +12533,7 @@ int composite_prefix_walk_for_test(const char *db_root, const char *object,
         return -2;
     }
     FILE *saved_out = g_out;
-    g_out = fopen("/dev/null", "w");
+    g_out = fopen_shed("/dev/null", "w");
     if (!g_out) { g_out = saved_out; free_criteria_tree(tree); return -1; }
     ExcludedKeys excluded = {0};
     QueryDeadline dl = { .t0_ms = 0, .timeout_ms = 0, .timed_out = 0 };

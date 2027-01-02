@@ -15,7 +15,7 @@
 /* ========== SIZE ========== */
 
 static void dir_du(const char *path, int64_t *acc) {
-    DIR *d = opendir(path);
+    DIR *d = opendir_shed(path);
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d))) {
@@ -85,7 +85,7 @@ int rebuild_space_check(const char *db_root, const char *object,
    is 0 because opendir fails) — with dir_du's error conventions (an
    unreadable entry is skipped). */
 static void dir_du_excluding(const char *path, const char *skip, int64_t *acc) {
-    DIR *d = opendir(path);
+    DIR *d = opendir_shed(path);
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d))) {
@@ -578,12 +578,12 @@ static int copy_file_sparse(int sfd, int dfd, const char *src, off_t size) {
 }
 
 static int copy_file_raw(const char *src, const char *dst, mode_t mode, int src_xflags) {
-    int sfd = open(src, O_RDONLY | src_xflags);
+    int sfd = open_shed(src, O_RDONLY | src_xflags);
     if (sfd < 0) {
         LOG_ERROR(LOG_SUB_CONFIG, "copy_file: open(%s) failed: %s", src, strerror(errno));
         return -1;
     }
-    int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777);
+    int dfd = open_shed(dst, O_WRONLY | O_CREAT | O_TRUNC, mode & 0777);
     if (dfd < 0) {
         LOG_ERROR(LOG_SUB_CONFIG, "copy_file: open(%s) failed: %s", dst, strerror(errno));
         close(sfd); return -1;
@@ -679,7 +679,7 @@ static int cprf(const char *src, const char *dst) {
        same fd. O_NOFOLLOW rejects symlinks at the open boundary (skipped,
        the documented contract). A missing source means there is nothing to
        copy (returns 0); every other failure returns -1 and stops. */
-    int fd = open(src, O_RDONLY | O_NOFOLLOW);
+    int fd = open_shed(src, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return (errno == ENOENT || errno == ELOOP) ? 0 : -1;
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); return -1; }
@@ -739,7 +739,7 @@ static int cprf_strict(const char *src, const char *dst, const char *rel,
     struct stat lst;
     if (lstat(src, &lst) != 0) return -1;
     if (!S_ISDIR(lst.st_mode) && !S_ISREG(lst.st_mode)) goto unsupported;
-    int fd = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = open_shed(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ELOOP || errno == ENXIO) goto unsupported;
         return -1;
@@ -893,7 +893,7 @@ int cmd_backup(const char *db_root, const char *object) {
         else
             snprintf(ak_raw, sizeof(ak_raw), "none");
         char *ak_esc = json_escape_const(ak_raw);
-        FILE *mf = ak_esc ? fopen(meta_path, "w") : NULL;
+        FILE *mf = ak_esc ? fopen_shed(meta_path, "w") : NULL;
         int ok = mf != NULL;
         if (!ak_esc) errno = ENOMEM;
         if (mf) {
@@ -940,7 +940,7 @@ static int parse_object_meta(const char *path, int *out_splits, int *out_max_key
                               char *out_auto_key, size_t ak_cap, int *out_auto_key_state) {
     if (out_auto_key_state) *out_auto_key_state = 0;
     if (out_auto_key && ak_cap) out_auto_key[0] = '\0';
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return 0;
     char buf[OBJECT_META_MAX + 2];
     size_t n = fread(buf, 1, OBJECT_META_MAX + 1, f);
@@ -1017,9 +1017,9 @@ static int schema_conf_line_present(const char *db_root, const char *object) {
     int pfxlen = snprintf(prefix, sizeof(prefix), "%s:%s:", dir, object);
     if (pfxlen <= 0 || pfxlen >= (int)sizeof(prefix)) { errno = ENAMETOOLONG; return -1; }
 
-    int lockfd = open(lockp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int lockfd = open_shed(lockp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lockfd >= 0 && flock(lockfd, LOCK_SH) != 0) { close(lockfd); lockfd = -1; }
-    FILE *f = fopen(conf, "r");
+    FILE *f = fopen_shed(conf, "r");
     int rc;
     if (!f) {
         rc = errno == ENOENT ? 0 : -1;
@@ -1065,7 +1065,7 @@ static int ensure_schema_conf_line(const char *db_root, const char *object,
 /* 1 when the backup's object.json carries "files":1 (written by backups
    taken with files/ support); 0 for older backups or unreadable manifests. */
 static int backup_manifest_has_files(const char *meta_path) {
-    FILE *f = fopen(meta_path, "r");
+    FILE *f = fopen_shed(meta_path, "r");
     if (!f) return 0;
     char buf[256] = {0};
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
@@ -1166,7 +1166,7 @@ static void restore_free_names(char **names, size_t n) {
    moved; after commit: old/ is the superseded tree). */
 static int restore_recover_impl(const char *obj_dir, int *out_progress) {
     if (out_progress) *out_progress = 0;
-    DIR *d = opendir(obj_dir);
+    DIR *d = opendir_shed(obj_dir);
     if (!d) {
         if (errno == ENOENT || errno == ENOTDIR) return 0;
         LOG_ERROR(LOG_SUB_CONFIG, "RESTORE-RECOVER %s: cannot open: %s", obj_dir, strerror(errno));
@@ -1287,14 +1287,14 @@ static void restore_invalidate_all(const char *db_root, const char *object) {
            file at that location is harmless (the lookup just misses). */
         char idx_root[PATH_MAX];
         snprintf(idx_root, sizeof(idx_root), "%s/indexes", obj_dir);
-        DIR *d = opendir(idx_root);
+        DIR *d = opendir_shed(idx_root);
         if (d) {
             struct dirent *e;
             while ((e = readdir(d))) {
                 if (e->d_name[0] == '.') continue;
                 char field_dir[PATH_MAX];
                 snprintf(field_dir, sizeof(field_dir), "%s/%s", idx_root, e->d_name);
-                DIR *sd = opendir(field_dir);
+                DIR *sd = opendir_shed(field_dir);
                 if (sd) {
                     struct dirent *se;
                     while ((se = readdir(sd))) {
@@ -1441,7 +1441,7 @@ int cmd_restore(const char *db_root, const char *object,
     if (!force) {
         for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
             snprintf(dst_sub, sizeof(dst_sub), "%s/%s", obj_dir, subs[i]);
-            DIR *d = opendir(dst_sub);
+            DIR *d = opendir_shed(dst_sub);
             if (d) {
                 struct dirent *e; int empty = 1;
                 while ((e = readdir(d))) {
@@ -1468,7 +1468,7 @@ int cmd_restore(const char *db_root, const char *object,
     if (bak_files && !force) {
         char files_probe[PATH_MAX];
         snprintf(files_probe, sizeof(files_probe), "%s/files", obj_dir);
-        DIR *d = opendir(files_probe);
+        DIR *d = opendir_shed(files_probe);
         if (d) {
             struct dirent *e; int empty = 1;
             while ((e = readdir(d))) {
@@ -1602,7 +1602,7 @@ int cmd_restore(const char *db_root, const char *object,
     enum { FIELDS_NONE = 0, FIELDS_INSTALL, FIELDS_SWAP } fields_mode = FIELDS_NONE;
     mode_t fields_mode_bits = 0644;
     {
-        FILE *fa_pre = fopen(fields_src, "re");
+        FILE *fa_pre = fopen_shed(fields_src, "re");
         if (fa_pre) {
             struct stat sa;
             if (fstat(fileno(fa_pre), &sa) == 0 && S_ISREG(sa.st_mode)) {
@@ -1627,7 +1627,7 @@ int cmd_restore(const char *db_root, const char *object,
                 if (fields_mode == FIELDS_SWAP && !force) {
                     /* Compare contents — same size + same bytes = identical. */
                     int same = 0;
-                    FILE *fb_pre = fopen(fields_dst, "re");
+                    FILE *fb_pre = fopen_shed(fields_dst, "re");
                     if (fb_pre) {
                         if (sb.st_size == sa.st_size) {
                             same = 1;
@@ -1764,7 +1764,7 @@ int cmd_restore(const char *db_root, const char *object,
     }
     /* SWAP durable before the first rename. */
     if (!pfail) {
-        int mfd = open(swap_mark, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int mfd = open_shed(swap_mark, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         int ok = mfd >= 0 && shard_fsync(mfd) == 0;
         if (mfd >= 0 && close(mfd) != 0) ok = 0;
         if (ok && fsync_dir(stage) != 0) ok = 0;
@@ -1833,7 +1833,7 @@ int cmd_restore(const char *db_root, const char *object,
            as a committed leftover (table row 7b). */
         int ok = 0;
         if (!restore_test_fault(SHARD_TEST_RF_SWAP_RECREATE)) {
-            int mfd = open(swap_mark, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            int mfd = open_shed(swap_mark, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             ok = mfd >= 0 && shard_fsync(mfd) == 0;
             if (mfd >= 0 && close(mfd) != 0) ok = 0;
             if (ok && fsync_dir(stage) != 0) ok = 0;
@@ -1918,7 +1918,7 @@ int cmd_shard_stats(const char *db_root, const char *object, int as_table) {
        the header per shard is enough. */
     char kf_dir[PATH_MAX];
     snprintf(kf_dir, sizeof(kf_dir), "%s/kf", data_dir);
-    DIR *d1 = opendir(kf_dir);
+    DIR *d1 = opendir_shed(kf_dir);
     if (!d1) { OUT("{\"error\":\"Object [%s] has no kf data\"}\n", object); free(rows); return 1; }
     struct dirent *e1;
     while ((e1 = readdir(d1))) {
@@ -1932,7 +1932,7 @@ int cmd_shard_stats(const char *db_root, const char *object, int as_table) {
            per-shard rwlock serialises against in-flight writers, which
            is the wrong trade-off for an admin diagnostic that wants
            best-effort reads.  Header reads tolerate one-update tears. */
-        int fd = open(path, O_RDONLY);
+        int fd = open_shed(path, O_RDONLY);
         if (fd < 0) continue;
         struct stat st; if (fstat(fd, &st) < 0) { close(fd); continue; }
         uint32_t slots = 0, live = 0;
@@ -2091,7 +2091,7 @@ static const char *truncate_refuse_reason(const char *obj_dir, int *err) {
         return "an unfinished rebuild transaction exists; restart the daemon to recover it, then truncate";
     if (errno != ENOENT) { *err = errno; return NULL; }
 
-    DIR *d = opendir(obj_dir);
+    DIR *d = opendir_shed(obj_dir);
     if (!d) { *err = errno ? errno : EIO; return NULL; }
     struct dirent *e;
     int restore_stage = 0;
@@ -2147,7 +2147,7 @@ static const char *truncate_refuse_reason(const char *obj_dir, int *err) {
 static int truncate_reset_sequences(const char *obj_dir) {
     char seq_dir[PATH_MAX];
     snprintf(seq_dir, sizeof(seq_dir), "%s/metadata/sequences", obj_dir);
-    DIR *d = opendir(seq_dir);
+    DIR *d = opendir_shed(seq_dir);
     if (!d) return errno == ENOENT ? 0 : -1;
     int dfd = dirfd(d);
     int rc = 0, saved = 0;

@@ -315,4 +315,6 @@ Rough rules:
 
 `BT_CACHE_MAX` is **derived** as `FCACHE_MAX / 4` since 2026.05.1 — no separate knob. `FCACHE_MAX` accepts the strict allow-list `{4096, 8192, 12288, 16384}`.
 
+At `FCACHE_MAX=16384` the caches can hold more than 53,000 memory maps; Linux's default `vm.max_map_count` (65530) leaves little room, so raise it.
+
 See [Operations → Tuning](tuning.md) for detail.

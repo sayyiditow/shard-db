@@ -258,6 +258,27 @@ anything is committed:
 Reads, and other keyfiles and segments, go on. One bad sync can therefore stop most
 writes to an object, and that is the price of never acknowledging a lost write.
 
+### Added 2027-01-02: three hangs, the rebuild copy, and a missed row (PR 2)
+Task 11's check and an Opus sweep found these. The three hangs are already on
+`main`; Opus reproduced the worker, empty-string and self-join ones there.
+
+| Problem | Cause | Change |
+|---|---|---|
+| Workers all blocked | A single write holds a keyfile write lock and waits for the shared CPU pool, whose workers wait for that keyfile | Lock holders use their own small pool whose tasks never take a keyfile |
+| `= ""` / `>= ""` hang | The empty value leaves the chunked path and fetches records under an index read lock | Keep it on the chunked path |
+| Join hang | The driver scan holds keyfile and segment locks while looking up the joined table | Copy a chunk of driver rows, release, then join |
+| Rebuild holds old files while writing new | Safe today (exclusive object lock), but it breaks the one lock rule | The walk releases its locks for each write-out |
+| A find can miss a row updated while it runs | `kf_reval_fetch_impl` drops a record that moved between lookup and fetch | Take the record's current location |
+
+New decisions:
+
+| Decision | Alternatives | Why | Tag |
+|---|---|---|---|
+| Separate lock-holder pool | The submitting thread runs its own queued tasks in the shared pools (Opus prototype) | Does not move any task onto another thread, so thread-local state and query speed stay as they are; only lock-holding waits change | DEFAULT |
+| Join scan copies every row of a chunk, then runs the existing `adv_search_cb` | Filter under the lock and copy only matches | `adv_search_cb` stays unchanged; costs one copy of non-matching rows, on full-scan joins only | DEFAULT |
+| A join reads each driver chunk at its own moment; a row deleted mid-scan may be absent | Keep one shard snapshot (needs the locks) | Indexed finds already behave this way | DEFAULT |
+| A moved record is returned with its current value; no new re-check | Re-check criteria on moved records in the three paths that do not | Those paths already read the current value when the update lands between the index read and the lookup | DEFAULT |
+
 ### Split
 1. **PR 1, one entry per file, and failed syncs stay failed** (Tasks 1-5). Fixes the
    data problems. The old "full" behaviour stays.
@@ -369,6 +390,15 @@ PR 1 diff review and sanitizers (2027-01-02), changes beyond the plan text:
 - Open for PR 2: a btree writer on a replaced file can run without an entry lock (Task 9).
 - PR 2 plan to add, before it starts: a table of every place that creates, reads, drops
   or replaces each "stays until restart" state.
+- 2027-01-02: Task 11's check tripped on joins and rebuild; an Opus sweep found the
+  worker-pool and empty-value hangs. Brief section "Added 2027-01-02" and tasks
+  H1-H5 written. Opus delta review: converged, 0 blockers, 0 silent-damage, 4
+  clarity majors (second rebuild write-out site, ignored walk errors, join scan
+  without a handle, unnamed test hooks) and 9 minors, folded in. Its quick
+  prototype of H1-H5 passed 1158 cases with no rule trip and did not hang under the
+  concurrent load that hangs the current work. No sanitizers run on it. Not covered and left as they are: maintenance can
+  wait a long time under constant reads (object locks prefer readers on purpose);
+  an "internal error" seen once with `order_by:"b+a"` is not investigated.
 
 ## Plan
 
@@ -625,6 +655,20 @@ under their mutexes. Btree uses `btree_insert`, the range iterator and
   opened in between.
 
 ### PR 2
+
+#### Before Task 6: state that must survive admission and eviction
+
+| State | Set by | Read by | Dropped by | PR 2 obligation |
+|---|---|---|---|---|
+| keyfile/segment `sync_failed` (entry) and failed-file set (device, inode) | every keyfile and segment sync | cache install, sync entry points, write planning, marker gates, growth, rebuild, restore, clean stamp | only process exit | `try_evict` and `cache_shed_any` skip a flagged entry; new open and map wrappers never sync; Task 7 removing uncached segment handles also removes their record-only branches, not the set |
+| bitmap heal marker after a failed save | `bm_cache_drop_slot`, flush-all, healer | planner gate, startup | bitmap heal, full reindex | `try_evict` runs the fault hook before returning -1; `CACHE_DROP_DISCARD` is only for a replaced file |
+| btree heal flag after a failed save | eviction and flush paths | planner gate, startup | rebuild of the index | same as above; an `ORPHAN` skips the save only because its file was replaced and synced |
+
+Task 6 change from PR 1: `PathIdx` has no `used_to` and offers `hash % max` as the home
+slot. `pathidx_init` takes a separate home range (the normal size) so entries stay
+packed in the reserved array; slots above it are used only when the home is taken and
+the lowest free one is not. `SlotTab` keeps its own high-water mark for loops and for
+initialising entry locks on first use.
 
 #### Task 6: entry arrays with spare room and the shared admission function
 
@@ -893,6 +937,20 @@ purpose (for example several keyfiles held by one thread). If an existing test o
 product path trips it, that is a finding: write `PLAN_NOTES.md` and halt, do not
 loosen the check.
 
+2027-01-02 additions. No product path is exempt: Tasks H1-H5 remove every trip.
+New rules, same abort:
+- `parallel_for` or `parallel_for_io` is about to queue work (the pooled branch,
+  not the inline one) while this thread holds any cache entry;
+- a shared pool is about to queue work while `t_writer_gates_held > 0`;
+- a lock-holder pool worker (Task H1) wants a keyfile or a writer gate.
+`parallel_for_locked` and `parallel_io_start` / `parallel_io_finish` are exempt.
+Deliberate holders call `lockrule_test_enable(0)`:
+`test_bitmap_cache_lock_errors.c`, `run_bt_bulk_reindex_child` in
+`test_bt_cache_writer_starvation.c`, `run_bitmap_holder_child` in
+`test_durability_sync_cache_paths.c`, and `test_cache_admission.c` (already does).
+Any other trip after H1-H5: write `PLAN_NOTES.md` and halt. The check does not see
+object locks, writer gates, mutexes or try-locks.
+
 #### Task 12: PR 2 tests (written first; same child setup, fresh cache each)
 
 - `test-cache-full-grows-kf` / `-seg` / `-bm` / `-bt`: one thread holds 40 files (32
@@ -976,6 +1034,136 @@ without an equivalent.
 - Stale comments: the publication contracts in `btree.c` and `bitmap.c`, the headers
   of `bt_cache_probe` and `bt_acquire_impl`, "serve them uncached" in
   `kfcache_acquire_ex`, and the one in `test_bt_cache_writer_starvation.c`.
+
+#### Added 2027-01-02: tasks H1-H5 (do these before finishing Tasks 11-14)
+
+Order: H1, H2, H3, H4, H5, then the three missing Task 10 tests, Task 11, Task 12,
+Task 14. Each H task writes its test first and shows it failing without the fix.
+Hang tests run the scenario in a child with a 30 s bound, as the Task 12 child
+setup does.
+
+##### Task H1: lock-holder pool (`src/db/parallel.c`)
+- New `parallel_for_locked(fn, args, n, stride)`: same contract and same inline
+  conditions as `parallel_for` (`n == 1`, pool not running, caller already a pool
+  worker, inline depth > 0), but queues to a third bounded queue with its own
+  workers, as many as the IO pool has (so segment syncs keep today's
+  parallelism). Workers set `g_db` and
+  `t_in_pool_worker` exactly as `pool_worker` does. Init and shutdown inside
+  `parallel_pool_init` / `parallel_pool_shutdown`, so no caller changes.
+- A full queue: the submitter runs the remaining tasks itself with
+  `t_in_pool_worker` set, restoring its old value after (never waits for space
+  while holding locks).
+- Invariant: a task given to this pool takes only segment, btree and bitmap
+  locks, never a keyfile, writer gate or object lock, and never waits on a pool.
+  `parallel_io_start` / `parallel_io_finish` stay as they are (the submitter can
+  take the job back).
+- Use it at every submit that can happen while the submitter holds a keyfile
+  lock or writer gate: the four `parallel_for(update_idx_fn, …)` calls in
+  `storage.c`; `idx_sync_thread_fn`, `path_sync_thread_fn` and `index_thread_fn`
+  in `index.c`; `bulk_seg_sync_group_worker` in `slotcask.c`. Before editing,
+  confirm each task body against the invariant; one that does not meet it, or a
+  further lock-holding submit found by the new Task 11 rule, is a `PLAN_NOTES.md`
+  halt.
+- Tests. Order matters: the writer first takes the keyfile write lock and pauses
+  at the existing `SHARD_TEST_PHASE_A` / `"win-A"` point
+  (`bulk_commit_single_overlapped`, `bulk_activate_new_payloads_locked`), then
+  every pool worker blocks reading that keyfile, then the writer is released.
+  `test-lockpool-cpu-busy`: CPU pool, an update of an object with 2+ indexes.
+  `test-lockpool-io-busy`: IO pool, a bulk write to one keyfile shard that
+  touches at least two segment files, so the request thread submits. Both hang
+  before.
+
+##### Task H2: empty values on the chunked path (`src/db/query.c`)
+- `chunked_stream_dispatch`: remove the `len1 == 0` / `len2 == 0` early returns.
+  `chunk_walk_fanout` already treats a non-null zero-length bound as the empty
+  value and NULL as unbounded. For `OP_EQUAL` with `len1 == 0` pass the empty
+  value as both bounds, inclusive, not the `0xff` upper bound.
+- The same for the starts-with and both LIKE branches (prefix and complete
+  literal: empty value as both bounds for a complete literal) that return 0 on an
+  empty value, including non-varchar fields if they reach it.
+- `btree_idx_full_leaf_scan_o_direct`: on `malloc` failure set `errno = ENOMEM`
+  and return -1; delete the `btree_idx_range` fallback.
+- `find_via_composite_key` and `idx_find_streaming`: their `sdb == NULL` paths
+  return an error.
+- A literal that cannot be the field's type also has length 0 and now walks the
+  index; the record re-check rejects every row. Left so: correct, and only for
+  such literals.
+- Tests: `test-find-empty-value-hang` (`s = ""` and `s >= ""` on an indexed
+  varchar with concurrent updates finishes; hangs before);
+  `test-find-empty-value-results` (every operator the dispatcher handles, with
+  `""`, equals the same query on an unindexed copy, including NULL and empty
+  rows); a new one-shot `TEST_BUILD` allocation-failure hook in
+  `btree_idx_full_leaf_scan_o_direct` makes it return an error.
+
+##### Task H3: joins (`src/db/query_find.c`, `slotcask.c`, `query.c`)
+- New `int slotcask_kf_shard_live_hashes(db, shard, uint8_t (**hashes)[16],
+  size_t *n)`: under one keyfile read lock take
+  `collect_live_kf_addresses_locked`, sort with `kf_live_addr_cmp` (segment
+  order, as today's scan reads), copy the hashes; release; caller frees.
+- New `scan_shards_v2_join(SlotcaskDb *db, scan_callback cb, void *ctx)`, same
+  fan-out, `g_out`, stop and error contract as `scan_shards_v2_o_direct`. Per
+  shard: take the hashes; for each chunk call `slotcask_kf_shard_fetch_checked`
+  with a callback that only appends hash, flags, key and value to a per-worker
+  buffer; after it returns, with no lock held, call `cb` for each buffered row in
+  the same block shape `v2_scan_wrap_cb` builds; a nonzero return stops the scan.
+  Fetch errors, including `EILSEQ`/`EUCLEAN`, fail the request. Check the stop
+  flag between chunks.
+- Chunk size: `clamp(g_query_buffer_max_bytes / (8 * workers * db->slot_size), 1,
+  1024)`, where `workers = min(num_shards, IO pool size)`. Buffers therefore stay
+  within an eighth of the budget (one row per worker at minimum) with no
+  cross-worker waiting. It uses the declared `slot_size`, so wide varchar
+  schemas get small chunks: correct, slower.
+- `cmd_find_do_impl`: at both full-scan sites (`find_full_scan` and the
+  `record_fallback` scan), when `njoins > 0` get `sdb` first and use
+  `scan_shards_v2_join` whatever the limit or order, replacing both the streaming
+  and non-streaming (`scan_dispatch`) branches. If `sdb` is NULL set
+  `predicate_error` to errno or `EIO`. `adv_search_cb` is unchanged.
+- Tests: `test-join-self-hang` (self-join by full scan with concurrent updates;
+  hangs before); `test-join-opposite-hang` (A→B and B→A with writers on both);
+  `test-join-scan-results` (inner and left; JSON, rows and CSV; offset and limit;
+  same rows as the indexed-primary join; a budget small enough for chunk 1; a
+  record updated between chunks appears once, using a new `TEST_BUILD` hook after
+  each chunk's fetch returns). Compare row contents, not only counts.
+
+##### Task H4: rebuild releases its locks to write out (`slotcask.c`, `query_find.c`)
+- New `int slotcask_walk_live_paced(db, cb, flush, ctx)`, used only by
+  `rebuild_object_v2`. `cb` returns 0 (go on), 1 (stop) or 2 (write out first).
+  On 2 the walker releases the segment and keyfile handles, calls `flush(ctx)`,
+  reacquires both, re-reads the map pointers and capacity, and continues at the
+  next saved address. A nonzero `flush` or a failed reacquire stops the walk with
+  an error. A segment that cannot be opened is also an error (not `continue`).
+  On release reset the held stream/file ids and restore `madvise`; reapply it
+  after reacquire. The malloc-failure fallback loop does the same by slot index.
+  Other walkers are unchanged.
+- `rebuild_object_v2` checks the paced walk's return (today it ignores
+  `slotcask_walk_live`'s) and sets `walk_ctx.error` to the errno.
+- `rebuild_batch_add` has two write-out sites: `rebuild_batch_flush_all` before
+  queuing a row that would pass `REBUILD_BATCH_TOTAL_BYTES`, and
+  `rebuild_batch_flush_shard` after queuing. Change both: always queue the row
+  first, record in `V2RebuildCtx` what is pending (one shard, or all when the
+  total is passed; it may overshoot by one row) and return 2. `flush` runs the
+  matching function. In `v2_rebuild_walk_cb` and `packed_rebuild_walk` only a
+  negative return is an error; on 0 or 2 free the temporary record, count the row
+  and pass the value through. The final flush after the walk is unchanged.
+- The old tree is read-only and the object lock is exclusive, so saved addresses
+  stay valid even if the entry was evicted and mapped again.
+- Tests: `test-rebuild-paced`: vacuum, reshard, add-field and edit-field with
+  enough rows for several write-outs, record-by-record equal afterwards, with the
+  Task 11 check on (aborts before); one run that evicts the old keyfile from a
+  new `TEST_BUILD` hook between release and reacquire; the fallback branch under a
+  new allocation-failure hook for `refs`.
+
+##### Task H5: a moved record is not dropped (`slotcask.c`)
+- `kf_reval_fetch_impl`: when `kf_lookup_no_verify_impl` finds the hash live at a
+  different `sid`/`fid`/`off`, store that location in the record instead of setting
+  `sid = 0xFF`. Drop only when the hash is gone or not live. The lock is held from
+  the lookup to the copy, so the new location is valid. Update the comment above
+  the function.
+- Test `test-find-update-gap`: pause at a new one-shot `TEST_BUILD` hook between
+  resolve and fetch, in both `slotcask_bulk_resolve_and_fetch` and
+  `slotcask_bulk_resolve_and_fetch_checked`, update a matching record keeping it matching, resume: it is
+  returned once. Before: missing. A deleted record stays absent. An existing test
+  that asserts the skip is a halt.
 
 ### PR 3
 

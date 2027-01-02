@@ -233,9 +233,9 @@ static int rewrite_fields_conf_for_edit(const char *obj_dir,
     const size_t merged_cap = (size_t)MAX_FIELD_DEF + FIELD_MODS_MAX + 16;
     char *merged = malloc(merged_cap);
     if (!merged) return -1;
-    FILE *fin = fopen(fpath, "r");
+    FILE *fin = fopen_shed(fpath, "r");
     int fin_errno = errno;
-    FILE *fout = fopen(fpath_new, "w");
+    FILE *fout = fopen_shed(fpath_new, "w");
     int fout_errno = errno;
     if (!fin || !fout) {
         if (!fin) LOG_ERROR(LOG_SUB_CONFIG, "rewrite_fields_conf_for_edit: fopen %s failed: %s", fpath, strerror(fin_errno));
@@ -399,7 +399,7 @@ int selective_reindex_dirty(const char *db_root, const char *object,
     if (n_dirty <= 0) return 0;
     char ic_path[PATH_MAX];
     snprintf(ic_path, sizeof(ic_path), "%s/%s/indexes/index.conf", db_root, object);
-    FILE *ic = fopen(ic_path, "r");
+    FILE *ic = fopen_shed(ic_path, "r");
     if (!ic) return errno == ENOENT ? 0 : -1;
 
     char affected_specs[MAX_FIELDS][256];
@@ -484,7 +484,7 @@ int selective_reindex_dirty(const char *db_root, const char *object,
     else fields_json[cap - 1] = '\0';
 
     FILE *saved_out = g_out;
-    FILE *devnull = fopen("/dev/null", "w");
+    FILE *devnull = fopen_shed("/dev/null", "w");
     g_out = devnull ? devnull : saved_out;
     int rc = cmd_add_indexes(db_root, object, fields_json, 1);
     g_out = saved_out;
@@ -1491,7 +1491,7 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
 
     /* Write fields.conf */
     snprintf(path, sizeof(path), "%s/%s/fields.conf", eff_root, object);
-    FILE *f = fopen(path, "w");
+    FILE *f = fopen_shed(path, "w");
     if (!f) {
         OUT("{\"error\":\"cannot write fields.conf\"}\n");
         return 1;
@@ -1527,7 +1527,7 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
         snprintf(seq_dir,  sizeof(seq_dir),  "%s/%s/%s/metadata/sequences", db_root, dir, object);
         snprintf(seq_path, sizeof(seq_path), "%s/%s", seq_dir, auto_seq_name);
         mkdirp(seq_dir);
-        int sfd = open(seq_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        int sfd = open_shed(seq_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
         if (sfd >= 0) {
             (void)write(sfd, "0\n", 2);
             close(sfd);
@@ -1575,7 +1575,7 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
     char dirs_path[PATH_MAX];
     snprintf(dirs_path, sizeof(dirs_path), "%s/dirs.conf", db_root);
     int dir_listed = 0;
-    f = fopen(dirs_path, "r");
+    f = fopen_shed(dirs_path, "r");
     if (f) {
         char line[256];
         size_t dlen = strlen(dir);
@@ -1586,7 +1586,7 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
         fclose(f);
     }
     if (!dir_listed) {
-        f = fopen(dirs_path, "a");
+        f = fopen_shed(dirs_path, "a");
         if (f) { fprintf(f, "%s\n", dir); fclose(f); }
     }
     load_dirs();
@@ -1635,7 +1635,7 @@ int cmd_create_object(const char *db_root, const char *dir, const char *object,
        non-default cap was declared. */
     if (npidx > 0) {
         snprintf(path, sizeof(path), "%s/%s/indexes/index.conf", eff_root, object);
-        f = fopen(path, "w");
+        f = fopen_shed(path, "w");
         if (f) {
             for (int i = 0; i < npidx; i++) {
                 switch (pidx[i].type) {
@@ -1830,7 +1830,7 @@ static int drop_intent_parse(char *text, DropIntent *out) {
 
 /* Read a small text file (an intent) whole; NULL on any failure. */
 static char *drop_read_small(const char *path) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open_shed(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return NULL;
     char buf[2048];
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
@@ -1853,7 +1853,7 @@ static int drop_intent_write(const char *db_root, const DropIntent *in,
     if (mkdir(trash, 0700) == 0) created = 1;
     else if (errno != EEXIST) return -1;
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = open_shed(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     char body[1400];
     int n = snprintf(body, sizeof(body), "v1\t%llu\t%llu\t%llu\t%s\t%s\t%s\n",
@@ -1878,7 +1878,7 @@ static int drop_intents_remove_for(const char *db_root, const char *dir,
                                    const char *object) {
     char trash[PATH_MAX];
     snprintf(trash, sizeof(trash), "%s/%s", db_root, DROP_TRASH_DIR);
-    DIR *d = opendir(trash);
+    DIR *d = opendir_shed(trash);
     if (!d) return errno == ENOENT ? 0 : -1;
     int removed = 0, rc = 0;
     for (struct dirent *e = readdir(d); e; e = readdir(d)) {
@@ -2171,7 +2171,7 @@ int drop_recover_all(const char *db_root) {
 
     /* schema.conf.tmp.<pid> from an interrupted editor publish never
        committed: delete it. */
-    DIR *rd = opendir(db_root);
+    DIR *rd = opendir_shed(db_root);
     if (rd) {
         for (struct dirent *e = readdir(rd); e; e = readdir(rd)) {
             if (strncmp(e->d_name, "schema.conf.tmp.", 16) != 0) continue;
@@ -2183,7 +2183,7 @@ int drop_recover_all(const char *db_root) {
 
     char trash[PATH_MAX];
     snprintf(trash, sizeof(trash), "%s/%s", db_root, DROP_TRASH_DIR);
-    DIR *d = opendir(trash);
+    DIR *d = opendir_shed(trash);
     if (!d) return errno == ENOENT ? 0 : -1;
 
     char **names = NULL;
@@ -2248,7 +2248,7 @@ int cmd_list_objects(const char *db_root, const char *dir) {
 
     char schema_path[PATH_MAX];
     snprintf(schema_path, sizeof(schema_path), "%s/schema.conf", db_root);
-    FILE *f = fopen(schema_path, "r");
+    FILE *f = fopen_shed(schema_path, "r");
     OUT("{\"dir\":\"%s\",\"objects\":[", dir);
     if (f) {
         char prefix[512];

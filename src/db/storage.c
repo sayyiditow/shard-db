@@ -53,7 +53,7 @@ static void counts_paths(char *cpath, char *lpath, const char *db_root, const ch
 
 static void counts_read_locked(const char *cpath, int *live, int *del) {
     *live = 0; *del = 0;
-    FILE *f = fopen(cpath, "r");
+    FILE *f = fopen_shed(cpath, "r");
     if (!f) return;
     /* Short read or parse failure → leave both as 0 (the function's
        expected default for missing/empty/corrupt counts files). */
@@ -62,7 +62,7 @@ static void counts_read_locked(const char *cpath, int *live, int *del) {
 }
 
 static void counts_write_locked(const char *cpath, int live, int del) {
-    FILE *f = fopen(cpath, "w");
+    FILE *f = fopen_shed(cpath, "w");
     if (!f) return;
     fprintf(f, "%d %d\n", live, del);
     fclose(f);
@@ -167,7 +167,7 @@ static void counts_flush_entry(const char *cpath, const char *lpath,
                                 CountsCacheEntry *e) {
     int live = (int)atomic_load_explicit(&e->live, memory_order_relaxed);
     int del  = (int)atomic_load_explicit(&e->deleted, memory_order_relaxed);
-    int lockfd = open(lpath, O_RDWR | O_CREAT, 0644);
+    int lockfd = open_shed(lpath, O_RDWR | O_CREAT, 0644);
     if (lockfd < 0) return;
     flock(lockfd, LOCK_EX);
     counts_write_locked(cpath, live, del);
@@ -221,7 +221,7 @@ static void update_counts(const char *db_root, const char *object, int live_delt
     if (!e) {
         /* Cache full — fall back to direct file I/O so the counts still
            progress (slow path; bumping COUNTS_CACHE_BUCKETS is the fix). */
-        int lockfd = open(lpath, O_RDWR | O_CREAT, 0644);
+        int lockfd = open_shed(lpath, O_RDWR | O_CREAT, 0644);
         if (lockfd < 0) return;
         flock(lockfd, LOCK_EX);
         int live, del;
@@ -886,7 +886,7 @@ static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
             c->upd_args[i].kf_slot  = c->kf_slot;
             if (idx_touch_active()) c->upd_args[i].sync_after = 0;
         }
-        parallel_for(update_idx_fn, c->upd_args, c->n_upd_args, sizeof(UpdateIdxArg));
+        parallel_for_locked(update_idx_fn, c->upd_args, c->n_upd_args, sizeof(UpdateIdxArg));
         for (int i = 0; i < c->n_upd_args; i++) {
             ch_fields[i] = c->upd_args[i].field;
             ch_types[i]  = c->upd_args[i].type;
@@ -1008,7 +1008,7 @@ static int v2_insert_apply_commit(const uint8_t *new_value, size_t new_vlen,
             n_tg++;
         }
         if (n_tg > 0) {
-            parallel_for(update_idx_fn, tg_args, n_tg, sizeof(UpdateIdxArg));
+            parallel_for_locked(update_idx_fn, tg_args, n_tg, sizeof(UpdateIdxArg));
             for (int i = 0; i < n_tg; i++) {
                 if (capture_index_update_error(c->err_buf,
                                                sizeof(c->err_buf),
@@ -1613,7 +1613,7 @@ static int apply_index_diff(const IndexDiffApplyArgs *a) {
 
     int idx_failed = 0;
     if (n_args > 0) {
-        parallel_for(update_idx_fn, args, n_args, sizeof(UpdateIdxArg));
+        parallel_for_locked(update_idx_fn, args, n_args, sizeof(UpdateIdxArg));
         for (int i = 0; i < n_args; i++) {
             if (capture_index_update_error(a->err_buf, a->err_buf_len,
                                            &args[i], "update"))
@@ -2115,7 +2115,7 @@ static int v2_delete_apply_commit(const SlotcaskOldRecord *old,
 
     int idx_failed = 0;
     if (n_args > 0) {
-        parallel_for(update_idx_fn, args, n_args, sizeof(UpdateIdxArg));
+        parallel_for_locked(update_idx_fn, args, n_args, sizeof(UpdateIdxArg));
         for (int i = 0; i < n_args; i++) {
             if (capture_index_update_error(c->err_buf, sizeof(c->err_buf),
                                            &args[i], "delete"))

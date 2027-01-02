@@ -87,7 +87,7 @@ clang $CFLAGS $INC -o "$OUT/fuzz_criteria" \
     src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
-    src/db/bitmap.c src/db/pathidx.c src/db/trigram.c \
+    src/db/bitmap.c src/db/pathidx.c src/db/slottab.c src/db/trigram.c \
     src/db/durability.c src/db/durability_epoch.c \
     src/db/typed_row.c src/db/typed_index.c src/db/typed_read_command.c \
     src/db/typed_bulk_insert.c src/db/packed_record.c src/db/decnum.c \
@@ -115,7 +115,7 @@ clang $CFLAGS $INC -o "$OUT/fuzz_filename" \
     src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
-    src/db/bitmap.c src/db/pathidx.c src/db/trigram.c \
+    src/db/bitmap.c src/db/pathidx.c src/db/slottab.c src/db/trigram.c \
     src/db/durability.c src/db/durability_epoch.c \
     src/db/typed_row.c src/db/typed_index.c src/db/typed_read_command.c \
     src/db/typed_bulk_insert.c src/db/packed_record.c src/db/decnum.c \
@@ -137,7 +137,7 @@ clang $CFLAGS $INC -o "$OUT/fuzz_cursor" \
     src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
-    src/db/bitmap.c src/db/pathidx.c src/db/trigram.c \
+    src/db/bitmap.c src/db/pathidx.c src/db/slottab.c src/db/trigram.c \
     src/db/durability.c src/db/durability_epoch.c \
     src/db/typed_row.c src/db/typed_index.c src/db/typed_read_command.c \
     src/db/typed_bulk_insert.c src/db/packed_record.c src/db/decnum.c \
@@ -162,7 +162,7 @@ clang $CFLAGS $INC \
     src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
-    src/db/bitmap.c src/db/pathidx.c src/db/trigram.c \
+    src/db/bitmap.c src/db/pathidx.c src/db/slottab.c src/db/trigram.c \
     src/db/durability.c src/db/durability_epoch.c \
     src/db/typed_row.c src/db/typed_index.c src/db/typed_read_command.c \
     src/db/typed_bulk_insert.c src/db/packed_record.c src/db/decnum.c \
@@ -185,7 +185,7 @@ clang $CFLAGS $INC \
     src/db/config.c src/db/storage.c src/db/index.c src/db/btree.c src/db/btheal.c \
     src/db/objlock.c src/db/parallel.c src/db/slotcask.c src/db/simd.c \
     src/db/io_direct.c \
-    src/db/bitmap.c src/db/pathidx.c src/db/trigram.c \
+    src/db/bitmap.c src/db/pathidx.c src/db/slottab.c src/db/trigram.c \
     src/db/durability.c src/db/durability_epoch.c \
     src/db/typed_row.c src/db/typed_index.c src/db/typed_read_command.c \
     src/db/typed_bulk_insert.c src/db/packed_record.c src/db/decnum.c \

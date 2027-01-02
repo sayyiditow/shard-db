@@ -147,6 +147,8 @@ FILE *open_log_for_level(int level) {
     /* Level 1 = ERROR → error log. Everything else (WARN, INFO, DEBUG) → info log. */
     const char *prefix = (level <= 1) ? "error" : "info";
     snprintf(path, sizeof(path), "%s/%s-%s.log", g_log_dir, date, prefix);
+    /* Plain opens on the log thread: closing cached files here runs under
+       g_log_lock, which their holders take to log. */
     return fopen(path, "a");
 }
 
@@ -441,7 +443,7 @@ void commit_lock_hold_record(uint64_t t0_us, const char *dir, const char *object
 }
 
 int load_db_root(char *out, size_t outlen) {
-    FILE *f = fopen("db.env", "r");
+    FILE *f = fopen_shed("db.env", "r");
     if (!f) { fprintf(stderr, "Error: db.env not found\n"); return -1; }
     char line[PATH_MAX + 64];
     int found_root = 0;
@@ -881,7 +883,7 @@ static uint32_t str_hash(const char *s) {
 void load_dirs(void) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/dirs.conf", g_db_root);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return;
     pthread_mutex_lock(&g_dirs_lock);
     memset(g_dirs_used, 0, sizeof(g_dirs_used));
@@ -983,7 +985,7 @@ static const char *dir_name_new_reason(const char *db_root, const char *dir) {
    db_root can be removed, so a swapped-in symlink, file or populated tree is
    left alone (rmdir/unlinkat refuse them). Best-effort. */
 static void dirs_add_rollback(const char *db_root, const char *dir) {
-    int rfd = open(db_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int rfd = open_shed(db_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (rfd < 0) return;
     (void)unlinkat(rfd, dir, AT_REMOVEDIR);
     close(rfd);
@@ -1031,7 +1033,7 @@ int dirs_add(const char *db_root, const char *dir, char *why, size_t whysz) {
         if (created) dirs_add_rollback(db_root, dir);
         return -3;
     }
-    DIR *td = opendir(dir_path);
+    DIR *td = opendir_shed(dir_path);
     if (!td) {
         if (why && whysz) snprintf(why, whysz, "cannot open tenant directory: %s", strerror(errno));
         free(ents);
@@ -1098,7 +1100,7 @@ int dirs_add(const char *db_root, const char *dir, char *why, size_t whysz) {
     snprintf(path, sizeof(path), "%s/dirs.conf", db_root);
     int ok = 0, wrote = 0;
     off_t pre_size = -1;
-    FILE *f = fopen(path, "a");
+    FILE *f = fopen_shed(path, "a");
     if (f) {
         struct stat pst;
         if (fstat(fileno(f), &pst) == 0) pre_size = pst.st_size;
@@ -1138,7 +1140,7 @@ int dirs_remove(const char *db_root, const char *dir, int check_empty) {
     if (check_empty) {
         char dir_path[PATH_MAX];
         snprintf(dir_path, sizeof(dir_path), "%s/%s", db_root, dir);
-        DIR *d = opendir(dir_path);
+        DIR *d = opendir_shed(dir_path);
         if (d) {
             struct dirent *de;
             int has_content = 0;
@@ -1168,8 +1170,8 @@ int dirs_remove(const char *db_root, const char *dir, int check_empty) {
     char path[PATH_MAX], tmp[PATH_MAX];
     snprintf(path, sizeof(path), "%s/dirs.conf", db_root);
     snprintf(tmp,  sizeof(tmp),  "%s.new", path);
-    FILE *in = fopen(path, "r");
-    FILE *out = fopen(tmp, "w");
+    FILE *in = fopen_shed(path, "r");
+    FILE *out = fopen_shed(tmp, "w");
     if (in && out) {
         char line[256];
         while (fgets(line, sizeof(line), in)) {
@@ -1247,7 +1249,7 @@ static Schema load_schema_impl(const char *effective_root, const char *object, i
     Schema s = {0};  /* zeroed — filled from schema.conf */
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/schema.conf", g_db_root);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) {
         fprintf(stderr, "Error: Object [%s] not found\n", object);
         return s;
@@ -1438,7 +1440,7 @@ int schema_conf_layout(const char *effective_root, const char *object, int *out)
     snprintf(path, sizeof(path), "%s/schema.conf", g_db_root);
     int pfxlen = snprintf(prefix, sizeof(prefix), "%s:%s:", dir, object);
     if (pfxlen < 0 || (size_t)pfxlen >= sizeof(prefix)) return -1;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return errno == ENOENT ? 0 : -1;
     char line[4096];
     int rc = 0;
@@ -1535,7 +1537,7 @@ int schema_conf_edit(const char *db_root, SchemaConfOp op, const char *dir,
 
     /* Dedicated lock file, never renamed: locking schema.conf itself would
        leave a waiter holding a lock on the inode the rename just replaced. */
-    int lockfd = open(lockp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int lockfd = open_shed(lockp, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lockfd < 0) {
         LOG_ERROR(LOG_SUB_CONFIG, "schema_conf_edit: open(%s) failed: %s", lockp, strerror(errno));
         return -1;
@@ -1551,7 +1553,7 @@ int schema_conf_edit(const char *db_root, SchemaConfOp op, const char *dir,
     int rc = -1, saved = 0;
     char *line = NULL;
     size_t cap = 0;
-    FILE *fin = fopen(conf, "r");
+    FILE *fin = fopen_shed(conf, "r");
     FILE *fout = NULL;
     if (!fin && errno != ENOENT) {
         saved = errno;
@@ -1565,7 +1567,7 @@ int schema_conf_edit(const char *db_root, SchemaConfOp op, const char *dir,
         goto out;
     }
 
-    fout = fopen(tmp, "w");
+    fout = fopen_shed(tmp, "w");
     if (!fout) {
         saved = errno;
         LOG_ERROR(LOG_SUB_CONFIG, "schema_conf_edit: fopen %s failed: %s", tmp, strerror(saved));
@@ -1832,7 +1834,7 @@ static int idx_conf_read_all(const char *db_root, const char *object,
     *count = 0;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/%s/indexes/index.conf", db_root, object);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) {
         if (errno == ENOENT) return 0;
         int e = errno ? errno : EIO;
@@ -2710,7 +2712,7 @@ TypedSchema *load_typed_schema(const char *db_root, const char *object) {
     }
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/%s/fields.conf", db_root, object);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) {
         /* packed object without fields.conf: refuse, do not negative-cache */
         int e = errno ? errno : EIO;
@@ -2792,7 +2794,7 @@ void typed_schema_load_failed_reply(const char *object, int load_errno) {
    and packed bind load_typed_schema runs, on the file as it is on disk now.
    Never touches the caches. */
 int fields_conf_check_path(const char *path) {
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) {
         int e = errno ? errno : EIO;
         LOG_ERROR(LOG_SUB_CONFIG, "%s: cannot open fields.conf: %s", path, strerror(e));
@@ -4304,7 +4306,7 @@ static int seq_state_write(const char *seq_dir, const char *seq_path,
                            long long val) {
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s.tmp.%d", seq_path, (int)getpid());
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open_shed(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return -1;
     char line[32];
     int n = snprintf(line, sizeof(line), "%lld\n", val);
@@ -4465,7 +4467,7 @@ static void seq_entry_give_back(SeqEntry *e) {
         snprintf(seq_dir, sizeof(seq_dir), "%s", e->path);
         char *slash = strrchr(seq_dir, '/');
         if (slash) *slash = '\0';
-        int lockfd = open(lock_path, O_RDWR);
+        int lockfd = open_shed(lock_path, O_RDWR);
         if (lockfd >= 0) {
             flock(lockfd, LOCK_EX);
             if (seq_ident_same(e) &&
@@ -4534,7 +4536,7 @@ int seq_state_set(const char *db_root, const char *object,
     SeqEntry *ent = seq_entry_pin(seq_path, 0);
     if (ent) pthread_mutex_lock(&ent->mu);
     int rc = -1, e;
-    int lockfd = open(lock_path, O_RDWR | O_CREAT, 0644);
+    int lockfd = open_shed(lock_path, O_RDWR | O_CREAT, 0644);
     if (lockfd >= 0) {
         flock(lockfd, LOCK_EX);
         rc = seq_state_write(seq_dir, seq_path, value);
@@ -4564,7 +4566,7 @@ int seq_state_reset(const char *db_root, const char *object,
    trailing bytes or overflow are corrupt: returns -1 with errno = EOVERFLOW.
    Other open/read errors return -1 with their own errno. */
 static int seq_state_read(const char *seq_path, long long *out) {
-    FILE *f = fopen(seq_path, "r");
+    FILE *f = fopen_shed(seq_path, "r");
     if (!f) {
         if (errno == ENOENT) { *out = 0; return 0; }
         return -1;
@@ -4635,7 +4637,7 @@ long long seq_apply(const char *db_root, const char *object,
 
     long long rc = -1, start = 0;
     int saved = 0;
-    int lockfd = open(lock_path, O_RDWR | O_CREAT, 0644);
+    int lockfd = open_shed(lock_path, O_RDWR | O_CREAT, 0644);
     if (lockfd < 0) {
         saved = errno;
         LOG_ERROR(LOG_SUB_CONFIG, "seq_apply: open(%s): %s", lock_path, strerror(saved));
@@ -5584,7 +5586,7 @@ static int fields_conf_publish(const char *path, const char *text, size_t len) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    FILE *f = fopen(tmp, "w");
+    FILE *f = fopen_shed(tmp, "w");
     if (!f) return -1;
     int ok = fwrite(text, 1, len, f) == len && fflush(f) == 0 && ferror(f) == 0;
     int e = ok ? 0 : (errno ? errno : EIO);
@@ -5767,7 +5769,7 @@ int cmd_remove_fields(const char *db_root, const char *object,
 
     char fpath[PATH_MAX];
     snprintf(fpath, sizeof(fpath), "%s/%s/fields.conf", db_root, object);
-    FILE *f = fopen(fpath, "r");
+    FILE *f = fopen_shed(fpath, "r");
     if (!f) {
         OUT("{\"error\":\"fields.conf not found for object [%s]\"}\n", object);
         return 1;
@@ -5919,7 +5921,7 @@ int cmd_rename_field(const char *db_root, const char *object,
 
     char fpath[PATH_MAX];
     snprintf(fpath, sizeof(fpath), "%s/%s/fields.conf", db_root, object);
-    FILE *f = fopen(fpath, "r");
+    FILE *f = fopen_shed(fpath, "r");
     if (!f) {
         OUT("{\"error\":\"fields.conf not found for object [%s]\"}\n", object);
         return 1;
@@ -6250,6 +6252,22 @@ void schema_caches_shutdown(void) {
     pthread_mutex_unlock(&g_idx_lock);
 }
 
+/* The bitmap cache is sized like the keyfile cache (one bitmap per keyfile
+   shard and field); the btree cache keeps FCACHE_MAX / 4. A repeated call
+   changes nothing. -1 with errno, nothing of this call left built. */
+int shard_caches_init(void) {
+    if (bt_cache_init(g_db->btcache_cap) != 0 ||
+        bm_cache_init(g_db->fcache_cap) != 0 ||
+        slotcask_init(g_db->fcache_cap, g_db->fcache_cap) != 0) {
+        int err = errno;
+        bm_cache_shutdown();
+        bt_cache_shutdown();
+        errno = err;
+        return -1;
+    }
+    return 0;
+}
+
 #ifdef TEST_BUILD
 /* Reset all process-global caches between test cases in run-all mode.
    Each test case fork-execs its own daemon, but the parent process
@@ -6268,9 +6286,7 @@ void schema_caches_shutdown(void) {
 void test_reset_caches(void) {
     schema_caches_shutdown();
     if (g_db) {
-        if (bt_cache_init(g_db->btcache_cap) != 0 ||
-            bm_cache_init(g_db->btcache_cap) != 0 ||
-            slotcask_init(g_db->fcache_cap, g_db->fcache_cap) != 0) {
+        if (shard_caches_init() != 0) {
             fprintf(stderr, "test_reset_caches: cannot allocate caches\n");
             abort();
         }

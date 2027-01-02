@@ -358,6 +358,7 @@ int btree_idx_walk_ordered(const char *db_root, const char *object,
         ranges[s].max_len      = hi_len;
         ranges[s].max_exclusive = max_exclusive;
         ranges[s].tie_id       = s;
+        ranges[s].file_idx     = s;
     }
 
     int wrc = btree_walk_ordered_ranges(ranges, (size_t)n, desc, cb, ctx);
@@ -1123,7 +1124,7 @@ int index_sync_record_fields(const char *db_root, const char *object, int splits
     if (n == 1) {
         idx_sync_thread_fn(&args[0]);   /* skip dispatch for the common case */
     } else if (n > 1) {
-        parallel_for(idx_sync_thread_fn, args, n, sizeof(IdxSyncArg));
+        parallel_for_locked(idx_sync_thread_fn, args, n, sizeof(IdxSyncArg));
     }
     int saved_err = 0;
     for (int i = 0; i < n; i++)
@@ -1180,7 +1181,7 @@ int index_sync_path_set(const char *const *paths, size_t n) {
     if (n == 1)
         path_sync_thread_fn(&args[0]);
     else
-        parallel_for(path_sync_thread_fn, args, n, sizeof(*args));
+        parallel_for_locked(path_sync_thread_fn, args, n, sizeof(*args));
     int rc = 0, saved_err = 0;
     for (size_t i = 0; i < n; i++)
         if (args[i].rc != 0) {
@@ -1247,7 +1248,7 @@ static int index_parallel_packed(const char *root,const char *object,int splits,
             .splits=splits,.val=key,.vlen=keylen,.hash16=hash,.out_error=0,.out_errno=0};
         used++;
     }
-    parallel_for(index_thread_fn,args,used,sizeof(args[0]));
+    parallel_for_locked(index_thread_fn,args,used,sizeof(args[0]));
     for(int i=0;i<used;i++)if(args[i].out_error&&!rc){rc=-1;cause=args[i].out_errno;}
     if(used){
         const char *sync_fields[MAX_FIELDS];enum IndexType sync_types[MAX_FIELDS];
@@ -1349,7 +1350,7 @@ int cmp_btentry_fn(const void *a, const void *b) {
    filesystem race" pattern, even though we own the directory we're
    walking. */
 void rmrf(const char *path) {
-    DIR *d = opendir(path);
+    DIR *d = opendir_shed(path);
     if (!d) { unlink(path); return; }
     int dfd = dirfd(d);
     struct dirent *e;
@@ -1452,7 +1453,7 @@ static int index_write_all(int fd, const char *buf, size_t len) {
 static int index_conf_read(const char *path, char **out, size_t *out_len) {
     *out = NULL;
     *out_len = 0;
-    int fd = open(path, O_RDONLY);
+    int fd = open_shed(path, O_RDONLY);
     if (fd < 0) return errno == ENOENT ? 0 : -1;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 0 ||
@@ -1554,7 +1555,7 @@ static index_build_result publish_index_conf(const char *conf_path,
         return index_build_failed(EIO);
     }
 #endif
-    int fd = mkstemp(tmp_path);
+    int fd = mkstemp_shed(tmp_path);
     if (fd < 0) return index_build_failed(errno);
     int saved_errno = 0;
 #ifdef TEST_BUILD
@@ -1748,7 +1749,7 @@ static void index_sweep_upload_temps(int objectfd) {
    anchored beneath db_root, and fstatat(..., AT_SYMLINK_NOFOLLOW) ensures a
    crash leftover can never turn startup cleanup into link traversal. */
 int index_rebuild_temp_sweep(const char *db_root) {
-    int rootfd = open(db_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int rootfd = open_shed(db_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (rootfd < 0) return -1;
     int schemafd = openat(rootfd, "schema.conf", O_RDONLY | O_NOFOLLOW);
     if (schemafd < 0) {
@@ -2249,7 +2250,7 @@ static int spill_writer_open(SpillWriter *sw, const char *path) {
         errno = EACCES;
     } else
 #endif
-    sw->fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    sw->fd = open_shed(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (sw->fd < 0) {
         LOG_ERROR(LOG_SUB_REINDEX, "spill_writer_open: open failed for %s: %s", path, strerror(errno));
         return -1;
@@ -2534,7 +2535,7 @@ static int index_spill_open(const char *path) {
         return -1;
     }
 #endif
-    return open(path, O_RDONLY);
+    return open_shed(path, O_RDONLY);
 }
 
 /* Validate one complete spill file without publishing any output. This
@@ -2960,7 +2961,7 @@ static int bm_rebuild_temp_path(const char *target, char out[PATH_MAX]) {
     if (parent_dir_copy(target, parent, sizeof(parent)) != 0) return -1;
     int n = snprintf(out, PATH_MAX, "%s/.rebuild-XXXXXX", parent);
     if (n < 0 || n >= PATH_MAX) { errno = ENAMETOOLONG; return -1; }
-    int fd = mkstemp(out);
+    int fd = mkstemp_shed(out);
     if (fd < 0) return -1;
     if (close(fd) != 0) {
         int saved_errno = errno;
@@ -3641,7 +3642,7 @@ static int index_dir_clear_fd(int dfd, int allow_spill) {
 }
 
 int index_dir_remove_tree(const char *path) {
-    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int dfd = open_shed(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (dfd < 0) return errno == ENOENT ? 0 : -1;
     int rc = index_dir_clear_fd(dfd, 1);
     int saved = errno;
@@ -3938,11 +3939,11 @@ static int index_conf_remove_line(const char *conf_path, const char *spec,
     *found = 0;
     *matched_overlong = 0;
     if (matched_cap) matched[0] = '\0';
-    FILE *cf = fopen(conf_path, "r");
+    FILE *cf = fopen_shed(conf_path, "r");
     if (!cf) return errno == ENOENT ? 0 : -1;
     char tmp_path[PATH_MAX];
     snprintf(tmp_path, sizeof(tmp_path), "%s.new", conf_path);
-    FILE *nf = fopen(tmp_path, "w");
+    FILE *nf = fopen_shed(tmp_path, "w");
     if (!nf) { int e = errno; fclose(cf); errno = e; return -1; }
     int err = 0;
     for (;;) {
@@ -4567,7 +4568,7 @@ static int enumerate_segments(const char *data_dir, int n_streams,
     for (int sid = 0; sid < n_streams; sid++) {
         char dir[PATH_MAX];
         snprintf(dir, sizeof(dir), "%s/data/streams/%03d", data_dir, sid);
-        DIR *d = opendir(dir);
+        DIR *d = opendir_shed(dir);
         if (!d) {
             LOG_ERROR(LOG_SUB_REINDEX, "enumerate_segments: opendir(%s) failed: %s", dir, strerror(errno));
             free(segs);
@@ -4659,7 +4660,7 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
     for (int s = 0; s < splits; s++) {
         char kp[PATH_MAX];
         slotcask_kf_path(kp, sizeof(kp), sdb->data_dir, s);
-        int fd = open(kp, O_RDONLY);
+        int fd = open_shed(kp, O_RDONLY);
         if (fd < 0) {
             int e = errno;
             LOG_ERROR(LOG_SUB_BITMAP, "resolve_bitmaps: open(%s) failed: %s",
@@ -4747,7 +4748,7 @@ static index_build_result resolve_bitmaps(const char *db_root, const char *objec
         for (int w = 0; w < P; w++) {
             char path[PATH_MAX];
             snprintf(path, sizeof(path), "%s/bmw%d.bin", spill_dir, w);
-            int fd = open(path, O_RDONLY);
+            int fd = open_shed(path, O_RDONLY);
             if (fd < 0) {
                 if (errno == ENOENT) continue;
                 FIELD_FAIL(errno);
@@ -5171,7 +5172,7 @@ static void reindex_cleanup_obsolete(const char *eff_root, const char *object,
 
         char fdir[PATH_MAX];
         snprintf(fdir, sizeof(fdir), "%s/%s", idx_root, fname);
-        DIR *d = opendir(fdir);
+        DIR *d = opendir_shed(fdir);
         if (!d) continue;
         int dfd = dirfd(d);
         struct dirent *e;
@@ -5287,7 +5288,7 @@ int index_conf_check_fields(const char *eff_root, const char *object,
     char ic_path[PATH_MAX];
     snprintf(ic_path, sizeof(ic_path), "%s/%s/indexes/index.conf",
              eff_root, object);
-    FILE *ic = fopen(ic_path, "r");
+    FILE *ic = fopen_shed(ic_path, "r");
     if (!ic) {
         if (errno == ENOENT) return 0;
         return -1;
@@ -5387,7 +5388,7 @@ static int reindex_object_checked_impl(const char *eff_root, const char *object,
     char ic_path[PATH_MAX];
     snprintf(ic_path, sizeof(ic_path), "%s/%s/indexes/index.conf",
              eff_root, object);
-    FILE *ic = fopen(ic_path, "r");
+    FILE *ic = fopen_shed(ic_path, "r");
     if (!ic) {
         if (errno == ENOENT) return 0;
         if (out_errno) *out_errno = errno;
@@ -5626,7 +5627,7 @@ int bitmap_rebuild_shards_durable(const char *eff_root, const char *object,
     char ic_path[PATH_MAX];
     snprintf(ic_path, sizeof(ic_path), "%s/%s/indexes/index.conf",
              eff_root, object);
-    FILE *ic = fopen(ic_path, "r");
+    FILE *ic = fopen_shed(ic_path, "r");
     if (!ic) {
         if (errno == ENOENT) return 0;      /* no index.conf = no bitmap fields */
         if (out_errno) *out_errno = errno;
@@ -5709,7 +5710,7 @@ static void reindex_clean_legacy(const char *eff_root, const char *object) __att
 static void reindex_clean_legacy(const char *eff_root, const char *object) {
     char idx_dir[PATH_MAX];
     snprintf(idx_dir, sizeof(idx_dir), "%s/%s/indexes", eff_root, object);
-    DIR *d = opendir(idx_dir);
+    DIR *d = opendir_shed(idx_dir);
     if (!d) return;
     int dfd = dirfd(d);
 
@@ -5831,7 +5832,7 @@ int cmd_reindex(const char *db_root, const char *dir_filter, const char *obj_fil
     }
     char scpath[PATH_MAX];
     snprintf(scpath, sizeof(scpath), "%s/schema.conf", db_root);
-    FILE *sf = fopen(scpath, "r");
+    FILE *sf = fopen_shed(scpath, "r");
     if (!sf) {
         OUT("{\"error\":\"cannot open schema.conf\"}\n");
         return 1;

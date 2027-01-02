@@ -39,65 +39,43 @@ Keyfile rebuilds (growth resplit, vacuum compaction) follow the same order: `kfc
 
 **Order between bitmaps.** Code that holds more than one bitmap shard lock at once (the keyfile-rebuild remap, the single-insert bitmap staging in `v2_insert_prepare_commit`, the bitmap-only AND-count `bm_intersect_shard_worker`, and the bitmap group-by aggregate) acquires them in one canonical order: ascending path of `<field>/NNN.bm` (`bm_open_many_ro`, `bm_field_lock_cmp`). Bitmap-only readers take no kf lock, so without a shared order a reader holding `kind` and waiting for `flag` would deadlock against a rebuild holding `flag` and waiting for `kind`. The bulk-insert window preopens every bitmap (field, shard) handle it can touch in the same canonical order (`bitmap_prepare_window_preopen`) and reopens parked handles in entry order at apply, so every multi-bitmap holder — readers, the keyfile-rebuild remap, the single-insert staging and the bulk window — shares one acquisition order.
 
-### Returned lock errors in the bitmap cache (Plan C)
+### One entry per file, admitted when full
 
-Cache-hit and cache-fill rwlock acquisition errors fail `bm_open` immediately
-with the exact pthread error in `errno`: no handle is returned and no
-unacquired lock is unlocked. A fill's installed fd/map remain cache-owned.
-`bm_cache_invalidate_checked` also propagates acquisition errors as `-1`.
+The four file caches (keyfile, segment, bitmap, btree) follow one rule: a file
+has one cache entry, and every handle holds that entry's rwlock. An open does
+not wait for holders of other files to make room. When the normal size is
+reached the cache closes idle entries, oldest first; if every entry is in use it
+takes a further slot, and closes back down on later opens. There is no "busy"
+error. When a file is replaced on disk (rebuild publication), a btree entry
+leaves the index while its holders finish; a keyfile, segment or bitmap open
+waits for the old holders and then opens the new file. Rebuild temporaries,
+compaction donors and the direct-I/O and reindex scans read files outside the
+cache.
 
-Eviction treats nonblocking `EBUSY` as ordinary contention. Other errors make
-that candidate unusable, but another candidate may still be evicted
-successfully. If no candidate succeeds, a writer waits on the selected busy
-candidate; a returned blocking error overrides an earlier try error. Thus a
-selected candidate write-held by the calling thread can return `EDEADLK`,
-which fails the writer open instead of being retried forever. Ordinary
-contention still waits for the other holder to release. Reader opens apply
-the same error precedence (they have no selected blocking wait); see
-"Cached-only bitmap handles" below for what happens when no error exists.
+A lock acquisition that returns an error (`EDEADLK` and the like) fails the open
+with that errno: no handle is returned and no unacquired lock is unlocked.
+`bm_cache_invalidate_checked` propagates acquisition errors as `-1`.
 
-This is deliberately narrow. `EDEADLK` is a pthread result, not portable
-ownership detection: a reader that self-upgrades from a read hold can still
-block without an error, and a candidate held by a *different* thread can still
-participate in cross-thread circular waits. The guarantee is only: **when an
-open fails on a returned lock error it fails promptly with that errno;
-ordinary contention still waits.** An error on one eviction candidate does not
-by itself fail the open: a later candidate's successful eviction can still
-satisfy it, and for writers a selected blocking-wait error is returned only
-when no successful eviction remains (a failed try's error is reported only if
-no later eviction succeeds either). The
-`bm_cache_drop_slot` wait-return-0 identity-change path keeps its successful-
-acquire verification and retry, and no error erasure: a blocking-wait failure
-overrides an earlier try error, and busy/identity-change results never erase
-one.
+### What a thread may hold
 
+Keyfile and segment locks prefer a waiting writer, so taking a lock the thread
+already holds can deadlock. Therefore:
 
-### Cached-only bitmap handles and checked corrupt-file retirement (Plan D)
+- a keyfile is taken only while holding no cached file;
+- a thread holds at most one segment (`slotcask_open` takes an empty stream's
+  first segment exclusively while it creates it);
+- several bitmaps or several index files of one field are taken in path order,
+  each once;
+- a scan callback only copies. A join, which has to look up other records,
+  copies a chunk of driver rows, releases, and then looks up;
+- a thread that holds a cached file or a writer gate does not queue work to the
+  CPU or IO pool and wait for it. Work handed out under a lock goes to the
+  lock-holder pool, whose threads take no keyfile and no writer gate;
+- a segment may be taken under a btree lock, never a keyfile.
 
-**Cached-only handles.** Once the bitmap cache is initialized (always, in the
-daemon and embedded mode) every handle `bm_open` returns holds its cache
-entry's rwlock, so an in-place keyfile-rebuild remap — which takes the
-entry's write lock — can never change the layout under a reader. The two
-former uncached returns are gone:
+Test builds check these rules at blocking opens and before queuing pool work,
+and abort on a violation.
 
-- *Stale publication.* When a cached entry's inode no longer matches the path
-  (a replacement was published), the acquirer retires the entry
-  non-blockingly and retries. A retirement error fails the open with its exact
-  errno; a busy entry (another holder still reads the old inode) consumes an
-  admission retry.
-- *Saturation.* When every evictable entry is busy and no acquisition error
-  occurred, the private mapping is disposed and admission is retried.
-
-Admission is bounded: an initial attempt plus 4 retries, 2 ms apart, shared by
-both paths; exhaustion fails the open with `EBUSY`. The bound covers admission
-retrying only — an individual lock acquisition (e.g. a writer waiting for a
-reader to release, or the selected writer eviction wait) still blocks
-normally, so total open latency is not time-bounded. The Plan C error
-precedence is unchanged and applies to readers too: a returned acquisition
-error with no successful eviction fails the open with that error (never
-replaced by `EBUSY`); a later candidate's successful eviction can still
-satisfy the open. Only an uninitialized cache (test fixtures) hands out
-uncached reader handles; writers require the cache (`ENODEV`).
 
 A file whose header does not describe it — short file, bad magic, invalid
 stride/body bounds — fails the open with `EUCLEAN`; open/fstat/mmap failures

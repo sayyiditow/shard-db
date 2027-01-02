@@ -124,7 +124,7 @@ static int ip_set_remove(const char *ip) {
 void load_allowed_ips_conf(const char *db_root) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/allowed_ips.conf", db_root);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
@@ -149,7 +149,7 @@ static int write_conf_atomic(const char *path, const char *buf, size_t len) {
     snprintf(dir, sizeof(dir), "%s", path);
     char *slash = strrchr(dir, '/');
     if (slash) *slash = '\0'; else snprintf(dir, sizeof(dir), ".");
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open_shed(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     size_t off = 0;
     while (off < len) {
@@ -465,7 +465,7 @@ int is_authorized(const char *token, const char *req_dir, const char *req_obj,
 /* Read one tokens.conf file into the token store with the given scope. */
 static void load_one_tokens_file(const char *path, const char *dir_scope,
                                  const char *obj_scope) {
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_shed(path, "r");
     if (!f) return;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
@@ -494,7 +494,7 @@ void load_tokens_conf(const char *db_root) {
     /* Per-tenant tokens. */
     char dirs_path[PATH_MAX];
     snprintf(dirs_path, sizeof(dirs_path), "%s/dirs.conf", db_root);
-    FILE *df = fopen(dirs_path, "r");
+    FILE *df = fopen_shed(dirs_path, "r");
     if (df) {
         char dirline[256];
         while (fgets(dirline, sizeof(dirline), df)) {
@@ -511,7 +511,7 @@ void load_tokens_conf(const char *db_root) {
     /* Per-object tokens: schema.conf lists `dir:object:splits:...`. */
     char schema_path[PATH_MAX];
     snprintf(schema_path, sizeof(schema_path), "%s/schema.conf", db_root);
-    FILE *sf = fopen(schema_path, "r");
+    FILE *sf = fopen_shed(schema_path, "r");
     if (sf) {
         char sline[512];
         while (fgets(sline, sizeof(sline), sf)) {
@@ -599,7 +599,7 @@ static void restore_merge_object_tokens(const char *raw_db_root, const char *dir
     int n = snprintf(path, sizeof(path), "%s/%s/%s/backup/%s/tokens.conf",
                      raw_db_root, dir, object, from);
     if (n < 0 || (size_t)n >= sizeof(path)) return;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);  /* no symlinks, never block on a FIFO */
+    int fd = open_shed(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);  /* no symlinks, never block on a FIFO */
     if (fd < 0) return;
     struct stat tst;
     if (fstat(fd, &tst) != 0 || !S_ISREG(tst.st_mode)) { close(fd); return; }
@@ -2189,7 +2189,7 @@ static void dispatch_parsed(const char *raw_db_root, const char *json,
             if (!used_copy[di]) continue;
             char dir_path[PATH_MAX];
             snprintf(dir_path, sizeof(dir_path), "%s/%s", g_db_root, dirs_copy[di]);
-            DIR *dd = opendir(dir_path);
+            DIR *dd = opendir_shed(dir_path);
             if (!dd) continue;
             struct dirent *de;
             while ((de = readdir(dd))) {
@@ -2275,7 +2275,7 @@ static void dispatch_parsed(const char *raw_db_root, const char *json,
             if (dir && strcmp(dir, dirs_copy[di]) != 0) continue;
             char dir_path[PATH_MAX];
             snprintf(dir_path, sizeof(dir_path), "%s/%s", g_db_root, dirs_copy[di]);
-            DIR *dd = opendir(dir_path);
+            DIR *dd = opendir_shed(dir_path);
             if (!dd) continue;
             struct dirent *de;
             while ((de = readdir(dd))) {
@@ -2421,7 +2421,7 @@ static void dispatch_parsed(const char *raw_db_root, const char *json,
             snprintf(marker_path, sizeof(marker_path),
                      "%s/.schema-wrlock-test-delay-%s.active",
                      drop_eff_root, object);
-            FILE *mf = fopen(marker_path, "w");
+            FILE *mf = fopen_shed(marker_path, "w");
             if (mf) {
                 fprintf(mf, "mode=drop-object\nobject=%s\n", object);
                 fclose(mf);
@@ -2662,7 +2662,7 @@ btheal_regate:
         char marker_path[PATH_MAX];
         snprintf(marker_path, sizeof marker_path,
                  "%s/.schema-wrlock-test-delay-%s.active", db_root, object);
-        FILE *marker = fopen(marker_path, "w");
+        FILE *marker = fopen_shed(marker_path, "w");
         if (marker) {
             fprintf(marker, "mode=%s object=%s\n", mode, object);
             fclose(marker);
@@ -4159,7 +4159,7 @@ void write_pid_file(const char *db_root, int port) {
     (void)db_root;
     char pidpath[PATH_MAX];
     snprintf(pidpath, sizeof(pidpath), "%s/shard-db.pid", g_log_dir);
-    FILE *f = fopen(pidpath, "w");
+    FILE *f = fopen_shed(pidpath, "w");
     if (f) { fprintf(f, "%d\n%d\n", getpid(), port); fclose(f); }
 }
 
@@ -4279,7 +4279,7 @@ static SlotcaskDb *warmup_object_open(const char *db_root,
 }
 
 static int warmup_touch_file(const char *path) {
-    int fd = open(path, O_RDONLY);
+    int fd = open_shed(path, O_RDONLY);
     if (fd < 0) {
         LOG_WARN(LOG_SUB_WARMUP, "warmup_touch_file: open(%s) failed: errno=%d (%s)", path, errno, strerror(errno));
         return -1;
@@ -4444,7 +4444,7 @@ static void *warmup_idx_task_fn(void *arg) {
 static void warmup_collect_idx(const char *dir, const char **ext_list,
                                WarmupIdxTask **tasks, size_t *n, size_t *cap,
                                _Atomic int *idx_count) {
-    DIR *d = opendir(dir);
+    DIR *d = opendir_shed(dir);
     if (!d) return;
     struct dirent *e;
     while ((e = readdir(d)) && server_running) {
@@ -4502,7 +4502,7 @@ static void *warmup_thread(void *arg) {
        But pool worker threads (which this one is NOT) carry __thread g_out
        state, so we set it defensively in case any helper we call adopts
        OUT() later. Kept in a local so we can fclose on exit. */
-    FILE *null_out = fopen("/dev/null", "w");
+    FILE *null_out = fopen_shed("/dev/null", "w");
     g_out = null_out ? null_out : stderr;
 
     uint64_t t0 = now_ms();
@@ -4541,7 +4541,7 @@ static void *warmup_thread(void *arg) {
         int n = snprintf(dir_path, sizeof(dir_path), "%s/%s",
                          a->db_root, dirs_copy[di]);
         if (n <= 0 || (size_t)n >= sizeof(dir_path)) continue;
-        DIR *dd = opendir(dir_path);
+        DIR *dd = opendir_shed(dir_path);
         if (!dd) continue;
         struct dirent *de;
         while ((de = readdir(dd)) && server_running) {
@@ -4642,7 +4642,7 @@ static int sweep_all_objects(const char *db_root, SweepObjectFn fn, void *ctx) {
         if (!used_copy[di]) continue;
         char dir_path[PATH_MAX];
         snprintf(dir_path, sizeof(dir_path), "%s/%s", db_root, dirs_copy[di]);
-        DIR *dd = opendir(dir_path);
+        DIR *dd = opendir_shed(dir_path);
         if (!dd) continue;
         struct dirent *de;
         while ((de = readdir(dd)) && server_running) {
@@ -4727,7 +4727,7 @@ static void *auto_vacuum_thread(void *arg) {
     /* Discard cmd_vacuum's JSON output — there's no client connection.
        /dev/null open failure shouldn't kill the thread; fall back to
        stderr (which the daemon redirects to /dev/null after fork). */
-    g_out = fopen("/dev/null", "w");
+    g_out = fopen_shed("/dev/null", "w");
     if (!g_out) g_out = stderr;
 
     LOG_INFO(LOG_SUB_VACUUM, "AUTO-VACUUM thread started: interval=%ds pct=%d min_deleted=%d",
@@ -4957,7 +4957,7 @@ static void *auto_reshard_thread(void *arg) {
     /* Discard cmd_vacuum's JSON output — there's no client connection.
        /dev/null open failure shouldn't kill the thread; fall back to
        stderr (which the daemon redirects to /dev/null after fork). */
-    g_out = fopen("/dev/null", "w");
+    g_out = fopen_shed("/dev/null", "w");
     if (!g_out) g_out = stderr;
 
     LOG_INFO(LOG_SUB_VACUUM, "AUTO-RESHARD thread started: hour=%d",
@@ -5214,7 +5214,7 @@ int cmd_server(const char *db_root, int daemonize) {
        kfcache, segcache, bt_cache, and bm_cache entry holds 1 fd; a kf
        resplit temporarily opens an additional fd while rebuilding/remapping
        that shard. With FCACHE_MAX=4096, the configured cache capacities alone
-       can approach 10k fds — well above the 1024 default on many distros.
+       hold about 13k fds — well above the 1024 default on many distros.
        Shell-default limits can therefore cause EMFILE under cache pressure or
        during resplit. Soft → hard needs no privilege. If the hard limit itself
        is below a practical floor, warn with actionable guidance. */
@@ -5226,10 +5226,11 @@ int cmd_server(const char *db_root, int daemonize) {
                 if (setrlimit(RLIMIT_NOFILE, &rl_new) == 0)
                     rl = rl_new;
             }
-            /* Practical floor: 2 × FCACHE_MAX + 64 slack for sockets, logs,
-               index fds, stdin/out/err. At the default FCACHE_MAX=4096 this is
-               8256. */
-            rlim_t needed = (rlim_t)((g_fcache_cap > 0 ? g_fcache_cap : 4096) * 2 + 64);
+            /* Practical floor: the four caches at their normal sizes (keyfile,
+               segment and bitmap FCACHE_MAX, btree a quarter) plus 64 slack for
+               sockets, logs, stdin/out/err. 13376 at the default 4096. */
+            rlim_t fc = (rlim_t)(g_fcache_cap > 0 ? g_fcache_cap : 4096);
+            rlim_t needed = fc * 3 + fc / 4 + 64;
             if (rl.rlim_cur < needed) {
                 const char *user = getenv("USER");
                 if (!user) user = "your-user";
@@ -5416,13 +5417,7 @@ int cmd_server(const char *db_root, int daemonize) {
                 g_max_concurrent_queries,
                 (g_query_buffer_max_bytes * (size_t)g_max_concurrent_queries) / (1024 * 1024));
     }
-    int caches_rc = bt_cache_init(g_btcache_cap);
-    /* Bitmap shard cache — same sizing as bt_cache. Per-entry rwlock
-       lets concurrent readers share the mmap; writers serialise. */
-    if (caches_rc == 0) caches_rc = bm_cache_init(g_btcache_cap);
-    /* Slotcask kfcache + segcache both sized from FCACHE_MAX; all live
-       objects are v2 and route reads/writes through these. */
-    if (caches_rc == 0) caches_rc = slotcask_init(g_fcache_cap, g_fcache_cap);
+    int caches_rc = shard_caches_init();
     if (caches_rc != 0) {
         fprintf(stderr, "shard-db: cannot allocate file caches: %s\n",
                 strerror(errno));
@@ -5545,8 +5540,18 @@ int cmd_server(const char *db_root, int daemonize) {
         if (cfd < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
+            int err = errno;
+            if (err == EMFILE || err == ENFILE) {
+                /* Close idle cached files, leaving room for the request's own
+                   opens too. With none idle, wait: the socket stays readable
+                   and this loop would otherwise spin. */
+                int closed = 0;
+                while (closed < 64 && cache_shed_any()) closed++;
+                if (closed) continue;
+                usleep(100000);
+            }
             LOG_ERROR(LOG_SUB_SERVER, "accept() failed: errno=%d (%s)",
-                      errno, strerror(errno));
+                      err, strerror(err));
             continue;
         }
 
@@ -5606,7 +5611,7 @@ int cmd_stop(const char *db_root) {
     (void)db_root;
     char pidpath[PATH_MAX];
     snprintf(pidpath, sizeof(pidpath), "%s/shard-db.pid", g_log_dir);
-    FILE *f = fopen(pidpath, "r");
+    FILE *f = fopen_shed(pidpath, "r");
     if (!f) { fprintf(stderr, "Error: No running server (no pid file)\n"); return 1; }
     int pid = 0, port = 0;
     if (fscanf(f, "%d\n%d", &pid, &port) != 2) {
@@ -5647,7 +5652,7 @@ int cmd_status(const char *db_root) {
     (void)db_root;
     char pidpath[PATH_MAX];
     snprintf(pidpath, sizeof(pidpath), "%s/shard-db.pid", g_log_dir);
-    FILE *f = fopen(pidpath, "r");
+    FILE *f = fopen_shed(pidpath, "r");
     if (!f) { OUT("stopped\n"); return 1; }
     int pid = 0, port = 0;
     if (fscanf(f, "%d\n%d", &pid, &port) != 2) {
@@ -6126,7 +6131,7 @@ int cmd_export_schema(int port,const char *path){
         int n=snprintf(temporary,sizeof(temporary),"%s.tmp.XXXXXX",path);
         if(n<0||(size_t)n>=sizeof(temporary))error=1;
         else{
-            int fd=mkstemp(temporary);
+            int fd=mkstemp_shed(temporary);
             if(fd<0)error=1;
             else{out=fdopen(fd,"w");if(!out){close(fd);error=1;}}
         }
@@ -6195,7 +6200,7 @@ int cmd_import_schema(int port, const char *in_path, int if_not_exists) {
         fprintf(stderr, "Error: input path required\n");
         return 1;
     }
-    FILE *f = fopen(in_path, "r");
+    FILE *f = fopen_shed(in_path, "r");
     if (!f) {
         fprintf(stderr, "Error: cannot open %s: %s\n", in_path, strerror(errno));
         return 1;
@@ -6247,7 +6252,7 @@ int cmd_put_file_tcp(int port, const char *dir, const char *object,
     /* Open first, then fstat the fd — CodeQL flagged the prior
        stat()-then-open() as a TOCTOU race. The fd we use to read is the
        fd we measured; nobody can swap the file underneath us. */
-    int fd = open(local_path, O_RDONLY);
+    int fd = open_shed(local_path, O_RDONLY);
     if (fd < 0) {
         fprintf(stderr, "{\"error\":\"source file not found: %s\"}\n", local_path);
         return 1;
@@ -6407,7 +6412,7 @@ int cmd_get_file_tcp(int port, const char *dir, const char *object,
                 int k = snprintf(tmp_out, sizeof(tmp_out), "%s.tmp.%d.%llu",
                                  out_path, (int)getpid(), (unsigned long long)nonce);
                 if (k < 0 || (size_t)k >= sizeof(tmp_out)) break;  /* ENAMETOOLONG */
-                ofd = open(tmp_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
+                ofd = open_shed(tmp_out, O_WRONLY | O_CREAT | O_EXCL, 0644);
                 if (ofd >= 0) {
                     opened = 1;
                     using_tmp = 1;
@@ -6420,7 +6425,7 @@ int cmd_get_file_tcp(int port, const char *dir, const char *object,
             if (!opened) direct = 1;  /* write through as today */
         }
         if (direct) {
-            ofd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            ofd = open_shed(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (ofd < 0) {
                 free(raw); free(data); free(status); free(resp_z);
                 fprintf(stderr, "{\"error\":\"cannot open output %s\"}\n", out_path);
@@ -6442,7 +6447,7 @@ int cmd_get_file_tcp(int port, const char *dir, const char *object,
             if (errno == EPERM || errno == EACCES) {
                 /* Defensive: the destination is caller-owned and writable, so a
                    refused rename is unexpected; write through as before. */
-                int wfd = open(out_path, O_WRONLY | O_TRUNC);
+                int wfd = open_shed(out_path, O_WRONLY | O_TRUNC);
                 if (wfd >= 0) {
                     werr = write_all(wfd, raw, raw_len);
                     if (close(wfd) != 0) werr = -1;

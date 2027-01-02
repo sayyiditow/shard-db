@@ -102,7 +102,7 @@ static int flag_make_durable(const char *eff_root, const char *object) {
         if (rt_test_flag_fail(p)) { errno = EIO; return -1; }
     }
 #endif
-    int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    int fd = open_shed(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return -1;
     if (fsync(fd) != 0) { int e = errno; close(fd); errno = e; return -1; }
     close(fd);
@@ -315,7 +315,7 @@ int btheal_startup_verify_bitmaps(const char *db_root) {
         int all = 0;
         if (pending < 0 || slotcask_marker_pending_kf_shards(data_dir, splits, mask) != 0) all = 1;
         idx_dir(base, sizeof base, eff_root, ents[i].object);
-        DIR *d = opendir(base);
+        DIR *d = opendir_shed(base);
         if (!d) {
             int oe = errno;
             free(mask);
@@ -329,7 +329,7 @@ int btheal_startup_verify_bitmaps(const char *db_root) {
             if (de->d_name[0] == '.') continue;
             char fdir[PATH_MAX];
             snprintf(fdir, sizeof fdir, "%s/%s", base, de->d_name);
-            DIR *fd = opendir(fdir);
+            DIR *fd = opendir_shed(fdir);
             if (!fd) {
                 if (errno == ENOTDIR || errno == ENOENT) continue;   /* index.conf and other plain files */
                 int oe = errno;
@@ -1693,7 +1693,7 @@ static void *healer_main(void *arg) {
     sigaddset(&m, SIGTERM);
     sigaddset(&m, SIGINT);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
-    g_out = fopen("/dev/null", "w");
+    g_out = fopen_shed("/dev/null", "w");
     if (!g_out) g_out = stderr;
     while (atomic_load(&server_running)) {
         healer_flag_pass();

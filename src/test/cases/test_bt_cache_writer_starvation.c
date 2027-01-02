@@ -34,6 +34,7 @@
 #define _GNU_SOURCE
 #endif
 #include "test_runner.h"
+#include "slottab.h"
 #include "test_assert.h"
 #include "types.h"
 #include "btree.h"
@@ -286,8 +287,8 @@ static int test_bt_cache_writer_starvation_glibc_run(void) {
  * holds a global gate and never blocks on a live target cache entry; a
  * successful rename advances a generation; cache entries record the
  * generation at which their open inode was validated, and an acquire that
- * finds a mismatched entry retires it non-blockingly or opens the current
- * path uncached. These regressions prove the invariant — publication
+ * finds a mismatched entry takes it out of the index and opens the new file
+ * into its own entry. These regressions prove the invariant — publication
  * finishes, an acquire overlapping publication may complete on either
  * inode, and an acquire beginning after publication completes sees the new
  * inode — not a particular lock implementation. They run in bounded
@@ -448,6 +449,7 @@ static int run_bt_publish_deadlock_child(const char *base) {
    blocks on A's entry rwlock (held by the iterators) inside its blocking
    cache invalidation and never completes. */
 static int run_bt_bulk_reindex_child(const char *base) {
+    lockrule_test_enable(0);   /* holds files out of order on purpose */
     bt_cache_shutdown();
     bt_cache_init(16);
 

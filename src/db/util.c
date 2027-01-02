@@ -29,7 +29,7 @@ int fill_random(void *buf, size_t n) {
     }
     if (off == n) return 0;
 
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    int fd = open_shed("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "fill_random: getentropy exhausted and open(/dev/urandom) failed: %s\n", strerror(errno));
         return -1;
@@ -103,7 +103,7 @@ int parent_dir_copy(const char *path, char *out, size_t out_size) {
 }
 
 char *read_file(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen_shed(path, "rb");
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) {
         fprintf(stderr, "read_file: fseek(SEEK_END) failed on '%s': %s\n", path, strerror(errno));
